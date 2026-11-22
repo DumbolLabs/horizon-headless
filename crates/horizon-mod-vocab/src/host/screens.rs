@@ -129,6 +129,30 @@ pub trait ScreensClientHost {
     #[access(WorldOnly)]
     fn set_dialog_text(&mut self, key: &str, text: &str) -> bool;
     /// Side: client.
+    /// The open server dialog's body as plain text, a line per part in the order it draws them
+    /// (a message's text, an item's description); None when no dialog is open, and while it
+    /// shows its warning or waits for the server's response.
+    #[access(ClientSetup)]
+    fn dialog_body(&self) -> Option<Vec<String>>;
+    /// Side: client.
+    /// The open server dialog's inputs' keys, in its order (what `set_dialog_text` takes);
+    /// None when no dialog is open, and while it shows its warning or waits for the server's
+    /// response.
+    #[access(ClientSetup)]
+    fn dialog_inputs(&self) -> Option<Vec<String>>;
+    /// Side: client.
+    /// Presses the open dialog's button at `index` in `dialog_buttons`' order, as a click on it
+    /// does (for buttons whose labels repeat, as a row of levels' I, II, III do). False when no
+    /// dialog is open or it has no button there.
+    #[access(WorldOnly)]
+    fn press_dialog_button_at(&mut self, index: usize) -> bool;
+    /// Side: client.
+    /// The open container screen's window id as the server numbered it
+    /// (`AbstractContainerMenu.containerId`), for any menu the server opened, workstations and
+    /// crafters included; None with no such screen open or outside a world.
+    #[access(ClientSetup)]
+    fn open_container_id(&self) -> Option<i32>;
+    /// Side: client.
     /// The command an open confirmation asks about before it is run or suggested
     /// (`ClientPacketListener.openSendConfirmationWindow`); None when none is open.
     #[access(ClientSetup)]

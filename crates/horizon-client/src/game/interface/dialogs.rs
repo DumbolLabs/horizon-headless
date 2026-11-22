@@ -997,6 +997,52 @@ impl Game<'_> {
         Ok(pressed)
     }
 
+    /// Presses the open dialog's button at `index`, as the click on it would.
+    pub(super) fn dialog_press_at(&mut self, index: usize) -> Result<()> {
+        if self.dialogs.warning || self.dialogs.waiting.is_some() {
+            return Err("the dialog is showing its warning or waiting for a response".into());
+        }
+        let Some(open) = self.dialogs.open.as_mut() else {
+            return Err("no dialog is open".into());
+        };
+        Self::dialog_values(open);
+        let d = &open.dialog;
+        let buttons = d.buttons();
+        let Some(button) = buttons.get(index) else {
+            return Err(format!("no button {index} in the open dialog").into());
+        };
+        let click = button.action.as_ref().and_then(|a| a.click(&d.inputs, &open.values));
+        let after = d.after_action;
+        self.run_dialog_action(click, after)
+    }
+
+    /// The open dialog's body as plain text, a line per part; None as for the labels.
+    pub(super) fn dialog_body_lines(&self) -> Option<Vec<String>> {
+        if self.dialogs.warning || self.dialogs.waiting.is_some() {
+            return None;
+        }
+        let open = self.dialogs.open.as_ref()?;
+        Some(
+            open.dialog
+                .body
+                .iter()
+                .filter_map(|b| match b {
+                    Body::Message { contents, .. } => Some(contents.plain()),
+                    Body::Item { description, .. } => description.as_ref().map(|(t, _)| t.plain()),
+                })
+                .collect(),
+        )
+    }
+
+    /// The open dialog's inputs' keys; None as for the labels.
+    pub(super) fn dialog_input_keys(&self) -> Option<Vec<String>> {
+        if self.dialogs.warning || self.dialogs.waiting.is_some() {
+            return None;
+        }
+        let open = self.dialogs.open.as_ref()?;
+        Some(open.dialog.inputs.iter().map(|i| i.key.clone()).collect())
+    }
+
     /// The open dialog's button labels; None with no dialog, or while it shows its warning or
     /// waits for a response.
     pub(super) fn dialog_button_labels(&self) -> Option<Vec<String>> {

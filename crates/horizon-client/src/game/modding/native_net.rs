@@ -58,6 +58,12 @@ impl Game<'_> {
         Ok(())
     }
 
+    /// Whether the block at `pos` is still this client's prediction (`ClientHost::block_predicted`).
+    pub(super) fn block_predicted(&self, pos: [i32; 3]) -> Option<bool> {
+        self.player.as_ref()?;
+        Some(self.remote.as_ref()?.block_predicted(pos))
+    }
+
     /// Validate and reserve a vanilla packet for root-commit publication on this
     /// exact physical protocol incarnation. Registered and engine-reserved
     /// channels require their payload/service API; unrelated plugin payloads

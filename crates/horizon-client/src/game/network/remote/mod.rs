@@ -10477,6 +10477,11 @@ impl ClientMenu {
 }
 
 impl Remote {
+    /// Whether `pos` holds a block this client predicted and the server hasn't settled.
+    pub(in crate::game) fn block_predicted(&self, pos: [i32; 3]) -> bool {
+        self.predictions.contains_key(&pos)
+    }
+
     pub(super) fn set_menu_title(&mut self, title: Option<horizon_client::text::Text>) {
         self.menu_title_snapshot = title.try_into_api().ok().flatten().map(Arc::new);
         self.menu_title = title;

@@ -66,6 +66,25 @@ impl Game<'_> {
     pub(in crate::game) fn set_dialog_text(&mut self, key: &str, text: &str) -> bool {
         self.player.is_some() && self.dialog_set_text(key, text)
     }
+    /// The open dialog's body as plain text (`ClientHost::dialog_body`).
+    pub(in crate::game) fn dialog_body(&self) -> Option<Vec<String>> {
+        self.player.as_ref()?;
+        self.dialog_body_lines()
+    }
+    /// The open dialog's inputs' keys (`ClientHost::dialog_inputs`).
+    pub(in crate::game) fn dialog_inputs(&self) -> Option<Vec<String>> {
+        self.player.as_ref()?;
+        self.dialog_input_keys()
+    }
+    /// Presses the open dialog's button at `index` (`ClientHost::press_dialog_button_at`).
+    pub(in crate::game) fn press_dialog_button_at(&mut self, index: usize) -> bool {
+        self.player.is_some() && self.dialog_press_at(index).is_ok()
+    }
+    /// The open container screen's window id (`ClientHost::open_container_id`).
+    pub(in crate::game) fn open_container_id(&self) -> Option<i32> {
+        self.player.as_ref()?;
+        self.remote.as_ref()?.menu.as_ref().map(|entry| entry.0).filter(|id| *id != 0)
+    }
     /// The command an open confirmation asks about (`ClientHost::command_prompt`).
     pub(in crate::game) fn command_prompt(&self) -> Option<String> {
         self.command_prompt_command()

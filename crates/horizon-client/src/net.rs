@@ -1681,10 +1681,12 @@ fn receive_brand(payload: &cfg::CustomPayload, send: &ingress::Producer<Event>) 
     }
 }
 
-/// `ClientBrandRetriever.getClientModName`: vanilla's default client brand.
+/// `ClientBrandRetriever.getClientModName`: vanilla's default client brand, or the one
+/// `HORIZON_CLIENT_BRAND` names (a modded client's, as Fabric's says "fabric").
 fn brand() -> Vec<u8> {
+    let name = std::env::var("HORIZON_CLIENT_BRAND").ok().filter(|b| !b.trim().is_empty()).unwrap_or_else(|| "vanilla".to_owned());
     let mut w = horizon_protocol::buf::Writer::new();
-    w.string("vanilla");
+    w.string(&name);
     w.data
 }
 

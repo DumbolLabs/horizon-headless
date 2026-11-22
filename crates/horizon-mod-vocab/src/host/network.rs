@@ -63,6 +63,13 @@ pub trait NetworkClientHost {
     #[access(WorldOnly)]
     fn send_packet(&mut self, packet: ServerboundPlayPacket) -> Result<(), SendPacketError>;
     /// Side: client.
+    /// Whether the block at `pos` is this client's own prediction, not yet settled by the
+    /// server (`BlockStatePredictionHandler`: a use or a dig the client applied at once, kept
+    /// until a `ClientboundBlockChangedAckPacket` covers its sequence). What the level shows
+    /// there may not be the server's. None outside a server's world.
+    #[access(WorldOnly)]
+    fn block_predicted(&self, pos: [i32; 3]) -> Option<bool>;
+    /// Side: client.
     /// Leaves the server or the single-player world (NeoForge's
     /// `IClientCommonPacketListenerExtension.disconnect(Component)`), at the end of this frame,
     /// not inside the calling hook. With a reason, the disconnect screen shows it (a

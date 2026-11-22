@@ -65,7 +65,7 @@ enum Body<'a> {
 impl Game<'_> {
     /// The player's body or the mob a handle names, or its target.
     fn native_entity_body(&self, entity: EntityRef) -> Option<Body<'_>> {
-        self.native_target_body(self.native_entity_target(entity)?)
+        self.native_target_body(self.native_entity_read_target(entity)?)
     }
 
     fn native_target_body(&self, target: Target) -> Option<Body<'_>> {
