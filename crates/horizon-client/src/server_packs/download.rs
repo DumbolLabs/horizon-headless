@@ -234,11 +234,12 @@ fn download_file_within(
             })
             .map_err(|e| format!("Failed to remove existing file {}: {e}", target.display()))?;
     }
-    let mut call = ureq::AgentBuilder::new()
-        .timeout_connect(timeout)
-        .timeout_read(timeout)
-        .build()
-        .get(&request.url);
+    let mut builder = ureq::AgentBuilder::new().timeout_connect(timeout).timeout_read(timeout);
+    // `HORIZON_SOCKS5`: the server's pack host sees the same address as the server.
+    if let Some(proxy) = horizon_protocol::connection::Socks5::from_env().and_then(|p| ureq::Proxy::new(p.url()).ok()) {
+        builder = builder.proxy(proxy);
+    }
+    let mut call = builder.build().get(&request.url);
     for (name, value) in headers {
         call = call.set(name, value);
     }

@@ -194,6 +194,9 @@ impl Connection {
     /// start, alongside those still trying, and the first to connect wins: a dead address
     /// in a round-robin set costs 250 ms instead of the whole timeout.
     fn connect_addresses(host: &str, addrs: Vec<SocketAddr>, timeout: Duration) -> Result<Self> {
+        if let Some(proxy) = Socks5::from_env() {
+            return Self::connect_addresses_with(host, addrs, timeout, move |addr, timeout| proxy.connect(addr, timeout));
+        }
         Self::connect_addresses_with(host, addrs, timeout, |addr, timeout| {
             TcpStream::connect_timeout(&addr, timeout)
         })
@@ -1145,5 +1148,153 @@ mod tests {
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let _server = listener.accept().unwrap();
         assert!(Connection::from_stream(stream).is_ok());
+    }
+}
+
+
+/// `HORIZON_SOCKS5=[socks5://][user:pass@]host:port`: every connection to a server goes through
+/// that SOCKS5 proxy (RFC 1928, with RFC 1929's username and password when given). The name is
+/// resolved here (SRV included) and the proxy is asked for the address.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Socks5 {
+    pub host: String,
+    pub port: u16,
+    pub auth: Option<(String, String)>,
+}
+
+impl Socks5 {
+    pub fn from_env() -> Option<Self> {
+        Self::parse(&std::env::var("HORIZON_SOCKS5").ok()?)
+    }
+
+    pub fn parse(spec: &str) -> Option<Self> {
+        let spec = spec.trim();
+        let spec = spec.strip_prefix("socks5h://").or_else(|| spec.strip_prefix("socks5://")).unwrap_or(spec);
+        if spec.is_empty() {
+            return None;
+        }
+        let (auth, at) = match spec.rsplit_once('@') {
+            Some((creds, at)) => {
+                let (user, pass) = creds.split_once(':').unwrap_or((creds, ""));
+                (Some((user.to_owned(), pass.to_owned())), at)
+            }
+            None => (None, spec),
+        };
+        let (host, port) = at.rsplit_once(':')?;
+        Some(Self { host: host.trim_matches(['[', ']']).to_owned(), port: port.parse().ok()?, auth })
+    }
+
+    /// The `socks5://` URL for an HTTP client's proxy setting.
+    pub fn url(&self) -> String {
+        match &self.auth {
+            Some((u, p)) => format!("socks5://{u}:{p}@{}:{}", self.host, self.port),
+            None => format!("socks5://{}:{}", self.host, self.port),
+        }
+    }
+
+    /// A stream to `target` through the proxy, ready for the game's own bytes.
+    pub fn connect(&self, target: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
+        use std::io::{Error as IoError, ErrorKind, Read, Write};
+        let fail = |m: String| IoError::new(ErrorKind::Other, format!("SOCKS5 proxy {}:{}: {m}", self.host, self.port));
+        let proxy = (self.host.as_str(), self.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| fail("no address".into()))?;
+        let mut s = TcpStream::connect_timeout(&proxy, timeout)?;
+        s.set_read_timeout(Some(timeout))?;
+        s.set_write_timeout(Some(timeout))?;
+        // Greeting: no authentication, or username/password when given.
+        if self.auth.is_some() {
+            s.write_all(&[5, 2, 0, 2])?;
+        } else {
+            s.write_all(&[5, 1, 0])?;
+        }
+        let mut r = [0u8; 2];
+        s.read_exact(&mut r)?;
+        if r[0] != 5 {
+            return Err(fail(format!("not a SOCKS5 proxy (version {})", r[0])));
+        }
+        match r[1] {
+            0 => {}
+            2 => {
+                let (u, p) = self.auth.as_ref().ok_or_else(|| fail("wants a username and password".into()))?;
+                if u.len() > 255 || p.len() > 255 {
+                    return Err(fail("username or password too long".into()));
+                }
+                let mut m = vec![1, u.len() as u8];
+                m.extend_from_slice(u.as_bytes());
+                m.push(p.len() as u8);
+                m.extend_from_slice(p.as_bytes());
+                s.write_all(&m)?;
+                s.read_exact(&mut r)?;
+                if r[1] != 0 {
+                    return Err(fail("username or password refused".into()));
+                }
+            }
+            0xFF => return Err(fail("no acceptable authentication method".into())),
+            m => return Err(fail(format!("unexpected method {m}"))),
+        }
+        // CONNECT to the address.
+        let mut req = vec![5, 1, 0];
+        match target {
+            SocketAddr::V4(a) => {
+                req.push(1);
+                req.extend_from_slice(&a.ip().octets());
+            }
+            SocketAddr::V6(a) => {
+                req.push(4);
+                req.extend_from_slice(&a.ip().octets());
+            }
+        }
+        req.extend_from_slice(&target.port().to_be_bytes());
+        s.write_all(&req)?;
+        let mut head = [0u8; 4];
+        s.read_exact(&mut head)?;
+        if head[1] != 0 {
+            let why = match head[1] {
+                1 => "general failure",
+                2 => "not allowed by its rules",
+                3 => "network unreachable",
+                4 => "host unreachable",
+                5 => "connection refused",
+                6 => "TTL expired",
+                7 => "command not supported",
+                8 => "address type not supported",
+                _ => "refused",
+            };
+            return Err(fail(format!("connecting to {target}: {why}")));
+        }
+        // The bound address it answers with: skipped.
+        let rest = match head[3] {
+            1 => 4 + 2,
+            4 => 16 + 2,
+            3 => {
+                let mut n = [0u8; 1];
+                s.read_exact(&mut n)?;
+                n[0] as usize + 2
+            }
+            t => return Err(fail(format!("unexpected address type {t}"))),
+        };
+        let mut skip = vec![0u8; rest];
+        s.read_exact(&mut skip)?;
+        s.set_read_timeout(None)?;
+        s.set_write_timeout(None)?;
+        Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod socks5_tests {
+    use super::Socks5;
+
+    #[test]
+    fn parses_specs() {
+        assert_eq!(Socks5::parse("1.2.3.4:1080"), Some(Socks5 { host: "1.2.3.4".into(), port: 1080, auth: None }));
+        assert_eq!(
+            Socks5::parse("socks5://me:pw@proxy.example:9050"),
+            Some(Socks5 { host: "proxy.example".into(), port: 9050, auth: Some(("me".into(), "pw".into())) })
+        );
+        assert_eq!(Socks5::parse(""), None);
+        assert_eq!(Socks5::parse("nohost"), None);
     }
 }

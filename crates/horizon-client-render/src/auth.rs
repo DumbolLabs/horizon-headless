@@ -192,10 +192,14 @@ pub fn discovery_url() -> String {
 }
 
 pub(crate) fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    let mut builder = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(15))
-        .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION))
-        .build()
+        .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION));
+    // `HORIZON_SOCKS5`: the session server sees the same address as the game server.
+    if let Some(proxy) = horizon_protocol::connection::Socks5::from_env().and_then(|p| ureq::Proxy::new(p.url()).ok()) {
+        builder = builder.proxy(proxy);
+    }
+    builder.build()
 }
 
 /// Whether `HORIZON_API_DISCOVERY` names another services environment.
