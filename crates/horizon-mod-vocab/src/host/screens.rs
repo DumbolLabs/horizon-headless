@@ -135,6 +135,13 @@ pub trait ScreensClientHost {
     #[access(ClientSetup)]
     fn dialog_body(&self) -> Option<Vec<String>>;
     /// Side: client.
+    /// The server's dialogs (its synchronized `minecraft:dialog` registry), one line each: the id,
+    /// ` [quick actions]` when the `minecraft:quick_actions` tag names it, then ` = ` and the
+    /// definition as SNBT (its buttons and the action each sends). None before the server's
+    /// registries have come.
+    #[access(ClientSetup)]
+    fn dialog_registry(&self) -> Option<Vec<String>>;
+    /// Side: client.
     /// The open server dialog's inputs' keys, in its order (what `set_dialog_text` takes);
     /// None when no dialog is open, and while it shows its warning or waits for the server's
     /// response.

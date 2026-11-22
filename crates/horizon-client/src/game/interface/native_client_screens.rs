@@ -71,6 +71,26 @@ impl Game<'_> {
         self.player.as_ref()?;
         self.dialog_body_lines()
     }
+    /// The server's dialogs as SNBT lines (`ClientHost::dialog_registry`).
+    pub(in crate::game) fn dialog_registry(&self) -> Option<Vec<String>> {
+        let registries = &self.remote.as_ref()?.registries;
+        let dialogs = registries.registries.get("minecraft:dialog")?;
+        let quick: Vec<usize> = registries
+            .tag("minecraft:dialog", "minecraft:quick_actions")
+            .map(|t| t.iter().filter_map(|i| usize::try_from(*i).ok()).collect())
+            .unwrap_or_default();
+        Some(
+            dialogs
+                .iter()
+                .enumerate()
+                .map(|(i, (name, tag))| {
+                    let mark = if quick.contains(&i) { " [quick actions]" } else { "" };
+                    let body = tag.as_ref().map(snbt).unwrap_or_else(|| "(builtin)".to_owned());
+                    format!("{name}{mark} = {body}")
+                })
+                .collect(),
+        )
+    }
     /// The open dialog's inputs' keys (`ClientHost::dialog_inputs`).
     pub(in crate::game) fn dialog_inputs(&self) -> Option<Vec<String>> {
         self.player.as_ref()?;
@@ -379,5 +399,29 @@ mod client_screen_tests {
             logged_in(game);
             assert_eq!(game.sign_editor(), None);
         });
+    }
+}
+
+
+/// Compact SNBT for reading a tag in a log (strings quoted, numbers suffixed as SNBT writes them).
+fn snbt(tag: &horizon_core::nbt::Tag) -> String {
+    use horizon_core::nbt::Tag;
+    fn quote(s: &str) -> String {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+    match tag {
+        Tag::End => "end".to_owned(),
+        Tag::Byte(v) => format!("{v}b"),
+        Tag::Short(v) => format!("{v}s"),
+        Tag::Int(v) => format!("{v}"),
+        Tag::Long(v) => format!("{v}L"),
+        Tag::Float(bits) => format!("{}f", f32::from_bits(*bits)),
+        Tag::Double(bits) => format!("{}d", f64::from_bits(*bits)),
+        Tag::ByteArray(v) => format!("[B;{}]", v.iter().map(|b| format!("{}b", *b as i8)).collect::<Vec<_>>().join(",")),
+        Tag::String(s) => quote(&s.to_string_lossy()),
+        Tag::List(v) => format!("[{}]", v.iter().map(snbt).collect::<Vec<_>>().join(",")),
+        Tag::Compound(c) => format!("{{{}}}", c.iter().map(|(k, v)| format!("{}:{}", k.to_string_lossy(), snbt(v))).collect::<Vec<_>>().join(",")),
+        Tag::IntArray(v) => format!("[I;{}]", v.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")),
+        Tag::LongArray(v) => format!("[L;{}]", v.iter().map(|n| format!("{n}L")).collect::<Vec<_>>().join(",")),
     }
 }
