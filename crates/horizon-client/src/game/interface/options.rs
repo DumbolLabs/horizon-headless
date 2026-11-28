@@ -801,9 +801,12 @@ impl Game<'_> {
     }
     /// `Minecraft.runTick`'s frame limiter: `FramerateLimiter.limitDisplayFPS`
     /// below 260 frames per second, sleeping then spin-waiting until the
-    /// frame's slot ends (not in scripted frame-count runs).
+    /// frame's slot ends (not in scripted frame-count runs, nor headless: `run_headless` paces
+    /// its own frames, one a tick, and no input ever reaches a headless game, so after ten
+    /// minutes the AFK limit would hold it to 10 frames a second and every frame would run two
+    /// ticks, their packets reaching the server together).
     pub(super) fn limit_frame(&mut self) {
-        if self.options.frames.is_some() || self.options.paced_by_split {
+        if self.options.frames.is_some() || self.options.paced_by_split || self.options.headless {
             return;
         }
         let limit = self.framerate_limit();
