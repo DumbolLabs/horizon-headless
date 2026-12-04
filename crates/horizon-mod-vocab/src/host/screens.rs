@@ -200,6 +200,13 @@ pub trait ScreensClientHost {
     #[access(ClientSetup)]
     fn set_client_reconnect(&mut self, seconds: Option<u32>) -> bool;
     /// Side: client.
+    /// Which of this process's players the hook runs for: 0 for the first (and the only one of
+    /// an ordinary client), 1, 2... for splitscreen's other players and a headless process's
+    /// bots (`HORIZON_BOTS`, `--session-stdin`'s lines). Each keeps its number while it plays,
+    /// so a mod keeps per-player state by it: one mod serves them all.
+    #[access(ClientSetup)]
+    fn client_seat(&self) -> usize;
+    /// Side: client.
     /// The mod whose own screen is open, if one is (Escape, or another screen
     /// replacing it, closes it).
     #[access(ClientSetup)]

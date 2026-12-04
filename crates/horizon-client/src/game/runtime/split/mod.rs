@@ -72,6 +72,12 @@ pub(super) fn options_path() -> Option<PathBuf> {
     OPTIONS.with_borrow(Clone::clone)
 }
 
+/// Make `path` the options file of the player whose turn starts (`None` for P1): the headless
+/// bots' loop (`headless::run_headless_bots`) takes turns on this thread as splitscreen does.
+pub(super) fn set_options_path(path: Option<PathBuf>) {
+    OPTIONS.set(path);
+}
+
 impl Game<'_> {
     /// An error stops the event loop, as ever, but not in another splitscreen player's game:
     /// that player drops out (`Split::drop_out`), the others play on.

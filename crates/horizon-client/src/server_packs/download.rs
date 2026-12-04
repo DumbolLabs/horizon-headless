@@ -65,9 +65,12 @@ impl Queue {
         vacuum(&dir, MAX_KEPT);
         let (jobs, todo) = channel::<Job>();
         let (finished, done) = channel();
+        // The proxy of the player whose queue it is.
+        let proxy = horizon_protocol::connection::Socks5::thread();
         std::thread::Builder::new()
             .name("download-queue".into())
             .spawn(move || {
+                horizon_protocol::connection::Socks5::set_thread(proxy);
                 for (requests, headers, progress) in todo {
                     if finished
                         .send(run(&dir, &requests, &headers, &progress))
@@ -235,8 +238,9 @@ fn download_file_within(
             .map_err(|e| format!("Failed to remove existing file {}: {e}", target.display()))?;
     }
     let mut builder = ureq::AgentBuilder::new().timeout_connect(timeout).timeout_read(timeout);
-    // `HORIZON_SOCKS5`: the server's pack host sees the same address as the server.
-    if let Some(proxy) = horizon_protocol::connection::Socks5::from_env().and_then(|p| ureq::Proxy::new(p.url()).ok()) {
+    // The game's proxy (`HORIZON_SOCKS5`, or the player's own): the server's pack host sees the
+    // same address as the server.
+    if let Some(proxy) = horizon_protocol::connection::Socks5::current().and_then(|p| ureq::Proxy::new(p.url()).ok()) {
         builder = builder.proxy(proxy);
     }
     let mut call = builder.build().get(&request.url);

@@ -21,8 +21,12 @@ pub(super) fn leave_fullscreen_after(
 
 pub(super) fn run_event_loop(mut game: Game<'_>) -> Result<()> {
     if game.options.headless {
-        // No display to open winit's loop on: the game's own loop.
-        game.run_headless();
+        // No display to open winit's loop on: the game's own loop (for several players with
+        // `HORIZON_BOTS`).
+        match game.headless_players() {
+            1 => game.run_headless(),
+            n => game.run_headless_bots(n),
+        }
         // narrator::start ran for it too (options.txt's narrator setting).
         narrator::stop();
         let result = write_report(&game).and_then(|()| game.error.take().map_or(Ok(()), Err));

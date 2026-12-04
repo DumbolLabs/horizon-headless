@@ -5477,9 +5477,11 @@ impl Game<'_> {
                     return;
                 };
                 let (send, recv) = std::sync::mpsc::channel();
+                let proxy = horizon_protocol::connection::Socks5::thread();
                 std::thread::Builder::new()
                     .name("Own profile".into())
                     .spawn(move || {
+                        horizon_protocol::connection::Socks5::set_thread(proxy);
                         let _ = send.send(horizon_client::auth::own_textures(auth.as_ref()));
                     })
                     .ok();

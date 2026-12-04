@@ -91,6 +91,10 @@ impl Game<'_> {
                 .collect(),
         )
     }
+    /// Which player the hook runs for (`ClientHost::client_seat`): the seat whose turn it is.
+    pub(in crate::game) fn client_seat(&self) -> usize {
+        horizon_hooks::seat()
+    }
     /// The local player's last hit (`ClientHost::client_last_hit`).
     pub(in crate::game) fn client_last_hit(&self) -> Option<(u64, String, Option<String>)> {
         self.extras.hit.clone()

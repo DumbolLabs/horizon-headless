@@ -195,8 +195,9 @@ pub(crate) fn agent() -> ureq::Agent {
     let mut builder = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(15))
         .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION));
-    // `HORIZON_SOCKS5`: the session server sees the same address as the game server.
-    if let Some(proxy) = horizon_protocol::connection::Socks5::from_env().and_then(|p| ureq::Proxy::new(p.url()).ok()) {
+    // The game's proxy (`HORIZON_SOCKS5`, or the player's own): the session server sees the
+    // same address as the game server.
+    if let Some(proxy) = horizon_protocol::connection::Socks5::current().and_then(|p| ureq::Proxy::new(p.url()).ok()) {
         builder = builder.proxy(proxy);
     }
     builder.build()
@@ -497,9 +498,11 @@ pub fn prepare_chat_keys_for(session: Arc<AuthSession>, now: bool) {
     }
     keys.fetching = true;
     drop(accounts);
+    let proxy = horizon_protocol::connection::Socks5::thread();
     let spawned = std::thread::Builder::new()
         .name("Profile key fetch".into())
         .spawn(move || {
+            horizon_protocol::connection::Socks5::set_thread(proxy);
             let result = fetch_chat_keys(&session);
             let mut accounts = CHAT_KEYS.lock().unwrap();
             let keys = accounts.entry(uuid).or_default();

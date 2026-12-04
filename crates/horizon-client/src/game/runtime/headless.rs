@@ -10,6 +10,7 @@ use super::Game;
 use super::event_loop::EventLoopCtl;
 use std::{
     cell::Cell,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 use winit::event_loop::ControlFlow;
@@ -91,24 +92,625 @@ impl Game<'_> {
         };
         self.previous = Instant::now();
         while !ctl.exit.get() {
-            let started = Instant::now();
-            ctl.flow.set(ControlFlow::Poll);
-            self.idle(&ctl);
-            // The frame sets `previous` to the time it measured from; an earlier one means this
-            // step returned before its frame.
-            let frame = (self.previous >= started).then(|| Frame {
-                measured: self.previous,
-                residual: self.clock.window_fraction(),
-                tick: Duration::from_secs_f32(self.tick_target_millis().max(1.0) / 1000.0),
-            });
-            if let Some(wait) = ctl
-                .next_step(started, frame)
+            if let Some(wait) = self
+                .headless_step(&ctl)
                 .checked_duration_since(Instant::now())
             {
                 std::thread::sleep(wait);
             }
         }
         self.shut_down();
+    }
+
+    /// One step of the headless loop (`Game::idle`, which runs the frame when one is due), and
+    /// when the next one should start.
+    fn headless_step(&mut self, ctl: &HeadlessLoop) -> Instant {
+        let started = Instant::now();
+        ctl.flow.set(ControlFlow::Poll);
+        self.idle(ctl);
+        // The frame sets `previous` to the time it measured from; an earlier one means this
+        // step returned before its frame.
+        let frame = (self.previous >= started).then(|| Frame {
+            measured: self.previous,
+            residual: self.clock.window_fraction(),
+            tick: Duration::from_secs_f32(self.tick_target_millis().max(1.0) / 1000.0),
+        });
+        ctl.next_step(started, frame)
+    }
+}
+
+/// `HORIZON_BOTS=N`: N players in this one headless process, each its own `Game` with its own
+/// connection, all sharing the game's data (`Resources`, the packs) as splitscreen's players do.
+/// 1 (or unset): the ordinary headless client.
+fn headless_bots() -> usize {
+    env_number("HORIZON_BOTS", 1).max(1)
+}
+
+impl Game<'_> {
+    /// The players this headless process runs: one a `--session-stdin` line when there are
+    /// several lines, else `HORIZON_BOTS`.
+    pub(super) fn headless_players(&self) -> usize {
+        match self.options.stdin_bots.len() {
+            0 => headless_bots(),
+            more => more + 1,
+        }
+    }
+}
+
+/// A number from the environment, else `default`.
+fn env_number(key: &str, default: usize) -> usize {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// How often each bots' loop logs its stats line (`bots:`).
+const STATS_EVERY: Duration = Duration::from_secs(10);
+
+/// A step that starts this much after its time may run two ticks in one frame (it lands past
+/// the next tick boundary, `LAND_AT`): the stats count them as late.
+const LATE: Duration = Duration::from_millis(25);
+
+/// The longest a bot thread with nothing due waits before it looks for new players again.
+const IDLE_WAIT: Duration = Duration::from_millis(100);
+
+/// A player after the first, in the loop of the thread that started it.
+struct Bot {
+    game: Box<Game<'static>>,
+    ctl: HeadlessLoop,
+    /// When its next step is due.
+    due: Instant,
+    /// Its seat (`horizon_hooks::seat`), kept while it plays: crates index per-player state by it.
+    seat: usize,
+    /// Its buttons and focus targets while another player's turn runs (`widgets::take`).
+    widgets: horizon_client::widgets::Saved,
+    /// Its own `options.txt`.
+    options: std::path::PathBuf,
+    name: String,
+    /// Whether it was last seen in its world (logged when that changes).
+    in_world: bool,
+    /// Its own proxy, put in place for its turns (`Socks5::set_thread`).
+    proxy: Option<horizon_protocol::connection::Socks5>,
+}
+
+/// Where a bots' loop spent its time since its last stats line.
+#[derive(Default)]
+struct Timing {
+    steps: u64,
+    busy: Duration,
+    worst_step: Duration,
+    late: u64,
+    worst_late: Duration,
+}
+
+impl Timing {
+    fn add(&mut self, late: Duration, cost: Duration) {
+        self.steps += 1;
+        self.busy += cost;
+        self.worst_step = self.worst_step.max(cost);
+        self.worst_late = self.worst_late.max(late);
+        if late > LATE {
+            self.late += 1;
+        }
+    }
+}
+
+/// Whose turn it is on this thread (0 = none of the bots: the first player on the main thread,
+/// nobody on another; `i` = `bots[i - 1]`), and turn 0's widgets while a bot's turn runs. As
+/// splitscreen's `Split::turn`: each player's widgets, options file and seat are put in place
+/// before its game runs. They are this thread's own (thread-locals), so each bot thread keeps
+/// its own turns.
+struct Turns {
+    current: usize,
+    first_widgets: horizon_client::widgets::Saved,
+    /// Turn 0's proxy: the first player's own on the main thread, none on a bot thread.
+    first_proxy: Option<horizon_protocol::connection::Socks5>,
+}
+
+impl Turns {
+    fn to(&mut self, i: usize, bots: &mut [Bot]) {
+        if i == self.current {
+            return;
+        }
+        let saved = horizon_client::widgets::take();
+        match self.current {
+            0 => self.first_widgets = saved,
+            t => {
+                if let Some(b) = bots.get_mut(t - 1) {
+                    b.widgets = saved;
+                }
+            }
+        }
+        let (next, options, seat, proxy) = match i {
+            0 => (
+                std::mem::take(&mut self.first_widgets),
+                None,
+                0,
+                self.first_proxy.clone(),
+            ),
+            _ => {
+                let b = &mut bots[i - 1];
+                (
+                    std::mem::take(&mut b.widgets),
+                    Some(b.options.clone()),
+                    b.seat,
+                    b.proxy.clone(),
+                )
+            }
+        };
+        horizon_client::widgets::put(next);
+        super::split::set_options_path(options);
+        horizon_hooks::engine::set_seat(seat);
+        horizon_protocol::connection::Socks5::set_thread(proxy);
+        self.current = i;
+    }
+}
+
+/// The process's resident memory in megabytes, when the platform says.
+fn resident_mb() -> Option<u64> {
+    horizon_threads::process_memory::resident_bytes().map(|b| b >> 20)
+}
+
+/// Everything a thread needs to start a bot, copied from the first game on the main thread
+/// (`Game::bot_spec`) and handed to the thread that will run it: a game is made, runs and ends
+/// on one thread.
+struct BotSpec {
+    res: &'static std::sync::Arc<super::Resources>,
+    pack: super::PackResources,
+    settings: horizon_client::settings::Settings,
+    options: super::Options,
+    vanilla_root: std::path::PathBuf,
+    world_renderer_ready: bool,
+    address: String,
+    name: String,
+    seat: usize,
+    options_file: std::path::PathBuf,
+    /// Its own account (`--session-stdin`'s line), else it joins offline under `name`.
+    session: Option<std::sync::Arc<horizon_client::auth::AuthSession>>,
+    /// Its own proxy, else `HORIZON_SOCKS5`'s.
+    proxy: Option<horizon_protocol::connection::Socks5>,
+}
+
+impl BotSpec {
+    /// The bot's game, joining its server: started as splitscreen starts a player's
+    /// (`Split::start_guest`), with no window, renderer or sound, in its own seat with its own
+    /// options file, so the crates' stores load into it. Call it with turn 0 in place
+    /// (`Turns::to(0)`); it is in place again after.
+    fn start(self) -> horizon_client::Result<Bot> {
+        let BotSpec {
+            res,
+            pack,
+            settings,
+            options,
+            vanilla_root,
+            world_renderer_ready,
+            address,
+            name,
+            seat,
+            options_file,
+            session,
+            proxy,
+        } = self;
+        let rss0 = resident_mb();
+        // As the first game's headless load: the font only (a full GUI atlas is ~90 MB a player,
+        // and nothing is drawn).
+        let gui = super::UiResources::server(&pack.source)?;
+        let prepared = super::GameCpuResources::load(
+            &horizon_assets::resource_source::ResourceRoot::new(
+                options.resources.clone(),
+                super::packs::cache_dir(),
+                pack.source.clone(),
+            ),
+            None,
+        )?;
+        let audio = super::Audio::silent(&pack.source);
+        // Its turn while it starts and joins, then turn 0's again.
+        let first = horizon_client::widgets::take();
+        super::split::set_options_path(Some(options_file.clone()));
+        horizon_hooks::engine::set_seat(seat);
+        let first_proxy = horizon_protocol::connection::Socks5::thread();
+        horizon_protocol::connection::Socks5::set_thread(proxy.clone());
+        let started = (|| -> horizon_client::Result<Box<Game<'static>>> {
+            let mut game = match super::start_game(
+                res,
+                pack,
+                gui,
+                options,
+                None,
+                audio,
+                vanilla_root,
+                Instant::now(),
+                None,
+                Some(settings),
+                Some(prepared),
+                Vec::new(),
+                None,
+            )? {
+                Some(game) => Box::new(game),
+                None => return Err("the player's game did not start".into()),
+            };
+            // A game takes its thread's mod phase. The main thread's is World by now; a bot
+            // thread's first game starts at Setup, and a splitscreen player skips the client
+            // start that leaves it: through Config to World, as the integrated server's thread
+            // takes its game.
+            if matches!(
+                mod_api::__private::current_phase(),
+                mod_api::__private::ModPhase::Setup
+            ) {
+                game.mod_phase
+                    .advance(mod_api::__private::ModPhase::Config)?;
+                game.mod_phase
+                    .advance(mod_api::__private::ModPhase::World)?;
+            }
+            game.keyboard_mouse = false;
+            game.world_renderer_ready = world_renderer_ready;
+            game.pad.feed = Some(horizon_client::gamepad::PadState::default());
+            game.apply_settings();
+            game.previous = Instant::now();
+            // Its own account, as a splitscreen player's (`Game::auth`).
+            game.split_auth = session;
+            game.connect_server(&address, &name)?;
+            Ok(game)
+        })();
+        let widgets = horizon_client::widgets::take();
+        horizon_client::widgets::put(first);
+        super::split::set_options_path(None);
+        horizon_hooks::engine::set_seat(0);
+        horizon_protocol::connection::Socks5::set_thread(first_proxy);
+        let game = started?;
+        log::info!(
+            "bots: {name} started (seat {seat}), {:?} -> {:?} MB",
+            rss0,
+            resident_mb()
+        );
+        Ok(Bot {
+            game,
+            ctl: HeadlessLoop {
+                exit: Cell::new(false),
+                flow: Cell::new(ControlFlow::Poll),
+            },
+            due: Instant::now(),
+            seat,
+            widgets,
+            options: options_file,
+            name,
+            in_world: false,
+            proxy,
+        })
+    }
+}
+
+/// The bots one thread runs, in turns, each on its own tick clock: whichever's step is due
+/// next runs, so their ticks spread over the 50 ms.
+struct Group {
+    /// `bots` on the main thread, `bots[N]` on bot thread N.
+    label: String,
+    bots: Vec<Bot>,
+    turns: Turns,
+    timing: Timing,
+    stats_at: Instant,
+    /// How many players it runs, for placing new ones (`run_headless_bots`).
+    load: std::sync::Arc<AtomicUsize>,
+}
+
+impl Group {
+    fn new(label: String, load: std::sync::Arc<AtomicUsize>) -> Self {
+        Self {
+            label,
+            bots: Vec::new(),
+            turns: Turns {
+                current: 0,
+                first_widgets: Default::default(),
+                first_proxy: horizon_protocol::connection::Socks5::thread(),
+            },
+            timing: Timing::default(),
+            stats_at: Instant::now() + STATS_EVERY,
+            load,
+        }
+    }
+
+    /// Start a bot on this thread and run it from now on.
+    fn add(&mut self, spec: BotSpec) {
+        self.turns.to(0, &mut self.bots);
+        let (name, started) = (spec.name.clone(), Instant::now());
+        match spec.start() {
+            Ok(bot) => {
+                log::info!(
+                    "{}: {name} joining, started in {} ms",
+                    self.label,
+                    started.elapsed().as_millis()
+                );
+                self.bots.push(bot);
+                self.load.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => log::warn!("{}: {name} did not start: {e}", self.label),
+        }
+    }
+
+    /// The bot whose step is due first (its index), and when.
+    fn next_due(&self) -> Option<(usize, Instant)> {
+        self.bots
+            .iter()
+            .enumerate()
+            .map(|(k, b)| (k, b.due))
+            .min_by_key(|(_, at)| *at)
+    }
+
+    /// Run `bots[k]`'s step, due at `at`.
+    fn run(&mut self, k: usize, at: Instant) {
+        self.turns.to(k + 1, &mut self.bots);
+        let now = Instant::now();
+        let b = &mut self.bots[k];
+        b.due = b.game.headless_step(&b.ctl);
+        self.timing
+            .add(now.saturating_duration_since(at), now.elapsed());
+        let b = &mut self.bots[k];
+        if b.ctl.exit.get() {
+            log::warn!("{}: {} stopped", self.label, b.name);
+            self.turns.to(0, &mut self.bots);
+            self.bots.remove(k);
+            self.load.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        let in_world = b.game.title.is_none() && b.game.remote.is_some();
+        if in_world != b.in_world {
+            b.in_world = in_world;
+            let what = if in_world {
+                "is in its world"
+            } else {
+                "left its world"
+            };
+            log::info!("{}: {} {what}", self.label, b.name);
+        }
+    }
+
+    /// The stats line when it is due: how many are in their worlds (`first`: whether the main
+    /// thread's first player is, counted with them), the process's memory, and this thread's
+    /// timings.
+    fn stats(&mut self, first: Option<bool>) {
+        if Instant::now() < self.stats_at {
+            return;
+        }
+        let in_world =
+            self.bots.iter().filter(|b| b.in_world).count() + usize::from(first == Some(true));
+        let players = self.bots.len() + usize::from(first.is_some());
+        let t = std::mem::take(&mut self.timing);
+        let busy = t.busy.as_secs_f64() / STATS_EVERY.as_secs_f64() * 100.0;
+        log::info!(
+            "{}: {in_world}/{players} in world, resident {:?} MB, {} steps, busy {busy:.1}% of the thread, step mean {} us worst {} ms, late {} worst {} ms",
+            self.label,
+            resident_mb(),
+            t.steps,
+            t.busy
+                .as_micros()
+                .checked_div(u128::from(t.steps))
+                .unwrap_or(0),
+            t.worst_step.as_millis(),
+            t.late,
+            t.worst_late.as_millis(),
+        );
+        self.stats_at = Instant::now() + STATS_EVERY;
+    }
+}
+
+/// Bot thread `n`'s loop: it starts the bots the main thread hands it and runs them until the
+/// main thread stops (`stop`, or its sender goes).
+fn bot_thread(
+    n: usize,
+    bots: std::sync::mpsc::Receiver<BotSpec>,
+    load: std::sync::Arc<AtomicUsize>,
+    stop: std::sync::Arc<AtomicBool>,
+) {
+    horizon_threads::favour_current();
+    let mut group = Group::new(format!("bots[{n}]"), load);
+    while !stop.load(Ordering::Relaxed) {
+        let wait = group.next_due().map_or(IDLE_WAIT, |(_, at)| {
+            at.saturating_duration_since(Instant::now()).min(IDLE_WAIT)
+        });
+        match bots.recv_timeout(wait) {
+            Ok(spec) => {
+                group.add(spec);
+                continue;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if let Some((k, at)) = group.next_due()
+            && Instant::now() >= at
+        {
+            group.run(k, at);
+        }
+        group.stats(None);
+    }
+    group.turns.to(0, &mut group.bots);
+}
+
+/// A bot thread as the main thread sees it.
+struct BotThread {
+    bots: std::sync::mpsc::Sender<BotSpec>,
+    load: std::sync::Arc<AtomicUsize>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl Game<'_> {
+    /// `HORIZON_BOTS=N` with `--server`: this game and N-1 more join the server, one every
+    /// `HORIZON_BOTS_STAGGER_MS` (5000 by default), named after this one's name with their
+    /// number (`Tester`, `Tester2`, `Tester3`...), offline. With several `--session-stdin` lines
+    /// instead, one player a line: each its own account (or offline name) and its own proxy,
+    /// in seat order (the first line is this game, seat 0). `HORIZON_BOT_THREADS=T` (1 by default) runs
+    /// them on T threads: this one and T-1 bot threads, each new bot going to the thread with
+    /// the fewest players, where it starts and stays. Runs until this game stops (a signal,
+    /// `horizon-ctl quit`); a bot that leaves its server stays, on its title, and is logged.
+    /// Every `STATS_EVERY` each thread logs how many of its players are in their worlds, the
+    /// process's memory and its timings (`bots:`, `bots[N]:`).
+    pub(super) fn run_headless_bots(&mut self, count: usize) {
+        let Some(address) = self.options.server.clone() else {
+            log::warn!("Horizon: HORIZON_BOTS needs --server; running one player");
+            return self.run_headless();
+        };
+        let stagger = Duration::from_millis(env_number("HORIZON_BOTS_STAGGER_MS", 5000) as u64);
+        let thread_count = env_number("HORIZON_BOT_THREADS", 1).clamp(1, count);
+        let base = self.options.player_name();
+        // The other games borrow this one's resources for the process's lifetime: one copy.
+        let res: &'static std::sync::Arc<super::Resources> = Box::leak(Box::new(self.res.clone()));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
+        for n in 1..thread_count {
+            let (send, receive) = std::sync::mpsc::channel();
+            let load = std::sync::Arc::new(AtomicUsize::new(0));
+            let (thread_load, thread_stop) = (load.clone(), stop.clone());
+            match std::thread::Builder::new()
+                .name(format!("Bots {n}"))
+                // As the integrated server's thread: room for a game and a mod's guest stack.
+                .stack_size(
+                    horizon_guest_stack::GUEST_STACK_BYTES + horizon_guest_stack::HOST_HEADROOM,
+                )
+                .spawn(move || bot_thread(n, receive, thread_load, thread_stop))
+            {
+                Ok(handle) => threads.push(BotThread {
+                    bots: send,
+                    load,
+                    handle,
+                }),
+                Err(e) => log::warn!("bots: no bot thread {n} ({e})"),
+            }
+        }
+        let ctl = HeadlessLoop {
+            exit: Cell::new(false),
+            flow: Cell::new(ControlFlow::Poll),
+        };
+        self.previous = Instant::now();
+        let mut due = Instant::now();
+        // This thread's own bots; its load counts this game too.
+        let mut group = Group::new("bots".into(), std::sync::Arc::new(AtomicUsize::new(1)));
+        let mut joined = 1;
+        let mut next_join = Instant::now() + stagger;
+        log::info!(
+            "bots: {count} players on {address} on {} threads, one every {} ms; resident {:?} MB",
+            threads.len() + 1,
+            stagger.as_millis(),
+            resident_mb()
+        );
+        while !ctl.exit.get() {
+            if joined < count && Instant::now() >= next_join {
+                let seat = joined;
+                joined += 1;
+                match self.bot_spec(res, seat, &base, &address) {
+                    Ok(spec) => {
+                        // The thread with the fewest players, this one first among equals.
+                        let fewest = threads
+                            .iter()
+                            .enumerate()
+                            .map(|(k, t)| (k + 1, t.load.load(Ordering::Relaxed)))
+                            .fold((0, group.load.load(Ordering::Relaxed)), |best, t| {
+                                if t.1 < best.1 { t } else { best }
+                            });
+                        match fewest.0 {
+                            0 => group.add(spec),
+                            n => {
+                                if let Err(e) = threads[n - 1].bots.send(spec) {
+                                    log::warn!("bots: bot thread {n} is gone: {e}");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => log::warn!("bots: player {} did not start: {e}", seat + 1),
+                }
+                next_join = Instant::now() + stagger;
+            }
+            // This game's step or this thread's bots', whichever is due first.
+            let (k, at) = match group.next_due() {
+                Some((k, at)) if at < due => (Some(k), at),
+                _ => (None, due),
+            };
+            let wake = if joined < count {
+                at.min(next_join)
+            } else {
+                at
+            };
+            if let Some(wait) = wake.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            if Instant::now() < at {
+                // Woken for the next join.
+                continue;
+            }
+            match k {
+                Some(k) => group.run(k, at),
+                None => {
+                    group.turns.to(0, &mut group.bots);
+                    let now = Instant::now();
+                    due = self.headless_step(&ctl);
+                    group
+                        .timing
+                        .add(now.saturating_duration_since(at), now.elapsed());
+                }
+            }
+            group.stats(Some(self.title.is_none() && self.remote.is_some()));
+        }
+        stop.store(true, Ordering::Relaxed);
+        for t in threads {
+            drop(t.bots);
+            let _ = t.handle.join();
+        }
+        group.turns.to(0, &mut group.bots);
+        drop(group);
+        self.shut_down();
+    }
+
+    /// What player `seat + 1` needs to start (`BotSpec::start`): this game's resources, pack and
+    /// settings, its options for a bot, and its own options file (`bots/<name>/options.txt` in
+    /// the game folder, this game's settings at first).
+    fn bot_spec(
+        &self,
+        res: &'static std::sync::Arc<super::Resources>,
+        seat: usize,
+        base: &str,
+        address: &str,
+    ) -> horizon_client::Result<BotSpec> {
+        // Its `--session-stdin` line, else this game's name with its number.
+        let player = self.options.stdin_bots.get(seat - 1).cloned();
+        let name = match &player {
+            Some(p) => p.name.clone(),
+            None => {
+                let number = (seat + 1).to_string();
+                let keep = 16usize.saturating_sub(number.len());
+                format!("{}{number}", &base[..base.len().min(keep)])
+            }
+        };
+        let options_file = std::env::current_dir()?
+            .join("bots")
+            .join(&name)
+            .join("options.txt");
+        std::fs::create_dir_all(options_file.parent().ok_or("bad options path")?)?;
+        if !options_file.exists() {
+            self.settings.save(&options_file);
+        }
+        let mut options = self.options.clone();
+        options.world = None;
+        options.server = None;
+        options.frames = None;
+        options.world_frames = None;
+        options.split_guest = true;
+        options.control = None;
+        options.player_name = Some(name.clone());
+        options.stdin_bots = Vec::new();
+        let (session, proxy) = player.map_or((None, None), |p| (p.session, p.proxy));
+        Ok(BotSpec {
+            res,
+            pack: self.pack.clone(),
+            settings: self.settings.clone(),
+            options,
+            vanilla_root: self.vanilla_root(),
+            world_renderer_ready: self.world_renderer_ready,
+            address: address.to_owned(),
+            name,
+            seat,
+            options_file,
+            session,
+            proxy,
+        })
     }
 }
 

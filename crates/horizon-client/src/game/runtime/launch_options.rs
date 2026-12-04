@@ -82,6 +82,69 @@ pub(crate) struct Options {
     pub(super) session_file: Option<String>,
     /// `--session-stdin`: the session file's JSON comes on standard input instead.
     pub(super) session_stdin: bool,
+    /// The players after the first on `--session-stdin`'s lines: with `--headless`, each joins
+    /// as a bot of this process (`headless::run_headless_bots`).
+    pub(super) stdin_bots: Vec<StdinPlayer>,
+}
+
+/// A player on `--session-stdin`: the launcher's session JSON (signed in) or `{"name": ...}`
+/// (offline), either with a `"proxy"` of its own (`socks5://[user:pass@]host:port`, as
+/// `HORIZON_SOCKS5`) to join through.
+#[derive(Clone)]
+pub(crate) struct StdinPlayer {
+    pub(super) name: String,
+    pub(super) session: Option<std::sync::Arc<horizon_client::auth::AuthSession>>,
+    pub(super) proxy: Option<horizon_protocol::connection::Socks5>,
+}
+
+impl StdinPlayer {
+    fn parse(json: &str) -> std::result::Result<Self, String> {
+        let v: serde_json::Value =
+            serde_json::from_str(json).map_err(|_| "a player is not valid JSON")?;
+        let field = |k: &str| v.get(k).and_then(|f| f.as_str()).filter(|f| !f.is_empty());
+        let proxy = match field("proxy") {
+            // Not the text itself: it holds the proxy's password.
+            Some(p) => Some(
+                horizon_protocol::connection::Socks5::parse(p)
+                    .ok_or("a player's proxy is not socks5://[user:pass@]host:port")?,
+            ),
+            None => None,
+        };
+        if field("access_token").is_some() {
+            let session = horizon_client::auth::AuthSession::parse(json)?;
+            return Ok(Self {
+                name: session.name.clone(),
+                session: Some(std::sync::Arc::new(session)),
+                proxy,
+            });
+        }
+        let name = field("name")
+            .filter(|n| n.chars().count() <= 16)
+            .ok_or("an offline player needs a name of 1 to 16 characters")?;
+        Ok(Self {
+            name: name.to_owned(),
+            session: None,
+            proxy,
+        })
+    }
+
+    /// `--session-stdin`'s text: one JSON value (the launcher's session, one player), else one
+    /// player a line.
+    fn read_all(text: &str) -> std::result::Result<Vec<Self>, String> {
+        if serde_json::from_str::<serde_json::Value>(text).is_ok() {
+            return Ok(vec![Self::parse(text)?]);
+        }
+        let players = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(Self::parse)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if players.is_empty() {
+            return Err("no player on standard input".into());
+        }
+        Ok(players)
+    }
 }
 
 impl Options {
@@ -116,10 +179,26 @@ impl Options {
             Ok(None)
         } else if o.session_stdin {
             let mut text = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+            match std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
                 .map_err(|e| e.to_string())
-                .and_then(|_| horizon_client::auth::AuthSession::parse(&text))
-                .map(Some)
+                .and_then(|_| StdinPlayer::read_all(&text))
+            {
+                Ok(mut players) => {
+                    // The first is this game's player; it joins through its own proxy from this
+                    // thread, the game's.
+                    let first = players.remove(0);
+                    o.stdin_bots = players;
+                    horizon_protocol::connection::Socks5::set_thread(first.proxy);
+                    match first.session.and_then(std::sync::Arc::into_inner) {
+                        Some(session) => Ok(Some(session)),
+                        None => {
+                            o.player_name = Some(first.name);
+                            Ok(None)
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            }
         } else {
             o.session_file
                 .take()
@@ -239,13 +318,14 @@ impl Options {
             quick_play: None,
             session_file: std::env::var("HORIZON_SESSION_FILE").ok(),
             session_stdin: false,
+            stdin_bots: Vec::new(),
         };
         for argument in rest {
             match argument {
                 Argument::Switch(arg) => match arg.as_str() {
                     "--help" | "-h" => {
                         println!(
-                            "Horizon — Minecraft Java Edition {} in Rust\n\n  --resources PATH        Prepared resources (horizon-prepare)\n  --render-distance N     Chunks, 2..128 (default 12)\n  --world NAME            World folder under saves/ (default \"New World\")\n  --seed N                World seed for new worlds (default 0)\n  --width N, --height N   Window size (default 1280 x 720)\n  --creative              Creative mode (default survival)\n  --test-terrain          Simple test terrain instead of vanilla generation\n  --game-tests            Enable test-only mod content (or HORIZON_GAME_TESTS=1/true)\n  --frames N              Exit after N frames (testing)\n  --world-frames N        Exit after N frames drawn in the world (testing)\n  --smoke-report PATH     Write a JSON report on exit\n  --benchmark SCENARIO    Run a benchmark (standard, village, forest, ocean, mountain, travel, ab:SWITCH), write its report to benchmarks/ and quit\n  --profile               With --benchmark: also write a performance capture that embeds the report\n  --benchmark-set S=V     With --benchmark travel: set gpu-culling, section-cull, section-sides or section-draws\n  --control               Accept horizon-ctl commands on a local socket\n  --control-socket PATH   Control socket path (default $XDG_RUNTIME_DIR/horizon-control.sock)\n  --server HOST[:PORT]    Join a multiplayer server (offline mode) at start\n  --quickPlaySingleplayer WORLD  Open this world of saves/ at start, only if it exists (vanilla's)\n  --quickPlayMultiplayer HOST[:PORT]  The same as --server (vanilla's name)\n  --name NAME             Player name for multiplayer (default: generated once, kept in horizon-player.txt)\n  --session-file PATH     Signed-in account from the launcher (read once, then deleted)\n  --session-stdin         The same account as JSON on standard input\n  --game-dir DIR          Game folder: saves, options.txt, packs, mods (default: the working directory)\n  --home DIR              Logs and crash reports (default $HORIZON_HOME, else the platform data folder)\n  --player-dir DIR        This player's own files when several play in one game folder: options.txt, logs, horizon-player.txt, servers.dat, screenshots\n  --fullscreen            Open the window fullscreen\n  --launch-api            Print the Launch API version and options as JSON (docs/api/launch.md)\n  --dev-mod PATH          A content mod (.hmod or folder) to develop: always on\n  --pregen                Add Horizon's /pregen command (docs/pregeneration.md)\n\nControls: mouse look, WASD move, Space jump, Left Shift sneak, Left Ctrl sprint,\nleft click break, right click place/use, 1-9/scroll hotbar, E inventory,\nQ drop, F3 debug, Esc pause.",
+                            "Horizon — Minecraft Java Edition {} in Rust\n\n  --resources PATH        Prepared resources (horizon-prepare)\n  --render-distance N     Chunks, 2..128 (default 12)\n  --world NAME            World folder under saves/ (default \"New World\")\n  --seed N                World seed for new worlds (default 0)\n  --width N, --height N   Window size (default 1280 x 720)\n  --creative              Creative mode (default survival)\n  --test-terrain          Simple test terrain instead of vanilla generation\n  --game-tests            Enable test-only mod content (or HORIZON_GAME_TESTS=1/true)\n  --frames N              Exit after N frames (testing)\n  --world-frames N        Exit after N frames drawn in the world (testing)\n  --smoke-report PATH     Write a JSON report on exit\n  --benchmark SCENARIO    Run a benchmark (standard, village, forest, ocean, mountain, travel, ab:SWITCH), write its report to benchmarks/ and quit\n  --profile               With --benchmark: also write a performance capture that embeds the report\n  --benchmark-set S=V     With --benchmark travel: set gpu-culling, section-cull, section-sides or section-draws\n  --control               Accept horizon-ctl commands on a local socket\n  --control-socket PATH   Control socket path (default $XDG_RUNTIME_DIR/horizon-control.sock)\n  --server HOST[:PORT]    Join a multiplayer server (offline mode) at start\n  --quickPlaySingleplayer WORLD  Open this world of saves/ at start, only if it exists (vanilla's)\n  --quickPlayMultiplayer HOST[:PORT]  The same as --server (vanilla's name)\n  --name NAME             Player name for multiplayer (default: generated once, kept in horizon-player.txt)\n  --session-file PATH     Signed-in account from the launcher (read once, then deleted)\n  --session-stdin         The same account as JSON on standard input; with --headless, one player a line (each a session or {{\"name\"}}, with its own \"proxy\") joins per line\n  --game-dir DIR          Game folder: saves, options.txt, packs, mods (default: the working directory)\n  --home DIR              Logs and crash reports (default $HORIZON_HOME, else the platform data folder)\n  --player-dir DIR        This player's own files when several play in one game folder: options.txt, logs, horizon-player.txt, servers.dat, screenshots\n  --fullscreen            Open the window fullscreen\n  --launch-api            Print the Launch API version and options as JSON (docs/api/launch.md)\n  --dev-mod PATH          A content mod (.hmod or folder) to develop: always on\n  --pregen                Add Horizon's /pregen command (docs/pregeneration.md)\n\nControls: mouse look, WASD move, Space jump, Left Shift sneak, Left Ctrl sprint,\nleft click break, right click place/use, 1-9/scroll hotbar, E inventory,\nQ drop, F3 debug, Esc pause.",
                             horizon_core::VANILLA_VERSION
                         );
                         return Ok(None);

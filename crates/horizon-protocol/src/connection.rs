@@ -194,7 +194,7 @@ impl Connection {
     /// start, alongside those still trying, and the first to connect wins: a dead address
     /// in a round-robin set costs 250 ms instead of the whole timeout.
     fn connect_addresses(host: &str, addrs: Vec<SocketAddr>, timeout: Duration) -> Result<Self> {
-        if let Some(proxy) = Socks5::from_env() {
+        if let Some(proxy) = Socks5::current() {
             return Self::connect_addresses_with(host, addrs, timeout, move |addr, timeout| proxy.connect(addr, timeout));
         }
         Self::connect_addresses_with(host, addrs, timeout, |addr, timeout| {
@@ -1154,7 +1154,8 @@ mod tests {
 
 /// `HORIZON_SOCKS5=[socks5://][user:pass@]host:port`: every connection to a server goes through
 /// that SOCKS5 proxy (RFC 1928, with RFC 1929's username and password when given). The name is
-/// resolved here (SRV included) and the proxy is asked for the address.
+/// resolved here (SRV included) and the proxy is asked for the address. A thread can have its
+/// own instead ([`Socks5::set_thread`]): each of a headless process's bots joins through its own.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Socks5 {
     pub host: String,
@@ -1162,9 +1163,32 @@ pub struct Socks5 {
     pub auth: Option<(String, String)>,
 }
 
+thread_local! {
+    /// This thread's proxy ([`Socks5::set_thread`]), in place of `HORIZON_SOCKS5`.
+    static THREAD_PROXY: std::cell::RefCell<Option<Socks5>> = const { std::cell::RefCell::new(None) };
+}
+
 impl Socks5 {
     pub fn from_env() -> Option<Self> {
         Self::parse(&std::env::var("HORIZON_SOCKS5").ok()?)
+    }
+
+    /// The proxy to connect through on this thread: its own ([`Socks5::set_thread`]), else
+    /// `HORIZON_SOCKS5`'s.
+    pub fn current() -> Option<Self> {
+        Self::thread().or_else(Self::from_env)
+    }
+
+    /// This thread's own proxy, if it has one.
+    pub fn thread() -> Option<Self> {
+        THREAD_PROXY.with(|p| p.borrow().clone())
+    }
+
+    /// Gives this thread its own proxy (None: `HORIZON_SOCKS5`'s again). A thread that connects
+    /// for a player takes the proxy of the thread that started it: pass [`Socks5::thread`]'s
+    /// value along and set it there.
+    pub fn set_thread(proxy: Option<Self>) {
+        THREAD_PROXY.with(|p| *p.borrow_mut() = proxy);
     }
 
     pub fn parse(spec: &str) -> Option<Self> {

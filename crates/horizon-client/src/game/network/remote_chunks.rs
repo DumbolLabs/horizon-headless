@@ -19,8 +19,8 @@ use horizon_protocol::{
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
 };
@@ -215,17 +215,16 @@ struct Job {
     seq: u64,
     format: Arc<ChunkFormat>,
     packet: Box<C>,
+    /// Where the result goes: the connection's own decoder.
+    finished: mpsc::Sender<WorkResult>,
+    /// Set when that decoder is gone: its queued jobs are skipped.
+    dropped: Arc<AtomicBool>,
 }
 
 struct WorkResult {
     seq: u64,
     packet: Box<C>,
     column: Result<Chunk, String>,
-}
-
-struct DecoderQueue {
-    jobs: VecDeque<Job>,
-    stopped: bool,
 }
 
 struct Retirement {
@@ -235,33 +234,26 @@ struct Retirement {
     done: mpsc::Receiver<WorkResult>,
 }
 
-/// Worker threads that decode chunk packets in parallel while returning
-/// results strictly in the order they arrived, one per `submit`.
-pub(super) struct ChunkDecoder {
-    queue: Arc<(Mutex<DecoderQueue>, Condvar)>,
-    retirement: Mutex<Retirement>,
-    workers_alive: Arc<AtomicUsize>,
+/// The process's chunk decoder threads, shared by every connection: several players in one
+/// process (`HORIZON_BOTS`) would otherwise each start a pool of their own. Each job carries
+/// where its result goes; the threads run for the process's lifetime.
+struct DecoderPool {
+    queue: Arc<(Mutex<VecDeque<Job>>, Condvar)>,
+    /// Threads still taking jobs: none means chunks decode in the frame.
+    alive: Arc<AtomicUsize>,
 }
 
-impl ChunkDecoder {
-    pub(super) fn new() -> Self {
-        let (finished, done) = mpsc::channel();
-        let queue = Arc::new((
-            Mutex::new(DecoderQueue {
-                jobs: VecDeque::new(),
-                stopped: false,
-            }),
-            Condvar::new(),
-        ));
+/// The pool, started by the first connection.
+fn decoder_pool() -> &'static DecoderPool {
+    static POOL: OnceLock<DecoderPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let queue = Arc::new((Mutex::new(VecDeque::<Job>::new()), Condvar::new()));
+        let alive = Arc::new(AtomicUsize::new(0));
         let worker_count =
             horizon_threads::sizing::for_pool(horizon_threads::sizing::Pool::ChunkDecoder);
-        let workers_alive = Arc::new(AtomicUsize::new(0));
-
-        let mut spawned = 0;
         for i in 0..worker_count {
             let queue = Arc::clone(&queue);
-            let finished = finished.clone();
-            let alive = Arc::clone(&workers_alive);
+            let worker_alive = Arc::clone(&alive);
             let builder = std::thread::Builder::new()
                 .name(format!("Chunk decoder {i}"))
                 .spawn(move || {
@@ -273,10 +265,7 @@ impl ChunkDecoder {
                                 Err(_) => break 'worker,
                             };
                             loop {
-                                if q.stopped && q.jobs.is_empty() {
-                                    break 'worker;
-                                }
-                                if let Some(job) = q.jobs.pop_front() {
+                                if let Some(job) = q.pop_front() {
                                     break job;
                                 }
                                 q = match queue.1.wait(q) {
@@ -285,6 +274,9 @@ impl ChunkDecoder {
                                 };
                             }
                         };
+                        if job.dropped.load(Ordering::Relaxed) {
+                            continue;
+                        }
                         let column =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &*job
                                 .packet
@@ -293,67 +285,78 @@ impl ChunkDecoder {
                                 _ => Err("not a chunk packet".into()),
                             }))
                             .unwrap_or_else(|_| Err("chunk decoding panicked".into()));
-                        if finished
-                            .send(WorkResult {
-                                seq: job.seq,
-                                packet: job.packet,
-                                column,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
+                        // A connection that closed meanwhile no longer wants it.
+                        let _ = job.finished.send(WorkResult {
+                            seq: job.seq,
+                            packet: job.packet,
+                            column,
+                        });
                     }
-                    alive.fetch_sub(1, Ordering::Relaxed);
+                    worker_alive.fetch_sub(1, Ordering::Relaxed);
                 });
-            if builder.is_ok() {
-                spawned += 1;
-            } else if let Err(e) = builder {
-                log::warn!("Horizon: no chunk decoder thread ({e}); chunks decode in the frame");
+            match builder {
+                Ok(_) => {
+                    alive.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    log::warn!("Horizon: no chunk decoder thread ({e}); chunks decode in the frame")
+                }
             }
         }
-        workers_alive.store(spawned, Ordering::Relaxed);
+        DecoderPool { queue, alive }
+    })
+}
+
+/// A connection's chunk packets, decoded in parallel on the process's decoder threads
+/// (`decoder_pool`) while returning results strictly in the order they arrived, one per
+/// `submit`.
+pub(super) struct ChunkDecoder {
+    finished: mpsc::Sender<WorkResult>,
+    retirement: Mutex<Retirement>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl ChunkDecoder {
+    pub(super) fn new() -> Self {
+        let (finished, done) = mpsc::channel();
+        decoder_pool();
         Self {
-            queue,
+            finished,
             retirement: Mutex::new(Retirement {
                 next_submit: 0,
                 next_deliver: 0,
                 ready: BTreeMap::new(),
                 done,
             }),
-            workers_alive,
+            dropped: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Start decoding a chunk packet with the format it arrived under.
     /// Without a decoder thread the packet comes back undecoded.
     pub(super) fn submit(&self, format: Arc<ChunkFormat>, packet: Box<C>) -> Option<Box<C>> {
-        if self.workers_alive.load(Ordering::Relaxed) == 0 {
+        let pool = decoder_pool();
+        if pool.alive.load(Ordering::Relaxed) == 0 {
             return Some(packet);
         }
         let mut retirement = match self.retirement.lock() {
             Ok(r) => r,
             Err(_) => return Some(packet),
         };
+        let mut q = match pool.queue.0.lock() {
+            Ok(q) => q,
+            Err(_) => return Some(packet),
+        };
         let seq = retirement.next_submit;
         retirement.next_submit += 1;
-        let mut q = match self.queue.0.lock() {
-            Ok(q) => q,
-            Err(_) => {
-                retirement.next_submit -= 1;
-                return Some(packet);
-            }
-        };
-        if q.stopped {
-            retirement.next_submit -= 1;
-            return Some(packet);
-        }
-        q.jobs.push_back(Job {
+        q.push_back(Job {
             seq,
             format,
             packet,
+            finished: self.finished.clone(),
+            dropped: Arc::clone(&self.dropped),
         });
-        self.queue.1.notify_one();
+        pool.queue.1.notify_one();
         None
     }
 
@@ -372,7 +375,7 @@ impl ChunkDecoder {
             ret.next_deliver += 1;
             return Next::Ready(decoded);
         }
-        if self.workers_alive.load(Ordering::Relaxed) == 0 {
+        if decoder_pool().alive.load(Ordering::Relaxed) == 0 {
             return Next::Lost;
         }
         Next::Decoding
@@ -381,10 +384,7 @@ impl ChunkDecoder {
 
 impl Drop for ChunkDecoder {
     fn drop(&mut self) {
-        if let Ok(mut q) = self.queue.0.lock() {
-            q.stopped = true;
-            self.queue.1.notify_all();
-        }
+        self.dropped.store(true, Ordering::Relaxed);
     }
 }
 
@@ -670,6 +670,42 @@ mod tests {
             assert_eq!((column.x, column.z), (x, -3));
         }
         assert!(matches!(decoder.next(), Next::Decoding));
+    }
+
+    /// Two connections on the process's one pool: each gets its own columns, in its own order,
+    /// and one that closes leaves the other's alone.
+    #[test]
+    fn connections_share_the_decoder_threads() {
+        let overworld = DimensionType::vanilla("minecraft:overworld");
+        let format = Arc::new(ChunkFormat::new(&overworld, vec![0, 7, 9], 2));
+        let (a, b, gone) = (
+            ChunkDecoder::new(),
+            ChunkDecoder::new(),
+            ChunkDecoder::new(),
+        );
+        for x in 0..32 {
+            assert!(a.submit(format.clone(), packet(x, 1)).is_none());
+            assert!(gone.submit(format.clone(), packet(x, 3)).is_none());
+            assert!(b.submit(format.clone(), packet(100 + x, 2)).is_none());
+        }
+        drop(gone);
+        for (decoder, first, block) in [(&a, 0, 1), (&b, 100, 2)] {
+            for x in first..first + 32 {
+                let (packet, column) = loop {
+                    match decoder.next() {
+                        Next::Ready(decoded) => break decoded,
+                        Next::Decoding => std::thread::yield_now(),
+                        Next::Lost => panic!("the decoder stopped"),
+                    }
+                };
+                let C::LevelChunkWithLight(p) = *packet else {
+                    panic!("not a chunk packet");
+                };
+                assert_eq!(p.x, x);
+                assert_eq!(column.unwrap().get(5, 70, 9), block);
+            }
+            assert!(matches!(decoder.next(), Next::Decoding));
+        }
     }
 
     /// `LevelChunk.replaceBiomes`: the packet's containers go to the

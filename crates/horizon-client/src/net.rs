@@ -381,9 +381,13 @@ impl Session {
         let recorder = Arc::new(Mutex::new(None));
         let thread_recorder = recorder.clone();
         let (address_owned, name_owned) = (address.to_owned(), name.to_owned());
+        // The player's own proxy, where it has one: the connection and its login's session
+        // check go through it.
+        let proxy = horizon_protocol::connection::Socks5::thread();
         // Payload handlers of wasm mods run on this thread (the client's network root).
         let thread = horizon_guest_stack::spawn("horizon-net".into(), move || {
             horizon_threads::favour_current();
+            horizon_protocol::connection::Socks5::set_thread(proxy);
             let result = captured_payloads.map_err(Reason::plain).and_then(|_| {
                 run(
                     local,
