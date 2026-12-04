@@ -174,6 +174,13 @@ pub trait ScreensClientHost {
     #[access(WorldOnly)]
     fn press_dialog_button_at(&mut self, index: usize) -> bool;
     /// Side: client.
+    /// What each of the open dialog's buttons sends when pressed now, in `dialog_buttons`'
+    /// order: `custom <id> <payload as SNBT>` for a custom click (a dynamic one with the
+    /// inputs' values as they are), `run_command <command>`, `show_dialog <SNBT>` and so on;
+    /// empty for a button with no action. None as for `dialog_buttons`.
+    #[access(ClientSetup)]
+    fn dialog_actions(&self) -> Option<Vec<String>>;
+    /// Side: client.
     /// The open container screen's window id as the server numbered it
     /// (`AbstractContainerMenu.containerId`), for any menu the server opened, workstations and
     /// crafters included; None with no such screen open or outside a world.

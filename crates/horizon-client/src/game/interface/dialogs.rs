@@ -1064,6 +1064,29 @@ impl Game<'_> {
         )
     }
 
+    /// What each of the open dialog's buttons sends when pressed now, in the labels' order: a
+    /// custom click as `custom <id> <payload as SNBT>`, a command as `run_command <command>`, and
+    /// so on; empty for a button with no action. None as for the labels.
+    pub(super) fn dialog_button_actions(&self) -> Option<Vec<String>> {
+        if self.dialogs.warning || self.dialogs.waiting.is_some() {
+            return None;
+        }
+        let open = self.dialogs.open.as_ref()?;
+        let d = &open.dialog;
+        Some(
+            d.buttons()
+                .iter()
+                .map(|b| {
+                    b.action
+                        .as_ref()
+                        .and_then(|a| a.click(&d.inputs, &open.values))
+                        .map(|c| super::native_client_screens::click_text(&c))
+                        .unwrap_or_default()
+                })
+                .collect(),
+        )
+    }
+
     /// Replaces the text of the open dialog's text input `key`, as Ctrl+A then typing does.
     pub(super) fn dialog_set_text(&mut self, key: &str, text: &str) -> bool {
         let Some(open) = self.dialogs.open.as_mut() else {

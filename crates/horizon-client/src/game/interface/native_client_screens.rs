@@ -109,6 +109,11 @@ impl Game<'_> {
         self.player.as_ref()?;
         self.dialog_input_keys()
     }
+    /// What each of the open dialog's buttons sends (`ClientHost::dialog_actions`).
+    pub(in crate::game) fn dialog_actions(&self) -> Option<Vec<String>> {
+        self.player.as_ref()?;
+        self.dialog_button_actions()
+    }
     /// Presses the open dialog's button at `index` (`ClientHost::press_dialog_button_at`).
     pub(in crate::game) fn press_dialog_button_at(&mut self, index: usize) -> bool {
         self.player.is_some() && self.dialog_press_at(index).is_ok()
@@ -530,5 +535,22 @@ fn snbt(tag: &horizon_core::nbt::Tag) -> String {
         Tag::Compound(c) => format!("{{{}}}", c.iter().map(|(k, v)| format!("{}:{}", k.to_string_lossy(), snbt(v))).collect::<Vec<_>>().join(",")),
         Tag::IntArray(v) => format!("[I;{}]", v.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")),
         Tag::LongArray(v) => format!("[L;{}]", v.iter().map(|n| format!("{n}L")).collect::<Vec<_>>().join(",")),
+    }
+}
+
+/// A dialog button's click as `dialog_actions` reads it: its kind, then what it carries.
+pub(super) fn click_text(click: &crate::dialog::Click) -> String {
+    use crate::dialog::Click;
+    match click {
+        Click::OpenUrl(url) => format!("open_url {url}"),
+        Click::RunCommand(command) => format!("run_command {command}"),
+        Click::SuggestCommand(command) => format!("suggest_command {command}"),
+        Click::ShowDialog(dialog) => format!("show_dialog {}", snbt(dialog)),
+        Click::ChangePage(page) => format!("change_page {page}"),
+        Click::CopyToClipboard(value) => format!("copy_to_clipboard {value}"),
+        Click::Custom { id, payload } => match payload {
+            Some(payload) => format!("custom {id} {}", snbt(payload)),
+            None => format!("custom {id}"),
+        },
     }
 }
