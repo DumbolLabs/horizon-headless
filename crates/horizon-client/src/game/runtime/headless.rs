@@ -875,8 +875,15 @@ impl Game<'_> {
             session,
             proxy,
             server,
+            render_distance,
         } = player;
-        self.spec_for(res, seat, name, &server, session, proxy)
+        let mut spec = self.spec_for(res, seat, name, &server, session, proxy)?;
+        if let Some(distance) = render_distance {
+            let distance = distance.clamp(2, horizon_client::options_file::MAX_RENDER_DISTANCE);
+            spec.options.distance = distance;
+            spec.options.distance_override = Some(distance);
+        }
+        Ok(spec)
     }
 
     /// What player `seat + 1` needs to start (`BotSpec::start`): its `--session-stdin` line,

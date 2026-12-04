@@ -376,6 +376,16 @@ impl Floods {
 
 static LOGGER: std::sync::OnceLock<Logger> = std::sync::OnceLock::new();
 
+/// See [`set_tee`].
+static TEE: std::sync::OnceLock<fn(log::Level, &str)> = std::sync::OnceLock::new();
+
+/// Hands every line logged from now on (each that the log writes, on the thread that logs it) to
+/// `tee` too: for a program embedding the client that sends some lines elsewhere as well
+/// (donut-host, a bot's lines to its panel). The first call sets it.
+pub fn set_tee(tee: fn(log::Level, &str)) {
+    let _ = TEE.set(tee);
+}
+
 /// The most lines the tap keeps between two drains (`take_tapped`); older ones are dropped.
 pub const TAP_LINES: usize = 4096;
 
@@ -504,6 +514,9 @@ impl log::Log for Logger {
         }
         let stderr = horizon.then(|| message.clone());
         tap(thread, level, &message);
+        if let Some(tee) = TEE.get() {
+            tee(level, &message);
+        }
         self.send(thread, level, &message, stderr);
         if gate == Gate::Last {
             self.write(

@@ -29,6 +29,8 @@ pub struct Player {
     pub proxy: Option<Socks5>,
     /// The server it joins (`host[:port]`).
     pub server: String,
+    /// Its render distance in chunks (2 or more), else the process's (`--render-distance`).
+    pub render_distance: Option<i32>,
 }
 
 /// Why a player's game ended.
