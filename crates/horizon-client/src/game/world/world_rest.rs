@@ -1,5 +1,16 @@
 use super::*;
 
+/// `HORIZON_LEAN=1`: a headless client that only plays on servers and never crafts (a bot)
+/// loads no recipe tables (about 28 MB): no recipes, recipe sources or ingredient component
+/// prototypes. What reads them sees none: crafting, crafter and furnace menus predict no
+/// result, a shift click into a furnace finds nothing that smelts, the stonecutter lists no
+/// recipes. The server still crafts and corrects; a click in those menus may predict other
+/// slots than vanilla's would. Never for a game that opens a local world.
+pub(super) fn lean() -> bool {
+    static LEAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEAN.get_or_init(|| std::env::var("HORIZON_LEAN").is_ok_and(|v| v.trim() == "1"))
+}
+
 pub(super) fn load_world_rest(
     resource_root: &horizon_assets::resource_source::ResourceRoot,
     resources: &Resources,
@@ -47,15 +58,29 @@ pub(super) fn load_world_rest(
         api_values::resolve_item_registry(&items)?;
         log::info!("load items: {:.2}s", started.elapsed().as_secs_f32());
         progress.set(7);
+        let lean = lean();
+        if lean {
+            // What only recipe ingredients read (7 MB, a second copy of the item defaults).
+            items.component_defaults = Default::default();
+        }
         // The recipe tables, the stations and the recipe book read one folder:
         // hold its files so it is read once.
-        let _recipe_files = horizon_client::json_folder::read(&root.join("data/minecraft/recipe"));
-        let sources = startup::time("rest.recipe_sources", || {
-            lan::sync::initial_sources(root, &resources.core.item_data, overlay)
-        })?;
-        let recipes = startup::time("rest.recipes", || {
-            Recipes::from_resolved(root, &items, overlay, &sources)
-        })?;
+        let _recipe_files = (!lean)
+            .then(|| horizon_client::json_folder::read(&root.join("data/minecraft/recipe")));
+        let sources = if lean {
+            Default::default()
+        } else {
+            startup::time("rest.recipe_sources", || {
+                lan::sync::initial_sources(root, &resources.core.item_data, overlay)
+            })?
+        };
+        let recipes = if lean {
+            Recipes::empty()
+        } else {
+            startup::time("rest.recipes", || {
+                Recipes::from_resolved(root, &items, overlay, &sources)
+            })?
+        };
         let stations = startup::time("rest.stations", || {
             horizon_client::stations::StationData::from_sources(
                 root,
