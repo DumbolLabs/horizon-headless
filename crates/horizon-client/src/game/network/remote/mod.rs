@@ -748,7 +748,7 @@ pub(super) struct Remote {
     placing: Option<([i32; 3], u64)>,
     /// `CommonPlayerSpawnInfo.isFlat`: the level is a superflat one.
     pub(super) flat: bool,
-    death_message: Option<horizon_client::text::Text>,
+    pub(in crate::game) death_message: Option<horizon_client::text::Text>,
     /// `LocalPlayer.showDeathScreen`: off with `immediate_respawn`.
     show_death_screen: bool,
     /// `Player.isReducedDebugInfo`: the server's `reduced_debug_info` rule.
@@ -4231,8 +4231,16 @@ impl Game<'_> {
                                 .get(&self.mobs, id)
                                 .map(|m| m.kind.id.to_string())
                         });
-                    self.events
-                        .note_hit(cause.unwrap_or_else(|| "unknown".into()), by);
+                    let cause = cause.unwrap_or_else(|| "unknown".into());
+                    // For mods (`client_last_hit`): a listed player by its profile name.
+                    let player = p.cause.and_then(|id| {
+                        let r = self.remote.as_ref()?;
+                        let (uuid, _) = r.level_player(id)?;
+                        r.tab_players.get(&uuid).map(|t| t.name.clone())
+                    });
+                    let n = self.extras.hit.as_ref().map_or(0, |h| h.0) + 1;
+                    self.extras.hit = Some((n, cause.clone(), player.or_else(|| by.clone())));
+                    self.events.note_hit(cause, by);
                     if let Some(pl) = self.player.as_mut() {
                         pl.health.animate_hurt();
                         let sound = self.remote_hurt_sound(p.source_type);

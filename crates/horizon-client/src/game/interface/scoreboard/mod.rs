@@ -926,6 +926,36 @@ impl Game<'_> {
         serde_json::json!({ "objective": objective.name, "title": objective.display_text().plain(), "scores": scores })
     }
 
+    /// The sidebar as plain text for mods (`ClientHost::client_sidebar`): the title, then the
+    /// lines in `hud_overlays::sidebar`'s order (highest score first, then owners
+    /// case-insensitively, at most 15), each the owner's name as its team formats it.
+    pub(in crate::game) fn client_sidebar(&self) -> Option<Vec<String>> {
+        self.player.as_ref()?;
+        let board = &self.score.board;
+        let objective = self.sidebar_objective()?;
+        let mut entries: Vec<_> = board
+            .list_scores(&objective.name)
+            .into_iter()
+            .filter(|e| !e.is_hidden())
+            .collect();
+        entries.sort_by(|a, b| {
+            b.value
+                .cmp(&a.value)
+                .then_with(|| a.owner.to_lowercase().cmp(&b.owner.to_lowercase()))
+        });
+        entries.truncate(15);
+        let mut lines = vec![objective.display_text().resolve_legacy().plain()];
+        lines.extend(entries.iter().map(|e| {
+            match board.players_team(&e.owner) {
+                Some(team) => team.formatted_name(e.owner_name()),
+                None => e.owner_name(),
+            }
+            .resolve_legacy()
+            .plain()
+        }));
+        Some(lines)
+    }
+
     /// `Hud.extractScoreboardSidebar` / `displayScoreboardSidebar`.
     pub(super) fn draw_scoreboard(&self, batch: &mut HudBatch) {
         let board = &self.score.board;

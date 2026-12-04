@@ -91,6 +91,15 @@ impl Game<'_> {
                 .collect(),
         )
     }
+    /// The local player's last hit (`ClientHost::client_last_hit`).
+    pub(in crate::game) fn client_last_hit(&self) -> Option<(u64, String, Option<String>)> {
+        self.extras.hit.clone()
+    }
+    /// The local player's last death message until it respawns
+    /// (`ClientHost::client_death_message`).
+    pub(in crate::game) fn client_death_message(&self) -> Option<String> {
+        self.remote.as_ref()?.death_message.as_ref().map(|m| m.plain())
+    }
     /// The open dialog's inputs' keys (`ClientHost::dialog_inputs`).
     pub(in crate::game) fn dialog_inputs(&self) -> Option<Vec<String>> {
         self.player.as_ref()?;

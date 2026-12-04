@@ -31,6 +31,13 @@ pub(super) struct ExtrasState {
     minimap_dim: Option<Dim>,
     /// Auto-reconnect's attempts at the current server.
     reconnect: Tracker,
+    /// The server connected to last, its player name and whether it was on the local network,
+    /// kept when auto-reconnect gives up: where a mod's planned reconnect goes
+    /// (`set_client_reconnect`).
+    last_server: Option<(String, String, bool)>,
+    /// The local player's last hit for mods (`client_last_hit`): its count, damage type and
+    /// cause.
+    pub(in crate::game) hit: Option<(u64, String, Option<String>)>,
     /// Captured before pre listeners; shared by the draw and post listeners.
     pub(super) frame_partial_ticks: Option<(f32, f32)>,
 }

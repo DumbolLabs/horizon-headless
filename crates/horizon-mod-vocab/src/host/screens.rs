@@ -171,6 +171,35 @@ pub trait ScreensClientHost {
     #[access(WorldOnly)]
     fn confirm_command_prompt(&mut self, yes: bool) -> bool;
     /// Side: client.
+    /// The sidebar as the HUD draws it (`Hud.displayScoreboardSidebar`), as plain text: its
+    /// title first, then each line top to bottom, the holder's name with its team's prefix and
+    /// suffix (the score's number is left out). None when no sidebar shows or outside a world.
+    #[access(ClientSetup)]
+    fn client_sidebar(&self) -> Option<Vec<String>>;
+    /// Side: client.
+    /// The last `ClientboundDamageEventPacket` for the local player since the game started: a
+    /// count that grows by one each hit, the damage type (`minecraft:player_attack`) and what
+    /// caused it, the player's profile name when it is a listed player, else the entity type.
+    /// None before the first hit.
+    #[access(ClientSetup)]
+    fn client_last_hit(&self) -> Option<(u64, String, Option<String>)>;
+    /// Side: client.
+    /// The death message of the local player's last death (`ClientboundPlayerCombatKillPacket`)
+    /// as plain text, until it respawns; None when it has not died since.
+    #[access(ClientSetup)]
+    fn client_death_message(&self) -> Option<String>;
+    /// Side: client.
+    /// While the Disconnected screen shows: the reason as plain text, and whether a reconnect
+    /// is planned. None on any other screen.
+    #[access(ClientSetup)]
+    fn client_disconnected(&self) -> Option<(String, bool)>;
+    /// Side: client.
+    /// On the Disconnected screen, plans the reconnect to the server connected to last in
+    /// `seconds` (as auto-reconnect's countdown does, whatever its own plan was), or cancels a
+    /// planned one with None. False on any other screen or with no server to go back to.
+    #[access(ClientSetup)]
+    fn set_client_reconnect(&mut self, seconds: Option<u32>) -> bool;
+    /// Side: client.
     /// The mod whose own screen is open, if one is (Escape, or another screen
     /// replacing it, closes it).
     #[access(ClientSetup)]

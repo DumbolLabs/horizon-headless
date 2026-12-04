@@ -8,6 +8,7 @@ impl Game<'_> {
     /// Auto-reconnect: a connection to `address` as `name` starts.
     pub(in crate::game) fn extras_connecting(&mut self, address: &str, name: &str, lan: bool) {
         self.extras.reconnect.connecting(address, name, lan);
+        self.extras.last_server = Some((address.to_owned(), name.to_owned(), lan));
     }
     /// The server this game connected to last.
     pub(in crate::game) fn server_address(&self) -> Option<&str> {
@@ -57,10 +58,53 @@ impl Game<'_> {
             *slot = Some(retry);
         }
     }
+    /// The Disconnected screen's reason and whether a reconnect is planned
+    /// (`ClientHost::client_disconnected`).
+    pub(in crate::game) fn client_disconnected(&self) -> Option<(String, bool)> {
+        match &self.title.as_ref()?.mode {
+            Mode::Multiplayer(multiplayer::Screen::Disconnected { reason, retry, .. }) => {
+                Some((reason.plain(), retry.is_some()))
+            }
+            _ => None,
+        }
+    }
+    /// A mod's reconnect plan on the Disconnected screen, in place of auto-reconnect's
+    /// (`ClientHost::set_client_reconnect`): `seconds` from now to the server connected to
+    /// last, or none.
+    pub(in crate::game) fn set_client_reconnect(&mut self, seconds: Option<u32>) -> bool {
+        let target = self.extras.last_server.clone();
+        let Some(title) = self.title.as_mut() else {
+            return false;
+        };
+        let Mode::Multiplayer(multiplayer::Screen::Disconnected { retry, .. }) = &mut title.mode
+        else {
+            return false;
+        };
+        let Some(seconds) = seconds else {
+            *retry = None;
+            return true;
+        };
+        let Some((address, name, lan)) = target else {
+            return false;
+        };
+        log::info!(
+            "Horizon: a mod plans the reconnect to {} in {seconds} s",
+            horizon_client::net::shown_address(&address)
+        );
+        *retry = Some(Retry {
+            address,
+            name,
+            lan,
+            at: std::time::Instant::now() + std::time::Duration::from_secs(u64::from(seconds)),
+            attempt: 1,
+        });
+        true
+    }
     /// Auto-reconnect: connect again once the countdown is over. An
     /// online-mode server gets the signed-in account again: `connect_server`
-    /// takes it from `auth::current()`, held in memory for the whole run
-    /// (the launcher's session file is gone after the first read).
+    /// takes it from `Game::auth` (`auth::current()`, or a bot's or splitscreen player's own),
+    /// held in memory for the whole run (the launcher's session file is gone after the first
+    /// read).
     pub(in crate::game) fn extras_retry(&mut self) -> horizon_client::Result<()> {
         if let Some(retry) = self.title.as_mut().and_then(|t| t.due_retry()) {
             self.connect_server_with_options(
