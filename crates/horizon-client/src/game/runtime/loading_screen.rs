@@ -23,9 +23,14 @@ pub(super) fn run_event_loop(mut game: Game<'_>) -> Result<()> {
     if game.options.headless {
         // No display to open winit's loop on: the game's own loop (for several players with
         // `HORIZON_BOTS`).
-        match game.headless_players() {
-            1 => game.run_headless(),
-            n => game.run_headless_bots(n),
+        if horizon_client::seats::installed() {
+            // Players added and removed by the embedding program.
+            game.run_headless_seats();
+        } else {
+            match game.headless_players() {
+                1 => game.run_headless(),
+                n => game.run_headless_bots(n),
+            }
         }
         // narrator::start ran for it too (options.txt's narrator setting).
         narrator::stop();

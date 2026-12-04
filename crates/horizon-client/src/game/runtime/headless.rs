@@ -8,9 +8,12 @@
 
 use super::Game;
 use super::event_loop::EventLoopCtl;
+use horizon_client::seats::{End, Report};
 use std::{
     cell::Cell,
+    collections::HashMap,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::mpsc::Sender,
     time::{Duration, Instant},
 };
 use winit::event_loop::ControlFlow;
@@ -245,6 +248,17 @@ impl Turns {
         horizon_protocol::connection::Socks5::set_thread(proxy);
         self.current = i;
     }
+
+    /// Turn 0 in place again after a panic in turn `current`: that player's widgets, options
+    /// file, seat and proxy are dropped, not saved (the player goes with them).
+    fn reset(&mut self) {
+        drop(horizon_client::widgets::take());
+        horizon_client::widgets::put(std::mem::take(&mut self.first_widgets));
+        super::split::set_options_path(None);
+        horizon_hooks::engine::set_seat(0);
+        horizon_protocol::connection::Socks5::set_thread(self.first_proxy.clone());
+        self.current = 0;
+    }
 }
 
 /// The process's resident memory in megabytes, when the platform says.
@@ -311,7 +325,8 @@ impl BotSpec {
         horizon_hooks::engine::set_seat(seat);
         let first_proxy = horizon_protocol::connection::Socks5::thread();
         horizon_protocol::connection::Socks5::set_thread(proxy.clone());
-        let started = (|| -> horizon_client::Result<Box<Game<'static>>> {
+        // A panic while it starts ends only its start: turn 0 comes back below either way.
+        let started = horizon_client::crash::contain(|| -> horizon_client::Result<Box<Game<'static>>> {
             let mut game = match super::start_game(
                 res,
                 pack,
@@ -352,7 +367,8 @@ impl BotSpec {
             game.split_auth = session;
             game.connect_server(&address, &name)?;
             Ok(game)
-        })();
+        })
+        .unwrap_or_else(|panic| Err(format!("its game panicked while starting: {panic}").into()));
         let widgets = horizon_client::widgets::take();
         horizon_client::widgets::put(first);
         super::split::set_options_path(None);
@@ -392,10 +408,17 @@ struct Group {
     stats_at: Instant,
     /// How many players it runs, for placing new ones (`run_headless_bots`).
     load: std::sync::Arc<AtomicUsize>,
+    /// Where its players' starts and ends go, when the embedding program asked
+    /// (`horizon_client::seats`).
+    reports: Option<Sender<Report>>,
 }
 
 impl Group {
-    fn new(label: String, load: std::sync::Arc<AtomicUsize>) -> Self {
+    fn new(
+        label: String,
+        load: std::sync::Arc<AtomicUsize>,
+        reports: Option<Sender<Report>>,
+    ) -> Self {
         Self {
             label,
             bots: Vec::new(),
@@ -407,14 +430,66 @@ impl Group {
             timing: Timing::default(),
             stats_at: Instant::now() + STATS_EVERY,
             load,
+            reports,
         }
+    }
+
+    fn report(&self, report: Report) {
+        if let Some(reports) = &self.reports {
+            let _ = reports.send(report);
+        }
+    }
+
+    /// Drops a player's game, with turn 0 in place, and reports why it ended.
+    fn end(&mut self, k: usize, why: End) {
+        let bot = self.bots.remove(k);
+        self.load.fetch_sub(1, Ordering::Relaxed);
+        let (seat, name) = (bot.seat, bot.name.clone());
+        if let Err(panic) = horizon_client::crash::contain(move || drop(bot)) {
+            log::warn!("{}: {name}'s game panicked while it was dropped: {panic}", self.label);
+        }
+        self.report(Report::Ended { seat, why });
+    }
+
+    /// Takes the player in `seat` off its server and ends its game (`seats::Seats::remove`).
+    fn remove(&mut self, seat: usize) {
+        let Some(k) = self.bots.iter().position(|b| b.seat == seat) else {
+            return;
+        };
+        self.turns.to(k + 1, &mut self.bots);
+        let b = &mut self.bots[k];
+        let name = b.name.clone();
+        let left = horizon_client::crash::contain(|| {
+            if b.game.remote.is_some() {
+                b.game.leave_server(None)
+            } else {
+                Ok(())
+            }
+        });
+        match left {
+            Ok(Ok(())) => self.turns.to(0, &mut self.bots),
+            Ok(Err(e)) => {
+                log::warn!("{}: {name} didn't leave its server cleanly: {e}", self.label);
+                self.turns.to(0, &mut self.bots);
+            }
+            Err(_) => self.turns.reset(),
+        }
+        log::info!("{}: {name} removed", self.label);
+        self.end(k, End::Removed);
     }
 
     /// Start a bot on this thread and run it from now on.
     fn add(&mut self, spec: BotSpec) {
         self.turns.to(0, &mut self.bots);
-        let (name, started) = (spec.name.clone(), Instant::now());
-        match spec.start() {
+        let (name, seat, started) = (spec.name.clone(), spec.seat, Instant::now());
+        if self.bots.iter().any(|b| b.seat == seat) {
+            let why = format!("seat {seat} is taken");
+            log::warn!("{}: {name} did not start: {why}", self.label);
+            return self.report(Report::Ended { seat, why: End::NotStarted(why) });
+        }
+        let result = horizon_client::crash::contain(|| spec.start())
+            .unwrap_or_else(|panic| Err(format!("panicked: {panic}").into()));
+        match result {
             Ok(bot) => {
                 log::info!(
                     "{}: {name} joining, started in {} ms",
@@ -423,8 +498,12 @@ impl Group {
                 );
                 self.bots.push(bot);
                 self.load.fetch_add(1, Ordering::Relaxed);
+                self.report(Report::Started { seat });
             }
-            Err(e) => log::warn!("{}: {name} did not start: {e}", self.label),
+            Err(e) => {
+                log::warn!("{}: {name} did not start: {e}", self.label);
+                self.report(Report::Ended { seat, why: End::NotStarted(e.to_string()) });
+            }
         }
     }
 
@@ -442,16 +521,23 @@ impl Group {
         self.turns.to(k + 1, &mut self.bots);
         let now = Instant::now();
         let b = &mut self.bots[k];
-        b.due = b.game.headless_step(&b.ctl);
+        // A panic in its game or in a mod's hook for it ends this player only.
+        let step = horizon_client::crash::contain(|| b.game.headless_step(&b.ctl));
         self.timing
             .add(now.saturating_duration_since(at), now.elapsed());
         let b = &mut self.bots[k];
+        match step {
+            Ok(due) => b.due = due,
+            Err(panic) => {
+                log::error!("{}: {} crashed: {panic}", self.label, b.name);
+                self.turns.reset();
+                return self.end(k, End::Crashed(panic));
+            }
+        }
         if b.ctl.exit.get() {
             log::warn!("{}: {} stopped", self.label, b.name);
             self.turns.to(0, &mut self.bots);
-            self.bots.remove(k);
-            self.load.fetch_sub(1, Ordering::Relaxed);
-            return;
+            return self.end(k, End::Stopped);
         }
         let in_world = b.game.title.is_none() && b.game.remote.is_some();
         if in_world != b.in_world {
@@ -494,23 +580,34 @@ impl Group {
     }
 }
 
+/// What the main thread asks of a bot thread.
+enum ToThread {
+    Add(BotSpec),
+    Remove(usize),
+}
+
 /// Bot thread `n`'s loop: it starts the bots the main thread hands it and runs them until the
 /// main thread stops (`stop`, or its sender goes).
 fn bot_thread(
     n: usize,
-    bots: std::sync::mpsc::Receiver<BotSpec>,
+    bots: std::sync::mpsc::Receiver<ToThread>,
     load: std::sync::Arc<AtomicUsize>,
     stop: std::sync::Arc<AtomicBool>,
+    reports: Option<Sender<Report>>,
 ) {
     horizon_threads::favour_current();
-    let mut group = Group::new(format!("bots[{n}]"), load);
+    let mut group = Group::new(format!("bots[{n}]"), load, reports);
     while !stop.load(Ordering::Relaxed) {
         let wait = group.next_due().map_or(IDLE_WAIT, |(_, at)| {
             at.saturating_duration_since(Instant::now()).min(IDLE_WAIT)
         });
         match bots.recv_timeout(wait) {
-            Ok(spec) => {
+            Ok(ToThread::Add(spec)) => {
                 group.add(spec);
+                continue;
+            }
+            Ok(ToThread::Remove(seat)) => {
+                group.remove(seat);
                 continue;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -526,9 +623,66 @@ fn bot_thread(
     group.turns.to(0, &mut group.bots);
 }
 
+/// Starts bot threads 1 to `count - 1` (the main thread is the first).
+fn spawn_bot_threads(
+    count: usize,
+    reports: Option<Sender<Report>>,
+) -> (Vec<BotThread>, std::sync::Arc<AtomicBool>) {
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let mut threads = Vec::new();
+    for n in 1..count {
+        let (send, receive) = std::sync::mpsc::channel();
+        let load = std::sync::Arc::new(AtomicUsize::new(0));
+        let (thread_load, thread_stop, reports) = (load.clone(), stop.clone(), reports.clone());
+        match std::thread::Builder::new()
+            .name(format!("Bots {n}"))
+            // As the integrated server's thread: room for a game and a mod's guest stack.
+            .stack_size(horizon_guest_stack::GUEST_STACK_BYTES + horizon_guest_stack::HOST_HEADROOM)
+            .spawn(move || bot_thread(n, receive, thread_load, thread_stop, reports))
+        {
+            Ok(handle) => threads.push(BotThread {
+                bots: send,
+                load,
+                handle,
+            }),
+            Err(e) => log::warn!("bots: no bot thread {n} ({e})"),
+        }
+    }
+    (threads, stop)
+}
+
+fn stop_bot_threads(threads: Vec<BotThread>, stop: &AtomicBool) {
+    stop.store(true, Ordering::Relaxed);
+    for t in threads {
+        drop(t.bots);
+        let _ = t.handle.join();
+    }
+}
+
+/// Starts `spec` on the thread with the fewest players (the main thread's `group` first among
+/// equals); returns which (0: the main thread).
+fn place(group: &mut Group, threads: &[BotThread], spec: BotSpec) -> usize {
+    let fewest = threads
+        .iter()
+        .enumerate()
+        .map(|(k, t)| (k + 1, t.load.load(Ordering::Relaxed)))
+        .fold((0, group.load.load(Ordering::Relaxed)), |best, t| {
+            if t.1 < best.1 { t } else { best }
+        });
+    match fewest.0 {
+        0 => group.add(spec),
+        n => {
+            if let Err(e) = threads[n - 1].bots.send(ToThread::Add(spec)) {
+                log::warn!("bots: bot thread {n} is gone: {e}");
+            }
+        }
+    }
+    fewest.0
+}
+
 /// A bot thread as the main thread sees it.
 struct BotThread {
-    bots: std::sync::mpsc::Sender<BotSpec>,
+    bots: std::sync::mpsc::Sender<ToThread>,
     load: std::sync::Arc<AtomicUsize>,
     handle: std::thread::JoinHandle<()>,
 }
@@ -554,28 +708,7 @@ impl Game<'_> {
         let base = self.options.player_name();
         // The other games borrow this one's resources for the process's lifetime: one copy.
         let res: &'static std::sync::Arc<super::Resources> = Box::leak(Box::new(self.res.clone()));
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let mut threads = Vec::new();
-        for n in 1..thread_count {
-            let (send, receive) = std::sync::mpsc::channel();
-            let load = std::sync::Arc::new(AtomicUsize::new(0));
-            let (thread_load, thread_stop) = (load.clone(), stop.clone());
-            match std::thread::Builder::new()
-                .name(format!("Bots {n}"))
-                // As the integrated server's thread: room for a game and a mod's guest stack.
-                .stack_size(
-                    horizon_guest_stack::GUEST_STACK_BYTES + horizon_guest_stack::HOST_HEADROOM,
-                )
-                .spawn(move || bot_thread(n, receive, thread_load, thread_stop))
-            {
-                Ok(handle) => threads.push(BotThread {
-                    bots: send,
-                    load,
-                    handle,
-                }),
-                Err(e) => log::warn!("bots: no bot thread {n} ({e})"),
-            }
-        }
+        let (threads, stop) = spawn_bot_threads(thread_count, None);
         let ctl = HeadlessLoop {
             exit: Cell::new(false),
             flow: Cell::new(ControlFlow::Poll),
@@ -583,7 +716,7 @@ impl Game<'_> {
         self.previous = Instant::now();
         let mut due = Instant::now();
         // This thread's own bots; its load counts this game too.
-        let mut group = Group::new("bots".into(), std::sync::Arc::new(AtomicUsize::new(1)));
+        let mut group = Group::new("bots".into(), std::sync::Arc::new(AtomicUsize::new(1)), None);
         let mut joined = 1;
         let mut next_join = Instant::now() + stagger;
         log::info!(
@@ -598,22 +731,7 @@ impl Game<'_> {
                 joined += 1;
                 match self.bot_spec(res, seat, &base, &address) {
                     Ok(spec) => {
-                        // The thread with the fewest players, this one first among equals.
-                        let fewest = threads
-                            .iter()
-                            .enumerate()
-                            .map(|(k, t)| (k + 1, t.load.load(Ordering::Relaxed)))
-                            .fold((0, group.load.load(Ordering::Relaxed)), |best, t| {
-                                if t.1 < best.1 { t } else { best }
-                            });
-                        match fewest.0 {
-                            0 => group.add(spec),
-                            n => {
-                                if let Err(e) = threads[n - 1].bots.send(spec) {
-                                    log::warn!("bots: bot thread {n} is gone: {e}");
-                                }
-                            }
-                        }
+                        place(&mut group, &threads, spec);
                     }
                     Err(e) => log::warn!("bots: player {} did not start: {e}", seat + 1),
                 }
@@ -649,19 +767,120 @@ impl Game<'_> {
             }
             group.stats(Some(self.title.is_none() && self.remote.is_some()));
         }
-        stop.store(true, Ordering::Relaxed);
-        for t in threads {
-            drop(t.bots);
-            let _ = t.handle.join();
-        }
+        stop_bot_threads(threads, &stop);
         group.turns.to(0, &mut group.bots);
         drop(group);
         self.shut_down();
     }
 
-    /// What player `seat + 1` needs to start (`BotSpec::start`): this game's resources, pack and
-    /// settings, its options for a bot, and its own options file (`bots/<name>/options.txt` in
-    /// the game folder, this game's settings at first).
+    /// `horizon_client::seats` installed: no player from the command line. This game stays on
+    /// its title (seat 0) and every player comes from the embedding program, which adds and
+    /// removes them as it runs, on this thread and `HORIZON_BOT_THREADS - 1` bot threads (the
+    /// one with the fewest players takes the next). Runs until this game stops.
+    pub(super) fn run_headless_seats(&mut self) {
+        let Some(seats) = horizon_client::seats::take() else {
+            return self.run_headless();
+        };
+        let thread_count = env_number("HORIZON_BOT_THREADS", 1).max(1);
+        // The players' games borrow this one's resources for the process's lifetime: one copy.
+        let res: &'static std::sync::Arc<super::Resources> = Box::leak(Box::new(self.res.clone()));
+        let (threads, stop) = spawn_bot_threads(thread_count, Some(seats.reports.clone()));
+        let ctl = HeadlessLoop {
+            exit: Cell::new(false),
+            flow: Cell::new(ControlFlow::Poll),
+        };
+        self.previous = Instant::now();
+        let mut due = Instant::now();
+        let mut group = Group::new(
+            "bots".into(),
+            std::sync::Arc::new(AtomicUsize::new(1)),
+            Some(seats.reports.clone()),
+        );
+        // Which thread each seat went to (0: this one).
+        let mut placed: HashMap<usize, usize> = HashMap::new();
+        log::info!(
+            "seats: waiting for players, {} threads; resident {:?} MB",
+            threads.len() + 1,
+            resident_mb()
+        );
+        while !ctl.exit.get() {
+            while let Ok(request) = seats.requests.try_recv() {
+                match request {
+                    horizon_client::seats::Request::Add(player) => {
+                        let seat = player.seat;
+                        if seat == 0 {
+                            let why = End::NotStarted("seat 0 is this process's own game".into());
+                            let _ = seats.reports.send(Report::Ended { seat, why });
+                            continue;
+                        }
+                        match self.seat_spec(res, player) {
+                            Ok(spec) => {
+                                placed.insert(seat, place(&mut group, &threads, spec));
+                            }
+                            Err(e) => {
+                                let why = End::NotStarted(e.to_string());
+                                let _ = seats.reports.send(Report::Ended { seat, why });
+                            }
+                        }
+                    }
+                    horizon_client::seats::Request::Remove(seat) => match placed.remove(&seat) {
+                        Some(0) => group.remove(seat),
+                        Some(n) => {
+                            let _ = threads[n - 1].bots.send(ToThread::Remove(seat));
+                        }
+                        None => {}
+                    },
+                }
+            }
+            // This game's step or this thread's players', whichever is due first.
+            let (k, at) = match group.next_due() {
+                Some((k, at)) if at < due => (Some(k), at),
+                _ => (None, due),
+            };
+            if let Some(wait) = at.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait.min(IDLE_WAIT));
+            }
+            if Instant::now() < at {
+                // Woken to look for requests.
+                continue;
+            }
+            match k {
+                Some(k) => group.run(k, at),
+                None => {
+                    group.turns.to(0, &mut group.bots);
+                    let now = Instant::now();
+                    due = self.headless_step(&ctl);
+                    group
+                        .timing
+                        .add(now.saturating_duration_since(at), now.elapsed());
+                }
+            }
+            group.stats(None);
+        }
+        stop_bot_threads(threads, &stop);
+        group.turns.to(0, &mut group.bots);
+        drop(group);
+        self.shut_down();
+    }
+
+    /// What a player added through `horizon_client::seats` needs to start.
+    fn seat_spec(
+        &self,
+        res: &'static std::sync::Arc<super::Resources>,
+        player: horizon_client::seats::Player,
+    ) -> horizon_client::Result<BotSpec> {
+        let horizon_client::seats::Player {
+            seat,
+            name,
+            session,
+            proxy,
+            server,
+        } = player;
+        self.spec_for(res, seat, name, &server, session, proxy)
+    }
+
+    /// What player `seat + 1` needs to start (`BotSpec::start`): its `--session-stdin` line,
+    /// else this game's name with its number, offline.
     fn bot_spec(
         &self,
         res: &'static std::sync::Arc<super::Resources>,
@@ -679,6 +898,22 @@ impl Game<'_> {
                 format!("{}{number}", &base[..base.len().min(keep)])
             }
         };
+        let (session, proxy) = player.map_or((None, None), |p| (p.session, p.proxy));
+        self.spec_for(res, seat, name, address, session, proxy)
+    }
+
+    /// A player's start: this game's resources, pack, settings and options for a bot, and its
+    /// own options file (`bots/<name>/options.txt` in the game folder, this game's settings at
+    /// first).
+    fn spec_for(
+        &self,
+        res: &'static std::sync::Arc<super::Resources>,
+        seat: usize,
+        name: String,
+        address: &str,
+        session: Option<std::sync::Arc<horizon_client::auth::AuthSession>>,
+        proxy: Option<horizon_protocol::connection::Socks5>,
+    ) -> horizon_client::Result<BotSpec> {
         let options_file = std::env::current_dir()?
             .join("bots")
             .join(&name)
@@ -696,7 +931,6 @@ impl Game<'_> {
         options.control = None;
         options.player_name = Some(name.clone());
         options.stdin_bots = Vec::new();
-        let (session, proxy) = player.map_or((None, None), |p| (p.session, p.proxy));
         Ok(BotSpec {
             res,
             pack: self.pack.clone(),
