@@ -70,6 +70,16 @@ pub trait NetworkClientHost {
     #[access(WorldOnly)]
     fn block_predicted(&self, pos: [i32; 3]) -> Option<bool>;
     /// Side: client.
+    /// Inside `client_packet_send`: the play packet being sent, decoded, as one JSON object of
+    /// its fields under the protocol's names, with `"id"` its type (`minecraft:player_action`).
+    /// Decoded are the packets a recorder of the player's own actions needs: the moves, the
+    /// input, player actions and commands, uses on a block and in the air, the carried item,
+    /// container clicks and closes, the crafter's slot toggle, interact and attack, picks, chat
+    /// and commands, and teleport acceptance; any other packet is its `"id"` alone. None outside
+    /// the hook.
+    #[access(ClientSetup)]
+    fn sending_packet(&self) -> Option<String>;
+    /// Side: client.
     /// Leaves the server or the single-player world (NeoForge's
     /// `IClientCommonPacketListenerExtension.disconnect(Component)`), at the end of this frame,
     /// not inside the calling hook. With a reason, the disconnect screen shows it (a

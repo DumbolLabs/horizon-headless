@@ -64,6 +64,11 @@ impl Game<'_> {
         Some(self.remote.as_ref()?.block_predicted(pos))
     }
 
+    /// The packet `client_packet_send` is dispatching, decoded (`ClientHost::sending_packet`).
+    pub(super) fn sending_packet(&self) -> Option<String> {
+        crate::game::native_hooks::sending_packet()
+    }
+
     /// Validate and reserve a vanilla packet for root-commit publication on this
     /// exact physical protocol incarnation. Registered and engine-reserved
     /// channels require their payload/service API; unrelated plugin payloads

@@ -1165,7 +1165,11 @@ impl Game<'_> {
             return false;
         }
         let mut canceled = false;
-        self.native_client_packet_send(&serverbound_packet_view(packet), &mut canceled);
+        let view = serverbound_packet_view(packet);
+        let fields = serverbound_packet_fields(&view.id, packet);
+        let outer = SENDING_PACKET.with(|s| s.replace(Some(fields)));
+        self.native_client_packet_send(&view, &mut canceled);
+        SENDING_PACKET.with(|s| *s.borrow_mut() = outer);
         canceled
     }
     /// The living entity an effect decision names: `Some(id)` a mob's
@@ -3574,6 +3578,70 @@ fn serverbound_packet_view(packet: &horizon_protocol::packets::play::Serverbound
         _ => None,
     };
     packet_view(&TYPES, packet.id(), payload)
+}
+
+thread_local! {
+    /// The packet `client_packet_send` is dispatching, decoded (`ClientHost::sending_packet`).
+    static SENDING_PACKET: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `ClientHost::sending_packet`: the packet `client_packet_send` is dispatching, if it is.
+pub(in crate::game) fn sending_packet() -> Option<String> {
+    SENDING_PACKET.with(|s| s.borrow().clone())
+}
+
+/// A sent packet's fields as one JSON object, under the protocol's names, with its `id`: the
+/// packets that say what the player does (`ClientHost::sending_packet`); others are the id alone.
+fn serverbound_packet_fields(
+    id: &mod_api::Identifier,
+    packet: &horizon_protocol::packets::play::Serverbound,
+) -> String {
+    use horizon_protocol::packets::play::Serverbound as S;
+    use serde_json::json;
+    let mut v = match packet {
+        S::MovePlayerPos(p) => json!({ "x": p.x, "y": p.y, "z": p.z, "flags": p.flags }),
+        S::MovePlayerPosRot(p) => {
+            json!({ "x": p.x, "y": p.y, "z": p.z, "yaw": p.yaw, "pitch": p.pitch, "flags": p.flags })
+        }
+        S::MovePlayerRot(p) => json!({ "yaw": p.yaw, "pitch": p.pitch, "flags": p.flags }),
+        S::MovePlayerStatus(p) => json!({ "flags": p.flags }),
+        S::PlayerInput(p) => json!({ "flags": p.flags }),
+        S::PlayerAction(p) => json!({
+            "action": p.action, "pos": p.pos, "direction": p.direction, "sequence": p.sequence
+        }),
+        S::PlayerCommand(p) => json!({ "entity": p.id, "action": p.action, "data": p.data }),
+        S::UseItemOn(p) => json!({
+            "hand": p.hand, "pos": p.pos, "face": p.face, "cursor": p.cursor, "inside": p.inside,
+            "world_border": p.world_border, "sequence": p.sequence
+        }),
+        S::UseItem(p) => {
+            json!({ "hand": p.hand, "sequence": p.sequence, "yaw": p.yaw, "pitch": p.pitch })
+        }
+        S::SetCarriedItem(p) => json!({ "slot": p.slot }),
+        S::ContainerClick(p) => json!({
+            "container": p.container, "state": p.state, "slot": p.slot, "button": p.button,
+            "input": p.input
+        }),
+        S::ContainerClose(p) => json!({ "container": p.container }),
+        S::ContainerSlotStateChanged(p) => {
+            json!({ "container": p.container, "slot": p.slot, "enabled": p.enabled })
+        }
+        S::Interact(p) => {
+            json!({ "entity": p.id, "hand": p.hand, "location": p.location, "secondary": p.secondary })
+        }
+        S::Attack(p) => json!({ "entity": p.id }),
+        S::PickItemFromBlock(p) => json!({ "pos": p.pos, "include_data": p.include_data }),
+        S::PickItemFromEntity(p) => json!({ "entity": p.id, "include_data": p.include_data }),
+        S::Chat(p) => json!({ "message": p.message }),
+        S::ChatCommand(p) => json!({ "command": p.command }),
+        S::ChatCommandSigned(p) => json!({ "command": p.command }),
+        S::AcceptTeleportation(p) => json!({
+            "teleport": p.id, "x": p.x, "y": p.y, "z": p.z, "yaw": p.yaw, "pitch": p.pitch
+        }),
+        _ => json!({}),
+    };
+    v["id"] = json!(id.to_string());
+    v.to_string()
 }
 
 /// One direction's packet type identifiers, by protocol id.
