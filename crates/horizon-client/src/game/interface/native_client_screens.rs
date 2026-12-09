@@ -23,6 +23,11 @@ impl Game<'_> {
             self.close_sign_editor();
             return true;
         }
+        // A server dialog draws over the screen (often over none at all) and takes Escape first,
+        // so it alone closes, as the key's press would close it alone.
+        if self.close_dialog_screens() {
+            return true;
+        }
         if self.screen == Screen::Playing {
             return false;
         }

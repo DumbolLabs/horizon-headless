@@ -1110,6 +1110,8 @@ impl PendingParticle {
 
 /// `ParticleEngine` plus the sprite sets of `ParticleResources`.
 pub struct ParticleEngine {
+    /// Spawn and tick no particles (a headless game with nothing to draw them).
+    pub off: bool,
     particles: Vec<Particle>,
     /// The mods' registered render groups, indexed by their handle: each keeps its own live
     /// particles, drawn after `particles`.
@@ -1358,6 +1360,7 @@ impl ParticleEngine {
         translucent: &HashSet<String>,
     ) -> Self {
         let mut engine = Self {
+            off: false,
             particles: Vec::new(),
             groups: groups::Group::all(groups::registered()),
             group_defs: groups::registered(),
@@ -1700,6 +1703,9 @@ impl ParticleEngine {
         override_limiter: bool,
         always_show: bool,
     ) {
+        if self.off {
+            return;
+        }
         let c = self.camera;
         let d2 = (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2);
         if let Some(requested) = &mut self.requested {

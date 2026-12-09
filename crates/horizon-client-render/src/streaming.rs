@@ -1012,6 +1012,8 @@ pub struct Streaming {
     forced_cover: Option<ForcedCover>,
     /// Mesh the sections for drawing (false on a server thread).
     pub mesh: bool,
+    /// Relight block edits (false while there is nothing to draw the light with).
+    pub relight: bool,
     /// The pregeneration band (`set_band`).
     band: Option<Band>,
     /// The columns and the next row the band's decoration ranks were given
@@ -1600,6 +1602,7 @@ impl Streaming {
             cover_current: false,
             forced_cover: None,
             mesh: true,
+            relight: true,
             band: None,
             band_ranked: None,
             immediate_faces: None,
@@ -2761,6 +2764,10 @@ impl Streaming {
     /// engine) instead of recomputing the 3x3 chunks around each edit.
     fn relight_edits(&mut self, world: &mut World) {
         if world.light_edits.is_empty() {
+            return;
+        }
+        if !self.relight {
+            world.light_edits.clear();
             return;
         }
         let edits = std::mem::take(&mut world.light_edits);

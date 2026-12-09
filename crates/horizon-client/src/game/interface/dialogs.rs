@@ -295,6 +295,22 @@ impl Game<'_> {
         self.dialogs = DialogState::default();
     }
 
+    /// A mod's close of the dialog screens (`ClientHost::close_screen`): Escape first, so an
+    /// escapable dialog runs its cancel action as the key would, then whatever is left goes
+    /// locally (a dialog has no close packet, so the server sees nothing either way). False when
+    /// no dialog screen was open.
+    pub(super) fn close_dialog_screens(&mut self) -> bool {
+        if !self.dialog_open() {
+            return false;
+        }
+        let _ = self.dialog_key(KeyCode::Escape, None, None);
+        if self.dialog_open() {
+            self.close_dialogs();
+            self.dialog_closed();
+        }
+        true
+    }
+
     fn dialog_closed(&mut self) {
         if self.player.is_some() && self.screen == super::Screen::Playing && self.title.is_none() {
             self.capture(true);
@@ -1515,6 +1531,30 @@ mod covered_screen_tests {
             );
             game.close_dialogs();
             assert_eq!(frame(game, Screen::Inventory), inventory);
+        });
+    }
+
+    /// A dialog over the bare game is a screen a mod closes (`ClientHost::close_screen`), and
+    /// one Escape won't close goes too; with no dialog left, there's nothing to close.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_closes_a_dialog_over_the_game() {
+        with_client_game(|game| {
+            game.title = None;
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            game.screen = Screen::Playing;
+            let s = |value: &str| Tag::String(value.into());
+            for escape in [1, 0] {
+                game.show_dialog(&Tag::compound([
+                    ("type", s("notice")),
+                    ("title", s("Hi")),
+                    ("can_close_with_escape", Tag::Byte(escape)),
+                ]));
+                assert!(game.dialog_open());
+                assert!(game.close_screen(), "escape {escape}");
+                assert!(!game.dialog_open(), "escape {escape}");
+                assert!(!game.close_screen());
+            }
         });
     }
 }

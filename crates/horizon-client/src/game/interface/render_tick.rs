@@ -868,6 +868,10 @@ impl Game<'_> {
     /// `ParticleEngine.tick`: the live particles tick, then the ones added since
     /// join them unticked.
     fn tick_particle_engine(&mut self) {
+        if self.particles.off {
+            self.particles.clear();
+            return;
+        }
         let mut laps = horizon_client::spans::laps();
         let world = &self.world;
         let facts = self.res.facts();

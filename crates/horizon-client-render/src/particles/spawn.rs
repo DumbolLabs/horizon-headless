@@ -34,6 +34,9 @@ impl ParticleEngine {
     /// `ParticleEngine.createParticle`: always spawned, but `ParticleEngine.add`
     /// drops a spore blossom air particle once `ParticleLimit.SPORE_BLOSSOM` is full.
     pub fn create(&mut self, options: &ParticleOptions, p: [f64; 3], v: [f64; 3]) {
+        if self.off {
+            return;
+        }
         if let Some(requests) = &mut self.created_requests {
             requests.push((options.clone(), p, v));
             return;

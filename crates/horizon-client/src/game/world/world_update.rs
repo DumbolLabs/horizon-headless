@@ -214,10 +214,14 @@ impl Game<'_> {
                 .map_or(own, |r| view_center(own, r.chunk_center));
         }
         horizon_client::spans::time("tick_pregen", || self.tick_pregen());
-        // A headless game has nothing to draw sections with: like a server's, they aren't
-        // meshed while it has no renderer.
+        // A headless game has nothing to draw sections, light or particles with: like a
+        // server's, sections aren't meshed or relit and no particles spawn while it has no
+        // renderer.
         if self.options.headless {
-            self.streaming.mesh = self.renderer.is_some();
+            let drawn = self.renderer.is_some();
+            self.streaming.mesh = drawn;
+            self.streaming.relight = drawn;
+            self.particles.off = !drawn;
         }
         let areas = self.streaming.extra.len();
         let waiting = std::mem::take(&mut self.spawn_wait);
