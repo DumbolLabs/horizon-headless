@@ -769,6 +769,7 @@ impl Game<'_> {
             Some(self.border.geometry()),
             Some(&self.res.motion().blocks),
         );
+        let mut fuse_out = 0;
         self.tnts.retain_mut(|t| {
             // A fluid lookup that fails leaves it where its move put it.
             let _ = t.tick(
@@ -781,8 +782,13 @@ impl Game<'_> {
                 border,
                 blocks,
             );
+            if t.fuse <= 0 {
+                fuse_out += 1;
+            }
             t.fuse > 0
         });
+        self.tnt_probe(|p| p.fuse_out += fuse_out);
+        self.tnt_probe_tick();
         // PrimedTnt.tick: while the fuse is still lit, a client adds one SMOKE
         // particle at (x, y + 0.5, z). The server's Level.addParticle never
         // reaches this window.
@@ -926,6 +932,9 @@ impl Game<'_> {
     }
 
     pub(super) fn remove_remote_projectile(&mut self, id: u32) {
+        if self.tnts.iter().any(|t| t.id == id) {
+            self.tnt_probe(|p| p.by_server += 1);
+        }
         self.tnts.retain(|t| t.id != id);
         self.falling.retain(|f| f.id != id);
         self.crystals.retain(|c| c.id != id);
@@ -1468,6 +1477,73 @@ mod nested_spawn_tests {
                 game.rockets.iter().find(|r| r.id == ID).unwrap().position,
                 AT
             );
+        });
+    }
+}
+
+/// TEMPORARY probe (2026-12-12, AFK bots that see no TNT): what happens to primed TNT on this
+/// client, per player, logged once a minute. Remove after the test.
+#[derive(Default)]
+pub(crate) struct TntProbe {
+    pub added: u32,
+    pub added_near: u32,
+    pub unnamed: u32,
+    pub by_server: u32,
+    pub fuse_out: u32,
+    pub ticks: u32,
+    pub tick_sum: usize,
+    pub max_list: usize,
+    pub nearest: f64,
+    pub non_finite: u32,
+    pub first: Vec<String>,
+}
+
+thread_local! {
+    pub(crate) static TNT_PROBE: std::cell::RefCell<std::collections::HashMap<String, TntProbe>> =
+        Default::default();
+}
+
+impl Game<'_> {
+    pub(crate) fn tnt_probe(&self, f: impl FnOnce(&mut TntProbe)) {
+        let Some(name) = self.remote.as_ref().map(|r| r.profile_name.clone()) else {
+            return;
+        };
+        TNT_PROBE.with(|p| f(p.borrow_mut().entry(name).or_insert_with(|| TntProbe {
+            nearest: f64::INFINITY,
+            ..Default::default()
+        })));
+    }
+
+    fn tnt_probe_tick(&self) {
+        let me = self.player.as_ref().map(|p| p.position);
+        let list = self.tnts.len();
+        let mut nearest = f64::INFINITY;
+        let mut bad = 0;
+        for t in &self.tnts {
+            let p = t.position;
+            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                bad += 1;
+            } else if let Some(m) = me {
+                let d = ((p.x - m.x).powi(2) + (p.y - m.y).powi(2) + (p.z - m.z).powi(2)).sqrt();
+                nearest = nearest.min(d);
+            }
+        }
+        let name = self.remote.as_ref().map(|r| r.profile_name.clone()).unwrap_or_default();
+        self.tnt_probe(|p| {
+            p.ticks += 1;
+            p.tick_sum += list;
+            p.max_list = p.max_list.max(list);
+            p.nearest = p.nearest.min(nearest);
+            p.non_finite += bad;
+            if p.ticks >= 1200 {
+                log::info!(
+                    "tnt probe {name}: added {} ({} within 48), unnamed adds {}, removed by server {}, \
+                     fuse out {}, list avg {:.1} max {}, nearest {:.1}, non-finite {}; first {:?}",
+                    p.added, p.added_near, p.unnamed, p.by_server, p.fuse_out,
+                    p.tick_sum as f64 / f64::from(p.ticks), p.max_list, p.nearest, p.non_finite, p.first
+                );
+                *p = TntProbe { nearest: f64::INFINITY, ..Default::default() };
+            }
         });
     }
 }

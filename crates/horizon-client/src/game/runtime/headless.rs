@@ -478,11 +478,13 @@ impl Group {
         self.end(k, End::Removed);
     }
 
-    /// Start a bot on this thread and run it from now on.
+    /// Start a bot on this thread and run it from now on. `place` counted it in `load` already:
+    /// one that doesn't start is taken off again.
     fn add(&mut self, spec: BotSpec) {
         self.turns.to(0, &mut self.bots);
         let (name, seat, started) = (spec.name.clone(), spec.seat, Instant::now());
         if self.bots.iter().any(|b| b.seat == seat) {
+            self.load.fetch_sub(1, Ordering::Relaxed);
             let why = format!("seat {seat} is taken");
             log::warn!("{}: {name} did not start: {why}", self.label);
             return self.report(Report::Ended { seat, why: End::NotStarted(why) });
@@ -497,10 +499,10 @@ impl Group {
                     started.elapsed().as_millis()
                 );
                 self.bots.push(bot);
-                self.load.fetch_add(1, Ordering::Relaxed);
                 self.report(Report::Started { seat });
             }
             Err(e) => {
+                self.load.fetch_sub(1, Ordering::Relaxed);
                 log::warn!("{}: {name} did not start: {e}", self.label);
                 self.report(Report::Ended { seat, why: End::NotStarted(e.to_string()) });
             }
@@ -660,7 +662,8 @@ fn stop_bot_threads(threads: Vec<BotThread>, stop: &AtomicBool) {
 }
 
 /// Starts `spec` on the thread with the fewest players (the main thread's `group` first among
-/// equals); returns which (0: the main thread).
+/// equals); returns which (0: the main thread). The player counts on its thread from here, before
+/// the thread has started it, so a burst of players placed at once spreads over the threads.
 fn place(group: &mut Group, threads: &[BotThread], spec: BotSpec) -> usize {
     let fewest = threads
         .iter()
@@ -670,9 +673,15 @@ fn place(group: &mut Group, threads: &[BotThread], spec: BotSpec) -> usize {
             if t.1 < best.1 { t } else { best }
         });
     match fewest.0 {
-        0 => group.add(spec),
+        0 => {
+            group.load.fetch_add(1, Ordering::Relaxed);
+            group.add(spec);
+        }
         n => {
-            if let Err(e) = threads[n - 1].bots.send(ToThread::Add(spec)) {
+            let thread = &threads[n - 1];
+            thread.load.fetch_add(1, Ordering::Relaxed);
+            if let Err(e) = thread.bots.send(ToThread::Add(spec)) {
+                thread.load.fetch_sub(1, Ordering::Relaxed);
                 log::warn!("bots: bot thread {n} is gone: {e}");
             }
         }

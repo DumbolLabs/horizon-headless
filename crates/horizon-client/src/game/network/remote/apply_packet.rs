@@ -360,6 +360,31 @@ impl Game<'_> {
                     .unwrap_or_default();
                 let rotation =
                     [p.yaw, p.pitch, p.head_yaw].map(horizon_protocol::buf::unpack_degrees);
+                {
+                    let me = self.player.as_ref().map(|pl| pl.position);
+                    let near = me.is_some_and(|m| {
+                        (p.position[0] - m.x).abs() <= 48.0
+                            && (p.position[1] - m.y).abs() <= 48.0
+                            && (p.position[2] - m.z).abs() <= 48.0
+                    });
+                    let (is_tnt, unnamed, raw) = (kind == "minecraft:tnt", kind.is_empty(), p.kind);
+                    let at = p.position;
+                    self.tnt_probe(|pr| {
+                        if is_tnt {
+                            pr.added += 1;
+                            pr.added_near += u32::from(near);
+                            if pr.first.len() < 3 {
+                                pr.first.push(format!("{:.1},{:.1},{:.1}", at[0], at[1], at[2]));
+                            }
+                        }
+                        if unnamed {
+                            pr.unnamed += 1;
+                            if pr.first.len() < 6 {
+                                pr.first.push(format!("unnamed type {raw}"));
+                            }
+                        }
+                    });
+                }
                 if let Some(r) = self.remote.as_mut() {
                     // ClientLevel.addEntity: an id it holds already is removed
                     // and added again, after the player.

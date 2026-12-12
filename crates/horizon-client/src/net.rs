@@ -154,9 +154,9 @@ pub enum Event {
     Bundle(Box<[Event]>),
 }
 
-/// The play ingress byte budget. Bundle staging (raw payloads and decoded
-/// packets between delimiters) is charged against what is still free here
-/// before it is accepted, so staging cannot grow past the connection budget.
+/// The play ingress byte budget. An open bundle's staging (raw payloads and
+/// decoded packets between delimiters) is held to the same size on its own: a
+/// larger one could never be published.
 const INGRESS_BUDGET: usize = 96 << 20;
 
 fn event_channel() -> (ingress::Producer<Event>, ingress::Consumer<Event>) {
@@ -1370,9 +1370,10 @@ fn receive_play(
     // PacketBundlePacker.decode / BundlerInfo.startPacketBundling: a delimiter
     // opens a bundle, and the closing one hands every packet between them on
     // together. Vanilla holds at most 4096 sub-packets. While a bundle is open
-    // its raw payloads and decoded packets are outside the ingress channel, so
-    // they are counted against the channel's remaining budget before they are
-    // kept; the closed bundle then travels as one channel item.
+    // its raw payloads and decoded packets are outside the ingress channel and
+    // counted on their own. The closed bundle then travels as one channel item,
+    // which waits for room as any packet does: a server that froze sends what it
+    // held back at once, and the queue is full till the game's next tick.
     let mut pending: VecDeque<BundleEntry> = VecDeque::new();
     let mut bundling: Option<Vec<BundleEntry>> = None;
     let mut bundle_bytes = 0usize;
@@ -1434,14 +1435,17 @@ fn receive_play(
                     return Err(Reason::plain("terminal packet in a bundle"));
                 }
                 let entry = bundle_entry_bytes(payload.capacity(), &packet);
-                let retained = send.stats().reserved_bytes.saturating_add(bundle_bytes);
-                if retained.saturating_add(entry) > send.capacity() {
-                    return Err(Reason::plain("bundle exceeds the incoming byte budget"));
+                bundle_bytes = bundle_bytes.saturating_add(entry);
+                if bundle_bytes > send.capacity() {
+                    return Err(Reason::plain(format!(
+                        "bundle exceeds the incoming byte budget ({} packets, {bundle_bytes} \
+                         bytes, the last {entry} of packet {id})",
+                        bundle.len() + 1
+                    )));
                 }
                 if bundle.len() >= 4096 {
                     return Err(Reason::plain("Too many packets in a bundle"));
                 }
-                bundle_bytes = bundle_bytes.saturating_add(entry);
                 bundle.push((id, payload, packet));
                 continue;
             }
@@ -4972,6 +4976,84 @@ mod tests {
             error.text
         );
         writer.lock().unwrap().take().unwrap().shutdown();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A server that froze sends what it held back at once, faster than the game takes it: a
+    /// bundle that comes while the queue is full waits for room, as any other packet does.
+    #[test]
+    fn a_bundle_behind_a_full_queue_waits_for_room() {
+        let (root, data) = empty_item_data("bundle-full-queue");
+        let (client, server) = horizon_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        let writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+        let ping = |id| play::Clientbound::Ping(cfg::Ping { id });
+        let charge = Event::Packet(Box::new(ping(0))).ingress_charge();
+        let (send, events) = event_channel_with_capacity(16 * charge);
+        let thread_writer = writer.clone();
+        let thread = std::thread::spawn(move || {
+            receive_play(
+                &mut reader,
+                &thread_writer,
+                &Arc::new(AtomicBool::new(false)),
+                &Language::new(),
+                &send,
+                &Cookies::default(),
+                &crate::lod_net::Inbox::default(),
+                &data,
+                &Arc::new(Mutex::new(None)),
+                &crate::raw_payloads::Transport::empty(),
+            )
+        });
+        let mut server = Connection::local(server);
+        let delimiter = play::Clientbound::BundleDelimiter(Empty).encode();
+        // The game takes nothing: these nearly fill its queue.
+        for id in 0..14 {
+            server.send(&ping(id).encode()).unwrap();
+        }
+        server.send(&delimiter).unwrap();
+        for id in 14..20 {
+            server.send(&ping(id).encode()).unwrap();
+        }
+        server.send(&delimiter).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !thread.is_finished(),
+            "the connection ended: {}",
+            thread
+                .join()
+                .unwrap()
+                .err()
+                .map_or_else(String::new, |why| why.text)
+        );
+        let mut ids = Vec::new();
+        let mut bundles = Vec::new();
+        while ids.len() < 20 {
+            let (event, _credit) = events
+                .recv_timeout_owned(Duration::from_secs(5))
+                .unwrap()
+                .into_parts();
+            let packets = match event {
+                Event::Bundle(events) => {
+                    bundles.push(events.len());
+                    Vec::from(events)
+                }
+                event => vec![event],
+            };
+            for packet in packets {
+                let Event::Packet(packet) = packet else {
+                    panic!("not a packet");
+                };
+                let play::Clientbound::Ping(ping) = *packet else {
+                    panic!("not a ping");
+                };
+                ids.push(ping.id);
+            }
+        }
+        assert_eq!(ids, (0..20).collect::<Vec<_>>());
+        assert_eq!(bundles, [6], "the bundle came whole");
+        writer.lock().unwrap().take().unwrap().shutdown();
+        assert!(thread.join().unwrap().is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

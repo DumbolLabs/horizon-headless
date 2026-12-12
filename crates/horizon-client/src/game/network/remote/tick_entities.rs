@@ -193,7 +193,10 @@ impl Game<'_> {
         }
     }
     pub(super) fn tick_remote_entities_body(&mut self, running: bool) {
-        if running {
+        // A headless game has nothing to draw that motion with: its items stay where the server
+        // last put them (`update_world` leaves out the particles and light likewise).
+        let drawn = !self.options.headless || self.renderer.is_some();
+        if running && drawn {
             self.tick_text_displays();
             self.tick_remote_ominous_item_spawners();
         }
@@ -651,7 +654,7 @@ impl Game<'_> {
                 .get_or_insert_with(random_source::entity)
                 .next_float()
         };
-        if running {
+        if running && drawn {
             self.orbs.retain_mut(|o| {
                 let distance = |feet: &[f64; 3]| -> f64 {
                     (feet[0] - o.position.x).powi(2)
@@ -714,7 +717,7 @@ impl Game<'_> {
             .head_lerps
             .retain(|_, (_, steps)| *steps > 0);
         let mut entered = Vec::new();
-        if running {
+        if running && drawn {
             entity_section_steps::tick_items(self, &mut entered);
         }
         // Entity.doWaterSplashEffect on this window: Level.addParticle draws
@@ -735,7 +738,7 @@ impl Game<'_> {
         }
         // ClientLevel.tick: the sky flash fades in a frozen level too.
         self.flash = self.flash.saturating_sub(1);
-        if running {
+        if running && drawn {
             self.guardian_bubbles();
             // The dragon: LivingEntity's interpolation, inside its aiStep.
             let dragon_lerp = self
