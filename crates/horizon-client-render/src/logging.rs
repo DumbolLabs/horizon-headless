@@ -520,8 +520,10 @@ fn tap(thread: &str, level: log::Level, message: &str) {
     });
 }
 
+/// Lines whose crate needs no `[target]` in front: Horizon's own, and the donut-* crates (their
+/// lines start with their own short tag, `vitals:`, `limbo:`).
 fn ours(target: &str) -> bool {
-    target.starts_with("horizon")
+    target.starts_with("horizon") || target.starts_with("donut_")
 }
 
 impl log::Log for Logger {
