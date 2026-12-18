@@ -520,10 +520,16 @@ fn tap(thread: &str, level: log::Level, message: &str) {
     });
 }
 
-/// Lines whose crate needs no `[target]` in front: Horizon's own, and the donut-* crates (their
-/// lines start with their own short tag, `vitals:`, `limbo:`).
+/// Lines that are also copied to stderr: Horizon's own and the donut-* crates'.
 fn ours(target: &str) -> bool {
     target.starts_with("horizon") || target.starts_with("donut_")
+}
+
+/// Lines whose crate needs no `[target]` in front: ours (they start with their own short tag,
+/// `vitals:`, `limbo:`) and the builder-* crates' (read in a builder's own log, where the module
+/// path only makes the line long).
+fn untagged(target: &str) -> bool {
+    ours(target) || target.starts_with("builder_")
 }
 
 impl log::Log for Logger {
@@ -536,7 +542,7 @@ impl log::Log for Logger {
             return;
         }
         let horizon = ours(record.target());
-        let message = if horizon {
+        let message = if untagged(record.target()) {
             record.args().to_string()
         } else {
             format!("[{}] {}", record.target(), record.args())
@@ -1045,7 +1051,14 @@ mod tests {
             main_thread: "Render thread",
             floods: Mutex::new(Floods::default()),
         };
-        for target in ["horizon_client::game", "meridian_core", "wgpu_hal::vulkan"] {
+        // (target, written without `[target]`, copied to stderr)
+        for (target, bare, stderr_too) in [
+            ("horizon_client::game", true, true),
+            ("donut_common::vitals", true, true),
+            ("builder_director::build::pool", true, false),
+            ("meridian_core", false, false),
+            ("wgpu_hal::vulkan", false, false),
+        ] {
             logger.log(
                 &log::Record::builder()
                     .args(format_args!("diagnostic"))
@@ -1056,17 +1069,18 @@ mod tests {
             let Out::Write { stderr, lines, .. } = receive.try_recv().unwrap() else {
                 panic!("a diagnostic must write a record")
             };
-            if ours(target) {
-                assert_eq!(stderr.as_deref(), Some("diagnostic"));
-                assert!(lines.iter().any(|line| line.ends_with("diagnostic")));
-            } else {
-                assert!(stderr.is_none());
-                assert!(
-                    lines
-                        .iter()
-                        .any(|line| line.ends_with(&format!("[{target}] diagnostic")))
-                );
-            }
+            assert_eq!(
+                stderr.as_deref(),
+                stderr_too.then_some("diagnostic"),
+                "{target}"
+            );
+            let tagged = format!("[{target}] diagnostic");
+            assert_eq!(
+                lines.iter().any(|line| line.ends_with(&tagged)),
+                !bare,
+                "{target}"
+            );
+            assert!(lines.iter().any(|line| line.ends_with("diagnostic")));
         }
     }
 
