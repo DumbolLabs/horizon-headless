@@ -1,8 +1,27 @@
 //! The conversion boundary between mod API records and engine values: the traits and the
 //! conversions that need no running game. horizon-client keeps the ones that name `Game` or its types.
+use horizon_client::fast_hash::FxHashSet;
 use horizon_core::nbt::{Compound, JavaString, Tag};
+use horizon_core::provenance::StackId;
 use horizon_items::items::{ItemStack as EngineStack, Items};
 use mod_api::item::item_stack::{ItemStack as ApiStack, StackWriteError};
+use std::{cell::RefCell, sync::Arc};
+
+thread_local! {
+    static MOD_HELD: RefCell<Option<Arc<FxHashSet<u64>>>> = const { RefCell::new(None) };
+}
+
+/// Supply the active server's standing set while converting a native host response.
+pub fn with_mod_held<R>(held: Option<Arc<FxHashSet<u64>>>, convert: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<FxHashSet<u64>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MOD_HELD.set(self.0.take());
+        }
+    }
+    let _restore = Restore(MOD_HELD.replace(held));
+    convert()
+}
 
 pub mod block_edit;
 pub mod block_entity_writeback;
@@ -23,6 +42,9 @@ pub mod particle_values;
 pub mod phase_values;
 pub mod recipe_inputs;
 pub mod small_values;
+mod stack_cache;
+#[doc(hidden)]
+pub use stack_cache::convert_uncached;
 pub mod stack_count;
 pub mod text_boundary;
 
@@ -74,7 +96,7 @@ macro_rules! scalar_values {
         }
     )* };
 }
-scalar_values!(u32, i32, bool, ());
+scalar_values!(u32, i32, f32, bool, (), mod_api::EntityRef);
 
 impl TryIntoApi for String {
     type Api = Self;
@@ -155,11 +177,21 @@ impl<T: TryIntoApi> TryIntoApi for [T] {
         self.iter().map(TryIntoApi::try_into_api).collect()
     }
 }
-impl<T: TryIntoApi> TryIntoApi for std::sync::Arc<[T]> {
-    type Api = std::sync::Arc<[T::Api]>;
-    type Error = T::Error;
+impl TryIntoApi for std::sync::Arc<[horizon_client::crafting::RecipeSnapshot]> {
+    type Api = std::sync::Arc<[mod_api::Recipe]>;
+    type Error = StackReadError;
     fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
-        Ok(self.as_ref().try_into_api()?.into())
+        let mut recipes = Vec::with_capacity(self.len());
+        for snapshot in self.iter() {
+            match snapshot.try_into_api() {
+                Ok(recipe) => recipes.push(recipe),
+                Err(error) => log::debug!(
+                    "recipes_of_type: skipping unrepresentable recipe {}: {error:?}",
+                    snapshot.id
+                ),
+            }
+        }
+        Ok(recipes.into())
     }
 }
 impl<T: TryIntoApi> TryIntoApi for Vec<T> {
@@ -215,6 +247,20 @@ impl<C: ?Sized> TryIntoEngine<C> for (mod_api::Text, mod_api::Text) {
             self.0.try_into_engine(context)?,
             self.1.try_into_engine(context)?,
         ))
+    }
+}
+impl TryIntoEngine for (i32, ApiStack) {
+    type Engine = (i32, EngineStack);
+    type Error = StackWriteError;
+    fn try_into_engine(&self, items: &Items) -> Result<Self::Engine, Self::Error> {
+        Ok((self.0, self.1.try_into_engine(items)?))
+    }
+}
+impl TryIntoEngine for (i32, Option<ApiStack>) {
+    type Engine = (i32, Option<EngineStack>);
+    type Error = StackWriteError;
+    fn try_into_engine(&self, items: &Items) -> Result<Self::Engine, Self::Error> {
+        Ok((self.0, self.1.try_into_engine(items)?))
     }
 }
 
@@ -299,17 +345,28 @@ impl TryIntoApi for EngineStack {
     type Error = StackReadError;
 
     fn try_into_api(&self) -> Result<ApiStack, Self::Error> {
-        let key = mod_api::__private::item_key(&self.item).ok_or(StackReadError::UnknownItem)?;
-        let mut result = ApiStack::new(key, self.count).ok_or(StackReadError::Empty)?;
-        if self.carries_component(None, "minecraft:damage") {
-            result.set_damage(self.damage);
+        // The cache keys on content only; the provenance fields are per stack, so they go on after it.
+        let mut result = stack_cache::convert(self)?;
+        let mut nested = Vec::new();
+        let mut first = true;
+        let flagged = MOD_HELD.with_borrow(|held| {
+            let mut flagged = false;
+            self.visit_provenance(&mut |id| {
+                if first {
+                    first = false;
+                } else {
+                    nested.push(id);
+                }
+                flagged |= held.as_ref().is_some_and(|held| held.contains(&id.raw()));
+            });
+            flagged
+        });
+        result.set_bundle_selected(self.data().map_or(-1, |d| d.bundle_selected.0));
+        mod_api::__private::set_item_stack_origin(&mut result, self.stack_id);
+        if !nested.iter().any(|id| id.is_tracked()) {
+            nested.clear();
         }
-        if let Some(Tag::Compound(patch)) = horizon_items::item_data::encode_extra_components(self)
-        {
-            result
-                .set_components(patch)
-                .map_err(StackReadError::InvalidComponents)?;
-        }
+        mod_api::__private::set_item_stack_provenance(&mut result, nested, flagged);
         Ok(result)
     }
 }
@@ -341,6 +398,7 @@ impl TryIntoApi for horizon_assets::item_model::StackView {
         stack
             .set_components(patch)
             .map_err(StackReadError::InvalidComponents)?;
+        stack.set_bundle_selected(self.bundle_selected);
         Ok(stack)
     }
 }
@@ -374,12 +432,36 @@ fn encode_stack(
     }
     let patch = patch.map(Tag::Compound);
     let (_, extra) = horizon_items::item_data::decode_components(patch.as_ref());
-    let stack = EngineStack {
+    let mut stack = EngineStack {
         item,
         count: value.count(),
         damage: value.damage(),
         extra,
+        stack_id: mod_api::__private::item_stack_origin(value),
     };
+    if value.bundle_selected() != -1 {
+        stack.data_mut().bundle_selected =
+            horizon_items::item_data::BundleSelected(value.bundle_selected());
+    }
+    let nested = mod_api::__private::item_stack_nested(value);
+    if !nested.is_empty() {
+        let mut size = 0;
+        stack.visit_provenance(&mut |_| size += 1);
+        // A mod-supplied component can decode lossily (for example, an
+        // invalid slot can be clamped). Only attach positional IDs when
+        // the child components survived decoding intact.
+        let decoded = horizon_items::item_data::encode_extra_components(&stack);
+        let children_unchanged = ["minecraft:container", "minecraft:bundle_contents"]
+            .iter()
+            .all(|key| {
+                patch.as_ref().and_then(|tag| tag.get(key))
+                    == decoded.as_ref().and_then(|tag| tag.get(key))
+            });
+        if size == nested.len() + 1 && children_unchanged {
+            let mut ids = std::iter::once(stack.stack_id).chain(nested.iter().copied());
+            stack.edit_provenance(&mut |id| *id = ids.next().unwrap_or(StackId::NONE));
+        }
+    }
     content_declarations::validate_decoded_effects(patch.as_ref(), &stack)?;
     Ok(stack)
 }
@@ -623,6 +705,7 @@ impl TryIntoApi for horizon_client::menu::AnvilCraft {
             left: self.left.try_into_api()?,
             right: self.right.try_into_api()?,
             output: self.output.try_into_api()?,
+            xp_cost: self.xp_cost,
         })
     }
 }
@@ -634,6 +717,7 @@ impl TryIntoEngine for mod_api::item::menu::AnvilCraft {
             left: self.left.try_into_engine(items)?,
             right: self.right.try_into_engine(items)?,
             output: self.output.try_into_engine(items)?,
+            xp_cost: self.xp_cost,
         })
     }
 }
@@ -883,4 +967,39 @@ impl TryIntoApi for horizon_world::chunk::BlockState {
 pub fn block_metadata_table()
 -> Result<&'static horizon_mod_runtime::block_definitions::Blocks, mod_api::BlockStateError> {
     mod_api::__private::block_definitions().ok_or(mod_api::BlockStateError::Unavailable)
+}
+
+#[cfg(test)]
+mod recipe_list_tests {
+    use super::*;
+    use horizon_client::{crafting::RecipeSnapshot, items::ItemStack};
+
+    #[test]
+    fn bad_recipe_in_list_is_skipped_without_emptying_good_recipes() {
+        mod_api::__private::resolve_items(["minecraft:stick"]).unwrap();
+        let mut good = RecipeSnapshot::new(
+            "test:good",
+            "minecraft:crafting",
+            serde_json::json!({}).into(),
+        );
+        good.results = vec![ItemStack::new("minecraft:stick", 1)];
+        let mut bad = RecipeSnapshot::new(
+            "test:bad",
+            "minecraft:crafting",
+            serde_json::json!({}).into(),
+        );
+        bad.results = vec![ItemStack::new("unknown:missing_item", 1)];
+
+        let list: std::sync::Arc<[RecipeSnapshot]> = std::sync::Arc::from([good, bad]);
+        let converted = list
+            .try_into_api()
+            .expect("recipe list conversion succeeds");
+        assert_eq!(converted.len(), 1);
+        assert_eq!(converted[0].id, "test:good");
+        assert_eq!(converted[0].results.len(), 1);
+        assert_eq!(
+            mod_api::__private::item_key_id(converted[0].results[0].item()),
+            Some("minecraft:stick")
+        );
+    }
 }

@@ -407,7 +407,7 @@ pub fn tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut
     }
     // forgetOutdatedMemories
     mem(m).tick();
-    tick_sensors(m, w);
+    tick_sensors(m, w, events);
     let Some(st) = m.extra.warden.as_mut() else {
         return;
     };
@@ -440,7 +440,7 @@ pub fn tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut
 
 // ---- Sensors ------------------------------------------------------------
 
-fn tick_sensors(m: &mut Mob, w: &MobWorld) {
+fn tick_sensors(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     for i in 0..2 {
         let fire = {
             let b = &mut m.extra.warden.as_mut().expect("a warden").brain;
@@ -454,7 +454,7 @@ fn tick_sensors(m: &mut Mob, w: &MobWorld) {
         };
         if fire {
             if i == 0 {
-                sense_players(m, w);
+                sense_players(m, w, events);
             } else {
                 sense_entities(m, w);
             }
@@ -462,41 +462,46 @@ fn tick_sensors(m: &mut Mob, w: &MobWorld) {
     }
 }
 /// `TargetingConditions.forNonCombat().range(followRange)` (sensors use the
-/// follow range of the mob that scanned last).
+/// follow range of the mob that scanned last), as `Sensor.isEntityTargetable`
+/// applies it: scaled by the target's visibility, except for the body's
+/// current `ATTACK_TARGET`, which ignores invisibility testing.
 fn targetable(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
     let range = m.attrs.follow_range;
+    let current = mem_ref(m).and_then(|mm| mm.attack_target.value()) == Some(who);
     match who {
+        Who::Player if current => m.can_see_player_ignoring_visibility(w, range),
         Who::Player => m.can_see_player(w, range),
         Who::Mob(id) => {
             let Some(s) = w.seen(id) else { return false };
-            s.alive && m.distance_sqr(s.position) <= range.max(2.0).powi(2) && m.sees(w, who)
+            let reach = if current {
+                range.max(2.0).powi(2)
+            } else {
+                w.reach_sqr(id, m, range)
+            };
+            s.alive && m.distance_sqr(s.position) <= reach && m.sees(w, who)
         }
     }
 }
-/// `PlayerSensor`.
-fn sense_players(m: &mut Mob, w: &MobWorld) {
+/// `PlayerSensor`, over every player of the level (`MobWorld::sense_players`).
+fn sense_players(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     let range = m.attrs.follow_range;
-    let near = w
-        .selected_player()
-        .is_some_and(|p| !p.spectator && m.distance_sqr(p.position) < range * range);
-    let players: Vec<Who> = if near { vec![Who::Player] } else { vec![] };
-    let visible: Vec<Who> = players
-        .iter()
-        .copied()
-        .filter(|&p| targetable(m, w, p))
-        .collect();
-    let attackable: Vec<Who> = visible
-        .iter()
-        .copied()
-        .filter(|_| m.can_target_player(w, range, true))
-        .collect();
+    let found = w.sense_players(
+        m,
+        range,
+        true,
+        events,
+        |m, w| targetable(m, w, Who::Player),
+        |m, w| m.can_target_player(w, range, true),
+    );
+    let player = |on: bool| on.then_some(Who::Player);
     let mm = mem(m);
-    mm.nearest_players.set_list(players);
-    mm.nearest_visible_player.set_opt(visible.first().copied());
+    mm.nearest_players
+        .set_list(player(found.near).into_iter().collect());
+    mm.nearest_visible_player.set_opt(player(found.visible));
     mm.nearest_visible_targetable_players
-        .set_list(attackable.clone());
+        .set_list(player(found.attackable).into_iter().collect());
     mm.nearest_visible_targetable_player
-        .set_opt(attackable.first().copied());
+        .set_opt(player(found.attackable));
 }
 /// `WardenEntitySensor`: `NearestLivingEntitySensor`, then the nearest
 /// targetable player, else the nearest other targetable entity.
@@ -511,6 +516,7 @@ fn sense_entities(m: &mut Mob, w: &MobWorld) {
     }
     if let Some(p) = w.selected_player()
         && p.alive
+        && !p.hidden
         && p.bounds.intersects(area)
     {
         found.push((Who::Player, m.distance_sqr(p.position)));
@@ -813,11 +819,16 @@ impl B {
                     mob: m.id,
                     from: m.position,
                 });
-                let at = m
-                    .extra
-                    .mount
-                    .and_then(|v| cx.w.seen(v))
-                    .map(|v| super::riders::dismount_location(cx.w, v, m.width(), m.height()));
+                let at = m.extra.mount.and_then(|v| cx.w.seen(v)).map(|v| {
+                    super::riders::dismount_location(
+                        cx.w,
+                        v,
+                        m.width(),
+                        m.height(),
+                        m.yaw,
+                        m.main_arm_left(),
+                    )
+                });
                 super::riders::stop_riding(m, at);
                 true
             }
@@ -978,7 +989,8 @@ impl B {
                 };
                 let alive = cx.w.target_info(target).is_some_and(|t| t.alive);
                 let can = warden::can_target(cx.w, m.id, target);
-                let angry = warden::anger_level(m).is_angry();
+                // `WardenAi`'s stop condition asks `getAngerLevel()`.
+                let angry = warden::anger_level_in(m, cx.w).is_angry();
                 if can && alive && angry {
                     return true;
                 }
@@ -1129,12 +1141,13 @@ impl B {
                     self.do_stop(m, cx);
                     return;
                 }
-                let new_path = m.ai.nav.path.clone();
-                if !same_path(path.as_ref(), new_path.as_ref()) {
+                let has_nav_path = m.ai.nav.path.is_some();
+                if !same_path(path.as_ref(), m.ai.nav.path.as_ref()) {
+                    let new_path = m.ai.nav.path.clone();
                     *path = new_path.clone();
-                    mem(m).path.set_opt(new_path.clone());
+                    mem(m).path.set_opt(new_path);
                 }
-                if new_path.is_some()
+                if has_nav_path
                     && let Some(last) = *last_target
                     && let Some(walk) = mem(m).walk_target.value()
                     && let Some(now_target) = walk.target.block(cx.w)
@@ -1651,6 +1664,83 @@ mod warden_owned_memory_tests {
         });
         assert!(ran, "prepared actual MobWorld prerequisite must run");
     }
+    /// `MemoryModuleType.SONIC_BOOM_COOLDOWN` is a `Unit` memory with an
+    /// expiry (`SonicBoom.setCooldown`): a warden saved mid-cooldown
+    /// reloads with the cooldown present and its remaining ttl, writes
+    /// the same Unit entry back, and the brain's ticks run it out on
+    /// that schedule.
+    #[test]
+    fn a_saved_sonic_boom_cooldown_reloads_and_expires_on_schedule() {
+        let raw = Tag::compound([
+            ("id", string("minecraft:warden")),
+            ("UUID", Tag::IntArray(vec![29, 0, 0, 1])),
+            ("Pos", doubles(&[2.5, 3.0, 2.5])),
+            ("Motion", doubles(&[0.0; 3])),
+            ("Health", Tag::Float(10f32.to_bits())),
+            (
+                "Brain",
+                Tag::compound([(
+                    "memories",
+                    Tag::compound([("minecraft:sonic_boom_cooldown", entry(Some(3)))]),
+                )]),
+            ),
+        ]);
+        let mut m = mob_from_nbt(&raw, &types(), 94, None).unwrap();
+        let slot = &m
+            .extra
+            .warden
+            .as_ref()
+            .unwrap()
+            .brain
+            .mem
+            .sonic_boom_cooldown;
+        assert!(slot.present(), "the saved cooldown reloads");
+        assert_eq!(slot.ttl(), 3);
+        let saved = mob_to_nbt(&m, [29, 0, 0, 1], None, None, |_| None);
+        assert_eq!(
+            saved
+                .get("Brain")
+                .and_then(|b| b.get("memories"))
+                .and_then(|b| b.get("minecraft:sonic_boom_cooldown")),
+            Some(&entry(Some(3))),
+        );
+        // `MemorySlot.tick`: the ttl counts down, rests at zero for a
+        // tick, and is gone on the next.
+        for expected in [2, 1, 0] {
+            m.extra.warden.as_mut().unwrap().brain.mem.tick();
+            let slot = &m
+                .extra
+                .warden
+                .as_ref()
+                .unwrap()
+                .brain
+                .mem
+                .sonic_boom_cooldown;
+            assert!(slot.present(), "still cooling down at ttl {expected}");
+            assert_eq!(slot.ttl(), expected);
+        }
+        m.extra.warden.as_mut().unwrap().brain.mem.tick();
+        assert!(
+            !m.extra
+                .warden
+                .as_ref()
+                .unwrap()
+                .brain
+                .mem
+                .sonic_boom_cooldown
+                .present(),
+            "the cooldown expires on schedule"
+        );
+        let saved = mob_to_nbt(&m, [29, 0, 0, 1], Some(&raw), None, |_| None);
+        assert!(
+            saved
+                .get("Brain")
+                .and_then(|b| b.get("memories"))
+                .and_then(|b| b.get("minecraft:sonic_boom_cooldown"))
+                .is_none(),
+            "an expired cooldown saves as no memory, not the stale raw one"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1689,5 +1779,61 @@ mod tests {
             ));
         });
         assert!(ran, "vanilla data is missing");
+    }
+
+    /// `Sensor.isEntityTargetable` scales the follow range by the target's
+    /// visibility: a bare invisible zombie at 10 blocks is beyond a warden's
+    /// 2-block floor (16 * 0.07), and the zombie its `ATTACK_TARGET` memory
+    /// holds ignores invisibility testing.
+    #[test]
+    #[ignore = "daily"]
+    fn brain_sensors_scale_the_range_by_a_mobs_visibility() {
+        use crate::mobs::Species;
+        use std::sync::Arc;
+        let items = crate::items::Items::empty();
+        for (name, x, invisible, current, expected) in [
+            ("a visible zombie at 10 blocks", 10.5, false, false, true),
+            (
+                "a bare invisible zombie at 10 blocks (16 * 0.07, floored to 2)",
+                10.5,
+                true,
+                false,
+                false,
+            ),
+            (
+                "the invisible zombie at 1.5 blocks, inside the floor",
+                2.0,
+                true,
+                false,
+                true,
+            ),
+            (
+                "the invisible zombie at 10 blocks as the attack target",
+                10.5,
+                true,
+                true,
+                true,
+            ),
+        ] {
+            let mut zombie_kind = crate::mobs::sensor_scan_tests::kind();
+            Arc::make_mut(&mut zombie_kind).species = Species::Zombie;
+            let mut zombie = Mob::new(2, zombie_kind, Vec3::new(x, 64.0, 0.5), 0.0);
+            zombie.invisible = invisible;
+            let others = [zombie.seen(None, &items)];
+            let ran = crate::mobs::world::with_test_world(&others, |w, _| {
+                let mut w = w.clone();
+                w.others = &others;
+                let mut warden_kind = crate::mobs::sensor_scan_tests::kind();
+                Arc::make_mut(&mut warden_kind).species = Species::Warden;
+                let mut m = Mob::new(1, warden_kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                m.attrs.follow_range = 16.0;
+                warden::register(&mut m);
+                if current {
+                    mem(&mut m).attack_target.set(Who::Mob(2));
+                }
+                assert_eq!(targetable(&mut m, &w, Who::Mob(2)), expected, "{name}");
+            });
+            assert!(ran, "vanilla data is missing");
+        }
     }
 }

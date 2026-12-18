@@ -55,31 +55,203 @@ fn arrow_can_break_mutation_clone_and_absent_load_save_actual_state() {
     );
     let (mut arrow, _) = super::arrow_from_nbt(&raw, None, |_| None).unwrap();
     let original = raw.get("can_break").unwrap().clone();
-    assert_eq!(
-        arrow.arrow.as_ref().unwrap().can_break.as_ref(),
-        Some(&original)
-    );
+    assert_eq!(arrow.can_break.as_ref(), Some(&original));
     let replacement = parse("{blocks:\"minecraft:stone\"}");
-    arrow.arrow.as_mut().unwrap().can_break = Some(replacement.clone());
+    arrow.can_break = Some(replacement.clone());
     let cloned = arrow.clone();
     for source in [None, Some(&raw)] {
         let saved = super::arrow_to_nbt(&cloned, [197, 0, 0, 1], None, None, source).unwrap();
         assert_eq!(saved.get("can_break"), Some(&replacement));
         assert_eq!(saved.get("NoGravity"), Some(&super::Tag::Byte(1)));
     }
-    arrow.arrow.as_mut().unwrap().can_break = None;
+    arrow.can_break = None;
     let saved = super::arrow_to_nbt(&arrow, [197, 0, 0, 1], None, None, Some(&raw)).unwrap();
     assert!(saved.get("can_break").is_none());
     assert_eq!(saved.get("marker"), Some(&super::Tag::Int(37)));
     let absent = parse("{id:\"minecraft:arrow\",Pos:[1d,200d,1d]}");
     let (fresh, _) = super::arrow_from_nbt(&absent, None, |_| None).unwrap();
-    assert!(fresh.arrow.as_ref().unwrap().can_break.is_none());
+    assert!(fresh.can_break.is_none());
     assert!(
         super::arrow_to_nbt(&fresh, [197, 0, 0, 2], None, None, Some(&raw))
             .unwrap()
             .get("can_break")
             .is_none()
     );
+}
+
+/// `Projectile.readAdditionalSaveData` / `addAdditionalSaveData` are the
+/// base class's: every projectile kind, arrow or not, keeps a top-level
+/// `can_break` predicate when it has one and writes none when it has not,
+/// whatever compound it was loaded from.
+#[test]
+fn non_arrow_projectiles_round_trip_their_can_break_predicate() {
+    let parse = |text: &str| horizon_core::nbt::parse_snbt(text).unwrap().0;
+    let predicate = parse("{blocks:\"minecraft:chorus_flower\"}");
+    let with_predicate = |id: &str| {
+        parse(&format!(
+            "{{id:\"minecraft:{id}\",Pos:[1d,200d,1d],can_break:{{blocks:\"minecraft:chorus_flower\"}}}}"
+        ))
+    };
+    let without = |id: &str| parse(&format!("{{id:\"minecraft:{id}\",Pos:[1d,200d,1d]}}"));
+
+    // A thrown snowball (`ThrowableItemProjectile`).
+    let raw = with_predicate("snowball");
+    let mut snowball = super::throwable_from_nbt(&raw, None).unwrap();
+    assert_eq!(snowball.can_break.as_ref(), Some(&predicate));
+    let saved = super::throwable_to_nbt(&snowball, [1; 4], None, Some(&raw)).unwrap();
+    assert_eq!(saved.get("can_break"), Some(&predicate));
+    snowball.can_break = None;
+    let saved = super::throwable_to_nbt(&snowball, [1; 4], None, Some(&raw)).unwrap();
+    assert!(saved.get("can_break").is_none());
+    let bare = super::throwable_from_nbt(&without("snowball"), None).unwrap();
+    assert!(bare.can_break.is_none());
+    assert!(
+        super::throwable_to_nbt(&bare, [1; 4], None, Some(&raw))
+            .unwrap()
+            .get("can_break")
+            .is_none()
+    );
+    // A value the predicate codec cannot read loads as no predicate.
+    let scalar = parse("{id:\"minecraft:snowball\",Pos:[1d,200d,1d],can_break:3}");
+    assert!(
+        super::throwable_from_nbt(&scalar, None)
+            .unwrap()
+            .can_break
+            .is_none()
+    );
+
+    // A small fireball (`AbstractHurtingProjectile`).
+    let raw = with_predicate("small_fireball");
+    let mut fireball = super::fireball_from_nbt(&raw, None).unwrap();
+    assert_eq!(fireball.can_break.as_ref(), Some(&predicate));
+    let saved = super::fireball_to_nbt(&fireball, [1; 4], None, Some(&raw)).unwrap();
+    assert_eq!(saved.get("can_break"), Some(&predicate));
+    fireball.can_break = None;
+    let saved = super::fireball_to_nbt(&fireball, [1; 4], None, Some(&raw)).unwrap();
+    assert!(saved.get("can_break").is_none());
+
+    // A shulker bullet (`Projectile` directly).
+    let raw = with_predicate("shulker_bullet");
+    let mut bullet = super::spit_or_bullet_from_nbt(&raw, None, None).unwrap();
+    assert_eq!(bullet.can_break.as_ref(), Some(&predicate));
+    let saved = super::spit_or_bullet_to_nbt(&bullet, [1; 4], None, None, Some(&raw)).unwrap();
+    assert_eq!(saved.get("can_break"), Some(&predicate));
+    bullet.can_break = None;
+    let saved = super::spit_or_bullet_to_nbt(&bullet, [1; 4], None, None, Some(&raw)).unwrap();
+    assert!(saved.get("can_break").is_none());
+
+    // A firework rocket (`FireworkRocketEntity`).
+    let item = ItemStack::new("minecraft:firework_rocket", 1);
+    let tag = super::firework_rocket_to_nbt(
+        &super::RocketSave {
+            rotation: [0.0, 0.0],
+            position: Vec3::ZERO,
+            motion: Vec3::ZERO,
+            life: 0,
+            lifetime: 0,
+            item: &item,
+            angled: false,
+            owner: None,
+            left_owner: false,
+            on_ground: false,
+            has_been_shot: false,
+            can_break: Some(&predicate),
+            fire_ticks: 0,
+            fall_distance: 0.0,
+        },
+        [1; 4],
+        None,
+    );
+    assert_eq!(tag.get("can_break"), Some(&predicate));
+    assert_eq!(
+        super::firework_rocket_from_nbt(&tag, None)
+            .unwrap()
+            .can_break,
+        Some(predicate.clone())
+    );
+    let raw = with_predicate("firework_rocket");
+    let tag = super::firework_rocket_to_nbt(
+        &super::RocketSave {
+            rotation: [0.0, 0.0],
+            position: Vec3::ZERO,
+            motion: Vec3::ZERO,
+            life: 0,
+            lifetime: 0,
+            item: &item,
+            angled: false,
+            owner: None,
+            left_owner: false,
+            on_ground: false,
+            has_been_shot: false,
+            can_break: None,
+            fire_ticks: 0,
+            fall_distance: 0.0,
+        },
+        [1; 4],
+        Some(&raw),
+    );
+    assert!(tag.get("can_break").is_none());
+
+    // A thrown trident (`ThrownTrident` over `AbstractArrow`).
+    let trident_item = ItemStack::new("minecraft:trident", 1);
+    let mut save = super::TridentSave {
+        position: Vec3::ZERO,
+        motion: Vec3::ZERO,
+        yaw: 0.0,
+        pitch: 0.0,
+        in_ground: false,
+        life: 0,
+        shake: 0,
+        dealt_damage: false,
+        critical: false,
+        pickup: super::Pickup::Disallowed,
+        left_owner: false,
+        has_been_shot: false,
+        can_break: Some(&predicate),
+        owner: None,
+        no_gravity: false,
+        on_ground: false,
+        fire_ticks: 0,
+        fall_distance: 0.0,
+        sound_event: super::TRIDENT_HIT_GROUND,
+        item: &trident_item,
+    };
+    let tag = super::trident_to_nbt(&save, [1; 4], None);
+    assert_eq!(tag.get("can_break"), Some(&predicate));
+    assert_eq!(
+        super::trident_from_nbt(&tag).unwrap().can_break,
+        Some(predicate.clone())
+    );
+    save.can_break = None;
+    let raw = with_predicate("trident");
+    let tag = super::trident_to_nbt(&save, [1; 4], Some(&raw));
+    assert!(tag.get("can_break").is_none());
+}
+
+/// `AbstractArrow`'s constructor applies the pickup stack's implicit
+/// components: an arrow shot from a `can_break` stack carries the predicate
+/// as its own `can_break`, independent of the pickup item it retains.
+#[test]
+fn arrow_shot_from_a_can_break_stack_saves_the_predicate() {
+    let predicate = horizon_core::nbt::parse_snbt("{blocks:\"minecraft:chorus_flower\"}")
+        .unwrap()
+        .0;
+    let mut stack = ItemStack::new("minecraft:arrow", 1);
+    stack
+        .data_mut()
+        .set_other("minecraft:can_break", Some(predicate.clone()));
+    let mut p = crate::projectiles::Projectile::new(
+        crate::projectiles::ProjectileKind::Arrow {
+            base_damage: 2.0,
+            critical: false,
+            effect: None,
+        },
+        Vec3::new(1.0, 200.0, 1.0),
+        None,
+    );
+    p.set_arrow_item(&stack);
+    let saved = super::arrow_to_nbt(&p, [1; 4], None, None, None).unwrap();
+    assert_eq!(saved.get("can_break"), Some(&predicate));
 }
 
 /// `EvokerFangs` extends `Entity` and never moves: `Entity.saveWithoutId`
@@ -618,6 +790,88 @@ fn a_wolfs_save_keeps_its_armour_and_a_helmet_apart() {
     assert_eq!(m.extra.head_id(), Some("minecraft:iron_helmet"));
 }
 
+/// `TamableAnimal.readAdditionalSaveData` on a legacy save whose `Owner` is
+/// a player name: the name converts to that player's UUID (here, with no
+/// dedicated server's cache, the offline player of the name as written), a
+/// UUID spelling reads as itself, and a name past 16 units or empty is
+/// nobody — the mob comes up untamed.
+#[test]
+fn a_legacy_owner_name_converts_to_its_player() {
+    let mut kind = crate::mobs::sensor_scan_tests::kind();
+    let ty = Arc::make_mut(&mut kind);
+    ty.id = "minecraft:wolf".into();
+    ty.species = crate::mobs::Species::Wolf;
+    let types = [("minecraft:wolf".into(), kind)].into();
+    let load = |owner: &str| {
+        let raw = Tag::compound([
+            ("id", string("minecraft:wolf")),
+            ("Pos", doubles(&[4.5, 220.0, 4.5])),
+            ("Owner", string(owner)),
+        ]);
+        mob_from_nbt(&raw, &types, 1, None).unwrap()
+    };
+    let alex = horizon_protocol::crypto::offline_uuid("Alex");
+    let wolf = load("Alex");
+    assert_eq!(
+        wolf.extra.owner,
+        Some(crate::lan::playerdata::uuid_ints(alex))
+    );
+    assert!(wolf.extra.tame);
+    let named = load("069a79f4-44e9-4726-a5be-fca90e38aaf5");
+    assert_eq!(
+        named.extra.owner,
+        Some(crate::lan::playerdata::uuid_ints(
+            0x069a79f444e94726a5befca90e38aaf5
+        ))
+    );
+    assert!(named.extra.tame);
+    for owner in ["AlexandriaTheGreat", ""] {
+        let wolf = load(owner);
+        assert_eq!(wolf.extra.owner, None, "{owner:?}");
+        assert!(!wolf.extra.tame, "{owner:?}");
+    }
+}
+
+/// `convertMobOwnerIfNecessary` checks the name-to-id cache before its
+/// singleplayer branch, and `PlayerList.placeNewPlayer` caches every joiner:
+/// a name a player joined under converts to that player's UUID (here a
+/// non-offline one), in any case, while a name nobody joined under takes the
+/// offline player.
+#[test]
+fn a_cached_owner_name_converts_to_the_cached_uuid_before_offline() {
+    let mut kind = crate::mobs::sensor_scan_tests::kind();
+    let ty = Arc::make_mut(&mut kind);
+    ty.id = "minecraft:wolf".into();
+    ty.species = crate::mobs::Species::Wolf;
+    let types = [("minecraft:wolf".into(), kind)].into();
+    let load = |owner: &str| {
+        let raw = Tag::compound([
+            ("id", string("minecraft:wolf")),
+            ("Pos", doubles(&[4.5, 220.0, 4.5])),
+            ("Owner", string(owner)),
+        ]);
+        mob_from_nbt(&raw, &types, 1, None).unwrap()
+    };
+    let cached = 0x069a79f444e94726a5befca90e38aaf5u128;
+    crate::save::note_known_player("CachedOwnerMike", cached);
+    for owner in ["CachedOwnerMike", "cachedownermike"] {
+        let wolf = load(owner);
+        assert_eq!(
+            wolf.extra.owner,
+            Some(crate::lan::playerdata::uuid_ints(cached)),
+            "{owner}"
+        );
+        assert!(wolf.extra.tame, "{owner}");
+    }
+    let uncached = horizon_protocol::crypto::offline_uuid("UncachedMike");
+    let wolf = load("UncachedMike");
+    assert_eq!(
+        wolf.extra.owner,
+        Some(crate::lan::playerdata::uuid_ints(uncached))
+    );
+    assert!(wolf.extra.tame);
+}
+
 /// `Wolf` and `Cat` read `CollarColor` with `DyeColor.LEGACY_ID_CODEC`: a
 /// byte through `DyeColor.byId`, whose out-of-range answer is the first
 /// colour, white (`OutOfBoundsStrategy.ZERO`). Nothing wraps.
@@ -645,6 +899,31 @@ fn a_collar_colour_outside_the_sixteen_reads_white() {
         assert_eq!(colour(Some(Tag::Int(259))), 3, "{id}");
         assert_eq!(colour(None), crate::mobs::tame::RED, "{id}");
     }
+}
+
+#[test]
+fn a_bat_wakes_and_hangs_again_without_losing_other_flags() {
+    use crate::mobs::bat;
+    let mut kind = crate::mobs::sensor_scan_tests::kind();
+    let ty = Arc::make_mut(&mut kind);
+    ty.id = "minecraft:bat".into();
+    ty.species = crate::mobs::Species::Bat;
+    let types = [("minecraft:bat".into(), kind)].into();
+    let raw = Tag::compound([
+        ("id", string("minecraft:bat")),
+        ("Pos", doubles(&[4.5, 220.0, 4.5])),
+        ("BatFlags", Tag::Byte(-91)),
+    ]);
+    let mut m = mob_from_nbt(&raw, &types, 1, None).unwrap();
+    assert!(bat::resting(&m));
+    bat::hurt(&mut m);
+    let awake = mob_to_nbt(&m, [0; 4], None, None, |_| None);
+    assert_eq!(awake.get("BatFlags"), Some(&Tag::Byte(-92)));
+    let mut m = mob_from_nbt(&awake, &types, 1, None).unwrap();
+    assert!(!bat::resting(&m));
+    bat::set_resting(&mut m, true);
+    let hanging = mob_to_nbt(&m, [0; 4], None, None, |_| None);
+    assert_eq!(hanging.get("BatFlags"), Some(&Tag::Byte(-91)));
 }
 
 fn fused_creeper(fuse: Option<i16>) -> (Mob, Tag) {
@@ -895,6 +1174,36 @@ fn a_compound_mob_name_flattens_and_a_bucket_keeps_its_style() {
     assert_eq!(saved, Some(name_text(&styled)));
 }
 
+/// `WanderingTrader.readAdditionalSaveData` ends with
+/// `setAge(Math.max(0, getAge()))`: a trader saved as a baby loads as an
+/// adult, unlike a villager's negative age.
+#[test]
+fn a_wandering_trader_loads_as_an_adult() {
+    // `Math.max(0, getAge())`: a negative age clamps to an adult, zero
+    // and positive ages load unchanged.
+    for (age, adult) in [(-100, 0), (0, 0), (250, 250)] {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let def = Arc::make_mut(&mut kind);
+        def.id = "minecraft:wandering_trader".into();
+        def.species = crate::mobs::Species::WanderingTrader;
+        let types = [("minecraft:wandering_trader".into(), kind)].into();
+        let tag = Tag::compound([
+            ("id", string("minecraft:wandering_trader")),
+            (
+                "Pos",
+                Tag::List(
+                    [4.5_f64, 220.0, 6.5]
+                        .map(|v| Tag::Double(v.to_bits()))
+                        .to_vec(),
+                ),
+            ),
+            ("Age", Tag::Int(age)),
+        ]);
+        let mob = mob_from_nbt(&tag, &types, 7, None).unwrap();
+        assert_eq!(mob.extra.age, adult, "saved Age {age}");
+    }
+}
+
 #[test]
 fn other_mob_command_names_keep_their_type_and_custom_name() {
     use crate::mobs::Species;
@@ -966,6 +1275,9 @@ fn rocket_and_trident_round_trip() {
             left_owner: false,
             on_ground: true,
             has_been_shot: false,
+            can_break: None,
+            // `putShort` wraps: 70_000 fire ticks save as the short 4464.
+            fire_ticks: 70_000,
             fall_distance: 2.5,
         },
         [1, 2, 3, 4],
@@ -980,6 +1292,7 @@ fn rocket_and_trident_round_trip() {
     assert_eq!(r.rotation, [90.0, 10.0]);
     // Entity.saveWithoutId/load keep the fall.
     assert_eq!(r.fall_distance, 2.5);
+    assert_eq!(r.fire_ticks, 4464, "the saved Fire short wrapped");
     let trident = ItemStack::new("minecraft:trident", 1);
     let tag = trident_to_nbt(
         &TridentSave {
@@ -991,9 +1304,11 @@ fn rocket_and_trident_round_trip() {
             life: 9,
             shake: 3,
             dealt_damage: true,
+            critical: true,
             pickup: Pickup::CreativeOnly,
             left_owner: true,
             has_been_shot: true,
+            can_break: None,
             owner: Some([5, 6, 7, 8]),
             no_gravity: true,
             on_ground: true,
@@ -1014,6 +1329,9 @@ fn rocket_and_trident_round_trip() {
     assert_eq!(tag.get("OnGround"), Some(&Tag::Byte(1)));
     assert_eq!((t.in_ground, t.life, t.shake), (true, 9, 3));
     assert_eq!((t.dealt_damage, t.pickup), (true, Pickup::CreativeOnly));
+    // `AbstractArrow`: the crit flag round-trips through `crit`.
+    assert!(t.critical);
+    assert_eq!(tag.get("crit"), Some(&Tag::Byte(1)));
     assert!(t.left_owner && t.has_been_shot);
     assert_eq!(t.owner, Some([5, 6, 7, 8]));
     assert_eq!((t.yaw, t.pitch), (10.0, 20.0));
@@ -1024,6 +1342,7 @@ fn rocket_and_trident_round_trip() {
 #[test]
 fn ominous_item_spawner_round_trip() {
     let item = ItemStack {
+        stack_id: horizon_core::provenance::StackId::NONE,
         item: Arc::from("minecraft:ominous_trial_key"),
         count: 1,
         damage: 0,
@@ -1113,6 +1432,107 @@ fn armor_stand_keeps_no_gravity_through_a_save() {
     assert!(!armor_stand_from_nbt(&cleared, 7).unwrap().no_gravity);
 }
 
+/// `LivingEntity.readAdditionalSaveData`/`addAdditionalSaveData`: the short
+/// `DeathTime` loads and saves live (a zero-health stand's death count
+/// survives a save), and `setHealth` clamps a negative health to 0.
+#[test]
+fn armor_stand_death_time_and_zero_health_round_trip() {
+    let doubles = |v: [f64; 3]| Tag::List(v.map(|d| Tag::Double(d.to_bits())).to_vec());
+    let tag = Tag::compound([
+        ("id", string("minecraft:armor_stand")),
+        ("Pos", doubles([0.0, 64.0, 0.0])),
+        ("Health", Tag::Float(0.0f32.to_bits())),
+        ("DeathTime", Tag::Short(7)),
+    ]);
+    let mut a = armor_stand_from_nbt(&tag, 7).unwrap();
+    assert_eq!((a.health, a.death_time), (0.0, 7));
+    a.death_time = 19;
+    let saved = armor_stand_to_nbt(&a, [0; 4], Some(&tag));
+    assert_eq!(saved.get("DeathTime"), Some(&Tag::Short(19)));
+    assert_eq!(saved.get("Health"), Some(&Tag::Float(0.0f32.to_bits())));
+    let restored = armor_stand_from_nbt(&saved, 7).unwrap();
+    assert_eq!((restored.health, restored.death_time), (0.0, 19));
+    // A negative saved health loads as 0, and DeathTime narrows to a short.
+    let tag = Tag::compound([
+        ("id", string("minecraft:armor_stand")),
+        ("Pos", doubles([0.0, 64.0, 0.0])),
+        ("Health", Tag::Float((-3.0f32).to_bits())),
+        ("DeathTime", Tag::Int(70000)),
+    ]);
+    let a = armor_stand_from_nbt(&tag, 7).unwrap();
+    assert_eq!(a.health, 0.0);
+    assert_eq!(a.death_time, 4464, "70000 narrowed to a short");
+}
+
+/// `LivingEntity.readAdditionalSaveData`/`addAdditionalSaveData` and
+/// `Entity.load`/`saveWithoutId`: `HurtTime` narrows to a short,
+/// `AbsorptionAmount` loads unclamped and saves live, `Air` defaults
+/// to the max supply, and `FallFlying` carries the stand's live counter
+/// over whatever the loaded tag held. (`PortalCooldown` is the game
+/// layer's portal state, not this writer's.)
+#[test]
+fn armor_stand_living_counters_round_trip_live() {
+    let doubles = |v: [f64; 3]| Tag::List(v.map(|d| Tag::Double(d.to_bits())).to_vec());
+    let tag = Tag::compound([
+        ("id", string("minecraft:armor_stand")),
+        ("Pos", doubles([0.0, 64.0, 0.0])),
+        ("HurtTime", Tag::Int(70000)),
+        ("AbsorptionAmount", Tag::Float(6.5f32.to_bits())),
+        ("Air", Tag::Short(100)),
+        ("FallFlying", Tag::Byte(1)),
+    ]);
+    let mut a = armor_stand_from_nbt(&tag, 7).unwrap();
+    assert_eq!(a.hurt_time, 4464, "70000 narrowed to a short");
+    assert_eq!(
+        a.absorption_amount, 6.5,
+        "loaded unclamped, above the 0 max"
+    );
+    assert_eq!(a.air_supply, 100);
+    assert!(a.fall_flying);
+    assert_eq!(a.fall_fly_ticks, 0, "the glide count is not saved");
+    a.hurt_time = 3;
+    a.absorption_amount = 2.5;
+    a.air_supply = 288;
+    a.fall_flying = false;
+    let saved = armor_stand_to_nbt(&a, [0; 4], Some(&tag));
+    assert_eq!(saved.get("HurtTime"), Some(&Tag::Short(3)));
+    assert_eq!(
+        saved.get("AbsorptionAmount"),
+        Some(&Tag::Float(2.5f32.to_bits()))
+    );
+    assert_eq!(saved.get("Air"), Some(&Tag::Short(288)));
+    assert_eq!(saved.get("FallFlying"), Some(&Tag::Byte(0)));
+    let restored = armor_stand_from_nbt(&saved, 7).unwrap();
+    assert_eq!(
+        (
+            restored.hurt_time,
+            restored.absorption_amount,
+            restored.air_supply,
+            restored.fall_flying
+        ),
+        (3, 2.5, 288, false)
+    );
+    // A stand saved without the counters loads the defaults and saves them.
+    let bare = Tag::compound([
+        ("id", string("minecraft:armor_stand")),
+        ("Pos", doubles([0.0, 64.0, 0.0])),
+    ]);
+    let a = armor_stand_from_nbt(&bare, 7).unwrap();
+    assert_eq!(
+        (
+            a.hurt_time,
+            a.absorption_amount,
+            a.air_supply,
+            a.fall_flying
+        ),
+        (0, 0.0, 300, false)
+    );
+    let saved = armor_stand_to_nbt(&a, [0; 4], Some(&bare));
+    assert_eq!(saved.get("Air"), Some(&Tag::Short(300)));
+    assert_eq!(saved.get("PortalCooldown"), Some(&Tag::Int(0)));
+    assert_eq!(saved.get("HurtTime"), Some(&Tag::Short(0)));
+}
+
 /// `Entity.load`: a Motion component past 10 blocks a tick loads as 0,
 /// the others as saved.
 #[test]
@@ -1135,23 +1555,37 @@ fn armor_stand_drops_a_motion_component_past_ten() {
 }
 
 fn falling_decode_registry() -> BlockRegistry {
+    let door = |facing: &str, open: &str| {
+        Tag::compound([
+            ("id", string("test:door")),
+            (
+                "properties",
+                Tag::compound([("facing", string(facing)), ("open", string(open))]),
+            ),
+        ])
+    };
+    let mut states: Vec<Tag> = ["minecraft:air", "minecraft:sand", "minecraft:gravel"]
+        .into_iter()
+        .map(string)
+        .collect();
+    // Door states 3..=6: the default is north/false (3); east/false is 4,
+    // north/true is 5 and east/true is 6.
+    states.extend([
+        door("north", "false"),
+        door("east", "false"),
+        door("north", "true"),
+        door("east", "true"),
+    ]);
     BlockRegistry::from_nbt(&Tag::compound([
         ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
-        (
-            "states",
-            Tag::List(
-                ["minecraft:air", "minecraft:sand", "minecraft:gravel"]
-                    .into_iter()
-                    .map(string)
-                    .collect(),
-            ),
-        ),
+        ("states", Tag::List(states)),
         (
             "defaults",
             Tag::compound([
                 ("minecraft:air", Tag::Int(0)),
                 ("minecraft:sand", Tag::Int(1)),
                 ("minecraft:gravel", Tag::Int(2)),
+                ("test:door", Tag::Int(3)),
             ]),
         ),
     ]))
@@ -1221,6 +1655,62 @@ fn falling_decode_modern_boundary_keeps_shared_legacy_reader() {
         let saved = falling_decode_save(&registry, &input);
         assert_eq!(saved.get("BlockState"), Some(&string(expected)));
     }
+}
+
+#[test]
+fn block_state_readers_keep_valid_properties_beside_invalid_ones() {
+    let registry = falling_decode_registry();
+    let modern =
+        |properties: Tag| Tag::compound([("id", string("test:door")), ("properties", properties)]);
+    // East/false (4): `facing` is valid and applies, `open` is invalid and
+    // keeps its default `false`, and the unknown key is ignored.
+    let invalid_beside_valid = modern(Tag::compound([
+        ("facing", string("east")),
+        ("open", string("bogus")),
+        ("bogus", string("x")),
+    ]));
+    assert_eq!(
+        state_from_nbt(&registry, &invalid_beside_valid).map(|id| id.0),
+        Some(4)
+    );
+    assert_eq!(
+        falling_state_from_nbt(&registry, &invalid_beside_valid).map(|id| id.0),
+        Some(4)
+    );
+    // A non-string value is an invalid value for its property only.
+    let non_string = modern(Tag::compound([
+        ("facing", string("east")),
+        ("open", Tag::Int(1)),
+    ]));
+    assert_eq!(
+        state_from_nbt(&registry, &non_string).map(|id| id.0),
+        Some(4)
+    );
+    // The legacy form resolves the same way.
+    let legacy = Tag::compound([
+        ("Name", string("test:door")),
+        (
+            "Properties",
+            Tag::compound([("facing", string("east")), ("open", string("bogus"))]),
+        ),
+    ]);
+    assert_eq!(state_from_nbt(&registry, &legacy).map(|id| id.0), Some(4));
+    // A missing property keeps its default while a valid sibling applies:
+    // north/true (5).
+    let missing = modern(Tag::compound([("open", string("true"))]));
+    assert_eq!(state_from_nbt(&registry, &missing).map(|id| id.0), Some(5));
+    assert_eq!(
+        falling_state_from_nbt(&registry, &missing).map(|id| id.0),
+        Some(5)
+    );
+    // An unknown block name reads as no state, and a falling block falls
+    // back to sand (1).
+    let unknown = Tag::compound([("id", string("minecraft:nope"))]);
+    assert_eq!(state_from_nbt(&registry, &unknown), None);
+    assert_eq!(
+        falling_state_from_nbt(&registry, &unknown).map(|id| id.0),
+        Some(1)
+    );
 }
 
 #[test]
@@ -1552,11 +2042,13 @@ fn item_entities_round_trip() {
         thrower: Some([5, 6, 7, 8]),
         previous: Vec3::ZERO,
         on_ground: true,
+        support: Default::default(),
         age: 120,
         pickup_delay: 10,
         ..ItemEntity::new(
             7,
             ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: Arc::from("minecraft:diamond_pickaxe"),
                 count: 1,
                 damage: 5,
@@ -2109,6 +2601,8 @@ fn summoned_trident_defaults_are_not_pickable_or_already_shot() {
         ("LeftOwner", Tag::Byte(0)),
     ]);
     let loaded = trident_from_nbt(&raw).unwrap();
+    // `getBooleanOr("crit", false)`: absent is not critical.
+    assert!(!loaded.critical);
     assert_eq!(loaded.pickup, Pickup::Disallowed);
     assert!(!loaded.left_owner && !loaded.has_been_shot);
     let trident = ItemStack::new("minecraft:trident", 1);
@@ -2122,9 +2616,11 @@ fn summoned_trident_defaults_are_not_pickable_or_already_shot() {
             life: 0,
             shake: 0,
             dealt_damage: false,
+            critical: loaded.critical,
             pickup: loaded.pickup,
             left_owner: loaded.left_owner,
             has_been_shot: loaded.has_been_shot,
+            can_break: loaded.can_break.as_ref(),
             owner: loaded.owner,
             no_gravity: false,
             on_ground: false,
@@ -2140,6 +2636,30 @@ fn summoned_trident_defaults_are_not_pickable_or_already_shot() {
     assert_eq!(tag.get("HasBeenShot"), Some(&Tag::Byte(0)));
     assert_eq!(tag.get("pickup"), Some(&Tag::Byte(0)));
 }
+#[test]
+fn orb_age_narrows_to_a_signed_short_on_load_and_save() {
+    for (input, expected) in [
+        (Tag::Short(-1000), -1000),
+        (Tag::Int(32768), -32768),
+        (Tag::Int(65536), 0),
+        (Tag::Float((-0.5_f32).to_bits()), -1),
+    ] {
+        let raw = Tag::compound([("Pos", doubles(&[1.0, 2.0, 3.0])), ("Age", input)]);
+        let orb = orbs_from_nbt(&raw).remove(0);
+        assert_eq!(orb.age, i32::from(expected));
+        assert_eq!(
+            orb_to_nbt(&orb, [0; 4]).get("Age"),
+            Some(&Tag::Short(expected))
+        );
+    }
+    let mut orb = ExperienceOrb::new(1, Vec3::ZERO, Vec3::ZERO, 1);
+    orb.age = 40_000;
+    assert_eq!(
+        orb_to_nbt(&orb, [0; 4]).get("Age"),
+        Some(&Tag::Short(-25_536))
+    );
+}
+
 #[test]
 fn orbs_keep_their_count() {
     let at = ("Pos", doubles(&[1.0, 2.0, 3.0]));
@@ -2192,6 +2712,7 @@ fn orbs_save_and_load_their_fire() {
         value: 7,
         age: 3,
         on_ground: false,
+        support: Default::default(),
         count: 1,
         ticks: 0,
         health: 5,
@@ -2199,6 +2720,7 @@ fn orbs_save_and_load_their_fire() {
         following: None,
         fall_distance: 0.0,
         fire_ticks: 0,
+        size_answer: None,
     };
     for (ticks, saved) in [(0, 0), (40, 40), (-1, -1), (300, 300), (40_000, -25_536)] {
         o.fire_ticks = ticks;
@@ -2236,4 +2758,42 @@ fn a_loaded_fire_counts_down_and_a_cloud_clears_it() {
     assert_eq!(cleared("{Fire:-5s}"), Some(-5));
     assert_eq!(cleared("{Fire:0s}"), Some(0));
     assert_eq!(cleared("{Age:5}"), None);
+}
+
+#[test]
+fn armor_stand_body_yaw_nbt_load_and_override() {
+    let tag = horizon_core::nbt::parse_snbt("{Pos:[1.0d,64.0d,2.0d],Rotation:[135.0f,10.0f]}")
+        .unwrap()
+        .0;
+    let mut stand = armor_stand_from_nbt(&tag, 7).unwrap();
+    assert_eq!(stand.yaw, 135.0);
+    assert_eq!(stand.body_yaw, 0.0);
+    assert_eq!(stand.previous_body_yaw, 0.0);
+    // ArmorStand.setYBodyRot writes yBodyRotO, yRotO, yHeadRot, yHeadRotO
+    // without overwriting yBodyRot itself.
+    stand.set_body_yaw(42.5);
+    assert_eq!(stand.body_yaw, 0.0);
+    assert_eq!(stand.previous_body_yaw, 42.5);
+    assert_eq!(stand.previous_yaw, 42.5);
+    assert_eq!(stand.head_yaw, 42.5);
+    assert_eq!(stand.previous_head_yaw, 42.5);
+}
+
+/// `Entity.saveWithoutId` writes `NoGravity` from the item's live flag, only
+/// when set: a flag set after load is saved, and a flag cleared after load does
+/// not come back from the loaded compound.
+#[test]
+fn an_item_saves_its_live_no_gravity_flag() {
+    let parse = |text: &str| horizon_core::nbt::parse_snbt(text).unwrap().0;
+    let plain = parse("{Pos:[0d,0d,0d],Item:{id:\"minecraft:stone\",count:1}}");
+    let mut item = super::item_entity_from_nbt(&plain, 1, 0.0).unwrap();
+    item.no_gravity = true;
+    let saved = super::item_entity_to_nbt(&item, [1; 4], Some(&plain));
+    assert_eq!(saved.get("NoGravity"), Some(&super::Tag::Byte(1)));
+
+    let floating = parse("{Pos:[0d,0d,0d],Item:{id:\"minecraft:stone\",count:1},NoGravity:1b}");
+    let mut item = super::item_entity_from_nbt(&floating, 2, 0.0).unwrap();
+    item.no_gravity = false;
+    let saved = super::item_entity_to_nbt(&item, [1; 4], Some(&floating));
+    assert_eq!(saved.get("NoGravity"), None);
 }

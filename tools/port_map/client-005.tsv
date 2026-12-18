@@ -8,8 +8,8 @@ WitchRenderer.extractRenderState	port	crates/horizon-client/src/mobs/witch.rs::a
 WitherBossRenderer.getTextureLocation	port	crates/horizon-client/src/mobs/wither.rs::texture	invulnerable blink texture
 WitherBossRenderer.extractRenderState	port	crates/horizon-client/src/mobs/wither.rs::anim	invulnerable clock feeds the texture and scale; the powered glow is render.rs::energy_swirl
 WitherSkullRenderer.createSkullLayer	skip:data		the skull model is baked into entity-models.json
-WitherSkullRenderer.submit	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::mob_geometry	gap: player: the skull is drawn as a flat sprite (Projectile::item_sprite), not the 3D skull model
-WitherSkullRenderer.extractRenderState	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::mob_geometry	the wither_skull model turned to its flight, with the dangerous (blue) texture
+WitherSkullRenderer.submit	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::projectile_geometry	the skull model, with the invulnerable texture for a dangerous skull
+WitherSkullRenderer.extractRenderState	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::projectile_geometry	the wither_skull model turned to its flight, with the dangerous (blue) texture
 WolfRenderer.getModelTint	port	crates/horizon-client/src/mobs/tame.rs::tint	wet shade as a vertex colour
 WolfRenderer.extractRenderState	port	crates/horizon-client/src/mobs/tame.rs::anim	tail angle, head roll and shake body roll; texture, collar and armour are read at draw
 ZombieNautilusRenderer.bakeModels	skip:data		models are baked into entity-models.json
@@ -48,8 +48,8 @@ IronGolemFlowerLayer.submit	port	crates/horizon-client/src/game/mobs/mob_blocks.
 ItemInHandLayer.submit	port	crates/horizon-client/src/game/mobs/mob_blocks.rs::Game::held_item_geometry	both hands through the item pipeline
 ItemInHandLayer.useBabyOffset	port	crates/horizon-client/src/mobs/render.rs::hand_base	baby hand offset
 LivingEntityEmissiveLayer.submit	port	crates/horizon-client/src/mobs/render.rs::layers	emissive layers drawn full bright; warden alpha is in warden::emissive_layers
-LlamaDecorLayer.submit	port	crates/horizon-client/src/mobs/llama.rs::decor	carpet, or the trader llama's blanket
-LlamaDecorLayer.renderEquipment	port	crates/horizon-client/src/mobs/llama.rs::decor	same decor model and texture
+LlamaDecorLayer.submit	port	crates/horizon-client/src/mobs/render.rs::layers_into	adult body equipment or the trader's blanket via llama::trader_decor
+LlamaDecorLayer.renderEquipment	port	crates/horizon-client/src/mobs/render.rs::body_equipment	llama_body asset layers on the decor model
 MushroomCowMushroomLayer.submitMushroomBlock	port	crates/horizon-client/src/game/mobs/mob_blocks.rs::Game::worn_block_geometry	mushrooms on an adult mooshroom
 PandaHoldsItemLayer.submit	port	crates/horizon-client/src/mobs/panda.rs::item_offset	item in the mouth of a sitting panda, with the eating bob
 ParrotOnShoulderLayer.submit	port	crates/horizon-client/src/mobs/render.rs::shoulder_parrot
@@ -79,16 +79,16 @@ WitchItemLayer.applyTranslation	port	crates/horizon-client/src/mobs/render.rs::h
 WolfArmorLayer.submit	port	crates/horizon-client/src/mobs/render.rs::layers	gap: minor: the armour texture is fixed to the armadillo scute; the equipment asset is not read
 WolfArmorLayer.maybeRenderCracks	port	crates/horizon-client/src/mobs/render.rs::layers	cracks at three damage levels
 WolfCollarLayer.submit	port	crates/horizon-client/src/mobs/render.rs::layers	dyed collar
-AvatarRenderer.<init>	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::mob_geometry	gap: player: no cape, ears, worn head, parrot or stuck-arrow layer; armour, held items, wings and spin are drawn
+AvatarRenderer.<init>	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::mob_geometry_inner	gap: player: no cape, ears, worn head, parrot or stuck-arrow layer; armour, held items, wings and spin are drawn
 AvatarRenderer.getRenderOffset	port	crates/horizon-client/src/game/interface/perspective.rs::Game::tick_player_model	gap: minor: other players are not lowered 0.125 when sneaking; only the local model is
 AvatarRenderer.submitNameDisplay	port	crates/horizon-client/src/game/interface/names.rs::Game::name_tag_geometry	gap: minor: the 10 unit lift for ears is not applied (no ears)
 AvatarRenderer.extractRenderState	port	crates/horizon-client/src/mobs.rs::Mob::tick_avatar_pose	glide count, wings and swim read here; stuck arrows and stingers, shoulder parrots, ears, the cape and the spyglass are drawn by game/perspective.rs and render::cape
 AvatarRenderer.shouldShowName	port	crates/horizon-client/src/game/interface/names.rs::Game::name_tags	name tags for players and named mobs
 AvatarRenderer.extractFlightData	port	crates/horizon-client/src/mobs/render.rs::base_transform_at	glide time drives the tilt; the body turns toward the flight direction (lerped velocity)
 AvatarRenderer.extractCapeState	port	crates/horizon-client-render/src/camera.rs::AvatarBob::cape	the cape flap, lean and lean2 from the cloak lagging behind the body
-AvatarRenderer.renderRightHand	port	crates/horizon-client/src/game.rs::Game::hand_geometry	first-person arm; gap: minor: no 0.1 radian arm tilt or sleeve toggle in hand_geometry
-AvatarRenderer.renderLeftHand	port	crates/horizon-client/src/game.rs::Game::hand_geometry	first-person arm; gap: minor: no 0.1 radian arm tilt or sleeve toggle in hand_geometry
-AvatarRenderer.renderHand	port	crates/horizon-client/src/game.rs::Game::hand_geometry	first-person arm; gap: minor: no 0.1 radian arm tilt or sleeve toggle in hand_geometry
+AvatarRenderer.renderRightHand	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::first_person_arm	the right arm (left=false) with the player's skin in its rest pose turned 0.1 radians out, as renderHand draws model.rightArm
+AvatarRenderer.renderLeftHand	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::first_person_arm	the left arm with the player's skin in its rest pose turned 0.1 radians out, as renderHand draws model.leftArm
+AvatarRenderer.renderHand	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::first_person_arm	rest pose (x/y rotations zeroed) with only the drawn arm's z rotation set to +/-0.1 and the skin texture region, mods asked first through RenderArm
 AvatarRenderer.isEntityUpsideDown	port	crates/horizon-client/src/mobs/render.rs::base_transform_at	Dinnerbone and Grumm flip; gap: minor: the cape-shown check is missing and the flip applies to every mob
 ArmedEntityRenderState.getArmPose	port	crates/horizon-client/src/mobs/anim.rs::setup	arm poses are chosen per species and hand inside setup
 ArmedEntityRenderState.extractArmedEntityRenderState	port	crates/horizon-client/src/mobs/anim.rs::state	swing and main arm; the held items are read in Game::held_item_geometry

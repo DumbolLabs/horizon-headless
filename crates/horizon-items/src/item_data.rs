@@ -14,7 +14,9 @@ pub mod default_names;
 #[path = "item_data/ingredient_components.rs"]
 pub mod ingredient_components;
 use crate::items::{ItemInfo, ItemStack};
+use horizon_core::equipment_slot::EquipmentSlot;
 use horizon_core::nbt::{JavaString, Tag};
+use std::collections::BTreeSet;
 
 /// One item attribute modifier, as `ItemAttributeModifiers.Entry` holds it.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +30,11 @@ pub struct ModifierRow {
     pub operation: String,
     /// The `EquipmentSlotGroup` it applies in: `mainhand`, `armor`, `any`...
     pub slot: String,
+    /// Coverage of a mod's named slot group, carried in memory from the
+    /// mod API so evaluators apply the modifier only in covered slots.
+    /// `None` is unrestricted. Not part of the stored component: a row
+    /// read back from a stack has `None`.
+    pub coverage: Option<BTreeSet<EquipmentSlot>>,
 }
 impl ModifierRow {
     pub fn new(attribute: &str, id: &str, amount: f64, operation: &str, slot: &str) -> Self {
@@ -37,7 +44,13 @@ impl ModifierRow {
             amount,
             operation: operation.to_owned(),
             slot: slot.to_owned(),
+            coverage: None,
         }
+    }
+    /// This row with named-group `coverage`.
+    pub fn with_coverage(mut self, coverage: Option<BTreeSet<EquipmentSlot>>) -> Self {
+        self.coverage = coverage;
+        self
     }
 }
 
@@ -58,6 +71,7 @@ pub fn modifier_rows(tag: &Tag) -> Vec<ModifierRow> {
                 amount: float(e.get("amount"))?,
                 operation: text(e.get("operation"))?,
                 slot: text(e.get("slot")).unwrap_or_else(|| "any".to_owned()),
+                coverage: None,
             })
         })
         .collect()
@@ -90,6 +104,32 @@ fn same_levels(a: &Levels, b: &Levels) -> bool {
     a.len() == b.len() && a.iter().all(|entry| b.contains(entry))
 }
 
+/// A writable page's filtered text in a filtered list: an empty or short
+/// list (or a `None` entry) has none for that page.
+fn writable_filtered_at(filtered: &[Option<String>], i: usize) -> Option<&str> {
+    filtered.get(i).and_then(Option::as_deref)
+}
+/// `Filterable` equality for writable pages: the raw pages are compared by
+/// the caller, and their filtered halves page by page, so two books whose
+/// pages differ only in filtered text are not equal (vanilla's record
+/// `Filterable` equality), while an empty filtered list equals an all-`None`
+/// one of the same length.
+fn same_writable_filtered(a: &[Option<String>], b: &[Option<String>], pages: usize) -> bool {
+    (0..pages).all(|i| writable_filtered_at(a, i) == writable_filtered_at(b, i))
+}
+/// The stored form of a decoded filtered list: empty when no page has
+/// filtered text, otherwise one entry per page.
+fn normalized_writable_filtered(
+    mut filtered: Vec<Option<String>>,
+    pages: usize,
+) -> Vec<Option<String>> {
+    filtered.truncate(pages);
+    if filtered.iter().all(Option::is_none) {
+        return Vec::new();
+    }
+    filtered.resize_with(pages, || None);
+    filtered
+}
 /// A hash agreeing with [`same_levels`]: in no particular order for a list of distinct ids,
 /// as the list is for one repeating an id.
 fn hash_levels<H: Hasher>(levels: &Levels, state: &mut H) {
@@ -146,8 +186,14 @@ pub struct StackData {
     pub fireworks: Option<(u8, Vec<crate::firework::FireworkExplosion>)>,
     /// `minecraft:map_id` (filled maps).
     pub map_id: Option<i32>,
-    /// `minecraft:writable_book_content` pages.
+    /// `minecraft:writable_book_content` pages: each page's raw text (the
+    /// `Filterable<String>` half a writable book shows when editing).
     pub writable_pages: Vec<String>,
+    /// Each writable page's filtered text (`Filterable::filtered`), one per
+    /// page, or empty when no page has one. Kept apart from the raw pages so
+    /// a server's filtered wording survives a round trip, as in vanilla's
+    /// `WritableBookContent(List<Filterable<String>>)`.
+    writable_filtered: Vec<Option<String>>,
     /// `minecraft:written_book_content`.
     pub written: Option<WrittenBook>,
     /// `minecraft:banner_patterns` (banners and shields).
@@ -200,6 +246,7 @@ impl PartialEq for StackData {
             fireworks,
             map_id,
             writable_pages,
+            writable_filtered,
             written,
             banner_patterns,
             base_color,
@@ -232,6 +279,11 @@ impl PartialEq for StackData {
             && *fireworks == rhs.fireworks
             && *map_id == rhs.map_id
             && *writable_pages == rhs.writable_pages
+            && same_writable_filtered(
+                writable_filtered,
+                &rhs.writable_filtered,
+                writable_pages.len(),
+            )
             && *written == rhs.written
             && *banner_patterns == rhs.banner_patterns
             && *base_color == rhs.base_color
@@ -268,6 +320,7 @@ impl Hash for StackData {
             fireworks,
             map_id,
             writable_pages,
+            writable_filtered,
             written,
             banner_patterns,
             base_color,
@@ -305,6 +358,14 @@ impl Hash for StackData {
         fireworks.hash(state);
         map_id.hash(state);
         writable_pages.hash(state);
+        // The filtered half, per page, so the hash agrees with the equality
+        // above whatever form (empty, short, padded) the list is in.
+        for i in 0..writable_pages.len() {
+            writable_filtered
+                .get(i)
+                .and_then(Option::as_deref)
+                .hash(state);
+        }
         written.hash(state);
         banner_patterns.hash(state);
         base_color.hash(state);
@@ -414,6 +475,27 @@ impl StackData {
     pub fn kinetic_weapon(&self) -> Option<&crate::kinetic_weapon::KineticComponent> {
         self.kinetic_weapon.as_ref()
     }
+    /// Each writable page's filtered text, one per page of
+    /// [`Self::writable_pages`], or empty when no page has one.
+    pub fn writable_filtered(&self) -> &[Option<String>] {
+        &self.writable_filtered
+    }
+    /// Replace the writable pages with fresh, unfiltered ones: editing a
+    /// book (or signing it away) sets new pages, so no filtered wording from
+    /// the pages they replace survives (`ServerGamePacketListenerImpl`'s
+    /// `updateBookContents`/`signBook` build new `Filterable` values).
+    pub fn set_writable_pages(&mut self, pages: Vec<String>) {
+        self.writable_pages = pages;
+        self.writable_filtered = Vec::new();
+    }
+    /// Whether two stacks' writable pages carry the same filtered text.
+    pub(crate) fn writable_filtered_matches(&self, other: &Self) -> bool {
+        same_writable_filtered(
+            &self.writable_filtered,
+            &other.writable_filtered,
+            self.writable_pages.len(),
+        )
+    }
     /// A preserved component's saved value.
     pub fn other(&self, id: &str) -> Option<&Tag> {
         if id == "minecraft:custom_name" {
@@ -512,7 +594,7 @@ impl StackData {
                 // A damage set before stays where it was: reading would take it.
                 let damage = self.other("minecraft:damage").cloned();
                 let (_, read) = decode_components(Some(&Tag::Compound(saved)));
-                *self = read.map_or_else(Default::default, |data| *data);
+                *self = read.map_or_else(Default::default, Arc::unwrap_or_clone);
                 self.set_other("minecraft:damage", damage);
             }
             _ => self.set_other(id, tag),
@@ -631,12 +713,17 @@ impl StackData {
 /// stack's `container` is emptied and the stacks it held come back in slot
 /// order — `ItemUtils.onContainerDestroyed` drops each where the entity lay.
 pub fn destroyed_container(stack: &mut ItemStack) -> Vec<ItemStack> {
-    let Some(data) = stack.extra.as_deref_mut() else {
-        return Vec::new();
-    };
-    if data.container.is_empty() {
+    // Read first: a write copies the components a clone still shares.
+    if stack
+        .extra
+        .as_deref()
+        .is_none_or(|data| data.container.is_empty())
+    {
         return Vec::new();
     }
+    let Some(data) = stack.extra.as_mut().map(Arc::make_mut) else {
+        return Vec::new();
+    };
     // `set(CONTAINER, ItemContainerContents.EMPTY)`: no slot left filled.
     let mut held = std::mem::take(&mut data.container);
     stack.tidy();
@@ -690,7 +777,13 @@ impl ItemStack {
             count,
             damage: 0,
             extra: None,
+            stack_id: horizon_core::provenance::StackId::NONE,
         }
+    }
+    /// `ItemStack.isEmpty`: the air stack, or a stack whose count has reached
+    /// zero (a save or a mod can leave one).
+    pub fn is_empty(&self) -> bool {
+        self.count == 0 || &*self.item == "minecraft:air"
     }
     /// The stack `ItemStack.CODEC` reads from `tag` (`id`, `count`,
     /// `components`), as `item_nbt::item_from_nbt` does; None for air or an
@@ -700,6 +793,24 @@ impl ItemStack {
     }
     pub fn data(&self) -> Option<&StackData> {
         self.extra.as_deref()
+    }
+    /// `ItemStack.get(DataComponents.TOOLTIP_STYLE)`: the `Identifier` naming
+    /// the tooltip background and frame sprites (`tooltip/<path>_background`
+    /// and `_frame`), from the stack's own patch first and then its item
+    /// definition's default; None when absent or removed (`!minecraft:tooltip_style`).
+    pub fn tooltip_style(&self, info: Option<&ItemInfo>) -> Option<String> {
+        if let Some(data) = self.data() {
+            if data.other("!minecraft:tooltip_style").is_some() {
+                return None;
+            }
+            if let Some(value) = data.other("minecraft:tooltip_style") {
+                return match value {
+                    Tag::String(s) => Some(s.to_string_lossy()),
+                    _ => None,
+                };
+            }
+        }
+        info.and_then(|info| info.tooltip_style.clone())
     }
     /// Whether the stack carries component `id`: its own data sets it, or its item has it by
     /// default and the stack's changes don't remove it (a `!id` entry). Reads the live
@@ -807,7 +918,7 @@ impl ItemStack {
         .then(|| patch.clone())
     }
     pub fn data_mut(&mut self) -> &mut StackData {
-        self.extra.get_or_insert_with(Box::default)
+        Arc::make_mut(self.extra.get_or_insert_with(Arc::default))
     }
     /// Drops an all-default component box so equal stacks compare equal.
     pub fn tidy(&mut self) {
@@ -919,6 +1030,54 @@ impl ItemStack {
     pub fn custom_name(&self) -> Option<String> {
         self.data()?.custom_name_plain()
     }
+    /// Whether this stack or one of its contents has an identity.
+    pub fn has_provenance(&self) -> bool {
+        let mut tracked = false;
+        self.visit_provenance(&mut |id| tracked |= id.is_tracked());
+        tracked
+    }
+
+    /// Visit this item and its container and bundle contents in provenance order.
+    pub fn visit_provenance(&self, visit: &mut impl FnMut(horizon_core::provenance::StackId)) {
+        if self.count == 0 {
+            return;
+        }
+        visit(self.stack_id);
+        if let Some(data) = self.data() {
+            for (_, child) in &data.container {
+                child.visit_provenance(visit);
+            }
+            for child in &data.bundle_contents {
+                child.visit_provenance(visit);
+            }
+        }
+    }
+
+    /// Edit the identity of each nonempty stack in the same order.
+    pub fn edit_provenance(
+        &mut self,
+        edit: &mut impl FnMut(&mut horizon_core::provenance::StackId),
+    ) {
+        if self.count == 0 {
+            return;
+        }
+        edit(&mut self.stack_id);
+        // Only a stack that holds stacks has ids inside its components: no copy of shared
+        // components for the rest.
+        let nested = self
+            .extra
+            .as_deref()
+            .is_some_and(|d| !d.container.is_empty() || !d.bundle_contents.is_empty());
+        if nested && let Some(data) = self.extra.as_mut().map(Arc::make_mut) {
+            for (_, child) in &mut data.container {
+                child.edit_provenance(edit);
+            }
+            for child in &mut data.bundle_contents {
+                child.edit_provenance(edit);
+            }
+        }
+    }
+
     /// Non-empty slots of a `minecraft:container` component.
     pub fn container(&self) -> &[(u8, ItemStack)] {
         self.data().map_or(&[], |d| &d.container)
@@ -954,7 +1113,8 @@ impl ItemStack {
         self.data().and_then(|d| d.potion.as_deref())
     }
     /// `PotionContents.customEffects` as saved: (id, duration, amplifier). Both
-    /// default to 0 like `MobEffectInstance.CODEC`.
+    /// default to 0 like `MobEffectInstance.CODEC`. The amplifier is the
+    /// codec's unsigned byte: a saved byte of -1 reads as 255, not 0.
     pub fn custom_potion_effects(&self) -> Vec<(String, i32, i32)> {
         let Some((_, Tag::List(list))) = self
             .data()
@@ -967,7 +1127,9 @@ impl ItemStack {
                 Some((
                     string(e.get("id")?)?,
                     e.get("duration").and_then(int).unwrap_or(0) as i32,
-                    e.get("amplifier").and_then(int).unwrap_or(0).clamp(0, 255) as i32,
+                    e.get("amplifier")
+                        .and_then(horizon_world::datafix::dynamic::as_number)
+                        .map_or(0, |n| i32::from(n.byte_value() as u8)),
                 ))
             })
             .collect()
@@ -1016,6 +1178,13 @@ impl ItemStack {
     /// `ItemStack.matches`: the same item, count and components.
     pub fn matches(&self, other: &Self) -> bool {
         self.count == other.count && self.same_item_same_components(other)
+    }
+    /// `matches` apart from the wear: the same item, count and components but for the damage.
+    /// What a worn stack's attribute modifiers read (the item, its `attribute_modifiers`, its
+    /// enchantments) never depends on the durability, so equipment whose stacks match this
+    /// way needs no new modifiers.
+    pub fn matches_ignoring_damage(&self, other: &Self) -> bool {
+        self.count == other.count && self.item == other.item && self.same_extra(other)
     }
     /// Check that a reloaded stack retains this stack's persistent data.
     pub fn matches_saved(&self, saved: &Self) -> bool {
@@ -1213,20 +1382,45 @@ fn written_book_from_tag(b: &Tag) -> WrittenBook {
 
 /// `WrittenBookContent.resolvePage`: the page's component with its selectors
 /// and scores replaced by the text they name, recursing into `extra` and
-/// `with`.
+/// `with`, and into a `show_text` hover's contents
+/// (`ComponentUtils.resolveStyle` resolves the hover's text too).
 fn resolve_page_tag(tag: &Tag, text: &mut impl FnMut(&Tag) -> Option<String>) -> Tag {
+    // A component list resolves element by element (also inside a hover).
+    if let Tag::List(list) = tag {
+        return Tag::List(list.iter().map(|t| resolve_page_tag(t, text)).collect());
+    }
     let Tag::Compound(c) = tag else {
         return tag.clone();
     };
-    if let Some(resolved) = text(tag) {
-        return Tag::compound([("text", Tag::String(resolved.as_str().into()))]);
-    }
+    // A selector/score this node resolves to its text in place: its other
+    // fields (style, siblings) stay and resolve below, as
+    // `ComponentUtils.resolve` keeps the resolved component's style and
+    // children.
     let mut out = c.clone();
+    if let Some(resolved) = text(tag) {
+        for key in ["selector", "score", "nbt"] {
+            out.remove(&key.into());
+        }
+        out.insert("text".into(), Tag::String(resolved.as_str().into()));
+    }
     for key in ["extra", "with"] {
         if let Some(Tag::List(list)) = out.get(&key.into()) {
             let list = list.iter().map(|t| resolve_page_tag(t, text)).collect();
             out.insert(key.into(), Tag::List(list));
         }
+    }
+    if let Some(hover) = out.get(&"hover_event".into()).cloned()
+        && let Tag::Compound(mut hover) = hover
+        && hover
+            .get(&"action".into())
+            .is_some_and(|a| a == &Tag::String("show_text".into()))
+    {
+        for key in ["value", "contents"] {
+            if let Some(value) = hover.get(&key.into()).cloned() {
+                hover.insert(key.into(), resolve_page_tag(&value, text));
+            }
+        }
+        out.insert("hover_event".into(), Tag::Compound(hover));
     }
     Tag::Compound(out)
 }
@@ -1267,6 +1461,28 @@ fn filterable_text(t: &Tag) -> Option<String> {
         Some(raw) => read_text(raw),
         None => read_text(t),
     }
+}
+/// `WritableBookContent`'s pages from its component: every `Filterable`
+/// page's raw text and its filtered variant when it has one (a plain string
+/// page, or `{raw: ..}` with no `filtered`, has none). Pages with no raw
+/// text are dropped, with their filtered half.
+fn writable_pages_from_tag(b: &Tag) -> (Vec<String>, Vec<Option<String>>) {
+    let Some(Tag::List(pages)) = b.get("pages") else {
+        return (Vec::new(), Vec::new());
+    };
+    let pairs: Vec<(String, Option<String>)> = pages
+        .iter()
+        .filter_map(|p| {
+            let raw = filterable_text(p)?;
+            let filtered = p.get("filtered").and_then(read_text);
+            Some((raw, filtered))
+        })
+        .collect();
+    let filtered = normalized_writable_filtered(
+        pairs.iter().map(|(_, filtered)| filtered.clone()).collect(),
+        pairs.len(),
+    );
+    (pairs.into_iter().map(|(raw, _)| raw).collect(), filtered)
 }
 fn read_text(t: &Tag) -> Option<String> {
     match t {
@@ -1349,14 +1565,15 @@ fn explosion_from(e: &Tag) -> crate::firework::FireworkExplosion {
     }
 }
 /// An `ItemStackTemplate`: `{id, count?, components?}`.
-fn template_tag(stack: &ItemStack) -> Tag {
+fn template_tag(stack: &ItemStack, disk: bool) -> Tag {
     let mut entries = vec![("id", Tag::String((&*stack.item).into()))];
     if stack.count != 1 {
         entries.push(("count", Tag::Int(stack.count as i32)));
     }
-    if let Some(components) = encode_components(stack) {
+    if let Some(components) = encode_saved_components(stack, disk) {
         entries.push(("components", components));
     }
+    crate::item_nbt::encode_stack_id(&mut entries, stack.stack_id, disk);
     Tag::compound(entries)
 }
 /// The pot prototype's decorations: a brick on every side.
@@ -1369,6 +1586,10 @@ pub fn all_bricks(sides: &[Option<ItemStack>; 4]) -> bool {
 /// Decodes an `ItemStackTemplate` (an id string, or `{id, count, components}`), as
 /// brewing outputs and `show_item` hover events carry it; `None` when it doesn't decode.
 pub fn template_from(tag: &Tag) -> Option<ItemStack> {
+    decode_template(tag, false)
+}
+
+fn decode_template(tag: &Tag, disk: bool) -> Option<ItemStack> {
     use horizon_world::datafix::dynamic::namespaced;
 
     match tag {
@@ -1381,12 +1602,13 @@ pub fn template_from(tag: &Tag) -> Option<ItemStack> {
             if !(1..=99).contains(&count) {
                 return None;
             }
-            let (damage, extra) = decode_components_for_item(&id, tag.get("components"));
+            let (damage, extra) = decode_stack_components(&id, tag.get("components"), disk);
             Some(ItemStack {
                 item: Arc::from(id.as_str()),
                 count: count as u32,
                 damage,
                 extra,
+                stack_id: crate::item_nbt::decode_stack_id(tag, disk),
             })
         }
     }
@@ -1501,22 +1723,57 @@ fn canonical_other_component(id: &str, tag: &Tag) -> Tag {
             }
         }
     }
+    // Codec defaults are elided on encode: an empty `death_effects` list
+    // and an attribute modifier's default `slot:"any"`.
+    match id {
+        "minecraft:death_protection" => {
+            if let Tag::Compound(fields) = &mut value
+                && matches!(fields.get(&JavaString::from("death_effects")), Some(Tag::List(effects)) if effects.is_empty())
+            {
+                fields.remove(&JavaString::from("death_effects"));
+            }
+        }
+        "minecraft:attribute_modifiers" => {
+            // Both the compound form and the retained bare-list form elide it.
+            let modifiers = match &mut value {
+                Tag::Compound(fields) => fields.get_mut(&JavaString::from("modifiers")),
+                list @ Tag::List(_) => Some(list),
+                _ => None,
+            };
+            if let Some(Tag::List(modifiers)) = modifiers {
+                for modifier in modifiers.iter_mut() {
+                    if let Some(Tag::String(slot)) = modifier.get("slot")
+                        && slot.to_string_lossy() == "any"
+                        && let Tag::Compound(entry) = modifier
+                    {
+                        entry.remove(&JavaString::from("slot"));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
     value
 }
 /// The saved `DataComponentPatch.CODEC` compound, or None when default.
 /// A filled map's empty decorations equal its prototype (`Items.mapProperties`).
 pub fn encode_components(stack: &ItemStack) -> Option<Tag> {
-    encode_stack_components(stack, true)
+    encode_saved_components(stack, false)
+}
+
+/// Only a saved item record propagates its disk scope to nested item records.
+pub(crate) fn encode_saved_components(stack: &ItemStack, disk: bool) -> Option<Tag> {
+    encode_stack_components(stack, true, disk)
 }
 
 /// Encode the extra patch for a snapshot whose typed scalar already carries damage.
 /// This uses the same component codec and canonicalization as persistent stacks.
 pub fn encode_extra_components(stack: &ItemStack) -> Option<Tag> {
-    encode_stack_components(stack, false)
+    encode_stack_components(stack, false, false)
 }
 
-fn encode_stack_components(stack: &ItemStack, include_damage: bool) -> Option<Tag> {
-    let mut components = components_tag_inner(stack.damage, stack.data(), include_damage)?;
+fn encode_stack_components(stack: &ItemStack, include_damage: bool, disk: bool) -> Option<Tag> {
+    let mut components = components_tag_inner(stack.damage, stack.data(), include_damage, disk)?;
     if let Some(Tag::List(effects)) = components
         .get_mut("minecraft:potion_contents")
         .and_then(|potion| potion.get_mut("custom_effects"))
@@ -1613,7 +1870,7 @@ fn normalize_saved_stack(stack: &mut ItemStack) {
         }
     };
     canonical_id(&mut stack.item);
-    let Some(data) = stack.extra.as_deref_mut() else {
+    let Some(data) = stack.extra.as_mut().map(Arc::make_mut) else {
         return;
     };
     data.wire = Wire::default();
@@ -1634,6 +1891,11 @@ fn normalize_saved_stack(stack: &mut ItemStack) {
         }
     }
     data.potion_extra.sort_by(|a, b| a.0.cmp(&b.0));
+    // A caller that set the raw pages directly may have left a filtered list
+    // for other pages: keep one entry per page, none when all are unfiltered.
+    let writable_pages = data.writable_pages.len();
+    data.writable_filtered =
+        normalized_writable_filtered(std::mem::take(&mut data.writable_filtered), writable_pages);
     if let Some(book) = &mut data.written {
         if book.page_tags.is_empty() {
             book.page_tags = book
@@ -1670,6 +1932,12 @@ fn normalize_saved_stack(stack: &mut ItemStack) {
     for (key, value) in &mut data.other {
         match key.as_str() {
             "minecraft:map_decorations" => *value = canonical_other_component(key, value),
+            // The save elides these codec defaults; comparison must see the
+            // same forms or a reloaded stack would not match the saved one.
+            "minecraft:death_protection" | "minecraft:attribute_modifiers" => {
+                *value = canonical_other_component(key, value);
+                crate::item_nbt::canonicalize_component_for_comparison(key, value);
+            }
             "minecraft:lodestone_tracker" => canonical_lodestone_tracker(value),
             _ => crate::item_nbt::canonicalize_component_for_comparison(key, value),
         }
@@ -1681,7 +1949,7 @@ fn normalize_saved_stack(stack: &mut ItemStack) {
 /// Saved patch with the loaded item's prototype available.
 /// Context-free callers and the live `components_tag` view stay unchanged.
 pub fn encode_components_with_items(stack: &ItemStack, items: &crate::items::Items) -> Option<Tag> {
-    let mut components = encode_components(stack)?;
+    let mut components = encode_saved_components(stack, horizon_core::provenance::in_disk_codec())?;
     let Some(prototype) = items.get(&stack.item) else {
         return Some(components);
     };
@@ -1694,8 +1962,13 @@ pub fn encode_components_with_items(stack: &ItemStack, items: &crate::items::Ite
             if *size > 0 && *size as u32 == prototype.max_stack);
     // A durable prototype carries DAMAGE 0 (`Item.Properties.durability`), so the
     // explicit zero `components_tag` keeps for a stack-declared MAX_DAMAGE equals it.
-    let same_damage =
-        prototype.max_damage > 0 && matches!(components.get("minecraft:damage"), Some(Tag::Int(0)));
+    // A pack's MAX_DAMAGE-only or pre-damaged prototype has no such value.
+    let same_damage = prototype.damage == 0
+        && prototype
+            .components
+            .iter()
+            .any(|id| id == "minecraft:damage")
+        && matches!(components.get("minecraft:damage"), Some(Tag::Int(0)));
     if let Tag::Compound(entries) = &mut components {
         if same_stack_size {
             entries.remove(&JavaString::from("minecraft:max_stack_size"));
@@ -1711,14 +1984,16 @@ pub fn encode_components_with_items(stack: &ItemStack, items: &crate::items::Ite
 }
 /// `encode_components` from the damage value and extra components.
 pub fn components_tag(damage: u32, data: Option<&StackData>) -> Option<Tag> {
-    components_tag_inner(damage, data, true)
+    components_tag_inner(damage, data, true, false)
 }
 
 fn components_tag_inner(
     damage: u32,
     data: Option<&StackData>,
     include_damage: bool,
+    disk: bool,
 ) -> Option<Tag> {
+    let template = |stack: &ItemStack| template_tag(stack, disk);
     let mut entries: Vec<(&str, Tag)> = Vec::new();
     // Explicit damage patches survive even at zero; a custom max damage can
     // also make its saved zero meaningful.
@@ -1779,13 +2054,24 @@ fn components_tag_inner(
         if let Some(color) = &d.base_color {
             entries.push(("minecraft:base_color", Tag::String((&**color).into())));
         }
-        // Filterable values are saved as {raw: ..}.
+        // Filterable values are saved as {raw: ..}, with the filtered half
+        // alongside when a page has one (`Filterable.codec`'s record form).
         let raw = |t: Tag| Tag::compound([("raw", t)]);
         if !d.writable_pages.is_empty() {
             let pages = d
                 .writable_pages
                 .iter()
-                .map(|p| raw(Tag::String(p.as_str().into())))
+                .enumerate()
+                .map(|(i, p)| {
+                    let raw = raw(Tag::String(p.as_str().into()));
+                    match writable_filtered_at(&d.writable_filtered, i) {
+                        Some(filtered) => Tag::compound([
+                            ("raw", Tag::String(p.as_str().into())),
+                            ("filtered", Tag::String(filtered.into())),
+                        ]),
+                        None => raw,
+                    }
+                })
                 .collect();
             entries.push((
                 "minecraft:writable_book_content",
@@ -1818,7 +2104,7 @@ fn components_tag_inner(
             let mut sherds = Vec::new();
             for (name, side) in ["back", "left", "right", "front"].iter().zip(sides.iter()) {
                 if let Some(stack) = side {
-                    sherds.push((*name, template_tag(stack)));
+                    sherds.push((*name, template(stack)));
                 }
             }
             entries.push(("minecraft:pot_decorations", Tag::compound(sherds)));
@@ -1826,7 +2112,7 @@ fn components_tag_inner(
         if !d.bundle_contents.is_empty() {
             entries.push((
                 "minecraft:bundle_contents",
-                Tag::List(d.bundle_contents.iter().map(template_tag).collect()),
+                Tag::List(d.bundle_contents.iter().map(template).collect()),
             ));
         }
         if !d.stew_effects.is_empty() {
@@ -1852,7 +2138,7 @@ fn components_tag_inner(
         if !d.charged.is_empty() {
             entries.push((
                 "minecraft:charged_projectiles",
-                Tag::List(d.charged.iter().map(template_tag).collect()),
+                Tag::List(d.charged.iter().map(template).collect()),
             ));
         }
         if d.ominous_banner {
@@ -1891,7 +2177,7 @@ fn components_tag_inner(
                 .map(|(slot, stack)| {
                     Tag::compound([
                         ("slot", Tag::Int(i32::from(*slot))),
-                        ("item", template_tag(stack)),
+                        ("item", template(stack)),
                     ])
                 })
                 .collect();
@@ -1993,18 +2279,20 @@ impl<'a> Seen<'a> {
     }
 }
 /// Damage and extra components from a stack's `components` compound.
-pub fn decode_components(components: Option<&Tag>) -> (u32, Option<Box<StackData>>) {
-    decode_component_patch(components, None)
+pub fn decode_components(components: Option<&Tag>) -> (u32, Option<Arc<StackData>>) {
+    decode_component_patch(components, None, false)
 }
 
 fn decode_component_patch(
     components: Option<&Tag>,
     item: Option<&str>,
-) -> (u32, Option<Box<StackData>>) {
+    disk: bool,
+) -> (u32, Option<Arc<StackData>>) {
     let Some(c) = components else {
         return (0, None);
     };
     let seen = Seen::read(c);
+    let template = |tag: &Tag| decode_template(tag, disk);
     // NbtOps.getNumberValue supplies a boxed number; Codec.INT truncates its value.
     let damage = horizon_world::datafix::dynamic::as_int(seen.damage, 0).max(0) as u32;
     let potion = match seen.potion_contents {
@@ -2023,6 +2311,9 @@ fn decode_component_patch(
             .collect(),
         _ => Vec::new(),
     };
+    let (writable_pages, writable_filtered) = seen
+        .writable_book_content
+        .map_or_else(|| (Vec::new(), Vec::new()), writable_pages_from_tag);
     let mut data = StackData {
         damage_set: damage == 0 && c.get("minecraft:damage").is_some(),
         enchantments: read_levels(c.get("minecraft:enchantments")),
@@ -2063,10 +2354,8 @@ fn decode_component_patch(
             .get("minecraft:base_color")
             .and_then(string)
             .map(|s| Arc::from(s.as_str())),
-        writable_pages: match seen.writable_book_content.and_then(|b| b.get("pages")) {
-            Some(Tag::List(pages)) => pages.iter().filter_map(filterable_text).collect(),
-            _ => Vec::new(),
-        },
+        writable_pages,
+        writable_filtered,
         written: seen.written_book_content.map(written_book_from_tag),
         fireworks: seen.fireworks.map(|f| {
             let flight = f
@@ -2087,12 +2376,12 @@ fn decode_component_patch(
         pot_decorations: seen
             .pot_decorations
             .map(|p| {
-                let side = |name: &str| p.get(name).and_then(template_from);
+                let side = |name: &str| p.get(name).and_then(template);
                 Box::new([side("back"), side("left"), side("right"), side("front")])
             })
             .filter(|sides| !all_bricks(sides)),
         bundle_contents: match seen.bundle_contents {
-            Some(Tag::List(list)) => list.iter().filter_map(template_from).collect(),
+            Some(Tag::List(list)) => list.iter().filter_map(template).collect(),
             _ => Vec::new(),
         },
         stew_effects: match seen.suspicious_stew {
@@ -2115,7 +2404,7 @@ fn decode_component_patch(
         charged: match seen.charged_projectiles {
             Some(Tag::List(list)) => list
                 .iter()
-                .filter_map(crate::item_nbt::item_from_nbt)
+                .filter_map(|tag| crate::item_nbt::decode_item(tag, |_| None, disk))
                 .collect(),
             _ => Vec::new(),
         },
@@ -2125,7 +2414,7 @@ fn decode_component_patch(
                 .filter_map(|e| {
                     Some((
                         e.get("slot").and_then(int)?.clamp(0, 255) as u8,
-                        template_from(e.get("item")?)?,
+                        template(e.get("item")?)?,
                     ))
                 })
                 .collect(),
@@ -2189,7 +2478,7 @@ fn decode_component_patch(
         }
         data.other.sort_by(|a, b| a.0.cmp(&b.0));
     }
-    (damage, (!data.is_empty()).then(|| Box::new(data)))
+    (damage, (!data.is_empty()).then(|| Arc::new(data)))
 }
 
 /// `decode_components` with the item id known, so a component value equal to
@@ -2198,9 +2487,17 @@ fn decode_component_patch(
 pub fn decode_components_for_item(
     item: &str,
     components: Option<&Tag>,
-) -> (u32, Option<Box<StackData>>) {
-    let (damage, mut extra) = decode_component_patch(components, Some(item));
-    if let Some(data) = extra.as_deref_mut() {
+) -> (u32, Option<Arc<StackData>>) {
+    decode_stack_components(item, components, false)
+}
+
+pub(crate) fn decode_stack_components(
+    item: &str,
+    components: Option<&Tag>,
+    disk: bool,
+) -> (u32, Option<Arc<StackData>>) {
+    let (damage, mut extra) = decode_component_patch(components, Some(item), disk);
+    if let Some(data) = extra.as_mut().map(Arc::make_mut) {
         elide_prototype_fireworks(item, data);
         if data.is_empty() {
             extra = None;
@@ -2328,6 +2625,7 @@ pub fn apply_components_and_validate(
         count: stack.count,
         damage,
         extra,
+        stack_id: stack.stack_id,
     };
     if let Some(old) = stack.data() {
         if let Some(post_processing) = old.map_post_processing
@@ -2670,7 +2968,7 @@ mod tests {
                 .iter()
                 .all(|pearl| &*pearl.item == "minecraft:ender_pearl")
         );
-        let contents = crate::bundle::Contents::from_items(&items, pearls.clone());
+        let contents = crate::bundle::Contents::from_items(&items, pearls.clone()).unwrap();
         assert_eq!(contents.weight_fraction(), 0.25);
 
         apply_components_and_validate(
@@ -2710,6 +3008,7 @@ mod tests {
             let patch = horizon_core::nbt::parse_snbt(snbt).unwrap().0;
             let (damage, extra) = decode_components_for_item(item, Some(&patch));
             let mut stack = ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: item.into(),
                 count: 1,
                 damage,
@@ -3693,9 +3992,9 @@ mod tests {
                 let (damage, extra) = decode_components(Some(&components));
                 let data = extra.unwrap();
                 let levels = if component == "minecraft:enchantments" {
-                    data.enchantments
+                    data.enchantments.clone()
                 } else {
-                    data.stored_enchantments
+                    data.stored_enchantments.clone()
                 };
                 assert_eq!(damage, 12);
                 assert_eq!(levels, vec![(Arc::from("minecraft:sharpness"), 3)]);
@@ -3729,7 +4028,11 @@ mod tests {
         // a style or a sibling keeps the compound.
         let decode = |name: Tag| {
             let components = Tag::compound([("minecraft:custom_name", name)]);
-            decode_components(Some(&components)).1.unwrap().custom_name
+            decode_components(Some(&components))
+                .1
+                .unwrap()
+                .custom_name
+                .clone()
         };
         let plain = Tag::compound([("text", Tag::String("Cool".into()))]);
         assert_eq!(decode(plain), Some(Tag::String("Cool".into())));
@@ -3883,6 +4186,47 @@ mod tests {
         assert_eq!(swift.potion(), None);
     }
 
+    /// `MobEffectInstance.Details` stores `amplifier` as an unsigned byte:
+    /// a saved byte of -1 (255) or -56 (200) must not clamp to 0, matching
+    /// active-effect loading. Other numeric tags go through
+    /// `Number.byteValue` first, as the codec does.
+    #[test]
+    fn saved_custom_potion_amplifier_decodes_as_an_unsigned_byte() {
+        let cases = [
+            (None, 0),
+            (Some(Tag::Byte(0)), 0),
+            (Some(Tag::Byte(3)), 3),
+            (Some(Tag::Byte(127)), 127),
+            (Some(Tag::Byte(-128)), 128),
+            (Some(Tag::Byte(-56)), 200),
+            (Some(Tag::Byte(-1)), 255),
+            (Some(Tag::Int(256)), 0),
+            (Some(Tag::Int(-1)), 255),
+            (Some(Tag::Long(9007199254740993)), 1),
+            (Some(Tag::Float(1.75f32.to_bits())), 1),
+            (Some(Tag::Double((-1.75f64).to_bits())), 255),
+        ];
+        for (value, expected) in cases {
+            let mut effect = vec![
+                ("id", Tag::String("minecraft:resistance".into())),
+                ("duration", Tag::Int(1800)),
+            ];
+            if let Some(value) = value.clone() {
+                effect.push(("amplifier", value));
+            }
+            let mut stack = ItemStack::new("minecraft:potion", 1);
+            stack.data_mut().potion_extra.push((
+                "custom_effects".into(),
+                Tag::List(vec![Tag::compound(effect)]),
+            ));
+            assert_eq!(
+                stack.custom_potion_effects(),
+                [("minecraft:resistance".to_owned(), 1800, expected)],
+                "{value:?}"
+            );
+        }
+    }
+
     #[test]
     fn written_book_pages_may_be_component_lists() {
         // A page as Hypixel sends it through ViaVersion: a list, not a compound.
@@ -4012,7 +4356,7 @@ mod tests {
         .unwrap();
         let (damage, data) = decode_components(Some(&tag));
         assert_eq!(damage, 3);
-        let (flight, explosions) = data.unwrap().fireworks.unwrap();
+        let (flight, explosions) = data.unwrap().fireworks.clone().unwrap();
         assert_eq!(flight, 2);
         assert_eq!(
             explosions[0].shape,
@@ -4064,7 +4408,7 @@ mod tests {
     /// The modelled component IDs, as `decode_components` read them before the
     /// single pass: one `BTreeMap` lookup per ID, whether or not the item
     /// carries it.
-    fn baseline_decode_components(components: Option<&Tag>) -> (u32, Option<Box<StackData>>) {
+    fn baseline_decode_components(components: Option<&Tag>) -> (u32, Option<Arc<StackData>>) {
         let Some(c) = components else {
             return (0, None);
         };
@@ -4086,6 +4430,9 @@ mod tests {
                 .collect(),
             _ => Vec::new(),
         };
+        let (writable_pages, writable_filtered) = c
+            .get("minecraft:writable_book_content")
+            .map_or_else(|| (Vec::new(), Vec::new()), writable_pages_from_tag);
         let mut data = StackData {
             damage_set: damage == 0 && c.get("minecraft:damage").is_some(),
             death_protection: c
@@ -4129,13 +4476,8 @@ mod tests {
                 .get("minecraft:base_color")
                 .and_then(string)
                 .map(|s| Arc::from(s.as_str())),
-            writable_pages: match c
-                .get("minecraft:writable_book_content")
-                .and_then(|b| b.get("pages"))
-            {
-                Some(Tag::List(pages)) => pages.iter().filter_map(filterable_text).collect(),
-                _ => Vec::new(),
-            },
+            writable_pages,
+            writable_filtered,
             written: c
                 .get("minecraft:written_book_content")
                 .map(written_book_from_tag),
@@ -4239,7 +4581,7 @@ mod tests {
             }
             data.other.sort_by(|a, b| a.0.cmp(&b.0));
         }
-        (damage, (!data.is_empty()).then(|| Box::new(data)))
+        (damage, (!data.is_empty()).then(|| Arc::new(data)))
     }
     /// Components as saved: none, one kept ID, every modelled ID, and IDs the
     /// model keeps in `other`, one of them with a non-ASCII unit.
@@ -4264,7 +4606,7 @@ mod tests {
                         "minecraft:map_id": 12,
                         "minecraft:banner_patterns": [{pattern:"minecraft:border",color:"blue"}],
                         "minecraft:base_color": "red",
-                        "minecraft:writable_book_content": {pages:[{raw:"one"},{raw:"two"}]},
+                        "minecraft:writable_book_content": {pages:[{raw:"one"},{raw:"two",filtered:"2"}]},
                         "minecraft:written_book_content": {title:{raw:"T"},author:"A",generation:1,pages:[{raw:"p"}]},
                         "minecraft:fireworks": {flight_duration:2,explosions:[{shape:"large_ball",colors:[I;16711680],has_twinkle:true}]},
                         "minecraft:firework_explosion": {shape:"star",colors:[I;255]},
@@ -4647,6 +4989,57 @@ mod written_book_tests {
         assert_eq!(book.pages, ["Steve", "7", "plain"]);
     }
 
+    /// `ComponentUtils.resolveStyle`: a selector inside a page's `show_text`
+    /// hover resolves to its text, like one in the page itself, keeping the
+    /// node's other fields and resolving its siblings.
+    #[test]
+    fn a_written_books_hover_selector_resolves() {
+        let page = Tag::compound([
+            ("text", Tag::String("Hi".into())),
+            (
+                "hover_event",
+                Tag::compound([
+                    ("action", Tag::String("show_text".into())),
+                    (
+                        "value",
+                        Tag::compound([
+                            ("selector", Tag::String("@p".into())),
+                            ("color", Tag::String("gold".into())),
+                            (
+                                "extra",
+                                Tag::List(vec![Tag::compound([(
+                                    "selector",
+                                    Tag::String("@a".into()),
+                                )])]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let mut book = WrittenBook {
+            title: "t".into(),
+            author: "a".into(),
+            pages: vec!["Hi".into()],
+            page_tags: vec![page],
+            resolved: false,
+            ..Default::default()
+        };
+        assert!(book.resolve(|tag| { tag.get("selector").is_some().then(|| "Steve".to_owned()) }));
+        let hover = book.page_tags[0].get("hover_event").unwrap();
+        assert_eq!(
+            hover.get("value"),
+            Some(&Tag::compound([
+                ("text", Tag::String("Steve".into())),
+                ("color", Tag::String("gold".into())),
+                (
+                    "extra",
+                    Tag::List(vec![Tag::compound([("text", Tag::String("Steve".into()))])]),
+                ),
+            ]))
+        );
+    }
+
     /// `WrittenBookContent.resolvePage`: a page whose resolved text passes
     /// 32767 characters cancels the resolution, and the raw pages stay.
     #[test]
@@ -4702,4 +5095,89 @@ mod written_book_tests {
         assert_eq!(template(Some(100)), None);
         assert_eq!(template(Some(-1)), None);
     }
+
+    /// `ItemStack.isEmpty`: the air stack or a count of zero.
+    #[test]
+    fn an_item_stack_is_empty_after_air_or_a_zero_count() {
+        assert!(ItemStack::new("minecraft:air", 1).is_empty());
+        assert!(ItemStack::new("minecraft:stone", 0).is_empty());
+        assert!(!ItemStack::new("minecraft:stone", 1).is_empty());
+    }
 }
+
+#[cfg(test)]
+mod writable_book_tests {
+    use super::*;
+
+    fn data_with_pages(pages: &str) -> Arc<StackData> {
+        let patch = Tag::compound([(
+            "minecraft:writable_book_content",
+            horizon_core::nbt::parse_snbt(&format!("{{pages:[{pages}]}}"))
+                .unwrap()
+                .0,
+        )]);
+        decode_components(Some(&patch)).1.expect("a writable book")
+    }
+
+    /// `Filterable.codec` reads a plain string, `{raw: ..}` and
+    /// `{raw: .., filtered: ..}` as the same page shape, and encodes always
+    /// in the record form, `filtered` added only when a page has one.
+    #[test]
+    fn writable_pages_round_trip_their_filtered_text() {
+        let data = data_with_pages(r#""plain",{raw:"raw"},{raw:"hi",filtered:"**"}"#);
+        assert_eq!(data.writable_pages, ["plain", "raw", "hi"]);
+        assert_eq!(
+            data.writable_filtered(),
+            [None, None, Some("**".to_string())].as_slice()
+        );
+        let saved = components_tag(0, Some(&data)).expect("saved components");
+        let pages = saved
+            .get("minecraft:writable_book_content")
+            .and_then(|b| b.get("pages"))
+            .cloned();
+        assert_eq!(
+            pages,
+            Some(Tag::List(vec![
+                Tag::compound([("raw", Tag::String("plain".into()))]),
+                Tag::compound([("raw", Tag::String("raw".into()))]),
+                Tag::compound([
+                    ("raw", Tag::String("hi".into())),
+                    ("filtered", Tag::String("**".into())),
+                ]),
+            ]))
+        );
+        // And the saved form loads back to the same data.
+        assert_eq!(decode_components(Some(&saved)).1, Some(data));
+    }
+
+    /// `Filterable` is a record: pages differing only in filtered text are
+    /// different books, so they do not compare (or stack) equal.
+    #[test]
+    fn writable_books_differing_only_in_filtered_text_are_not_equal() {
+        let filtered = data_with_pages(r#"{raw:"hi",filtered:"**"}"#);
+        let plain = data_with_pages(r#""hi""#);
+        assert_eq!(plain.writable_pages, filtered.writable_pages);
+        assert_ne!(plain, filtered);
+        // The same book in the other two page shapes still compares equal.
+        assert_eq!(plain, data_with_pages(r#"{raw:"hi"}"#));
+        assert_eq!(filtered, data_with_pages(r#"{raw:"hi",filtered:"**"}"#));
+    }
+
+    /// Editing a writable book sets fresh pages: the filtered wording of the
+    /// pages they replace does not survive.
+    #[test]
+    fn setting_new_writable_pages_clears_the_filtered_text() {
+        let mut data = Arc::unwrap_or_clone(data_with_pages(r#"{raw:"hi",filtered:"**"}"#));
+        data.set_writable_pages(vec!["hi".into(), "again".into()]);
+        assert_eq!(data.writable_pages, ["hi", "again"]);
+        assert!(data.writable_filtered().is_empty(), "no filtered text");
+        assert_eq!(
+            data,
+            Arc::unwrap_or_clone(data_with_pages(r#""hi","again""#))
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "item_data/tooltip_style_tests.rs"]
+mod tooltip_style_tests;

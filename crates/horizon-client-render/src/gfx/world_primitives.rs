@@ -3,7 +3,8 @@
 //! the world pass at the stages they were given (`render_level_stage`), the last one after the
 //! entities and before the first-person hand. They draw
 //! into the world's targets, so they take the world's reversed depth, its draw resolution and
-//! TAA's jitter; a mod never touches wgpu for them.
+//! TAA's jitter; a mod never touches wgpu for them. Under a Java shader pack they draw over the
+//! pack's picture instead (`pack_primitives`).
 
 use super::Vertex;
 use glam::Mat4;
@@ -15,7 +16,9 @@ pub const DEFAULT_CAPACITY: u32 = 4096;
 pub const STAGES: usize = 5;
 /// world_primitives.wgsl after what it shares with the frame's other shaders (`frame_stored`).
 pub(super) fn shader() -> String {
-    super::wgsl_prefix::HDR_LIGHT.to_owned() + include_str!("world_primitives.wgsl")
+    super::world_warp::with_warp(
+        &(super::wgsl_prefix::HDR_LIGHT.to_owned() + include_str!("world_primitives.wgsl")),
+    )
 }
 
 /// A frame's primitives, camera-relative, as the game tessellated them: quads of 4 vertices
@@ -39,6 +42,7 @@ pub struct Batch<'a> {
 impl Batch<'_> {
     pub fn is_empty(&self) -> bool {
         self.pipelines.runs.is_empty()
+            && self.pipelines.writes.is_empty()
             && self.quads.is_empty()
             && self.quads_through.is_empty()
             && self.lines.is_empty()
@@ -51,10 +55,13 @@ impl Batch<'_> {
 struct Globals {
     view_proj: [[f32; 4]; 4],
     viewport: [f32; 4],
+    world_warp: super::world_warp::WarpUniform,
 }
 
 /// The pipelines and buffers that draw a [`Batch`].
 pub struct WorldPrimitives {
+    /// The world pass's warp (`WorldWarp::uniform`), which primitives bend with.
+    world_warp: super::world_warp::WarpUniform,
     /// Depth tested, then seen through walls.
     quad_pipelines: [wgpu::RenderPipeline; 2],
     line_pipelines: [wgpu::RenderPipeline; 2],
@@ -84,9 +91,29 @@ struct AtlasGroup {
 
 /// Copies bytes into a buffer as part of the frame (the renderer's staging uploads, or the
 /// queue in a test). The callback consumes the bytes before returning; they may be reused.
-pub type Upload<'u> = &'u mut dyn FnMut(&wgpu::Buffer, &[u8]);
+pub type Upload<'u> = &'u mut dyn FnMut(&wgpu::Buffer, u64, &[u8]);
 
 impl WorldPrimitives {
+    /// Bend what the next `prepare` uploads by this warp (`WorldWarp::uniform`; zero is none).
+    pub fn set_world_warp(&mut self, warp: super::world_warp::WarpUniform) {
+        self.world_warp = warp;
+    }
+    /// Sets the 1024-byte vanilla core uniform blocks (`Globals`, `Projection`,
+    /// `DynamicTransforms`, `Fog`) for GLSL mod render pipelines on the next `prepare`.
+    pub(super) fn set_core_blocks(
+        &mut self,
+        pack: &super::core_text::PackBlocks,
+        view: &super::View,
+        pose: Mat4,
+        jitter: Mat4,
+        fog_color: [f32; 4],
+    ) {
+        let data =
+            super::core_lines::uniforms(pack.globals, view, pose, jitter, 1.0, fog_color, pack.fog);
+        if let Ok(bytes) = <[u8; 1024]>::try_from(data.as_slice()) {
+            self.pipelines.set_core_uniforms(bytes);
+        }
+    }
     /// Pipelines drawing into `color_format` over a reversed Depth32Float depth, decoding their
     /// colours where the frame holds linear light (`linear`).
     pub fn new(device: &wgpu::Device, (color_format, linear): (wgpu::TextureFormat, bool)) -> Self {
@@ -228,6 +255,7 @@ impl WorldPrimitives {
             })
         };
         Self {
+            world_warp: [[0.0; 4]; 2],
             quad_pipelines,
             line_pipelines,
             globals: buffer(
@@ -297,7 +325,7 @@ impl WorldPrimitives {
                     mapped_at_creation: false,
                 });
             }
-            upload(&self.indices, bytes);
+            upload(&self.indices, 0, bytes);
         }
     }
 
@@ -335,20 +363,21 @@ impl WorldPrimitives {
                 self.quad_vertices.extend_from_slice(&q[..q.len() / 4 * 4]);
             }
             let bytes: &[u8] = bytemuck::cast_slice(&self.quad_vertices);
-            upload(&self.quads, bytes);
+            upload(&self.quads, 0, bytes);
         }
         if lines[0] + lines[1] > 0 {
             self.line_instances.clear();
             self.line_instances.extend_from_slice(batch.lines);
             self.line_instances.extend_from_slice(batch.lines_through);
             let bytes: &[u8] = bytemuck::cast_slice(&self.line_instances);
-            upload(&self.lines, bytes);
+            upload(&self.lines, 0, bytes);
         }
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
             viewport: [viewport[0] as f32, viewport[1] as f32, 0.0, 0.0],
+            world_warp: self.world_warp,
         };
-        upload(&self.globals, bytemuck::bytes_of(&globals));
+        upload(&self.globals, 0, bytemuck::bytes_of(&globals));
         if self.group.as_ref().is_none_or(|g| g.view != *atlas) {
             self.group = Some(AtlasGroup {
                 view: atlas.clone(),
@@ -502,9 +531,7 @@ mod tests {
     }
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
+        crate::gfx::test_gpu::optional_device().map(|(_, device, queue)| (device, queue))
     }
 
     #[test]
@@ -561,6 +588,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let atlas_view = atlas.create_view(&Default::default());
         let mut primitives =
@@ -582,7 +610,7 @@ mod tests {
         };
         assert!(!primitives.prepare(
             &device,
-            &mut |_, _| panic!("empty frames must not upload"),
+            &mut |_, _, _| panic!("empty frames must not upload"),
             &Batch::default(),
             view_proj,
             [SIZE, SIZE],
@@ -592,7 +620,7 @@ mod tests {
         let mut writes = Vec::new();
         primitives.reserve(
             &device,
-            &mut |buffer, bytes| writes.push((buffer.clone(), bytes.to_vec())),
+            &mut |buffer, _, bytes| writes.push((buffer.clone(), bytes.to_vec())),
             2,
             2,
         );
@@ -618,7 +646,7 @@ mod tests {
         assert_eq!(writes.len(), 1, "setup uploads only indices");
         assert!(primitives.prepare(
             &device,
-            &mut |buffer, bytes| writes.push((buffer.clone(), bytes.to_vec())),
+            &mut |buffer, _, bytes| writes.push((buffer.clone(), bytes.to_vec())),
             &batch,
             view_proj,
             [SIZE, SIZE],
@@ -661,7 +689,7 @@ mod tests {
             let indices = primitives.indices.clone();
             let active = primitives.prepare(
                 &device,
-                &mut |buffer, bytes| {
+                &mut |buffer, _, bytes| {
                     assert_ne!(*buffer, indices, "indices must not be regenerated");
                     queue.write_buffer(buffer, 0, bytes);
                     uploads += 1;
@@ -696,7 +724,7 @@ mod tests {
         let old_indices = primitives.indices.clone();
         primitives.prepare(
             &device,
-            &mut |buffer, bytes| {
+            &mut |buffer, _, bytes| {
                 if buffer.usage().contains(wgpu::BufferUsages::INDEX) {
                     index_upload.extend_from_slice(bytemuck::cast_slice::<u8, u32>(bytes));
                 }
@@ -750,6 +778,7 @@ mod tests {
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let color = texture(
@@ -821,7 +850,7 @@ mod tests {
         let atlas_view = atlas.create_view(&Default::default());
         assert!(primitives.prepare(
             &device,
-            &mut |buffer, bytes| queue.write_buffer(buffer, 0, bytes),
+            &mut |buffer, offset, bytes| queue.write_buffer(buffer, offset, bytes),
             &batch,
             view_proj,
             [SIZE, SIZE],
@@ -848,7 +877,7 @@ mod tests {
         let replacement_view = replacement.create_view(&Default::default());
         primitives.prepare(
             &device,
-            &mut |buffer, bytes| queue.write_buffer(buffer, 0, bytes),
+            &mut |buffer, offset, bytes| queue.write_buffer(buffer, offset, bytes),
             &batch,
             view_proj,
             [SIZE, SIZE],
@@ -858,7 +887,7 @@ mod tests {
         assert_ne!(replacement_group, original_group);
         primitives.prepare(
             &device,
-            &mut |buffer, bytes| queue.write_buffer(buffer, 0, bytes),
+            &mut |buffer, offset, bytes| queue.write_buffer(buffer, offset, bytes),
             &batch,
             view_proj,
             [SIZE, SIZE],

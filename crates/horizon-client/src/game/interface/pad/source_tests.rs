@@ -10,10 +10,24 @@ use horizon_client::held::Source;
 use horizon_client::input_source::{InputHost, InputSource};
 use horizon_client::motion::PlayerMotion;
 use horizon_core::geometry::Vec3;
-use std::cell::Cell;
-use std::rc::Rc;
+use std::sync::Arc;
 use winit::event_loop::ControlFlow;
 use winit::keyboard::{KeyCode, ModifiersState};
+
+/// `std::cell::Cell` over a lock, so a source that shares it with the test is `Send` as `InputSource` asks.
+#[derive(Default)]
+struct Cell<T>(std::sync::Mutex<T>);
+impl<T: Copy> Cell<T> {
+    fn get(&self) -> T {
+        *self.0.lock().unwrap()
+    }
+    fn set(&self, value: T) {
+        *self.0.lock().unwrap() = value;
+    }
+    fn replace(&self, value: T) -> T {
+        std::mem::replace(&mut *self.0.lock().unwrap(), value)
+    }
+}
 
 /// What a test sets a source to answer, and what it saw. Shared with the test, since the game
 /// owns the source.
@@ -29,7 +43,7 @@ struct Script {
     stack_drop: Cell<bool>,
 }
 
-struct Probe(Rc<Script>);
+struct Probe(Arc<Script>);
 
 impl InputSource for Probe {
     fn frame(&mut self, _host: &dyn InputHost) {
@@ -53,8 +67,8 @@ impl InputSource for Probe {
     }
 }
 
-fn install(game: &mut Game) -> Rc<Script> {
-    let script = Rc::new(Script::default());
+fn install(game: &mut Game) -> Arc<Script> {
+    let script = Arc::new(Script::default());
     game.input_source = Some(Box::new(Probe(script.clone())));
     script
 }
@@ -91,7 +105,10 @@ fn a_registered_source_answers_in_the_pads_place() {
         // A click the source makes is a device's, so the native mods' mouse hooks skip it.
         assert!(!game.pad_synthetic_input());
         script.pointer.set(true);
-        assert!(game.pad_synthetic_input(), "the source's click isn't the mouse");
+        assert!(
+            game.pad_synthetic_input(),
+            "the source's click isn't the mouse"
+        );
         script.pointer.set(false);
 
         assert!(!game.input_takes_stack_drop(), "the pad's mark isn't asked");
@@ -178,7 +195,10 @@ fn a_scripted_run_leaves_the_source_unread() {
 
         assert!(!game.input_holds("key.use"), "no hold from the source");
         assert!(!game.input_made_pointer_event(), "no click from the source");
-        assert!(!game.input_takes_stack_drop(), "no stack drop from the source");
+        assert!(
+            !game.input_takes_stack_drop(),
+            "no stack drop from the source"
+        );
 
         assert_eq!(game.input_move(), None, "no move from the source");
         let yaw = game.yaw;
@@ -187,5 +207,33 @@ fn a_scripted_run_leaves_the_source_unread() {
         game.input_frame();
         assert_eq!(script.frames.get(), 0, "the source isn't driven");
         assert!(game.input_source.is_some(), "it stays registered");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn the_hud_facts_read_the_keyboard_jump_a_source_does_not_hold() {
+    playing(|game| {
+        // A registered source holds nothing, and no pad button is down: only
+        // the keyboard holds jump.
+        install(game);
+        game.keys.press(KeyCode::Space, Source::Keyboard);
+        assert!(
+            !game.input_holds("key.jump"),
+            "the source and pad do not hold jump"
+        );
+        let facts = game.hud_status_facts(
+            false,
+            true,
+            true,
+            false,
+            false,
+            horizon_client::hud_layout::ContextualBar::JumpableVehicle,
+        );
+        assert!(facts.jump_key_down, "the keyboard jump reaches the HUD facts");
+        assert!(
+            !facts.jump_charging,
+            "with no jump scale the vehicle is not charging"
+        );
     });
 }

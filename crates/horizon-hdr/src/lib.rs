@@ -3,6 +3,7 @@
 //! without it a compositor may clip or tone-map everything above 1.0 (80 nits)
 //! of an scRGB swapchain.
 
+pub mod vulkan_interop;
 #[cfg(target_os = "linux")]
 pub mod wayland;
 
@@ -125,6 +126,26 @@ fn metadata(peak: f32, black: f32) -> ash::vk::HdrMetadataEXT<'static> {
         // Unknown (CTA-861.3): the game can't know a frame's average ahead of it, and
         // sky or snow can average above paper white; a display may dim against a low one.
         .max_frame_average_light_level(0.0)
+}
+
+/// Creates an empty driver-managed [`wgpu::PipelineCache`] when `device` supports
+/// `PIPELINE_CACHE`. Safe because `data: None` passes no untrusted serialized cache bytes.
+pub fn empty_pipeline_cache(
+    device: &wgpu::Device,
+    label: Option<&str>,
+) -> Option<wgpu::PipelineCache> {
+    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        return None;
+    }
+    // Safety: `data: None` with `fallback: true` allocates a fresh driver-managed cache
+    // without loading any untrusted bytes.
+    Some(unsafe {
+        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+            label,
+            data: None,
+            fallback: true,
+        })
+    })
 }
 
 #[cfg(all(test, not(target_os = "macos")))]

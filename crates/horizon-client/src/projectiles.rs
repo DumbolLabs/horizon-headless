@@ -160,6 +160,50 @@ pub fn thrown_by_item(item: &str) -> Option<&'static ThrownType> {
     thrown_types().iter().find(|t| t.item == item)
 }
 
+/// The blocks `Entity.checkInsideBlocks` visits for a move from `from` to `to`
+/// (`BlockGetter.forEachBlockIntersectedBetween`): the cells the deflated
+/// final box `deflated` swept through, each once, in the sweep's order. A
+/// sweep that used all 16 steps checks the end position once more.
+pub fn swept_cells(from: Vec3, to: Vec3, deflated: Aabb) -> Vec<BlockPos> {
+    let mut cells: Vec<BlockPos> = Vec::new();
+    let mut seen = crate::fast_hash::FxHashSet::default();
+    let mut used = 0;
+    let _ = horizon_core::geometry::sweep_intersected_blocks(
+        from,
+        to,
+        deflated,
+        1_000_000,
+        |p, step| {
+            if step >= 16 {
+                return false;
+            }
+            used = step;
+            if !cells.contains(&p) {
+                cells.push(p);
+            }
+            true
+        },
+    );
+    if used + 1 >= 16 {
+        let _ = horizon_core::geometry::sweep_intersected_blocks(
+            to,
+            to,
+            deflated,
+            1_000_000,
+            |p, step| {
+                if step >= 1 {
+                    return false;
+                }
+                if seen.insert(p) {
+                    cells.push(p);
+                }
+                true
+            },
+        );
+    }
+    cells
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProjectileKind {
     /// Arrow with its base damage, critical flag and tipped/stray/bogged effect.
@@ -171,7 +215,10 @@ pub enum ProjectileKind {
     /// `ThrownTrident` of a mob (a drowned's): flies and sticks with
     /// `AbstractArrow`'s tick; the trident itself is the arrow state's
     /// `pickup_item`.
-    Trident,
+    Trident {
+        /// `AbstractArrow.isCritArrow`, as a summoned trident's `crit` NBT.
+        critical: bool,
+    },
     Snowball,
     Egg,
     EnderPearl,
@@ -237,7 +284,7 @@ impl ProjectileKind {
     /// wind charges, else the default 0.85 of the box height.
     pub fn eye_height(&self) -> f64 {
         match self {
-            Self::Arrow { .. } | Self::Trident => f64::from(0.13_f32),
+            Self::Arrow { .. } | Self::Trident { .. } => f64::from(0.13_f32),
             Self::WindCharge | Self::BreezeWindCharge => 0.0,
             _ => f64::from(self.size() as f32 * 0.85_f32),
         }
@@ -245,7 +292,7 @@ impl ProjectileKind {
     /// The width and height of its entity type's `sized(...)`.
     pub fn size(&self) -> f64 {
         match self {
-            Self::Arrow { .. } | Self::Trident => 0.5,
+            Self::Arrow { .. } | Self::Trident { .. } => 0.5,
             Self::Snowball
             | Self::Egg
             | Self::EnderPearl
@@ -265,7 +312,7 @@ impl ProjectileKind {
     pub fn id(&self) -> &'static str {
         match self {
             Self::Arrow { .. } => "minecraft:arrow",
-            Self::Trident => "minecraft:trident",
+            Self::Trident { .. } => "minecraft:trident",
             Self::Snowball => "minecraft:snowball",
             Self::Egg => "minecraft:egg",
             Self::EnderPearl => "minecraft:ender_pearl",
@@ -308,6 +355,13 @@ pub struct Projectile {
     /// `Projectile.owner`'s UUID, kept while the owner is away (a guest who
     /// left, a mob not loaded): what its save writes as `Owner`.
     pub owner_uuid: Option<[i32; 4]>,
+    /// `ShulkerBullet`'s `Target` UUID (its `EntityReference`), kept until
+    /// the bullet ticks: the game layer resolves it at the top of a ticking
+    /// bullet's tick, and a lookup that answers nothing drops it for good
+    /// (vanilla latches `finalTarget` null), while a save before that first
+    /// tick still writes it as `Target` even with the target away. `None` on
+    /// every other kind.
+    pub target_uuid: Option<[i32; 4]>,
     /// On a server, the guest (by connection) who shot it: `Who::Player`
     /// then means them, not the host.
     pub guest: Option<u32>,
@@ -330,7 +384,20 @@ pub struct Projectile {
     pub left_owner: bool,
     /// Non-arrow Projectile.hasBeenShot, independent of entity age.
     pub has_been_shot: bool,
+    /// `Projectile.canBreak`: the decoded adventure-mode break predicate
+    /// (`AdventureModePredicate`), independent of any item stack the
+    /// projectile carries; saved as the top-level `can_break` key. None
+    /// until a spawn-from-item application or a load sets it.
+    pub can_break: Option<horizon_core::nbt::Tag>,
     shoot_event: Option<Vec3>,
+    /// This tick's fire hurt destroyed the projectile (`ShulkerBullet.hurtServer`
+    /// discards a bullet for any damage, the on-fire tick included): the caller
+    /// plays its hurt sound and particles. Reset at every tick's start.
+    fire_destroyed: bool,
+    /// The destroying hurt was lava's (`Entity.lavaHurt` after `LAVA_IGNITE`),
+    /// so the caller also plays its generic burn sound. Reset with
+    /// [`Self::fire_destroyed`]'s tick.
+    lava_destroyed: bool,
     /// The shooter's bow enchantments (Power, Punch, Flame, Piercing).
     pub bonus: crate::mobs::gear::ArrowBonus,
     /// Arrows' `AbstractArrow` state (ticked by `arrows::tick`).
@@ -344,6 +411,10 @@ pub struct Projectile {
     /// (`deflect` refuses) until it has ticked 5 times. Not saved, so a
     /// loaded one starts again at 5.
     pub no_deflect_ticks: u8,
+    /// `Projectile.lastDeflectedBy`: the mob that last turned this
+    /// projectile (`Entity.deflection`). A second hit on that same mob
+    /// neither deflects again nor runs `onHit`. Not saved.
+    pub last_deflected_by: Option<u32>,
     /// The bubble column tops this tick's `onAboveBubbleColumn` pushes came
     /// from, for their particles (`sendBubbleColumnParticles`); the caller
     /// drains them.
@@ -357,6 +428,7 @@ pub struct Projectile {
     /// `Entity.onGround` (`OnGround` in its save). A projectile moves by
     /// `setPos`, never `Entity.move`, so it keeps what it was loaded with.
     pub on_ground: bool,
+    pub support: horizon_world::ground_support::GroundState,
     /// `Entity.remainingFireTicks`: a thrown projectile that flew through a
     /// fire block burns for 160 ticks, with the flame drawn over it.
     pub fire_ticks: i32,
@@ -383,6 +455,9 @@ pub struct Projectile {
     /// kind's when it is shot (`shoot_own`), which is the same stream since
     /// nothing else draws from it between.
     pub uuid: Option<[i32; 4]>,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`):
+    /// `dims` and `bounds` use it while it holds.
+    pub size_answer: Option<crate::pose::SizeAnswer>,
 }
 /// A new projectile's own random (`Entity.random`) and the UUID its first two
 /// draws make (`Mth.createInsecureUUID`).
@@ -390,6 +465,21 @@ pub fn new_own_random() -> (horizon_core::random::EntityRandom, [i32; 4]) {
     let mut random = horizon_core::random::EntityRandom::own(crate::random_source::entity());
     let uuid = crate::save::insecure_uuid(&mut random);
     (random, uuid)
+}
+/// `AdventureModePredicate.CODEC`'s admitted saved/component form: one
+/// block predicate compound, or a nonempty list of them. Anything else
+/// (a scalar, an empty list) decodes to no predicate.
+pub fn can_break_predicate(tag: &horizon_core::nbt::Tag) -> Option<horizon_core::nbt::Tag> {
+    use horizon_core::nbt::Tag;
+    match tag {
+        Tag::Compound(_) => Some(tag.clone()),
+        Tag::List(list)
+            if !list.is_empty() && list.iter().all(|p| matches!(p, Tag::Compound(_))) =>
+        {
+            Some(tag.clone())
+        }
+        _ => None,
+    }
 }
 /// `ThrownEnderpearl.isAllowedToTeleportOwner(owner, level)` for an owner in
 /// the pearl's own dimension: vanilla reaches
@@ -426,9 +516,24 @@ pub fn stuck_speed_of(name: &str) -> Option<Vec3> {
 }
 pub trait ProjectileWorld {
     fn clip(&self, from: Vec3, to: Vec3) -> Option<(Vec3, [i32; 3], [i32; 3])>;
+    /// [`Self::clip`], and whether its hit is the world border's
+    /// (`BlockHitResult.isWorldBorderHit`); a world with no border never says so.
+    fn clip_with_border_flag(
+        &self,
+        from: Vec3,
+        to: Vec3,
+    ) -> (Option<(Vec3, [i32; 3], [i32; 3])>, bool) {
+        (self.clip(from, to), false)
+    }
     /// `Entity.isInWater` as `updateFluidInteraction` sets it: some water
     /// block's surface reaches the bottom of the box (deflated by 0.001).
     fn in_water(&self, bounds: Aabb) -> bool;
+    /// `Entity.isInLava` as `updateFluidInteraction` sets it, for the box:
+    /// `Entity.baseTick` holds its on-fire damage in lava, and lava ignites
+    /// (and hurts) what `applyEffectsFromBlocks` reaches.
+    fn in_lava(&self, _bounds: Aabb) -> bool {
+        false
+    }
     /// `velocity` after the currents of the water and the lava the box
     /// touches (`EntityFluidInteraction.applyCurrentTo`): a projectile is
     /// pushed by fluids like any entity (`Entity.isPushedByFluid`).
@@ -473,6 +578,51 @@ pub trait ProjectileWorld {
     fn stuck_speed(&self, _p: [i32; 3]) -> Option<Vec3> {
         None
     }
+    /// The block at `p` is a honey block (`HoneyBlock.entityInside`).
+    fn honey(&self, _p: [i32; 3]) -> bool {
+        false
+    }
+    /// `Level.hasChunkAt` at a block position: the hurting-projectile
+    /// discard's chunk condition (`AbstractHurtingProjectile.tick`).
+    fn has_chunk_at(&self, _p: [i32; 3]) -> bool {
+        true
+    }
+}
+/// `HoneyBlock.isSlidingDown` then `doSlideMovement` for the honey block at
+/// `pos` and an entity `width` wide (a float in vanilla) moving at `velocity`:
+/// off the ground, below the block's top, falling faster than -0.08 by
+/// `getOldDeltaY` (the motion as before an `Entity` gravity step, whatever the
+/// entity's own gravity) and outside its inset shape, it slides at
+/// `getNewDeltaY(-0.05)`, its horizontal scaled by `-0.05 / getOldDeltaY`
+/// below -0.13. The new motion, or None; the caller resets the fall. The
+/// slide's sound and entity event 53 are not a projectile's
+/// (`doesEntityDoHoneyBlockSlideEffects`).
+pub fn honey_slide(
+    velocity: Vec3,
+    position: Vec3,
+    on_ground: bool,
+    width: f64,
+    pos: [i32; 3],
+) -> Option<Vec3> {
+    let old_delta_y = |dy: f64| dy / f64::from(0.98_f32) + 0.08;
+    let new_delta_y = |dy: f64| (dy - 0.08) * f64::from(0.98_f32);
+    let [x, y, z] = pos.map(f64::from);
+    if on_ground || position.y > y + 0.9375 - 1.0e-7 || old_delta_y(velocity.y) >= -0.08 {
+        return None;
+    }
+    let dx = (x + 0.5 - position.x).abs();
+    let dz = (z + 0.5 - position.z).abs();
+    let overlap = 0.4375 + f64::from(width as f32 / 2.0);
+    if dx + 1.0e-7 <= overlap && dz + 1.0e-7 <= overlap {
+        return None;
+    }
+    let old = old_delta_y(velocity.y);
+    Some(if old < -0.13 {
+        let factor = -0.05 / old;
+        Vec3::new(velocity.x * factor, new_delta_y(-0.05), velocity.z * factor)
+    } else {
+        Vec3::new(velocity.x, new_delta_y(-0.05), velocity.z)
+    })
 }
 /// `CollisionGetter.clipIncludingBorder` over a block clip's result: a ray
 /// from inside the world border whose hit (or end, on a miss) lies outside it
@@ -485,12 +635,43 @@ pub fn clip_including_border(
     to: Vec3,
     bounds: [f64; 4],
 ) -> Option<(Vec3, [i32; 3], [i32; 3])> {
+    let end = hit.map_or(to, |h| h.0);
+    match border_stop(from, end, bounds) {
+        Some(stop) => Some(stop.hit()),
+        None => hit,
+    }
+}
+/// Where `CollisionGetter.clipIncludingBorder` stops a ray on the world
+/// border: a hit whose `BlockHitResult.isWorldBorderHit` is true.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BorderStop {
+    /// `WorldBorder.clampVec3ToBound` of the clip's end.
+    pub at: Vec3,
+    /// `BlockPos.containing(at)`.
+    pub block: BlockPos,
+    /// `Direction.getApproximateNearest` of the travel.
+    pub face: Direction,
+}
+impl BorderStop {
+    /// The stop as a block clip's (location, block, face normal).
+    pub fn hit(self) -> (Vec3, [i32; 3], [i32; 3]) {
+        (
+            self.at,
+            [self.block.x, self.block.y, self.block.z],
+            self.face.normal(),
+        )
+    }
+}
+/// `CollisionGetter.clipIncludingBorder`'s border test on a block clip that
+/// ran from `from` to `end` (its hit location, or its end on a miss): a ray
+/// from inside the border whose end lies outside stops on the border. None
+/// when the border does not stop it. `bounds` is [minX, minZ, maxX, maxZ].
+pub fn border_stop(from: Vec3, end: Vec3, bounds: [f64; 4]) -> Option<BorderStop> {
     let [min_x, min_z, max_x, max_z] = bounds;
     // WorldBorder.isWithinBounds(x, z): the far edges are outside.
     let within = |p: Vec3| p.x >= min_x && p.x < max_x && p.z >= min_z && p.z < max_z;
-    let end = hit.map_or(to, |h| h.0);
     if !within(from) || within(end) {
-        return hit;
+        return None;
     }
     // Mth.clamp, up to 1.0E-5F inside the far edges.
     let clamp = |v: f64, low: f64, high: f64| if v < low { low } else { v.min(high) };
@@ -502,8 +683,23 @@ pub fn clip_including_border(
     );
     let face =
         Direction::approximate_nearest(Vec3::new(end.x - from.x, end.y - from.y, end.z - from.z));
-    let pos = BlockPos::containing(at);
-    Some((at, [pos.x, pos.y, pos.z], face.normal()))
+    Some(BorderStop {
+        at,
+        block: BlockPos::containing(at),
+        face,
+    })
+}
+/// The world border's branch of `Projectile.hitTargetOrDeflectSelf`, for a
+/// projectile whose `shouldBounceOnWorldBorder` is true (`AbstractArrow`,
+/// `FishingHook`): `deflect(REVERSE, null, owner, false, 0.2)`. The yaw turns `170 +
+/// nextFloat * 20` (one draw from the projectile's random) and the movement
+/// goes back at a tenth (`-0.2 * 0.5` per axis). `onHit` never runs: no hit
+/// sound, no sticking. Returns the new movement and the degrees of the turn.
+pub fn border_bounce(velocity: Vec3, random: &mut impl RandomSource) -> (Vec3, f32) {
+    match Turn::Reverse.apply(velocity, [0.2; 3], random) {
+        Some(turned) => turned,
+        None => (velocity, 0.0),
+    }
 }
 /// Direction steps by 3D data value: down, up, north, south, west, east.
 pub const STEPS: [[i32; 3]; 6] = [
@@ -528,7 +724,7 @@ impl crate::entity_rules::EntityRules for Projectile {
     /// Each projectile class's `getDefaultGravity`.
     fn get_default_gravity(&self) -> f64 {
         match &self.kind {
-            ProjectileKind::Arrow { .. } | ProjectileKind::Trident => 0.05,
+            ProjectileKind::Arrow { .. } | ProjectileKind::Trident { .. } => 0.05,
             ProjectileKind::SmallFireball
             | ProjectileKind::LargeFireball { .. }
             | ProjectileKind::DragonFireball
@@ -583,12 +779,50 @@ pub fn egg_chicken_variant(stack: &crate::items::ItemStack) -> u8 {
     });
     crate::mobs::finalize::variant_index(crate::mobs::Species::Chicken, name)
 }
+/// A stack's `minecraft:can_break` component as a projectile predicate
+/// (`Projectile.applyImplicitComponents`): the component's own tag, when it
+/// is one a predicate codec would read.
+pub fn can_break_from_stack(stack: &crate::items::ItemStack) -> Option<horizon_core::nbt::Tag> {
+    stack
+        .data()
+        .and_then(|d| d.other("minecraft:can_break"))
+        .and_then(can_break_predicate)
+}
 impl Projectile {
+    /// Vanilla `[width, height, eye_height]` from `self.kind`.
+    pub fn vanilla_dims(&self) -> [f32; 3] {
+        let size = self.kind.size() as f32;
+        [size, size, self.kind.eye_height() as f32]
+    }
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    pub fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    pub fn width(&self) -> f32 {
+        self.dims()[0]
+    }
+    pub fn height(&self) -> f32 {
+        self.dims()[1]
+    }
+    pub fn eye_height(&self) -> f64 {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .map_or_else(|| self.kind.eye_height(), |[_, _, e]| f64::from(e))
+    }
     /// `Entity.getBoundingBox`: its type's square box standing on its position,
-    /// a wind charge's 0.15 lower (`AbstractWindCharge.makeBoundingBox`).
+    /// a wind charge's 0.15 lower (`AbstractWindCharge.makeBoundingBox`), or the
+    /// `entity_size` answer while it holds.
     pub fn bounds(&self) -> Aabb {
-        let (p, half) = (self.position, self.kind.size() / 2.0);
-        let height = self.kind.size();
+        self.bounds_at(self.position)
+    }
+    /// This projectile's box standing at p (makeBoundingBox).
+    fn bounds_at(&self, p: Vec3) -> Aabb {
+        let [w, h, _] = self.dims();
+        let (half, height) = (f64::from(w) / 2.0, f64::from(h));
         let bottom = match self.kind {
             ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge => {
                 p.y - f64::from(0.15_f32)
@@ -600,12 +834,39 @@ impl Projectile {
             Vec3::new(p.x + half, bottom + height, p.z + half),
         )
     }
+    /// Projectile.checkLeftOwner: the owner is left once this projectile's box at the given
+    /// position, widened along its motion and inflated by one block, meets no box of its owner
+    /// (here the target box of the owner or of its vehicle). Vanilla runs it in Projectile.tick
+    /// after the move, so it governs the next tick's search; the shulker bullet's runs before its
+    /// search, and the call below keeps Horizon's later tick for it.
+    fn refresh_left_owner(&mut self, w: &impl ProjectileWorld, at: Vec3) {
+        if self.left_owner {
+            return;
+        }
+        let Some(owner) = self.collision_owner() else {
+            self.left_owner = true;
+            return;
+        };
+        let owner_box = w
+            .targets()
+            .iter()
+            .find(|(who, _)| *who == owner)
+            .map(|(_, b)| *b);
+        let expanded = self
+            .bounds_at(at)
+            .expand_towards(self.velocity)
+            .inflate(Vec3::new(1.0, 1.0, 1.0));
+        self.left_owner = owner_box.is_none_or(|b| !expanded.intersects(b));
+    }
     /// The collision target of the owner, independent of living damage credit.
     pub fn collision_owner(&self) -> Option<Who> {
         self.owner_vehicle.map(Who::Mob).or(self.owner)
     }
     pub fn new(kind: ProjectileKind, position: Vec3, owner: Option<Who>) -> Self {
-        let kind_is_arrow = matches!(kind, ProjectileKind::Arrow { .. } | ProjectileKind::Trident);
+        let kind_is_arrow = matches!(
+            kind,
+            ProjectileKind::Arrow { .. } | ProjectileKind::Trident { .. }
+        );
         // `Fireball.defineSynchedData`: DATA_ITEM_STACK starts as a fire charge.
         let item = kind
             .is_item_fireball()
@@ -635,6 +896,7 @@ impl Projectile {
             owner,
             owner_vehicle: None,
             owner_uuid: None,
+            target_uuid: None,
             guest: None,
             position,
             previous: position,
@@ -648,15 +910,20 @@ impl Projectile {
             stuck_speed: Vec3::ZERO,
             left_owner: false,
             has_been_shot: false,
+            can_break: None,
             shoot_event: None,
+            fire_destroyed: false,
+            lava_destroyed: false,
             bonus: Default::default(),
             acceleration,
             needs_sync: false,
             no_deflect_ticks,
+            last_deflected_by: None,
             bubble_surfaces: Vec::new(),
             touching_water: false,
             no_gravity: false,
             on_ground: false,
+            support: Default::default(),
             fire_ticks: 0,
             // Entity.random: seeded unpredictably, the position stands in.
             random: OwnRandom(random),
@@ -667,6 +934,7 @@ impl Projectile {
             item,
             arrow: kind_is_arrow.then(|| Box::new(crate::arrows::ArrowState::new())),
             uuid: Some(uuid),
+            size_answer: None,
         }
     }
     /// Entity box (`EntityType.sized` cube of `kind.size()`), as `bounds`.
@@ -731,11 +999,18 @@ impl Projectile {
     }
     /// `AbstractArrow.isCritArrow`.
     pub fn critical(&self) -> bool {
-        matches!(self.kind, ProjectileKind::Arrow { critical: true, .. })
+        matches!(
+            self.kind,
+            ProjectileKind::Arrow { critical: true, .. }
+                | ProjectileKind::Trident { critical: true }
+        )
     }
     pub fn set_critical(&mut self, value: bool) {
-        if let ProjectileKind::Arrow { critical, .. } = &mut self.kind {
-            *critical = value;
+        match &mut self.kind {
+            ProjectileKind::Arrow { critical, .. } | ProjectileKind::Trident { critical } => {
+                *critical = value;
+            }
+            _ => {}
         }
     }
     /// `AbstractArrow.tick`: critical streaks and submerged bubble trails.
@@ -793,10 +1068,13 @@ impl Projectile {
                 | ProjectileKind::Thrown(_)
         )
     }
-    /// `Entity.isOnFire`. `WitherSkull.isOnFire` always returns false.
+    /// `Entity.isOnFire`. `WitherSkull.isOnFire` and `ShulkerBullet.isOnFire`
+    /// always return false.
     pub fn on_fire(&self) -> bool {
-        !matches!(self.kind, ProjectileKind::WitherSkull { .. })
-            && (self.fire_ticks > 0 || self.synced_fire)
+        !matches!(
+            self.kind,
+            ProjectileKind::WitherSkull { .. } | ProjectileKind::ShulkerBullet { .. }
+        ) && (self.fire_ticks > 0 || self.synced_fire)
     }
     /// `Entity.igniteForTicks`: the longer fire wins.
     pub fn ignite_for_ticks(&mut self, ticks: i32) {
@@ -816,10 +1094,14 @@ impl Projectile {
             None => self.ignite_for_ticks((seconds * 20.0).floor() as i32),
         }
     }
-    /// `Entity.baseTick` counts down active fire after block effects. The two
-    /// item fireballs then renew their own flame in `AbstractHurtingProjectile.tick`.
+    /// `Entity.baseTick` counts down active fire after block effects, for the
+    /// kinds whose tick applies the blocks' effects before `Projectile.tick`
+    /// (`ThrowableProjectile`, `AbstractHurtingProjectile`). `LlamaSpit` and
+    /// `ShulkerBullet` run the base tick first instead ([`Self::fire_base_tick`]),
+    /// and llama spit never applies block effects. The two item fireballs then
+    /// renew their own flame in `AbstractHurtingProjectile.tick`.
     fn fire_tick(&mut self, w: &impl ProjectileWorld, client_side: bool) {
-        if !(self.is_thrown()
+        if !((self.is_thrown() && self.kind != ProjectileKind::LlamaSpit)
             || self.kind == ProjectileKind::ExperienceBottle
             || self.is_fireball()
             || matches!(
@@ -840,10 +1122,16 @@ impl Projectile {
                 self.ignite_for_ticks(160);
             }
         }
+        if w.in_lava(self.bounds()) {
+            // LavaFluid.entityInside's LAVA_IGNITE (`Entity.lavaIgnite`, 15 s).
+            // Its lava hurt does nothing to these kinds (`Projectile.hurtServer`
+            // only marks them hurt, a hurting projectile's refuses it outright).
+            self.ignite_for_ticks(300);
+        }
         if w.in_water(self.bounds()) {
             self.clear_fire();
         }
-        let sync_fire = !client_side && self.kind != ProjectileKind::LlamaSpit;
+        let sync_fire = !client_side;
         let burning =
             self.fire_ticks > 0 && !matches!(self.kind, ProjectileKind::WitherSkull { .. });
         if sync_fire && !burning && self.fire_ticks <= previous_fire_ticks {
@@ -862,6 +1150,87 @@ impl Projectile {
         if self.kind.is_item_fireball() {
             self.ignite_for_ticks(20);
         }
+    }
+    /// `Entity.baseTick`'s fire step for the kinds whose tick calls
+    /// `Projectile.tick` before moving (`LlamaSpit`, `ShulkerBullet`): on-fire
+    /// damage at every 20th remaining tick (held in lava), then the countdown,
+    /// then the shared on-fire flag. Returns true when the damage destroyed
+    /// the projectile: `ShulkerBullet.hurtServer` discards a bullet for any
+    /// damage (an `Invulnerable` bullet included, its hurt reads no immunity),
+    /// while llama spit's `Projectile.hurtServer` only marks it hurt. The lava
+    /// hold reads `Entity.isInLava` (`!firstTick && isInFluid(LAVA)`): a
+    /// projectile that has not ticked yet (`age` 0, as `tick_inner` has not
+    /// raised it) is never in lava for the hold, so a first-tick bullet in
+    /// lava burns up before it moves instead of after.
+    fn fire_base_tick(&mut self, w: &impl ProjectileWorld, client_side: bool) -> bool {
+        if client_side {
+            // `Entity.baseTick` off a server level only clears the fire; the
+            // synced flag rides the server's packets.
+            self.clear_fire();
+            return false;
+        }
+        let mut destroyed = false;
+        if self.fire_ticks > 0 {
+            if self.fire_ticks % 20 == 0
+                && (self.age == 0 || !w.in_lava(self.bounds()))
+                && matches!(self.kind, ProjectileKind::ShulkerBullet { .. })
+            {
+                destroyed = true;
+            }
+            self.fire_ticks -= 1;
+        }
+        self.synced_fire = self.fire_ticks > 0 || self.has_visual_fire;
+        if destroyed {
+            self.fire_destroyed = true;
+        }
+        destroyed
+    }
+    /// `Entity.applyEffectsFromBlocks` for a shulker bullet, after its move:
+    /// a fire block or lava ignites it and its hurt (`inFire`, `lavaHurt`)
+    /// destroys it, water extinguishes it, and otherwise its fire is reset —
+    /// a bullet always reports `isOnFire` false, so the reset runs unless a
+    /// block ignited it this tick. Returns true when a hurt destroyed it.
+    fn fire_bullet_effects(&mut self, w: &impl ProjectileWorld, client_side: bool) -> bool {
+        let previous_fire_ticks = self.fire_ticks;
+        if self.in_fire(w) {
+            // BaseFireBlock.fireIgnite, then its `runAfter` hurt.
+            if self.fire_ticks < 0 {
+                self.fire_ticks += 1;
+            }
+            if self.fire_ticks >= 0 {
+                self.ignite_for_ticks(160);
+            }
+            if !client_side {
+                self.fire_destroyed = true;
+                return true;
+            }
+        }
+        if w.in_lava(self.bounds()) {
+            // LavaFluid's LAVA_IGNITE, then `lavaHurt` in its `runAfter`.
+            self.ignite_for_ticks(300);
+            if !client_side {
+                self.fire_destroyed = true;
+                self.lava_destroyed = true;
+                return true;
+            }
+        }
+        if w.in_water(self.bounds()) {
+            self.clear_fire();
+        }
+        if !client_side && self.fire_ticks <= previous_fire_ticks {
+            self.fire_ticks = 0;
+        }
+        false
+    }
+    /// Drain this tick's fire destruction: the caller plays the bullet's
+    /// hurt sound and particles (`ShulkerBullet.hurtServer`).
+    pub fn take_fire_destroyed(&mut self) -> bool {
+        std::mem::take(&mut self.fire_destroyed)
+    }
+    /// Drain whether this tick's destroying hurt was lava's: the caller then
+    /// also plays `Entity.lavaHurt`'s generic burn sound.
+    pub fn take_lava_destroyed(&mut self) -> bool {
+        std::mem::take(&mut self.lava_destroyed)
     }
     /// `Entity.checkInsideBlocks`: the blocks under the box, deflated by 1e-7
     /// so a box sitting exactly on a block boundary is not inside it.
@@ -1077,12 +1446,89 @@ impl Projectile {
         self.pitch = (pitch % 360.0).clamp(-90.0, 90.0);
         self
     }
-    /// `ThrownEgg`'s item: what its hatchlings' variant comes from.
-    pub fn set_egg_item(&mut self, stack: &crate::items::ItemStack) {
-        if self.kind == ProjectileKind::Egg {
-            self.egg_variant = Some(egg_chicken_variant(stack));
-            self.set_thrown_item(stack);
+    /// `AbstractArrow(type, mob, level, pickupItemStack, ...)`: the stack the
+    /// arrow (or a mob's trident) was shot as, with the implicit components it
+    /// carries applied (`Projectile.canBreak` from `minecraft:can_break`).
+    /// Only an arrow-family projectile applies them, as vanilla's
+    /// `AbstractArrow` constructor does; a throwable or hurting projectile
+    /// dispensed from the same stack (`set_thrown_stack`) never does.
+    pub fn set_arrow_item(&mut self, item: &crate::items::ItemStack) {
+        if let Some(a) = self.arrow.as_mut() {
+            a.set_item(item);
+            self.can_break = can_break_from_stack(item);
         }
+    }
+    /// `Snowball(level, owner, stack)` / `ThrownEgg(level, owner, stack)` /
+    /// `ThrownEnderpearl(level, owner, stack)` /
+    /// `ThrownExperienceBottle(level, owner, stack)`: the stack it is thrown
+    /// or dispensed as (`ThrowableItemProjectile.setItem`), which its break
+    /// crumbs and its drawing read back, and for an egg the variant its
+    /// hatchlings get. The other kinds keep no stack here.
+    pub fn set_thrown_stack(&mut self, stack: &crate::items::ItemStack) {
+        match self.kind {
+            ProjectileKind::Egg => {
+                self.egg_variant = Some(egg_chicken_variant(stack));
+                self.set_thrown_item(stack);
+            }
+            ProjectileKind::Snowball
+            | ProjectileKind::EnderPearl
+            | ProjectileKind::ExperienceBottle
+            | ProjectileKind::Thrown(_) => self.set_thrown_item(stack),
+            _ => {}
+        }
+    }
+    /// `ThrowableItemProjectile.getDefaultItem`: the item a thrown kind
+    /// flies as until it is given one. A mod's type flies as its own item;
+    /// the vanilla kinds' entity ids are their items' ids (`minecraft:egg`
+    /// the item egg, `minecraft:ender_pearl` the item ender pearl, and so
+    /// on). None for the kinds that are no `ThrowableItemProjectile` (a
+    /// thrown potion keeps its stack in its kind instead).
+    pub fn thrown_default_item(&self) -> Option<&'static str> {
+        match &self.kind {
+            ProjectileKind::Snowball
+            | ProjectileKind::Egg
+            | ProjectileKind::EnderPearl
+            | ProjectileKind::ExperienceBottle => Some(self.kind.id()),
+            ProjectileKind::Thrown(t) => Some(t.item),
+            _ => None,
+        }
+    }
+    /// Whether the carried stack is not the kind's default item (or carries
+    /// components, or is not one of it): a server syncs it as
+    /// `ThrowableItemProjectile.DATA_ITEM_STACK`, a plain one being the
+    /// client's default already.
+    pub fn thrown_stack_differs_from_default(&self) -> bool {
+        let Some(default) = self.thrown_default_item() else {
+            return false;
+        };
+        self.item
+            .as_ref()
+            .is_some_and(|i| &*i.item != default || i.count != 1 || i.extra.is_some())
+    }
+    /// `ThrowableItemProjectile.getItem`: the stack it was thrown, loaded
+    /// or synced as, and its kind's own item (`getDefaultItem`) until it
+    /// was given one. None for the kinds that are no
+    /// `ThrowableItemProjectile` (a thrown potion keeps its stack in its
+    /// kind instead).
+    pub fn thrown_stack(&self) -> Option<crate::items::ItemStack> {
+        let default = self.thrown_default_item()?;
+        Some(
+            self.item
+                .clone()
+                .unwrap_or_else(|| crate::items::ItemStack::new(default, 1)),
+        )
+    }
+    /// `Entity.applyComponentsFromItemStack`'s `Projectile` slice
+    /// (`applyImplicitComponentIfPresent(CAN_BREAK)`): an arrow-family
+    /// projectile made from an item stack takes the stack's `can_break`
+    /// component as its break predicate. `AbstractArrow`'s pickup
+    /// constructor calls it on the ammo stack; the throwable and fireball
+    /// constructors do not, so only arrow-family spawns call this.
+    pub fn apply_can_break_from_stack(&mut self, stack: &crate::items::ItemStack) {
+        self.can_break = stack
+            .data()
+            .and_then(|d| d.other("minecraft:can_break"))
+            .and_then(can_break_predicate);
     }
     /// `ThrowableItemProjectile.setItem`: one of the stack, which the save
     /// writes back as `Item`.
@@ -1405,15 +1851,7 @@ impl Projectile {
                 }
             }
         }
-        if !self.left_owner {
-            let owner_box = w
-                .targets()
-                .iter()
-                .find(|(who, _)| Some(*who) == self.collision_owner())
-                .map(|(_, b)| *b);
-            self.left_owner =
-                owner_box.is_none_or(|b| !b.inflate(Vec3::new(1.0, 1.0, 1.0)).contains(from));
-        }
+        self.refresh_left_owner(w, from);
         if impact && let Some((who, at, _)) = best {
             self.position = at;
             return (false, Hit::Entity { who, at });
@@ -1485,7 +1923,11 @@ impl Projectile {
 
     /// One tick: returns whether to keep the projectile and what it hit.
     pub fn tick(&mut self, w: &impl ProjectileWorld) -> (bool, Hit) {
-        horizon_threads::work::set_entity(horizon_threads::work::entity_id(self.kind.id()));
+        horizon_threads::work::set_chunk(
+            horizon_core::jmath::floor_i32(self.position.x) >> 4,
+            horizon_core::jmath::floor_i32(self.position.z) >> 4,
+        );
+        horizon_threads::work::set_entity(horizon_threads::work::entity_id(self.entity_type()));
         self.tick_with(w, true, false)
     }
     /// One tick of a server's projectile on its client: [`tick`](Self::tick),
@@ -1505,6 +1947,8 @@ impl Projectile {
                 self.kind,
                 ProjectileKind::SmallFireball
                     | ProjectileKind::LargeFireball { .. }
+                    // DragonFireball keeps AbstractHurtingProjectile.tick.
+                    | ProjectileKind::DragonFireball
                     | ProjectileKind::WitherSkull { .. }
                     | ProjectileKind::WindCharge
                     | ProjectileKind::BreezeWindCharge
@@ -1533,6 +1977,14 @@ impl Projectile {
             }
         }
     }
+    /// [`honey_slide`] for this projectile; true when it slid, and the caller
+    /// resets its fall (an arrow keeps its own).
+    pub fn honey_slide(&mut self, pos: [i32; 3]) -> bool {
+        let width = self.kind.size();
+        honey_slide(self.velocity, self.position, self.on_ground, width, pos)
+            .map(|v| self.velocity = v)
+            .is_some()
+    }
     /// `Projectile.onAboveBubbleColumn` / `onInsideBubbleColumn`: unlike
     /// `Entity`'s, a projectile's pushes are not clamped.
     fn bubble_column_push(&mut self, drag: bool, surface: bool, at: [i32; 3]) {
@@ -1551,60 +2003,43 @@ impl Projectile {
             (false, false) => 0.06,
         };
     }
-    /// `applyEffectsFromBlocks`' bubble columns (`Entity.checkInsideBlocks`):
-    /// the blocks the box swept through from `from`, each once, pushing when
-    /// the move was long or the final box (deflated by 1e-5F) is inside it.
+    /// `applyEffectsFromBlocks`' bubble columns and honey blocks
+    /// (`Entity.checkInsideBlocks`): the blocks the box swept through from
+    /// `from`, each once. A bubble column pushes when the move was long or the
+    /// final box (deflated by 1e-5F) is inside it; honey doesn't read that.
     pub fn bubble_columns_along(&mut self, w: &impl ProjectileWorld, from: Vec3) {
-        self.bubble_columns_since(from, |p| w.bubble_column(p));
+        self.bubble_columns_since(from, |p| w.bubble_column(p), |p| w.honey(p), true);
     }
     /// [`bubble_columns_along`](Self::bubble_columns_along) with the bubble
-    /// columns read by `column`, for a move made by something else: a
-    /// piston's push applies the block effects too (`moveEntityByPiston`'s
-    /// `applyEffectsFromBlocks`).
+    /// columns read by `column` and the honey blocks by `honey`, for a move
+    /// made by something else: a piston's push applies the block effects too
+    /// (`moveEntityByPiston`'s `applyEffectsFromBlocks`). Without `columns`
+    /// (an arrow in the ground: `AbstractArrow.onInsideBubbleColumn` returns)
+    /// only the honey acts.
     pub fn bubble_columns_since(
         &mut self,
         from: Vec3,
         column: impl Fn([i32; 3]) -> Option<(bool, bool)>,
+        honey: impl Fn([i32; 3]) -> bool,
+        columns: bool,
     ) {
         let to = self.position;
         let eps = f64::from(1.0e-5_f32);
         let deflated = self.bounds().deflate(Vec3::new(eps, eps, eps));
         let far = from.distance_squared(to) > 0.999_990_000_000_252_6f64 * 0.999_990_000_000_252_6;
-        let mut cells = Vec::new();
-        let mut used = 0;
-        let _ = horizon_core::geometry::sweep_intersected_blocks(
-            from,
-            to,
-            deflated,
-            1_000_000,
-            |p, step| {
-                if step >= 16 {
-                    return false;
-                }
-                used = step;
-                cells.push(p);
-                true
-            },
-        );
-        // A sweep that used all 16 steps checks the end position once more.
-        if used + 1 >= 16 {
-            let _ = horizon_core::geometry::sweep_intersected_blocks(
-                to,
-                to,
-                deflated,
-                1_000_000,
-                |p, step| {
-                    if step >= 1 {
-                        return false;
+        // Each block once, in the sweep's order.
+        for p in swept_cells(from, to, deflated) {
+            if honey([p.x, p.y, p.z]) {
+                // HoneyBlock.doSlideMovement ends with resetFallDistance.
+                if self.honey_slide([p.x, p.y, p.z]) {
+                    self.fall_distance = 0.0;
+                    if let Some(arrow) = self.arrow.as_mut() {
+                        arrow.fall_distance = 0.0;
                     }
-                    cells.push(p);
-                    true
-                },
-            );
-        }
-        // Each block once, in the sweep's order: a handful of cells, no set.
-        for (i, &p) in cells.iter().enumerate() {
-            if cells[..i].contains(&p) {
+                }
+                continue;
+            }
+            if !columns {
                 continue;
             }
             let Some((drag, surface)) = column([p.x, p.y, p.z]) else {
@@ -1631,6 +2066,8 @@ impl Projectile {
         impact: bool,
         client_side: bool,
     ) -> (bool, Hit) {
+        self.fire_destroyed = false;
+        self.lava_destroyed = false;
         // LlamaSpit and ShulkerBullet call Projectile.tick before moving;
         // ThrowableProjectile and AbstractHurtingProjectile call it afterwards.
         let base_first = matches!(
@@ -1639,6 +2076,13 @@ impl Projectile {
         );
         if base_first {
             self.tick_shoot_event();
+            // `Projectile.tick`'s base tick, fire step included, before the
+            // move: a bullet on-fire damage destroys (before it can move or
+            // hit, as vanilla's discarded bullet still goes through the
+            // motions but lands on nothing).
+            if self.fire_base_tick(w, client_side) {
+                return (false, Hit::None);
+            }
         }
         self.bubble_surfaces.clear();
         // `ThrowableProjectile.tick` begins with `handleFirstTickBubbleColumn`,
@@ -1648,14 +2092,24 @@ impl Projectile {
             self.first_tick_bubble_column(w);
         }
         let from = self.position;
-        let result = self.tick_inner(w, impact);
+        let mut result = self.tick_inner(w, impact, client_side);
         if self.applies_block_effects() {
             self.bubble_columns_along(w, from);
         }
         // The block sweep runs at the batch that ticks the projectile
         // (Game::sweep_projectile_inside), where the level host for a part's
         // contact is: this tick's world view is read-only.
-        self.fire_tick(w, client_side);
+        if matches!(self.kind, ProjectileKind::ShulkerBullet { .. }) {
+            // `ShulkerBullet.tick` applies the blocks' effects after its move
+            // and before its hit lands: a fire or lava hurt discards the
+            // bullet, so the hit it computed never happens.
+            if self.fire_bullet_effects(w, client_side) {
+                result = (false, Hit::None);
+            }
+        } else if !base_first {
+            self.fire_tick(w, client_side);
+        }
+        // LlamaSpit applies no block effects: its base tick already ran.
         self.stuck_tick(w, from);
         if !base_first {
             self.tick_shoot_event();
@@ -1733,7 +2187,22 @@ impl Projectile {
     fn target_allowed(&self, who: Who) -> bool {
         self.can_hit_entity(who, |_, _| true)
     }
-    fn tick_inner(&mut self, w: &impl ProjectileWorld, impact: bool) -> (bool, Hit) {
+    fn tick_inner(
+        &mut self,
+        w: &impl ProjectileWorld,
+        impact: bool,
+        client_side: bool,
+    ) -> (bool, Hit) {
+        // `AbstractHurtingProjectile.tick`: on the server a hurting
+        // projectile in a chunk that is gone is discarded. (Its owner
+        // clause never fires: `getOwner()` reads a removed owner as no
+        // owner, so the chunk check alone decides, as in vanilla.)
+        if self.is_hurting() && !client_side {
+            let at = horizon_core::position::BlockPos::containing(self.position);
+            if !w.has_chunk_at([at.x, at.y, at.z]) {
+                return (false, Hit::None);
+            }
+        }
         // `Entity.setOldPosAndRot` (the previous position and rotation the
         // renderer interpolates from), kept across the `impact` flag's arrival
         // from #6279.
@@ -1760,7 +2229,7 @@ impl Projectile {
                 self.apply_hurting_inertia(water);
             }
             // Arrows and tridents tick with `arrows::tick`.
-            ProjectileKind::Arrow { .. } | ProjectileKind::Trident => {}
+            ProjectileKind::Arrow { .. } | ProjectileKind::Trident { .. } => {}
             // LlamaSpit.tick: gone in water; drag and gravity follow the move.
             ProjectileKind::LlamaSpit => {
                 if water {
@@ -1808,16 +2277,19 @@ impl Projectile {
                 }
             }
         }
-        if !self.left_owner {
-            // Leave the owner once no target box (the owner's) contains us.
-            let owner_box = w
-                .targets()
-                .iter()
-                .find(|(who, _)| Some(*who) == self.collision_owner())
-                .map(|(_, b)| *b);
-            self.left_owner = owner_box
-                .is_none_or(|b| !b.inflate(Vec3::new(1.0, 1.0, 1.0)).contains(self.position));
-        }
+        // Projectile.tick's checkLeftOwner runs after the move, at the position it ends at (the
+        // hit's location on a hit): the owner is left for the next tick's search once the widened
+        // box there meets none of the owner's.
+        let end_at = if impact {
+            match (&best, &block) {
+                (Some((_, at, _)), _) => *at,
+                (None, Some((at, _, _))) => *at,
+                (None, None) => to,
+            }
+        } else {
+            to
+        };
+        self.refresh_left_owner(w, end_at);
         // `AbstractHurtingProjectile.tick` turns the projectile
         // (`rotateTowardsMovement(0.2F)`) before it handles a hit, so a hit
         // that leaves it alive (a breeze's deflection, a dragon fireball's own
@@ -1858,11 +2330,17 @@ impl Projectile {
             && !(spit && best.is_some())
             && let Some((at, pos, face)) = block
         {
+            // `LlamaSpit.onHitBlock` discards (server side) on any block
+            // hit — a world-border hit included, since a spit does not
+            // bounce on the border — after the block's own reaction.
             self.position = at;
             return (false, Hit::Block { pos, at, face });
         }
         if self.kind == ProjectileKind::LlamaSpit {
-            // The 0.25 box touching anything but air discards the spit.
+            // `LlamaSpit.tick` after `hitTargetOrDeflectSelf` (whose hurt
+            // above still lands): `touchesNoAir` samples the bounding box
+            // at the position the tick started from, before the move to
+            // `to`, and discards when it touches nothing but non-air.
             let h = 0.125;
             let touches = [-h, h].iter().any(|dx| {
                 [-h, h].iter().any(|dy| {
@@ -1876,7 +2354,7 @@ impl Projectile {
                 })
             });
             if touches {
-                return (false, Hit::None);
+                return (false, spit_hit);
             }
             self.position = to;
             // LlamaSpit.getAirDrag is 0.99F, widened before it scales motion.
@@ -1901,11 +2379,8 @@ impl Projectile {
         self.touching_water = w.in_water(self.bounds());
         self.velocity = w.pushed_by_currents(self.bounds(), self.velocity);
         // No kind counts its age: a projectile that meets nothing lives as long
-        // as its chunk does. `Entity.onBelowWorld` is the only removal here.
-        // Vanilla's `AbstractHurtingProjectile.tick` also discards when the
-        // owner is removed or the chunk is unloaded; `ProjectileWorld` offers no
-        // owner-alive or chunk-loaded answer to build that branch from, so the
-        // divergence is intended until #21117 carries it.
+        // as its chunk does. `Entity.onBelowWorld` is the only removal here
+        // (the hurting-projectile chunk discard ran at this tick's head).
         let alive = self.position.y >= w.below_world_y();
         (alive, Hit::None)
     }
@@ -1931,16 +2406,26 @@ impl Projectile {
         }
         damage as f32
     }
-    /// the item a thrown potion or a mod's type is drawn as with its model
-    /// (`ThrownItemRenderer`): the potion stack itself, or the type's item.
+    /// the item a thrown potion, experience bottle, ender pearl or mod's
+    /// type is drawn as with its model (`ThrownItemRenderer`):
+    /// `ThrowableItemProjectile.getItem`, the carried stack when one was
+    /// set. A pearl with none keeps its kind's sprite (`item_sprite`)
+    /// instead, so it is `None` there; the bottle and a mod's type are
+    /// drawn as their kind's own item until they carry another.
     pub fn drawn_item(&self) -> Option<crate::items::ItemStack> {
         match &self.kind {
             ProjectileKind::Potion(stack, _) => Some((**stack).clone()),
-            ProjectileKind::ExperienceBottle => Some(crate::items::ItemStack::new(
-                "minecraft:experience_bottle",
-                1,
-            )),
-            ProjectileKind::Thrown(t) => Some(crate::items::ItemStack::new(t.item, 1)),
+            ProjectileKind::ExperienceBottle => {
+                Some(self.item.clone().unwrap_or_else(|| {
+                    crate::items::ItemStack::new("minecraft:experience_bottle", 1)
+                }))
+            }
+            ProjectileKind::EnderPearl => self.item.clone(),
+            ProjectileKind::Thrown(t) => Some(
+                self.item
+                    .clone()
+                    .unwrap_or_else(|| crate::items::ItemStack::new(t.item, 1)),
+            ),
             _ => None,
         }
     }
@@ -1965,7 +2450,9 @@ impl Projectile {
             ProjectileKind::WitherSkull { dangerous: false } => "entity/wither/wither",
             ProjectileKind::WitherSkull { dangerous: true } => "entity/wither/wither_invulnerable",
             // Drawn as their models by the game.
-            ProjectileKind::Arrow { .. } | ProjectileKind::Trident | ProjectileKind::Thrown(_) => {
+            ProjectileKind::Arrow { .. }
+            | ProjectileKind::Trident { .. }
+            | ProjectileKind::Thrown(_) => {
                 return None;
             }
         })
@@ -1997,11 +2484,59 @@ mod tests {
             "!minecraft:chicken/variant",
             Some(horizon_core::nbt::Tag::Compound(Default::default())),
         );
-        blue.extra = Some(Box::new(data));
+        blue.extra = Some(std::sync::Arc::new(data));
         assert_eq!(
             egg_chicken_variant(&blue),
             variant_index(Species::Chicken, "temperate")
         );
+    }
+
+    /// `AbstractArrow`'s pickup constructor applies the ammo stack's
+    /// `CAN_BREAK` component as the arrow's break predicate
+    /// (`Projectile.applyImplicitComponent`); a stack without one, or
+    /// with a value the predicate codec cannot read, leaves none. The
+    /// drawn (intangible-marked) copy keeps the component, as vanilla
+    /// applies components before removing `INTANGIBLE_PROJECTILE`.
+    #[test]
+    fn an_arrow_spawned_from_a_stack_takes_its_can_break_component() {
+        use horizon_core::nbt::Tag;
+        let ammo_with = |predicate: Tag| {
+            let mut stack = crate::items::ItemStack::new("minecraft:arrow", 1);
+            stack
+                .data_mut()
+                .set_other("minecraft:can_break", Some(predicate));
+            stack
+        };
+        let arrow = |stack: &crate::items::ItemStack| {
+            let mut p = Projectile::new(
+                ProjectileKind::Arrow {
+                    base_damage: 2.0,
+                    critical: false,
+                    effect: None,
+                },
+                Vec3::ZERO,
+                None,
+            );
+            p.apply_can_break_from_stack(stack);
+            p.can_break.clone()
+        };
+        let single = Tag::compound([("blocks", Tag::String("minecraft:chorus_flower".into()))]);
+        assert_eq!(arrow(&ammo_with(single.clone())), Some(single.clone()));
+        assert_eq!(
+            arrow(&crate::arrows::drawn_ammo(&ammo_with(single.clone()), true)),
+            Some(single)
+        );
+        let list = Tag::List(vec![Tag::compound([(
+            "blocks",
+            Tag::String("minecraft:stone".into()),
+        )])]);
+        assert_eq!(arrow(&ammo_with(list.clone())), Some(list));
+        assert_eq!(
+            arrow(&crate::items::ItemStack::new("minecraft:arrow", 1)),
+            None
+        );
+        assert_eq!(arrow(&ammo_with(Tag::Int(3))), None);
+        assert_eq!(arrow(&ammo_with(Tag::List(vec![]))), None);
     }
 
     struct Empty(Vec<(Who, Aabb)>);
@@ -2015,6 +2550,43 @@ mod tests {
         fn targets(&self) -> &[(Who, Aabb)] {
             &self.0
         }
+    }
+    /// A world whose chunk is gone: the server discard reads it.
+    struct Chunkless;
+    impl ProjectileWorld for Chunkless {
+        fn clip(&self, _: Vec3, _: Vec3) -> Option<(Vec3, [i32; 3], [i32; 3])> {
+            None
+        }
+        fn in_water(&self, _: Aabb) -> bool {
+            false
+        }
+        fn targets(&self) -> &[(Who, Aabb)] {
+            &[]
+        }
+        fn has_chunk_at(&self, _: [i32; 3]) -> bool {
+            false
+        }
+    }
+    /// #21117: `AbstractHurtingProjectile.tick` discards a hurting
+    /// projectile on the server when its chunk is gone; a client's copy
+    /// and a non-hurting projectile tick on.
+    #[test]
+    fn a_hurting_projectile_in_a_gone_chunk_is_discarded_on_the_server_only() {
+        let at = Vec3::new(0.5, 64.0, 0.5);
+        let mut server = Projectile::new(ProjectileKind::SmallFireball, at, None);
+        assert!(!server.tick(&Chunkless).0);
+        let mut client = Projectile::new(ProjectileKind::SmallFireball, at, None);
+        assert!(client.tick_remote(&Chunkless).0);
+        let mut arrow = Projectile::new(
+            ProjectileKind::Arrow {
+                base_damage: 2.0,
+                critical: false,
+                effect: None,
+            },
+            at,
+            None,
+        );
+        assert!(arrow.tick(&Chunkless).0);
     }
     /// Water filled with one kind of bubble column, as in a stasis chamber.
     struct Column {
@@ -2034,6 +2606,78 @@ mod tests {
         fn bubble_column(&self, _: [i32; 3]) -> Option<(bool, bool)> {
             Some((self.drag, self.surface))
         }
+    }
+    /// A column of honey blocks at x 5, z 10, y 200..=209.
+    struct Honey;
+    impl ProjectileWorld for Honey {
+        fn clip(&self, _: Vec3, _: Vec3) -> Option<(Vec3, [i32; 3], [i32; 3])> {
+            None
+        }
+        fn in_water(&self, _: Aabb) -> bool {
+            false
+        }
+        fn targets(&self) -> &[(Who, Aabb)] {
+            &[]
+        }
+        fn honey(&self, p: [i32; 3]) -> bool {
+            p[0] == 5 && p[2] == 10 && (200..=209).contains(&p[1])
+        }
+    }
+    /// `HoneyBlock.entityInside` from `applyEffectsFromBlocks`: a snowball
+    /// falling beside honey, 0.6 east of its centre (outside the inset shape,
+    /// inside the cell), slides at `getNewDeltaY(-0.05)`, its horizontal
+    /// scaled by `-0.05 / getOldDeltaY`, and its fall resets. A slow one, and
+    /// one beyond the block's cell, keep their motion. Expected values from
+    /// the official 26.3 server (`projectile honey slide` harness group).
+    #[test]
+    fn a_snowball_beside_honey_slides_down_it() {
+        let snowball = |x: f64, velocity: Vec3| {
+            let mut p = Projectile::new(ProjectileKind::Snowball, Vec3::new(x, 209.0, 10.5), None);
+            p.velocity = velocity;
+            p.fall_distance = 5.0;
+            p.tick_through(&Honey);
+            (p.velocity, p.fall_distance)
+        };
+        assert_eq!(
+            snowball(6.1, Vec3::new(0.0, -0.5, 0.0)),
+            (Vec3::new(0.0, -0.12740000247955321, 0.0), 0.0)
+        );
+        assert_eq!(
+            snowball(6.1, Vec3::new(0.1, -0.6, 0.05)).0,
+            Vec3::new(
+                0.008896020724866017,
+                -0.12740000247955321,
+                0.004448010362433009
+            )
+        );
+        let air = f64::from(0.99_f32);
+        assert_eq!(
+            snowball(6.1, Vec3::ZERO).0,
+            Vec3::new(0.0, -0.03 * air, 0.0)
+        );
+        // Its box (0.25 wide) no longer reaches the honey's cell.
+        assert_eq!(
+            snowball(6.2, Vec3::new(0.0, -0.5, 0.0)).0,
+            Vec3::new(0.0, (-0.5 - 0.03) * air, 0.0)
+        );
+    }
+    /// `HoneyBlock.isSlidingDown` slides only when `dx + 1.0E-7 > overlap` or
+    /// `dz + 1.0E-7 > overlap`, so at exact equality nothing slides, and a
+    /// hair further out it does.
+    #[test]
+    fn honey_slides_only_strictly_past_the_overlap() {
+        let overlap = 0.4375 + f64::from(0.25_f32 / 2.0);
+        let falling = Vec3::new(0.0, -0.5, 0.0);
+        // Honey at x -1 (centre -0.5): beside it x is near 0.0625, fine
+        // enough in f64 to land `dx + 1.0E-7` exactly on the overlap.
+        let honey = [-1, 209, 10];
+        let at = |x| honey_slide(falling, Vec3::new(x, 209.0, 10.5), false, 0.25, honey);
+        let edge = (0..4096)
+            .map(|step| f64::from_bits((overlap - 0.5 - 1.0e-7).to_bits() - 2048 + step))
+            .find(|&x| (-0.5 - x).abs() + 1.0e-7 == overlap)
+            .expect("an x at exact equality");
+        assert_eq!(at(edge), None);
+        assert!(at(edge + 1.0e-9).is_some());
     }
     /// A pearl resting in the water of a column, past its first tick.
     fn resting_pearl() -> Projectile {
@@ -2252,6 +2896,7 @@ mod tests {
     struct Fire {
         targets: Vec<(Who, Aabb)>,
         water: bool,
+        lava: bool,
     }
     impl ProjectileWorld for Fire {
         fn clip(&self, _: Vec3, _: Vec3) -> Option<(Vec3, [i32; 3], [i32; 3])> {
@@ -2259,6 +2904,9 @@ mod tests {
         }
         fn in_water(&self, _: Aabb) -> bool {
             self.water
+        }
+        fn in_lava(&self, _: Aabb) -> bool {
+            self.lava
         }
         fn targets(&self) -> &[(Who, Aabb)] {
             &self.targets
@@ -2280,6 +2928,7 @@ mod tests {
         let w = Fire {
             targets: vec![],
             water: false,
+            lava: false,
         };
         assert!(!p.on_fire());
         p.tick(&w);
@@ -2304,6 +2953,7 @@ mod tests {
         wet.tick(&Fire {
             targets: vec![],
             water: true,
+            lava: false,
         });
         assert_eq!(wet.fire_ticks, 0, "water puts the snowball out");
     }
@@ -2329,6 +2979,7 @@ mod tests {
         p.tick(&Fire {
             targets: vec![],
             water: false,
+            lava: false,
         });
         assert_eq!(p.fire_ticks, 159);
         p.tick(&air);
@@ -2361,6 +3012,219 @@ mod tests {
             assert_eq!(p.fire_ticks, 19, "{:?}", p.kind);
             assert!(p.synced_fire, "{:?}", p.kind);
         }
+    }
+
+    /// `ShulkerBullet.tick` runs `Entity.baseTick` first: at 300 remaining
+    /// ticks the on-fire damage (`300 % 20 == 0`) reaches `hurtServer`, which
+    /// discards a bullet for any damage, before it moves. A bullet always
+    /// reports `isOnFire` false, fire or not.
+    #[test]
+    fn a_burning_shulker_bullet_burns_up_on_the_on_fire_tick() {
+        let mut p = Projectile::new(
+            ProjectileKind::ShulkerBullet {
+                target: None,
+                dir: None,
+                steps: 0,
+                delta: [0.0; 3],
+                seed: 0,
+            },
+            Vec3::new(0.5, 120.0, 0.5),
+            None,
+        );
+        p.fire_ticks = 300;
+        assert!(!p.on_fire(), "ShulkerBullet.isOnFire is always false");
+        let (keep, hit) = p.tick(&Empty(vec![]));
+        assert!(!keep, "the on-fire hurt discards the bullet");
+        assert_eq!(hit, Hit::None);
+        assert!(p.take_fire_destroyed());
+        assert!(!p.take_fire_destroyed(), "the hurt event drains once");
+    }
+    /// Off a damage tick the bullet survives its first burning tick only:
+    /// the base tick counts 99 down and sets the shared flag, then
+    /// `applyEffectsFromBlocks` resets the fire (a bullet is never
+    /// `isOnFire`, and no block ignited it), so the next tick's flag is off.
+    #[test]
+    fn a_shulker_bullet_off_the_damage_ticks_loses_its_fire() {
+        let mut p = Projectile::new(
+            ProjectileKind::ShulkerBullet {
+                target: None,
+                dir: None,
+                steps: 0,
+                delta: [0.0; 3],
+                seed: 0,
+            },
+            Vec3::new(0.5, 120.0, 0.5),
+            None,
+        );
+        p.fire_ticks = 99;
+        let w = Empty(vec![]);
+        let (keep, _) = p.tick(&w);
+        assert!(keep);
+        assert!(!p.take_fire_destroyed());
+        assert_eq!(p.fire_ticks, 0, "applyEffectsFromBlocks resets it");
+        assert!(p.synced_fire, "the base tick already set the shared flag");
+        assert!(!p.on_fire());
+        let (keep, _) = p.tick(&w);
+        assert!(keep);
+        assert!(!p.synced_fire);
+    }
+    /// A bullet that moves into a fire block or lava is ignited by
+    /// `applyEffectsFromBlocks` and hurt by the same step, which discards it
+    /// before its hit lands; in water it is simply extinguished.
+    #[test]
+    fn a_shulker_bullet_in_fire_or_lava_burns_up_but_water_puts_it_out() {
+        let bullet = |at: Vec3| {
+            Projectile::new(
+                ProjectileKind::ShulkerBullet {
+                    target: None,
+                    dir: None,
+                    steps: 0,
+                    delta: [0.0; 3],
+                    seed: 0,
+                },
+                at,
+                None,
+            )
+        };
+        let mut in_fire = bullet(Vec3::new(0.5, 99.5, 0.5));
+        let (keep, hit) = in_fire.tick(&Fire {
+            targets: vec![],
+            water: false,
+            lava: false,
+        });
+        assert!(!keep);
+        assert_eq!(hit, Hit::None);
+        assert!(in_fire.take_fire_destroyed());
+        assert!(!in_fire.take_lava_destroyed());
+        assert_eq!(in_fire.fire_ticks, 160, "BaseFireBlock.fireIgnite");
+
+        let mut in_lava = bullet(Vec3::new(0.5, 120.0, 0.5));
+        let (keep, hit) = in_lava.tick(&Fire {
+            targets: vec![],
+            water: false,
+            lava: true,
+        });
+        assert!(!keep);
+        assert_eq!(hit, Hit::None);
+        assert!(in_lava.take_fire_destroyed());
+        assert!(in_lava.take_lava_destroyed(), "lavaHurt took it");
+        assert_eq!(in_lava.fire_ticks, 300, "Entity.lavaIgnite");
+
+        let mut in_water = bullet(Vec3::new(0.5, 120.0, 0.5));
+        in_water.fire_ticks = 99;
+        let (keep, _) = in_water.tick(&Fire {
+            targets: vec![],
+            water: true,
+            lava: false,
+        });
+        assert!(keep);
+        assert!(!in_water.take_fire_destroyed());
+        assert_eq!(in_water.fire_ticks, 0, "water extinguishes it");
+    }
+    /// `Entity.isInLava` is `!firstTick && isInFluid(LAVA)`: on its first
+    /// tick (`age` still 0 in the base step) a bullet in lava is not held
+    /// from the on-fire damage, so `Fire:300` burns it up before it moves;
+    /// from its second tick the hold applies, it moves, and lava's own hurt
+    /// destroys it after the move.
+    #[test]
+    fn a_shulker_bullet_in_lava_on_its_first_tick_burns_up_before_moving() {
+        let bullet = |age: u32| {
+            let mut p = Projectile::new(
+                ProjectileKind::ShulkerBullet {
+                    target: None,
+                    dir: None,
+                    steps: 0,
+                    delta: [0.0; 3],
+                    seed: 0,
+                },
+                Vec3::new(0.5, 120.0, 0.5),
+                None,
+            );
+            p.velocity = Vec3::new(0.3, 0.0, 0.0);
+            p.fire_ticks = 300;
+            p.age = age;
+            p
+        };
+        let lava = Fire {
+            targets: vec![],
+            water: false,
+            lava: true,
+        };
+
+        let mut first = bullet(0);
+        let (keep, hit) = first.tick(&lava);
+        assert!(!keep);
+        assert_eq!(hit, Hit::None);
+        assert_eq!(
+            first.position,
+            Vec3::new(0.5, 120.0, 0.5),
+            "destroyed before the move"
+        );
+        assert_eq!(first.fire_ticks, 299);
+        assert!(first.take_fire_destroyed());
+        assert!(
+            !first.take_lava_destroyed(),
+            "the on-fire hurt, not lavaHurt"
+        );
+
+        let mut second = bullet(1);
+        let (keep, hit) = second.tick(&lava);
+        assert!(!keep);
+        assert_eq!(hit, Hit::None);
+        assert!(
+            second.position.x > 0.5,
+            "moved before lavaHurt: {}",
+            second.position.x
+        );
+        assert_eq!(
+            second.fire_ticks, 300,
+            "lava ignites after the held countdown"
+        );
+        assert!(second.take_fire_destroyed());
+        assert!(second.take_lava_destroyed());
+    }
+    /// `LlamaSpit.tick` also runs the base tick first, but never applies
+    /// block effects: its fire counts down and syncs, and a fire block
+    /// cannot ignite it.
+    #[test]
+    fn a_llama_spit_counts_down_and_syncs_without_igniting() {
+        let mut burning =
+            Projectile::new(ProjectileKind::LlamaSpit, Vec3::new(0.5, 120.0, 0.5), None);
+        burning.fire_ticks = 100;
+        burning.tick(&Empty(vec![]));
+        assert_eq!(burning.fire_ticks, 99);
+        assert!(burning.synced_fire);
+        assert!(burning.on_fire());
+
+        let mut in_fire =
+            Projectile::new(ProjectileKind::LlamaSpit, Vec3::new(0.5, 99.5, 0.5), None);
+        in_fire.tick(&Fire {
+            targets: vec![],
+            water: false,
+            lava: false,
+        });
+        assert_eq!(
+            in_fire.fire_ticks, 0,
+            "no applyEffectsFromBlocks, no ignite"
+        );
+        assert!(!in_fire.on_fire());
+    }
+    /// `LavaFluid.entityInside` ignites a throwable for 300 ticks (its lava
+    /// hurt does nothing to one), counted down by the same tick's base tick.
+    #[test]
+    fn a_snowball_in_lava_burns_for_300_ticks() {
+        let mut p = Projectile::new(ProjectileKind::Snowball, Vec3::new(0.5, 120.0, 0.5), None);
+        p.velocity = Vec3::ZERO;
+        let (keep, _) = p.tick(&Fire {
+            targets: vec![],
+            water: false,
+            lava: true,
+        });
+        assert!(keep);
+        assert!(!p.take_fire_destroyed());
+        assert_eq!(p.fire_ticks, 299);
+        assert!(p.on_fire());
+        assert!(p.synced_fire);
     }
 
     #[test]
@@ -2497,12 +3361,37 @@ mod tests {
         ));
     }
 
+    /// Projectile.checkLeftOwner after the move (AbstractHurtingProjectile.tick's super.tick):
+    /// a charge thrown from inside its owner's box at a fast gliding pace (its own shot plus the
+    /// known movement it inherits) leaves the owner in one tick once the box it ends at, widened
+    /// along its motion and inflated by one block, no longer meets the owner's; a slow one still
+    /// has the owner in range. The owner is not hit on the first tick either way.
+    #[test]
+    fn a_wind_charge_leaves_its_owner_once_its_widened_box_clears_the_owner() {
+        let owner = Aabb::new(Vec3::new(-0.3, 100.0, -0.3), Vec3::new(0.3, 100.6, 0.3));
+        for (velocity_y, left) in [(-3.0, true), (-0.5, false)] {
+            let mut charge = Projectile::new(
+                ProjectileKind::WindCharge,
+                Vec3::new(0.0, 100.4, 0.0),
+                Some(Who::Player),
+            );
+            charge.velocity = Vec3::new(0.0, velocity_y, 0.0);
+            let (keep, hit) = charge.tick(&Wall(vec![(Who::Player, owner)]));
+            assert!(keep, "the charge flies on");
+            assert_eq!(hit, Hit::None, "the owner is not hit on its first tick");
+            assert_eq!(charge.left_owner, left, "velocity {velocity_y}");
+        }
+    }
+
     /// A wall of blocks across x = 1.
     struct Wall(Vec<(Who, Aabb)>);
     impl ProjectileWorld for Wall {
         fn clip(&self, from: Vec3, to: Vec3) -> Option<(Vec3, [i32; 3], [i32; 3])> {
             (from.x < 1.0 && to.x >= 1.0)
                 .then(|| (Vec3::new(1.0, from.y, from.z), [1, 100, 0], [-1, 0, 0]))
+        }
+        fn empty(&self, p: [i32; 3]) -> bool {
+            p[0] < 1
         }
         fn in_water(&self, _: Aabb) -> bool {
             false
@@ -2559,6 +3448,27 @@ mod tests {
         // It teleports its owner to where it started that tick (oldPosition),
         // inside the border.
         assert_eq!(p.previous, Vec3::new(3.5, 100.0, 0.5));
+    }
+    #[test]
+    fn a_llama_spit_discards_on_a_border_hit_in_open_air() {
+        // `LlamaSpit.onHitBlock` discards on any block hit (server side),
+        // border included: a spit does not bounce on the border
+        // (`shouldBounceOnWorldBorder` is false), so the border fall-
+        // through to `onHit` discards it where it stopped, even though
+        // its start-of-tick box touches only air.
+        let mut p = Projectile::new(ProjectileKind::LlamaSpit, Vec3::new(3.5, 100.0, 0.5), None);
+        (p.left_owner, p.velocity) = (true, Vec3::new(3.0, 0.0, 0.0));
+        let (keep, hit) = p.tick(&Bordered(vec![]));
+        assert!(!keep, "the border hit discards the spit: {hit:?}");
+        assert_eq!(p.position.x, 5.5 - INSET);
+        assert!(matches!(hit, Hit::Block { .. }), "{hit:?}");
+        // A wall with air beyond it discards the same way, at the wall.
+        let mut p = Projectile::new(ProjectileKind::LlamaSpit, Vec3::new(0.0, 100.0, 0.0), None);
+        (p.left_owner, p.velocity) = (true, Vec3::new(3.0, 0.0, 0.0));
+        let (keep, hit) = p.tick(&Wall(vec![]));
+        assert!(!keep, "the wall hit discards the spit: {hit:?}");
+        assert_eq!(p.position.x, 1.0);
+        assert!(matches!(hit, Hit::Block { .. }), "{hit:?}");
     }
     #[test]
     fn the_border_clamps_each_axis_and_faces_the_travel() {
@@ -3160,6 +4070,21 @@ mod trail_tests {
         p.stuck = true;
         assert!(p.arrow_trail(true).is_empty());
     }
+    /// `AbstractArrow.isCritArrow` on a mob's trident: the flag a summoned
+    /// critical trident carries, cleared by `onHitBlock`'s `setCritArrow(false)`.
+    #[test]
+    fn a_mob_trident_carries_the_critical_flag() {
+        let mut p = Projectile::new(
+            ProjectileKind::Trident { critical: false },
+            Vec3::ZERO,
+            None,
+        );
+        assert!(!p.critical());
+        p.set_critical(true);
+        assert!(p.critical());
+        p.set_critical(false);
+        assert!(!p.critical());
+    }
 }
 #[cfg(test)]
 mod deflect_tests {
@@ -3398,15 +4323,115 @@ mod render_light_tests {
         use crate::items::ItemStack;
         let variant = |item: &str| {
             let mut egg = Projectile::new(ProjectileKind::Egg, Vec3::ZERO, None);
-            egg.set_egg_item(&ItemStack::new(item, 1));
+            egg.set_thrown_stack(&ItemStack::new(item, 1));
             egg.egg_variant
         };
         assert_eq!(variant("minecraft:egg"), Some(0));
         assert_eq!(variant("minecraft:brown_egg"), Some(1));
         assert_eq!(variant("minecraft:blue_egg"), Some(2));
         let mut snowball = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);
-        snowball.set_egg_item(&ItemStack::new("minecraft:blue_egg", 1));
+        snowball.set_thrown_stack(&ItemStack::new("minecraft:blue_egg", 1));
         assert_eq!(snowball.egg_variant, None);
+    }
+    /// `Snowball`/`ThrownEgg.handleEntityEvent(3)` break into crumbs of
+    /// `getItem()`, the stack `ThrowableItemProjectile.setItem` kept when it
+    /// was thrown (one of it), not their kind's plain item.
+    #[test]
+    fn thrown_snowball_and_egg_keep_the_stack_they_were_thrown_as() {
+        use crate::items::ItemStack;
+        let thrown = |kind: ProjectileKind, item: &str| {
+            let mut p = Projectile::new(kind, Vec3::ZERO, None);
+            p.set_thrown_stack(&ItemStack::new(item, 16));
+            p.thrown_stack().map(|s| (s.item.to_string(), s.count))
+        };
+        assert_eq!(
+            thrown(ProjectileKind::Egg, "minecraft:brown_egg"),
+            Some(("minecraft:brown_egg".into(), 1))
+        );
+        assert_eq!(
+            thrown(ProjectileKind::Snowball, "minecraft:stick"),
+            Some(("minecraft:stick".into(), 1))
+        );
+        assert_eq!(
+            thrown(ProjectileKind::EnderPearl, "minecraft:diamond"),
+            Some(("minecraft:diamond".into(), 1))
+        );
+        // Until it is given one, `getItem` is the kind's default item.
+        let pearl = Projectile::new(ProjectileKind::EnderPearl, Vec3::ZERO, None);
+        assert_eq!(
+            pearl.thrown_stack().map(|s| (s.item.to_string(), s.count)),
+            Some(("minecraft:ender_pearl".into(), 1))
+        );
+    }
+
+    /// `ThrownItemRenderer.extractRenderState` draws `getItem()`: a pearl
+    /// carrying a replaced stack is drawn as that stack (and a server
+    /// syncs it, it not being the default), while a plain pearl keeps its
+    /// kind's sprite.
+    #[test]
+    fn a_thrown_pearl_draws_and_syncs_the_stack_it_carries() {
+        use crate::items::ItemStack;
+        let plain = Projectile::new(ProjectileKind::EnderPearl, Vec3::ZERO, None);
+        assert_eq!(plain.drawn_item(), None);
+        assert_eq!(plain.item_sprite(), Some("item/ender_pearl"));
+        assert!(!plain.thrown_stack_differs_from_default());
+
+        let mut pearl = Projectile::new(ProjectileKind::EnderPearl, Vec3::ZERO, None);
+        pearl.set_thrown_stack(&ItemStack::new("minecraft:diamond", 16));
+        assert_eq!(
+            pearl.drawn_item().map(|s| (s.item.to_string(), s.count)),
+            Some(("minecraft:diamond".into(), 1))
+        );
+        assert!(pearl.thrown_stack_differs_from_default());
+
+        // Carried but plain: the client's default, so nothing is synced.
+        let mut plain_carried = Projectile::new(ProjectileKind::EnderPearl, Vec3::ZERO, None);
+        plain_carried.set_thrown_stack(&ItemStack::new("minecraft:ender_pearl", 1));
+        assert!(!plain_carried.thrown_stack_differs_from_default());
+    }
+
+    /// The same `getItem` drawing and sync for the other throwable kinds
+    /// that keep no sprite fallback here: an experience bottle and a mod's
+    /// thrown type fly as their kind's item until they carry another.
+    #[test]
+    fn a_thrown_bottle_and_mod_type_draw_the_stack_they_carry() {
+        use crate::items::ItemStack;
+        static BOLT: ThrownType = ThrownType {
+            id: "ruby:bolt",
+            item: "ruby:gem",
+            damage: 2.0,
+            slot: 0,
+        };
+        let drawn = |kind: ProjectileKind, carried: Option<&str>| {
+            let mut p = Projectile::new(kind, Vec3::ZERO, None);
+            if let Some(item) = carried {
+                p.set_thrown_stack(&ItemStack::new(item, 1));
+            }
+            (
+                p.drawn_item().map(|s| s.item.to_string()),
+                p.thrown_stack_differs_from_default(),
+            )
+        };
+        assert_eq!(
+            drawn(ProjectileKind::ExperienceBottle, None),
+            (Some("minecraft:experience_bottle".into()), false)
+        );
+        assert_eq!(
+            drawn(ProjectileKind::ExperienceBottle, Some("minecraft:diamond")),
+            (Some("minecraft:diamond".into()), true)
+        );
+        assert_eq!(
+            drawn(ProjectileKind::Thrown(&BOLT), None),
+            (Some("ruby:gem".into()), false)
+        );
+        assert_eq!(
+            drawn(ProjectileKind::Thrown(&BOLT), Some("ruby:gem")),
+            (Some("ruby:gem".into()), false)
+        );
+        assert_eq!(
+            drawn(ProjectileKind::Thrown(&BOLT), Some("minecraft:diamond")),
+            (Some("minecraft:diamond".into()), true)
+        );
     }
 }
 
@@ -3582,5 +4607,52 @@ mod enchanted_arrow_order_tests {
         // java.util.Random(42): nextInt(6) = 2.
         assert_eq!(arrow.arrow_damage_with_base(3.0), 11.0);
         assert_eq!(arrow.random.0.next_int(), 234785527);
+    }
+
+    /// `Projectile::tick` records the projectile's chunk (including negative coordinates) and
+    /// entity type in the CPU sampler context, and `clear_work` clears them afterward.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tick_records_projectile_chunk_for_negative_coordinates() {
+        use std::cell::Cell;
+
+        struct SpyWorld {
+            seen: Cell<Option<horizon_threads::sampler::Context>>,
+        }
+        impl ProjectileWorld for SpyWorld {
+            fn clip(&self, _: Vec3, _: Vec3) -> Option<(Vec3, [i32; 3], [i32; 3])> {
+                self.seen.set(Some(horizon_threads::sampler::context()));
+                None
+            }
+            fn in_water(&self, _: Aabb) -> bool {
+                false
+            }
+            fn targets(&self) -> &[(Who, Aabb)] {
+                &[]
+            }
+        }
+
+        let world = SpyWorld {
+            seen: Cell::new(None),
+        };
+        let mut p = Projectile::new(
+            ProjectileKind::Snowball,
+            Vec3::new(-17.25, 64.0, -0.5),
+            None,
+        );
+        p.velocity = Vec3::new(0.1, 0.0, 0.0);
+        p.tick(&world);
+
+        let ctx = world.seen.get().expect("clip was called during tick");
+        assert_eq!(ctx.chunk, (-2, -1));
+        assert_eq!(
+            horizon_threads::work::name(horizon_threads::work::Space::Entity, ctx.entity_type),
+            Some("minecraft:snowball")
+        );
+
+        horizon_threads::work::clear_work();
+        let cleared = horizon_threads::sampler::context();
+        assert_eq!(cleared.chunk, (0, 0));
+        assert_eq!(cleared.entity_type, 0);
     }
 }

@@ -78,7 +78,7 @@ impl From<mod_api::Difficulty> for LocalDifficulty {
     }
 }
 /// `DimensionType.MOON_BRIGHTNESS_PER_PHASE`.
-pub const MOON_BRIGHTNESS: [f32; 8] = [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75];
+pub use horizon_world::dimension_type::MOON_BRIGHTNESS_PER_PHASE as MOON_BRIGHTNESS;
 impl LocalDifficulty {
     /// `calculateDifficulty` from the difficulty id (0 peaceful to 3 hard),
     /// the overworld clock, the chunk's inhabited time and the moon.
@@ -123,24 +123,6 @@ pub fn bred_offspring(m: &mut Mob) {
     use super::finalize::{Attr, remove_modifier};
     remove_modifier(m, Attr::FollowRange, "minecraft:random_spawn_bonus");
     m.extra.left_handed = false;
-}
-/// VillagerType.byBiome
-pub fn villager_type(b: &BiomeFacts) -> u8 {
-    if b.desert {
-        1
-    } else if b.jungle {
-        2
-    } else if b.snowy {
-        4
-    } else if b.swamp {
-        5
-    } else if b.climate == Climate::Warm {
-        3
-    } else if b.climate == Climate::Cold && b.temperature < 0.4 {
-        6
-    } else {
-        0
-    }
 }
 #[cfg(test)]
 #[path = "spawn_group_variant_tests.rs"]

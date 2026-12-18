@@ -16,7 +16,6 @@ enum Family {
     Shield,
     Totem,
     Movement,
-    Breathing,
     Goal,
     MountedGoal,
     Knockback,
@@ -225,13 +224,6 @@ impl mod_api::Hooks for Hooks {
     ) {
         self.0.hear(Family::Movement, event.entity == 72);
     }
-    fn living_breathe(
-        &self,
-        _: &dyn mod_api::LoopContext,
-        event: &mut mod_api::LivingBreatheEvent<'_>,
-    ) {
-        self.0.hear(Family::Breathing, event.entity == 72);
-    }
     fn living_use_totem(
         &self,
         host: &mut dyn mod_api::LevelRandomHost,
@@ -340,7 +332,7 @@ fn run_output(family: Family, output: Output) {
                         let host = game.lan.as_mut().unwrap();
                         for i in 0..host.hub.guests.len() {
                             host.hub.guests.update(i, |g| {
-                                g.dimension = dim.id().to_owned();
+                                g.dimension = dim.id().into();
                                 g.position = if g.conn == 12 {
                                     [1.5, 80.0, 0.5]
                                 } else {
@@ -748,7 +740,7 @@ macro_rules! cases {
         fn $name() { run(Family::$family); }
     )*};
 }
-cases!(damage => Damage, shield => Shield, totem => Totem, movement => Movement, breathing => Breathing, goal => Goal, mounted_goal => MountedGoal, knockback => Knockback, landing => Landing);
+cases!(damage => Damage, shield => Shield, totem => Totem, movement => Movement, goal => Goal, mounted_goal => MountedGoal, knockback => Knockback, landing => Landing);
 
 #[test]
 #[ignore = "daily"]

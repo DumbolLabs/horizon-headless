@@ -6,7 +6,7 @@
 pub use mod_api::game::CubeFace;
 
 use super::{Dim, Game};
-use glam::{DVec3, Mat4, Quat, Vec3};
+use glam::{DVec3, Mat3, Mat4, Quat, Vec3};
 use horizon_assets::{
     bake::{bake_flat_face, default_uv},
     item_model::DisplayContext,
@@ -28,18 +28,64 @@ use horizon_world::registry::BlockStateId;
 use mod_api::prelude::*;
 use mod_api::{Identifier, ModelError, ModelPart, ModelRef};
 
-/// Atlas-resolved standalone geometry, indexed by model slot and resource generation.
+/// High bit of a `ModelRef` slot distinguishing a block-state model from a standalone slot.
+pub(super) const BLOCK_STATE_SLOT_BIT: u32 = 1 << 31;
+
+pub(super) fn block_state_from_slot(slot: u32) -> Option<BlockStateId> {
+    (slot & BLOCK_STATE_SLOT_BIT != 0).then_some(BlockStateId(slot & !BLOCK_STATE_SLOT_BIT))
+}
+
+struct CachedBlockStateModel {
+    faces: Vec<horizon_client::models::catalog::BakedFace>,
+    translucent: bool,
+    bounds: [[f32; 3]; 2],
+}
+
+/// Atlas-resolved standalone geometry and lazily cached block-state models, indexed by resource
+/// generation.
 pub(super) struct StandaloneGeometry {
     generation: u64,
     slots: Vec<Option<Vec<super::minecarts::PreparedModelFace>>>,
     translucent: Vec<bool>,
     bounds: Vec<[[f32; 3]; 2]>,
+    block_states: std::cell::RefCell<FxHashMap<BlockStateId, CachedBlockStateModel>>,
+    fluid_looks: std::cell::RefCell<
+        FxHashMap<mod_api::FluidKey, Option<super::native_fluid_render::ResolvedFluidLook>>,
+    >,
+    /// The mods' declared fluid looks as staged for this geometry's pack: taken when the
+    /// geometry is built for the pack being published, so drawing never reads the global
+    /// store a later reload is staging into.
+    published_fluid_looks:
+        std::collections::BTreeMap<String, horizon_mod_package::content::FluidLook>,
+    /// Fluid box visuals resolved on first draw in this resource generation, indexed by fluid slot.
+    fluid_box_visuals: std::cell::RefCell<
+        Vec<Option<Result<super::native_fluid_render::FluidBoxVisual, mod_api::FluidBoxError>>>,
+    >,
 }
 
-/// Whether a resolved slot can take instances, and the local box used to cull copies.
+/// Metadata for a resolved model slot (standalone or block state) and its local culling box.
 pub(super) struct InstanceSlot {
     pub translucent: bool,
+    pub block_state: bool,
     pub bounds: [[f32; 3]; 2],
+}
+
+fn baked_face_bounds(faces: &[horizon_client::models::catalog::BakedFace]) -> [[f32; 3]; 2] {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for face in faces {
+        for pos in face.quad.positions {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(pos[axis]);
+                max[axis] = max[axis].max(pos[axis]);
+            }
+        }
+    }
+    if min[0].is_finite() {
+        [min, max]
+    } else {
+        [[0.0; 3], [0.0; 3]]
+    }
 }
 
 fn face_bounds(faces: &[super::minecarts::PreparedModelFace]) -> [[f32; 3]; 2] {
@@ -97,15 +143,82 @@ impl StandaloneGeometry {
             slots,
             translucent,
             bounds,
+            block_states: std::cell::RefCell::new(FxHashMap::default()),
+            fluid_looks: std::cell::RefCell::new(FxHashMap::default()),
+            published_fluid_looks: horizon_client::mod_content::fluid_looks_snapshot(),
+            fluid_box_visuals: std::cell::RefCell::new(Vec::new()),
         }
     }
 
+    /// Cached still-fluid box visual for `slot` in this resource generation, resolving on first
+    /// draw so a resource reload resolves each look anew.
+    pub(super) fn fluid_box_visual(
+        &self,
+        slot: u32,
+        resolve: impl FnOnce() -> Result<
+            super::native_fluid_render::FluidBoxVisual,
+            mod_api::FluidBoxError,
+        >,
+    ) -> Result<super::native_fluid_render::FluidBoxVisual, mod_api::FluidBoxError> {
+        let index = slot as usize;
+        if let Some(Some(cached)) = self.fluid_box_visuals.borrow().get(index).copied() {
+            return cached;
+        }
+        let resolved = resolve();
+        let mut table = self.fluid_box_visuals.borrow_mut();
+        if table.len() <= index {
+            table.resize(index + 1, None);
+        }
+        table[index] = Some(resolved);
+        resolved
+    }
+
+    /// How the fluid `id` looks in this geometry's published generation, when a mod
+    /// declares it there.
+    pub(super) fn published_fluid_look(
+        &self,
+        id: &str,
+    ) -> Option<horizon_mod_package::content::FluidLook> {
+        self.published_fluid_looks.get(id).cloned()
+    }
+
+    pub(super) fn with_fluid_look<R>(
+        &self,
+        key: mod_api::FluidKey,
+        resolve: impl FnOnce() -> Option<super::native_fluid_render::ResolvedFluidLook>,
+        read: impl FnOnce(Option<&super::native_fluid_render::ResolvedFluidLook>) -> R,
+    ) -> R {
+        let mut cache = self.fluid_looks.borrow_mut();
+        let entry = cache.entry(key).or_insert_with(resolve);
+        read(entry.as_ref())
+    }
+
     pub(super) fn instance_slot(&self, slot: u32) -> Option<InstanceSlot> {
+        if let Some(state) = block_state_from_slot(slot) {
+            let cache = self.block_states.borrow();
+            let cached = cache.get(&state)?;
+            return Some(InstanceSlot {
+                translucent: cached.translucent,
+                block_state: true,
+                bounds: cached.bounds,
+            });
+        }
         let index = slot as usize;
         self.slots.get(index)?.is_some().then_some(InstanceSlot {
             translucent: self.translucent[index],
+            block_state: false,
             bounds: self.bounds[index],
         })
+    }
+
+    pub(super) fn with_block_state_faces<R>(
+        &self,
+        state: BlockStateId,
+        f: impl FnOnce(&[horizon_client::models::catalog::BakedFace]) -> R,
+    ) -> Option<R> {
+        let cache = self.block_states.borrow();
+        let cached = cache.get(&state)?;
+        Some(f(&cached.faces))
     }
 
     pub(super) fn faces(&self, slot: u32) -> Option<&[super::minecarts::PreparedModelFace]> {
@@ -236,6 +349,18 @@ pub struct BlockEntityDraw {
     records: Vec<PreparedRecord>,
     /// What is drawn shows the enchanted armour glint (`native_draw_set_glint`).
     glint: bool,
+    /// Quads keep their normals for the shader to light instead of baking
+    /// their light into their colour: a nested draw's (`nested`) outer pose
+    /// turns them after they are drawn, so baked colour would be lit for the
+    /// unturned face.
+    shader_lit: bool,
+    /// What is drawn is full bright with no directional shading (`native_draw_unlit`).
+    unlit: bool,
+    /// In an entity layer's draw: the step from its first pose to vanilla's model frame of the
+    /// entity (`native_draw_model_frame`). None in every other draw.
+    model_frame: Option<Mat4>,
+    /// True inside a first-person hand draw (`render_hand`), where `textured_quad` is refused.
+    hand: bool,
 }
 
 struct PreparedRecord {
@@ -349,6 +474,50 @@ pub(super) fn place_turning(
     }
 }
 
+/// `v` moved by `pose`: its position, and its normal turned by `normals`
+/// (the pose's inverse transpose, so a nonuniform scale keeps it across the
+/// face) and made unit again when it has one.
+fn posed_vertex(mut v: Vertex, pose: Mat4, normals: Mat3) -> Vertex {
+    v.pos = pose.transform_point3(Vec3::from_array(v.pos)).to_array();
+    if v.normal[3] != 0 {
+        let n = Vec3::new(
+            f32::from(v.normal[0]),
+            f32::from(v.normal[1]),
+            f32::from(v.normal[2]),
+        );
+        let n = (normals * n).normalize_or_zero() * 127.0;
+        v.normal = [
+            n.x.round().clamp(-127.0, 127.0) as i8,
+            n.y.round().clamp(-127.0, 127.0) as i8,
+            n.z.round().clamp(-127.0, 127.0) as i8,
+            v.normal[3],
+        ];
+    }
+    v
+}
+
+thread_local! {
+    /// Whether a block entity is being drawn inside another frame now
+    /// (`native_draw_block_entity`).
+    static NESTED_BLOCK_ENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The one block entity drawn inside another frame: while it lives, another
+/// such draw is refused, so a block entity that draws itself ends.
+struct NestedBlockEntity;
+
+impl NestedBlockEntity {
+    fn enter() -> Option<Self> {
+        (!NESTED_BLOCK_ENTITY.replace(true)).then(|| Self)
+    }
+}
+
+impl Drop for NestedBlockEntity {
+    fn drop(&mut self) {
+        NESTED_BLOCK_ENTITY.set(false);
+    }
+}
+
 #[allow(dead_code)]
 impl BlockEntityDraw {
     /// A frame drawn from `pose` (relative to the camera), lit by `light` and
@@ -377,7 +546,39 @@ impl BlockEntityDraw {
             prepared: false,
             records: Vec::new(),
             glint: false,
+            shader_lit: false,
+            unlit: false,
+            model_frame: None,
+            hand: false,
         }
+    }
+
+    /// Marks this draw as a first-person hand draw (`render_hand`).
+    pub(super) fn for_hand(mut self) -> Self {
+        self.hand = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn vertices_len(&self) -> usize {
+        self.vertices.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_dynamic_textured_quad(
+        &mut self,
+        kind: horizon_client::hud::dynamic_textures::DynamicRenderTypeKind,
+        handle: u32,
+        corners: [[f32; 3]; 4],
+        uv: [[f32; 2]; 4],
+        tint: u32,
+    ) -> bool {
+        self.dynamic_textured_quad(kind, handle, corners, uv, tint)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_set_unlit(&mut self, on: bool) {
+        self.unlit = on;
     }
 
     /// This frame on the client's animation clock (`Game::animation_time`),
@@ -385,6 +586,23 @@ impl BlockEntityDraw {
     pub(super) fn animated(mut self, time: f64) -> Self {
         self.animation = time;
         self
+    }
+    /// An entity layer's frame: `step` takes its first pose to vanilla's model frame of the
+    /// entity, for `native_draw_model_frame`.
+    pub(super) fn with_model_frame(mut self, step: Option<Mat4>) -> Self {
+        self.model_frame = step;
+        self
+    }
+    /// Multiplies the current pose by the step to the entity's model frame (`with_model_frame`):
+    /// true. False, with the pose unchanged, when this draw has none.
+    fn model_frame(&mut self) -> bool {
+        match self.model_frame {
+            Some(step) => {
+                self.apply(step);
+                true
+            }
+            None => false,
+        }
     }
     /// The frame's time on the animation clock (`native_draw_animation_time`).
     pub(super) fn animation(&self) -> f64 {
@@ -396,9 +614,9 @@ impl BlockEntityDraw {
     }
 
     /// Record a prepared copy at the current vertex, unless this draw is CPU-only, spinning or
-    /// glinting (the glint is the CPU vertices' own).
+    /// glinting or unlit (both are the CPU vertices' own).
     fn defer_model(&mut self, slot: u32, generation: u64, tint: u32) -> bool {
-        if !self.prepared || self.spinning() || self.glint {
+        if !self.prepared || self.spinning() || self.glint || self.unlit {
             return false;
         }
         self.records.push(PreparedRecord {
@@ -475,12 +693,12 @@ impl BlockEntityDraw {
         (self.vertices, self.spins)
     }
     /// `PoseStack.pushPose`: `pop` comes back to the pose as it is now.
-    fn push(&mut self) {
+    pub(super) fn push(&mut self) {
         let pose = self.pose();
         self.poses.push(pose);
     }
     /// `PoseStack.popPose`; the block's own pose is never popped.
-    fn pop(&mut self) {
+    pub(super) fn pop(&mut self) {
         if self.poses.len() > 1 {
             self.poses.pop();
         }
@@ -505,16 +723,15 @@ impl BlockEntityDraw {
     fn scale(&mut self, by: [f32; 3]) {
         self.apply(Mat4::from_scale(Vec3::from_array(by)));
     }
-    /// Keeps what this call drew: the block is drawn the same again, with
-    /// neither `native_block_entity_submit` nor
-    /// `native_block_entity_render_bounding_box` called, until its state,
-    /// its block entity (what the server sent), its light or the resource
-    /// packs change. Call it only when what you drew reads none of
-    /// `partial`, `game_time`, the blocks around it or anything else of
-    /// yours, and moves nothing by itself but through `spin`: an idle machine,
-    /// or a shaft turning at a steady speed, not one whose speed changes from
-    /// frame to frame. Kept geometry stands still: an enchanted item's glint, and an
-    /// item drawn with `native_draw_item` whose model reads the time (a clock,
+    /// Keeps what this call drew: the block is drawn the same again, with neither
+    /// `native_block_entity_submit` nor `native_block_entity_render_bounding_box` called, until its
+    /// dimension, state, block entity (what the server sent), light, font glyph cache, or resource
+    /// packs/renderer atlas change, the world is left, or it goes undrawn for `KEPT_FOR` (100) game
+    /// ticks (or game time jumps backwards) and is swept. Call it only when what you drew reads
+    /// none of `partial`, `game_time`, the blocks around it or anything else of yours, and moves
+    /// nothing by itself but through `spin`: an idle machine, or a shaft turning at a steady speed,
+    /// not one whose speed changes from frame to frame. Kept geometry stands still: an enchanted
+    /// item's glint, and an item drawn with `native_draw_item` whose model reads the time (a clock,
     /// a compass), stop where they were.
     fn keep(&mut self) {
         self.kept = true;
@@ -552,13 +769,68 @@ impl BlockEntityDraw {
     pub fn still(&mut self) {
         self.spins.push((self.vertices.len(), None));
     }
-    fn apply(&mut self, m: Mat4) {
+    pub(super) fn apply(&mut self, m: Mat4) {
         if let Some(pose) = self.poses.last_mut() {
             *pose *= m;
         }
     }
     pub(super) fn pose(&self) -> Mat4 {
         self.poses.last().copied().unwrap_or(Mat4::IDENTITY)
+    }
+    /// A frame for a block entity drawn inside this one
+    /// (`native_draw_block_entity`): this frame's clocks, light and block, at
+    /// the block's corner with no pose, CPU vertices only.
+    fn nested(&self) -> Self {
+        let mut inner = Self::posed(
+            self.partial,
+            self.game_time,
+            self.light,
+            self.block,
+            Mat4::IDENTITY,
+            self.lights,
+            Vec::new(),
+        )
+        .animated(self.animation);
+        // The outer frame's glint is this frame's starting glint, as a direct
+        // draw's would be: the helpers that glint (quad, cube, block, model)
+        // mark their own vertices, so text, item and fluid overlays keep
+        // theirs. Its quads keep their normals (`shader_lit`): this frame's
+        // pose turns them afterwards.
+        inner.glint = self.glint;
+        inner.shader_lit = true;
+        inner
+    }
+    /// Adds `vertices`, drawn at the block's corner with no pose, under the
+    /// current pose: positions moved, normals turned with them, and a quad
+    /// that is not finite under the pose left out. How many were added.
+    fn append_posed(&mut self, vertices: &[Vertex]) -> usize {
+        let pose = self.pose();
+        // Normals take the inverse transpose, so a nonuniform scale keeps
+        // them across their faces; a singular pose has none and falls back
+        // to the pose itself, as rotations and uniform scales are unchanged
+        // by either.
+        let linear = Mat3::from_mat4(pose);
+        let inverse_transpose = linear.inverse().transpose();
+        let normals = if inverse_transpose.is_finite() {
+            inverse_transpose
+        } else {
+            linear
+        };
+        let room = super::draw_boundary::MAX_DRAW_VERTICES.saturating_sub(self.vertices.len());
+        // whole quads only
+        let take = vertices.len().min(room) / 4 * 4;
+        let start = self.vertices.len();
+        for quad in vertices[..take].as_chunks::<4>().0 {
+            let posed: [Vertex; 4] =
+                std::array::from_fn(|i| posed_vertex(quad[i], pose, normals));
+            if posed
+                .iter()
+                .all(|v| v.pos.iter().all(|c| c.is_finite()))
+            {
+                self.vertices.extend(posed);
+            }
+        }
+        self.vertices.len() - start
     }
     pub(super) fn vertices_mut(&mut self) -> &mut Vec<Vertex> {
         &mut self.vertices
@@ -570,7 +842,7 @@ impl BlockEntityDraw {
     /// The vertices from `start` on show the enchanted armour glint when it is on
     /// (`native_draw_set_glint`): `ARMOR_GLINT` at their own texture coordinates, as
     /// `armorCutoutNoCullGlint` draws over a model on its atlas.
-    fn glint_from(&mut self, start: usize) {
+    pub(super) fn glint_from(&mut self, start: usize) {
         if !self.glint {
             return;
         }
@@ -579,9 +851,34 @@ impl BlockEntityDraw {
             v.glint_uv = v.uv;
         }
     }
+    /// The vertices from `start` on are full bright with no directional shading when unlit is on
+    /// (`native_draw_unlit`), as vanilla's `eyes` render type draws (`EMISSIVE`,
+    /// `NO_CARDINAL_LIGHTING`): full light, and a normal the shader shades by is dropped, so the
+    /// colour is the tint alone. A face's back-culling mark stays: a baked one (a small `w`) as
+    /// it is, and a shaded culled face (`SHADED_CULL_W`: the decorated pot, the bat) becomes the
+    /// baked `CULL_BACK`, which culls without shading.
+    fn unlit_from(&mut self, start: usize) {
+        if !self.unlit {
+            return;
+        }
+        for v in self.vertices.iter_mut().skip(start) {
+            v.light = horizon_client::mobs::render::FULL_BRIGHT;
+            if v.normal[3] == horizon_client::mesher::SHADED_CULL_W {
+                v.normal = horizon_client::mesher::CULL_BACK;
+            } else if v.normal[3].unsigned_abs() >= 64 {
+                v.normal = [0; 4];
+            }
+        }
+    }
     /// A quad of `corners` (blocks, under the pose) with unit UVs, shaded as
-    /// vanilla's block entity models are (`Lighting`'s two lights).
-    fn quad(&mut self, corners: [[f32; 3]; 4], uv: [[f32; 2]; 4], sprite: Rect, tint: u32) {
+    /// vanilla's block entity models are (`Lighting`'s two lights), or by none when unlit.
+    pub(super) fn quad(
+        &mut self,
+        corners: [[f32; 3]; 4],
+        uv: [[f32; 2]; 4],
+        sprite: Rect,
+        tint: u32,
+    ) {
         let pose = self.pose();
         let at = corners.map(|c| pose.transform_point3(Vec3::from_array(c)));
         if !super::draw_boundary::quad_allowed(
@@ -599,9 +896,18 @@ impl BlockEntityDraw {
             normal
         };
         // A turning part is lit where it turns to (`place_turning` turns the
-        // normal, the shader lights it, as `draw_block`'s faces are lit);
-        // a part standing still keeps its light in its colour.
-        let (color, normal) = if self.spinning() {
+        // normal, the shader lights it, as `draw_block`'s faces are lit), and
+        // so is a nested draw's (`shader_lit`): the outer pose turns its
+        // normals afterwards. A part standing still keeps its light in its
+        // colour.
+        let light = if self.unlit {
+            horizon_client::mobs::render::FULL_BRIGHT
+        } else {
+            self.light
+        };
+        let (color, normal) = if self.unlit {
+            (shaded(tint, 1.0), [0; 4])
+        } else if self.spinning() || self.shader_lit {
             let n = (normal * 127.0).round();
             (shaded(tint, 1.0), [n.x as i8, n.y as i8, n.z as i8, 127])
         } else {
@@ -616,11 +922,82 @@ impl BlockEntityDraw {
                 ],
                 layer: 0,
                 color,
-                light: self.light,
+                light,
                 normal,
                 glint_uv: [0.0, 0.0],
             });
         }
+    }
+
+    /// Draws a unit-UV quad sampling a live standalone dynamic GPU texture `handle` under `kind`.
+    fn dynamic_textured_quad(
+        &mut self,
+        kind: horizon_client::hud::dynamic_textures::DynamicRenderTypeKind,
+        handle: u32,
+        corners: [[f32; 3]; 4],
+        uv: [[f32; 2]; 4],
+        tint: u32,
+    ) -> bool {
+        if self.hand {
+            return false;
+        }
+        if corners.iter().any(|c| c.iter().any(|v| !v.is_finite()))
+            || uv.iter().any(|u| u.iter().any(|v| !v.is_finite()))
+        {
+            return false;
+        }
+        let pose = self.pose();
+        let at = corners.map(|c| pose.transform_point3(Vec3::from_array(c)));
+        if !super::draw_boundary::quad_allowed(
+            at.map(|p| p.to_array()),
+            uv,
+            self.vertices.len(),
+            super::draw_boundary::MAX_DRAW_VERTICES,
+        ) {
+            return false;
+        }
+        let normal = (at[1] - at[0]).cross(at[2] - at[0]).normalize_or_zero();
+        let normal = if normal == Vec3::ZERO {
+            (at[2] - at[1]).cross(at[3] - at[1]).normalize_or(Vec3::Y)
+        } else {
+            normal
+        };
+        let light = if self.unlit {
+            horizon_client::mobs::render::FULL_BRIGHT
+        } else {
+            self.light
+        };
+        let (color, mut normal_bytes) = if self.unlit {
+            (shaded(tint, 1.0), [0; 4])
+        } else if self.spinning() || self.shader_lit {
+            let n = (normal * 127.0).round();
+            (shaded(tint, 1.0), [n.x as i8, n.y as i8, n.z as i8, 127])
+        } else {
+            (shaded(tint, diffuse(normal, self.lights)), [0; 4])
+        };
+        let layer = match kind {
+            horizon_client::hud::dynamic_textures::DynamicRenderTypeKind::EntitySolid
+            | horizon_client::hud::dynamic_textures::DynamicRenderTypeKind::EntityCutout => {
+                normal_bytes = horizon_client::mesher::cull_back(normal_bytes);
+                horizon_client::gfx::DYNAMIC_OPAQUE_OVERLAY
+            }
+            horizon_client::hud::dynamic_textures::DynamicRenderTypeKind::EntityTranslucent => {
+                horizon_client::gfx::DYNAMIC_TRANSLUCENT_OVERLAY
+            }
+        };
+        let glint_uv = horizon_client::gfx::encode_dynamic_texture_handle(handle);
+        for (p, uv) in at.into_iter().zip(uv) {
+            self.vertices.push(Vertex {
+                pos: p.to_array(),
+                uv,
+                layer,
+                color,
+                light,
+                normal: normal_bytes,
+                glint_uv,
+            });
+        }
+        true
     }
 }
 
@@ -725,6 +1102,14 @@ impl KeptGeometry {
     fn forget(&mut self, pos: [i32; 3]) {
         self.entries.remove(&pos);
     }
+    /// Whether anything is kept at `pos`, whatever it was drawn with: enough to say the block
+    /// still draws (its kept entry is then matched on its key, as before).
+    fn contains(&self, pos: [i32; 3]) -> bool {
+        self.entries.contains_key(&pos)
+    }
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
     /// Forgets everything: the atlas's sprites moved.
     pub(super) fn clear(&mut self) {
         self.entries.clear();
@@ -748,11 +1133,28 @@ impl Game<'_> {
         self.texture_ticks as f64 + self.clock.fraction()
     }
     pub(super) fn untemplated_mod_block_entities(&self, camera: DVec3) -> Vec<([i32; 3], u32)> {
+        // No part draws any mod block entity and nothing is kept: nothing to collect, and
+        // the view distances need not be asked for.
+        if !mod_api::__private::has_part_hook(mod_api::HookId::BlockEntitySubmit)
+            && self.kept_block_entities.borrow().is_empty()
+        {
+            return Vec::new();
+        }
+        let kept = self.kept_block_entities.borrow();
         self.world
             .block_entities
             .mods_near(camera.x, camera.z, self.view_distances().furthest)
             .map(|p| ([p.0, p.1, p.2], self.world.block(p.0, p.1, p.2).0))
-            .filter(|&(_, state)| !self.res.facts().get(BlockStateId(state)).block_entity)
+            .filter(|&(pos, state)| {
+                let facts = self.res.facts().get(BlockStateId(state));
+                // A block no part draws for is not collected; kept geometry still is.
+                !facts.block_entity
+                    && (kept.contains(pos)
+                        || mod_api::__private::block_entity_listens(
+                            mod_api::HookId::BlockEntitySubmit,
+                            &facts.name,
+                        ))
+            })
             .collect()
     }
     /// The mod block entities' view distances: the parts are asked once for each mod block
@@ -777,7 +1179,8 @@ impl Game<'_> {
     /// `BlockEntityRenderer.getViewDistance` to the camera (`shouldRender`)
     /// and with its bounds (`native_block_entity_render_bounding_box`) in the
     /// frustum. Entity occlusion culling is for ordinary entities; block
-    /// entities use these renderer-provided bounds instead.
+    /// entities use these renderer-provided bounds instead. A block no part draws for
+    /// (and with nothing kept) is skipped before any of that work.
     pub(super) fn mod_block_entity_geometry<'a>(
         &self,
         blocks: impl Iterator<Item = &'a ([i32; 3], u32)>,
@@ -785,6 +1188,13 @@ impl Game<'_> {
         partial: f32,
         out: &mut Vec<Vertex>,
     ) {
+        // No part draws any mod block entity and nothing is kept: the whole pass (its
+        // distance, cache, bounds and frustum work) has nothing to draw.
+        if !mod_api::__private::has_part_hook(mod_api::HookId::BlockEntitySubmit)
+            && self.kept_block_entities.borrow().is_empty()
+        {
+            return;
+        }
         let mut draw = BlockEntityDraw {
             partial,
             game_time: self.world.game_time,
@@ -806,12 +1216,27 @@ impl Game<'_> {
             ),
             records: Vec::new(),
             glint: false,
+            shader_lit: false,
+            unlit: false,
+            model_frame: None,
+            hand: false,
         };
         let now = self.world.game_time;
         let mut kept = self.kept_block_entities.borrow_mut();
         kept.sweep(now);
         let distances = self.view_distances();
         for &(pos, state) in blocks {
+            // `block_entity_submit` is scoped by block: parts attached by type are expanded
+            // to the type's blocks and there is no wildcard listener, so a block no part
+            // draws for skips the distance, kept-cache, bounds and frustum work below.
+            // Kept geometry still draws, matched on its key below as before.
+            let id = BlockStateId(state);
+            let block = &*self.res.facts().get(id).name;
+            if !mod_api::__private::block_entity_listens(mod_api::HookId::BlockEntitySubmit, block)
+                && !kept.contains(pos)
+            {
+                continue;
+            }
             let corner = DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
             // Vec3.closerThan: strictly closer.
             let distance = distances.of(state);
@@ -852,8 +1277,6 @@ impl Game<'_> {
                 }
                 continue;
             }
-            let id = BlockStateId(state);
-            let block = &*self.res.facts().get(id).name;
             let mut bounds = DEFAULT_BOUNDS;
             self.api_block_entity_render_bounding_box(pos, block, id, entity, &mut bounds);
             if !in_frustum(self.view_frustum.as_ref(), origin, bounds) {
@@ -871,6 +1294,7 @@ impl Game<'_> {
             draw.spins.clear();
             draw.records.clear();
             draw.glint = false;
+            draw.unlit = false;
             self.api_block_entity_submit(pos, block, id, entity, &mut draw);
             self.finish_prepared_draw(&mut draw, corner, camera);
             // The turning parts, from the start of this block's vertices.
@@ -993,11 +1417,12 @@ impl Game<'_> {
         draw.still();
     }
     /// Keeps what this call drew, with neither `native_block_entity_submit` nor
-    /// `native_block_entity_render_bounding_box` called until its state, block entity,
-    /// light or resource packs change. Parts marked with `spin` keep turning on the
-    /// animation clock; other geometry stays as submitted. Do not bake frame-dependent
-    /// values into kept vertices: item glint and time-dependent item models stop
-    /// where they were, and neighboring blocks do not invalidate the cache.
+    /// `native_block_entity_render_bounding_box` called until its dimension, state, block entity,
+    /// light, font glyph cache, or resource packs/renderer atlas change, the world is left, or it
+    /// goes undrawn for `KEPT_FOR` (100) game ticks (or game time jumps backwards) and is swept.
+    /// Parts marked with `spin` keep turning on the animation clock; other geometry stays as
+    /// submitted. Do not bake frame-dependent values into kept vertices: item glint and
+    /// time-dependent item models stop where they were; neighboring blocks do not invalidate it.
     pub(super) fn native_draw_keep(&self, draw: &mut BlockEntityDraw) {
         draw.keep();
     }
@@ -1031,6 +1456,21 @@ impl Game<'_> {
     pub(super) fn native_draw_set_glint(&self, draw: &mut BlockEntityDraw, glint: bool) {
         draw.glint = glint;
     }
+    /// What is drawn next is full bright with no directional shading while `on`, until
+    /// `native_draw_unlit(false)` or the end of the draw: vanilla's `RenderTypes.eyes`
+    /// (`EMISSIVE`, `NO_CARDINAL_LIGHTING`: every face the texture times the tint) and
+    /// NeoForge's unlit render types. Quads, boxes, blocks, models, model parts and items, lit
+    /// at full light (15 block, 15 sky) whatever `native_draw_light` says; text keeps its own
+    /// `glowing`, and terrain models and fluids are unchanged.
+    pub(super) fn native_draw_unlit(&self, draw: &mut BlockEntityDraw, on: bool) {
+        draw.unlit = on;
+    }
+    /// In an entity layer's draw, multiplies the current pose by the step to vanilla's model
+    /// frame of the entity (`LivingEntityRenderer`'s pose for the model and its layers): true.
+    /// False, with the pose unchanged, in a draw that has no such step.
+    pub(super) fn native_draw_model_frame(&self, draw: &mut BlockEntityDraw) -> bool {
+        draw.model_frame()
+    }
     /// Draws a quad with `corners` in blocks under `draw`'s pose, in a model
     /// face's order (top left, bottom left, bottom right, top right as seen
     /// from its front), textured with the `uv` rectangle (u0, v0, u1, v1 in
@@ -1057,6 +1497,7 @@ impl Game<'_> {
             tint,
         );
         draw.glint_from(start);
+        draw.unlit_from(start);
         true
     }
 
@@ -1147,6 +1588,25 @@ impl Game<'_> {
         self.gui.atlas.font.width_text(text)
     }
 
+    /// Draws a unit-UV quad under a memoized dynamic-texture [`mod_api::RenderTypeRef`].
+    pub(super) fn native_draw_textured_quad(
+        &self,
+        draw: &mut BlockEntityDraw,
+        render_type: mod_api::RenderTypeRef,
+        corners: [[f32; 3]; 4],
+        uv: [[f32; 2]; 4],
+        tint: u32,
+    ) -> bool {
+        let render_types = self.dynamic_render_types.borrow();
+        let Some((kind, name)) = render_types.get(render_type) else {
+            return false;
+        };
+        let Some((handle, _)) = self.dynamic_textures.lookup(name) else {
+            return false;
+        };
+        draw.dynamic_textured_quad(kind, handle, corners, uv, tint)
+    }
+
     /// Draws a box from `from` to `to` (texels of 16 per block, as a block
     /// model's element) under `draw`'s pose, with the faces given, by
     /// `Direction` (down, up, north, south, west, east), baked as a model
@@ -1179,14 +1639,18 @@ impl Game<'_> {
             }
         }
         draw.glint_from(start);
+        draw.unlit_from(start);
         all
     }
 
     /// Draws block `block`'s model (`mymod:cog`, any block with a model) in
     /// the state with `properties` (`[("axis", "x")]`, the rest default)
     /// under `draw`'s pose, as vanilla's `submitBlockModel` draws a block in
-    /// an entity's place: a block's baked model, with its default tints. A
-    /// moving part that is no block is a standalone model
+    /// an entity's place: a block's baked model, with its default tints, plus
+    /// its default special-renderer geometry (chests, shulker boxes, banners,
+    /// heads, bells, conduits, decorated pots, enchanting table books, copper
+    /// golem statues, end portals, and end gateways) with no block entity
+    /// data. A moving part that is no block is a standalone model
     /// (`native_draw_model`). False for an unknown block or property.
     pub(super) fn native_draw_block(
         &self,
@@ -1213,9 +1677,69 @@ impl Game<'_> {
         };
         let pose = draw.pose();
         let start = draw.vertices.len();
-        self.block_model_vertices(id, 42, pose, draw.light, true, &mut draw.vertices);
+        self.block_model_vertices(
+            id,
+            super::minecarts::BLOCK_MODEL_SEED,
+            pose,
+            draw.light,
+            true,
+            &mut draw.vertices,
+        );
+        if state
+            .name
+            .strip_prefix("minecraft:")
+            .is_some_and(super::text_displays::has_special_model)
+        {
+            self.special_block_model(
+                id,
+                pose,
+                super::minecarts::special_light(draw.light),
+                &mut draw.vertices,
+            );
+        }
         draw.glint_from(start);
+        draw.unlit_from(start);
         true
+    }
+
+    /// Draws the mod block entity `entity` of a block in state `state` under
+    /// `draw`'s pose, as the world draws it: its block's part submits a copy
+    /// of it into a frame of its own (this frame's clocks, light and block
+    /// position, no pose), whose `spin` parts are turned to now and whose
+    /// vertices are then posed into `draw`. `keep` does nothing there. False
+    /// for an unknown state, when no part drew anything (or nothing fitted
+    /// into `draw`), and inside such a draw: a block entity drawing itself
+    /// would never end.
+    pub(super) fn native_draw_block_entity(
+        &self,
+        draw: &mut BlockEntityDraw,
+        state: mod_api::BlockState,
+        entity: &mod_api::SceneBlockEntity,
+    ) -> bool {
+        let Ok(id) =
+            super::api_values::block_state::current().and_then(|index| index.to_engine(state))
+        else {
+            return false;
+        };
+        let Some(_nested) = NestedBlockEntity::enter() else {
+            return false;
+        };
+        let name = &*self.res.facts().get(id).name;
+        let copy = mod_api::ModBlockEntity::new(entity.id.to_string(), entity.fields.clone());
+        let mut inner = draw.nested();
+        self.native_block_entity_submit(draw.block, name, id, &copy, &mut inner);
+        let time = inner.animation();
+        let (drawn, spins) = inner.into_turning();
+        if drawn.is_empty() {
+            return false;
+        }
+        let mut turned = Vec::with_capacity(drawn.len());
+        place_turning(&drawn, &spins, time, Vec3::ZERO, &mut turned);
+        // The inner frame inherited this frame's glint, so its eligible
+        // helpers already marked their vertices; text, item and fluid
+        // overlays are not rewritten here. Nothing appended (the frame is
+        // full, or every quad is non-finite under the pose) drew nothing.
+        draw.append_posed(&turned) > 0
     }
 
     /// Resolve a registered standalone model once in `client_setup` and again in
@@ -1223,6 +1747,94 @@ impl Game<'_> {
     /// namespaces use the normal shared model store; no resource is read or baked here.
     pub(super) fn native_model(&self, id: &Identifier) -> Result<ModelRef, ModelError> {
         self.pack.render.model(id)
+    }
+
+    /// Resolve a block state as one drawable `ModelRef` (seed 42, default tints baked into the
+    /// faces). Cached per resource generation so repeated draws avoid re-collecting faces.
+    pub(super) fn native_block_state_model(
+        &self,
+        state: BlockStateId,
+    ) -> Result<ModelRef, ModelError> {
+        if state.0 >= BLOCK_STATE_SLOT_BIT {
+            return Err(ModelError::UnknownModel);
+        }
+        self.ensure_block_state_model(state)
+            .ok_or(ModelError::UnknownModel)?;
+        Ok(mod_api::__private::built::model_ref(
+            self.standalone_geometry.generation(),
+            BLOCK_STATE_SLOT_BIT | state.0,
+        ))
+    }
+
+    /// Populate and return the slot metadata for a block state model if the state is bound.
+    pub(super) fn ensure_block_state_model(&self, state: BlockStateId) -> Option<InstanceSlot> {
+        let mut cache = self.standalone_geometry.block_states.borrow_mut();
+        if let Some(cached) = cache.get(&state) {
+            return Some(InstanceSlot {
+                translucent: cached.translucent,
+                block_state: true,
+                bounds: cached.bounds,
+            });
+        }
+        let models = self
+            .pack
+            .render
+            .model_catalog
+            .collect_seeded(state, super::minecarts::BLOCK_MODEL_SEED)
+            .ok()?;
+        let mut faces = Vec::new();
+        for (_, model) in models {
+            for face in &model.faces {
+                let mut quad = face.quad.clone();
+                if quad.tint_index >= 0
+                    && let Some(rgb) = self.default_block_tint(state, quad.tint_index)
+                {
+                    let base = quad.color.map_or(u32::MAX, |v| v as u32);
+                    let r = ((base >> 16) & 0xff) * ((rgb >> 16) & 0xff) / 255;
+                    let g = ((base >> 8) & 0xff) * ((rgb >> 8) & 0xff) / 255;
+                    let b = (base & 0xff) * (rgb & 0xff) / 255;
+                    let a = (base >> 24) & 0xff;
+                    quad.color = Some(((a << 24) | (r << 16) | (g << 8) | b) as i32);
+                }
+                faces.push(horizon_client::models::catalog::BakedFace::new(
+                    quad,
+                    face.layer,
+                    face.opaque,
+                    face.translucent,
+                    face.fusion,
+                ));
+            }
+        }
+        let translucent = faces.iter().any(|face| {
+            face.translucent
+                || face.quad.material.force_translucent
+                || matches!(
+                    face.quad.render_type,
+                    Some(horizon_assets::bake::RenderType::Translucent)
+                )
+        });
+        let bounds = baked_face_bounds(&faces);
+        cache.insert(
+            state,
+            CachedBlockStateModel {
+                faces,
+                translucent,
+                bounds,
+            },
+        );
+        Some(InstanceSlot {
+            translucent,
+            block_state: true,
+            bounds,
+        })
+    }
+
+    /// Resolve a `ModelRef` slot (standalone or block state) to its `InstanceSlot`.
+    pub(super) fn resolve_instance_slot(&self, slot: u32) -> Option<InstanceSlot> {
+        if let Some(state) = block_state_from_slot(slot) {
+            return self.ensure_block_state_model(state);
+        }
+        self.standalone_geometry.instance_slot(slot)
     }
 
     /// Draws the resolved standalone model under `draw`'s pose: unturned, from
@@ -1240,6 +1852,22 @@ impl Game<'_> {
         let fields = model.fields();
         if fields.generation != self.standalone_geometry.generation() {
             return Err(ModelError::StaleModel);
+        }
+        if let Some(state) = block_state_from_slot(fields.slot) {
+            self.ensure_block_state_model(state)
+                .ok_or(ModelError::UnknownModel)?;
+            let start = draw.vertices.len();
+            self.block_model_vertices(
+                state,
+                super::minecarts::BLOCK_MODEL_SEED,
+                draw.pose(),
+                draw.light,
+                true,
+                &mut draw.vertices,
+            );
+            draw.glint_from(start);
+            draw.unlit_from(start);
+            return Ok(());
         }
         let faces = self
             .standalone_geometry
@@ -1261,6 +1889,7 @@ impl Game<'_> {
         );
         super::minecarts::scale_tint_alpha(&mut draw.vertices[start..], faces, tint);
         draw.glint_from(start);
+        draw.unlit_from(start);
         Ok(())
     }
 
@@ -1289,6 +1918,7 @@ impl Game<'_> {
         let start = draw.vertices.len();
         draw_model_part(draw, part, rect, tint);
         draw.glint_from(start);
+        draw.unlit_from(start);
         true
     }
 
@@ -1344,7 +1974,37 @@ impl Game<'_> {
             return false;
         }
         let pose = draw.pose();
-        self.submit_item_world(&item, pose, draw.light, &mut draw.vertices);
+        if draw.unlit {
+            let full = horizon_client::mobs::render::FULL_BRIGHT;
+            self.submit_item_unlit(&item, pose, full, &mut draw.vertices);
+        } else {
+            self.submit_item_world(&item, pose, draw.light, &mut draw.vertices);
+        }
+        true
+    }
+
+    /// [`Self::native_draw_item`] with every vertex colour multiplied by straight-alpha `argb`
+    /// (`0xAARRGGBB`). Below full alpha, plain and foil quads move to the translucent item sheet.
+    #[inline(always)]
+    pub(super) fn native_draw_item_tinted(
+        &self,
+        draw: &mut BlockEntityDraw,
+        stack: &ItemStack,
+        display: DisplayContext,
+        owner_yaw: Option<f32>,
+        seed: i32,
+        argb: u32,
+    ) -> bool {
+        if argb >> 24 == 0 {
+            return false;
+        }
+        let start = draw.vertices.len();
+        if !self.native_draw_item(draw, stack, display, owner_yaw, seed) {
+            return false;
+        }
+        if argb != 0xFFFF_FFFF {
+            tint_item_vertices(&mut draw.vertices[start..], argb);
+        }
         true
     }
 
@@ -1367,9 +2027,41 @@ impl Game<'_> {
     }
 }
 
+/// Multiplies every vertex emitted by `native_draw_item` by straight-alpha `argb` (`0xAARRGGBB`),
+/// switching plain (`0`) and foil (`7` and the translucent glint sheet) quads to the translucent
+/// item sheet below full alpha. Foil quads take `FADED_GLINT_ITEM_OVERLAY`, whose glint adds its
+/// shimmer without the alpha floor that would stop a fade at the glint strength.
+fn tint_item_vertices(vertices: &mut [Vertex], argb: u32) {
+    let [a, r, g, b] = argb.to_be_bytes();
+    let tint_abgr = u32::from(a) << 24 | u32::from(b) << 16 | u32::from(g) << 8 | u32::from(r);
+    let fade = a < 255;
+    for vertex in vertices {
+        vertex.color = horizon_client::hud_layout::multiply(vertex.color, tint_abgr);
+        if fade {
+            let overlay = vertex.layer & 0xFFFF;
+            let moved = match overlay {
+                0 => Some(horizon_client::gfx::TRANSLUCENT_ITEM_OVERLAY),
+                7 | horizon_client::gfx::TRANSLUCENT_GLINT_ITEM_OVERLAY => {
+                    Some(horizon_client::gfx::FADED_GLINT_ITEM_OVERLAY)
+                }
+                _ => None,
+            };
+            if let Some(translucent) = moved {
+                vertex.layer =
+                    (vertex.layer & !(0xFFFF | horizon_client::gfx::OIT_ENTITY)) | translucent;
+            }
+        }
+    }
+}
+
 /// `ModelPart.render`: `part`'s faces under its own pose
 /// (`translateAndRotate`), then its children under theirs.
-fn draw_model_part(draw: &mut BlockEntityDraw, part: &ModelPart, sprite: Rect, tint: u32) {
+pub(super) fn draw_model_part(
+    draw: &mut BlockEntityDraw,
+    part: &ModelPart,
+    sprite: Rect,
+    tint: u32,
+) {
     if !part.visible || (part.is_empty() && part.children().next().is_none()) {
         return;
     }
@@ -1426,6 +2118,10 @@ mod tests {
             prepared: false,
             records: Vec::new(),
             glint: false,
+            shader_lit: false,
+            unlit: false,
+            model_frame: None,
+            hand: false,
         }
     }
 
@@ -1468,6 +2164,28 @@ mod tests {
         place_turning(&draw.vertices, &draw.spins, 1.0, Vec3::ZERO, &mut out);
         assert!(out[..4].iter().all(|v| v.normal == [0; 4]));
         assert!(out[4..].iter().all(|v| v.normal == [0, 0, 127, 127]));
+    }
+
+    /// `model_frame` multiplies the current pose by an entity layer's step and says so; a draw
+    /// with no step (a block entity, a render hook, an entity renderer) keeps its pose and says
+    /// false.
+    #[test]
+    fn model_frame_applies_a_layers_step_and_nothing_elsewhere() {
+        let mut plain = draw();
+        let before = plain.pose();
+        assert!(!plain.model_frame(), "no step: not an entity layer's draw");
+        assert_eq!(plain.pose(), before);
+        let step = Mat4::from_scale(Vec3::new(-1.0, -1.0, 1.0))
+            * Mat4::from_translation(Vec3::new(0.0, -1.501, 0.0));
+        let mut layer = draw().with_model_frame(Some(step));
+        layer.translate([0.0, 1.0, 0.0]);
+        let moved = layer.pose();
+        assert!(layer.model_frame());
+        assert_eq!(
+            layer.pose(),
+            moved * step,
+            "after the pose the layer has, as mulPose"
+        );
     }
 
     /// `set_glint` marks what is drawn while it is on with the armour glint at the vertices' own
@@ -1521,6 +2239,93 @@ mod tests {
         );
     }
 
+    /// `unlit` draws a quad as vanilla's `eyes` render type does: in a dark spot (light 0) and
+    /// facing sideways, it is its tint at full light (15 block, 15 sky) with no normal for the
+    /// shader to shade by, where the same quad lit is shaded below its tint and keeps the dark
+    /// light; turned off again, the next quad is lit as before.
+    #[test]
+    fn an_unlit_quad_is_its_tint_at_full_light_whichever_way_it_faces() {
+        let mut draw = draw();
+        draw.light = 0;
+        // Facing +x: neither of the level's two lights reaches it at full strength.
+        let east = [
+            [1.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ];
+        let tint = 0x40_80_C0;
+        // The tint as an opaque ABGR vertex colour at brightness 1.
+        let full = 0xFF_C0_80_40;
+        draw.quad(east, [[0.0; 2]; 4], sprite(), tint);
+        draw.unlit = true;
+        draw.quad(east, [[0.0; 2]; 4], sprite(), tint);
+        draw.unlit = false;
+        draw.quad(east, [[0.0; 2]; 4], sprite(), tint);
+        let (lit, rest) = draw.vertices.split_at(4);
+        let (unlit, after) = rest.split_at(4);
+        for v in lit.iter().chain(after) {
+            assert_ne!(v.color, full, "a lit side face is shaded below its tint");
+            assert_eq!(v.light, 0);
+        }
+        for v in unlit {
+            assert_eq!(v.color, full);
+            assert_eq!(v.light, 0xF0F0, "15 block light, 15 sky light");
+            assert_eq!(v.normal, [0; 4], "nothing for the shader to shade by");
+        }
+    }
+
+    /// What `block`, `model` and special-renderer geometry draw carries a normal the shader
+    /// shades by (`w = 127`) over an unshaded colour; drawn unlit, that normal is dropped and
+    /// the light is full, while a face's back-culling mark (`w = 1`) stays and what was drawn
+    /// before is untouched. An unlit model is drawn on the CPU, as the prepared copies are lit.
+    #[test]
+    fn unlit_drops_shader_shading_from_models_and_keeps_them_on_the_cpu() {
+        let mut draw = draw();
+        let vertex = |normal: [i8; 4]| Vertex {
+            pos: [0.0; 3],
+            uv: [0.0; 2],
+            layer: 0,
+            color: u32::MAX,
+            light: 0x0030_0050,
+            normal,
+            glint_uv: [0.0, 0.0],
+        };
+        draw.vertices.push(vertex([0, 127, 0, 127]));
+        draw.unlit = true;
+        draw.vertices.push(vertex([0, 127, 0, 127]));
+        draw.vertices.push(vertex([127, 0, 0, -127]));
+        draw.vertices.push(vertex([0, 0, 0, 1]));
+        draw.vertices.push(vertex([127, 0, 0, -126]));
+        draw.unlit_from(1);
+        let before = draw.vertices[0];
+        assert!(
+            before.normal == [0, 127, 0, 127] && before.light == 0x0030_0050,
+            "drawn before"
+        );
+        let unlit = |v: &Vertex, normal: [i8; 4]| {
+            v.normal == normal && v.light == 0xF0F0 && v.color == u32::MAX
+        };
+        assert!(unlit(&draw.vertices[1], [0; 4]));
+        assert!(unlit(&draw.vertices[2], [0; 4]));
+        assert!(
+            unlit(&draw.vertices[3], [0, 0, 0, 1]),
+            "the cull mark stays"
+        );
+        assert!(
+            unlit(&draw.vertices[4], [0, 0, 0, 1]),
+            "a shaded culled face keeps its culling, unshaded"
+        );
+
+        draw.prepared = true;
+        assert!(
+            !draw.defer_model(0, 1, u32::MAX),
+            "an unlit model is drawn on the CPU"
+        );
+        draw.unlit = false;
+        assert!(draw.defer_model(0, 1, u32::MAX), "a lit one is prepared");
+    }
+
     #[test]
     fn non_finite_quad_submission_leaves_geometry_unchanged() {
         let mut surface = draw();
@@ -1569,6 +2374,7 @@ mod tests {
         quad.light_emission = 12;
         let tinted = PreparedModelFace::new(&quad, sprite());
         quad.tint_index = -1;
+        quad.color = Some(0xFF80_4020u32 as i32);
         let plain = PreparedModelFace::new(&quad, sprite());
         let pose = Mat4::from_scale_rotation_translation(
             Vec3::new(2.0, 3.0, 4.0),
@@ -1597,7 +2403,7 @@ mod tests {
             assert_eq!(v.uv, uvs[i % 4]);
             assert_eq!(v.normal, [-127, 0, 0, 127]);
             assert_eq!(v.light, 0xC030);
-            assert_eq!(v.color, if i < 4 { 0xFF563412 } else { u32::MAX });
+            assert_eq!(v.color, if i < 4 { 0xFF563412 } else { 0xFF20_4080 });
         }
         assert_eq!(out.len(), 8);
     }
@@ -3127,5 +3933,516 @@ mod tests {
         kept.sweep(200);
         assert!(!kept.entries.contains_key(&gone));
         assert!(kept.get(seen, KEY, m, 200).is_some());
+    }
+
+    /// A block entity drawn inside another frame comes out under that
+    /// frame's pose, its normals turned (by the inverse transpose, so a
+    /// nonuniform scale keeps them across their faces) and unit again,
+    /// whole finite quads only; its quads keep their normals for the shader
+    /// and it inherits the outer frame's glint; a second such draw inside
+    /// it is refused until the first ends, and a refused entry does not
+    /// free the first guard.
+    #[test]
+    fn a_block_entity_drawn_inside_a_frame_is_posed_and_never_nests() {
+        let mut outer = draw();
+        outer.translate([0.0, 1.0, 0.0]);
+        outer.scale([0.5, 0.5, 0.5]);
+        outer.rotate_about([0.0, 1.0, 0.0], 90.0, [0.0; 3]);
+        outer.glint = true;
+        let mut inner = outer.nested();
+        assert_eq!(inner.pose(), Mat4::IDENTITY);
+        assert!(inner.glint, "the nested frame starts with the outer glint");
+        assert!(inner.shader_lit, "its quads keep their normals");
+        let tint = 0x80_40_20;
+        inner.quad(
+            [
+                [0.0, 1.0, 0.0],
+                [0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [1.0, 1.0, 0.0],
+            ],
+            [[0.0; 2]; 4],
+            sprite(),
+            tint,
+        );
+        assert!(
+            inner
+                .vertices
+                .iter()
+                .all(|v| v.normal == [0, 127, 0, 127] && v.color == shaded(tint, 1.0)),
+            "a nested quad is lit by the shader where the outer pose turns it"
+        );
+        inner.glint_from(0);
+        assert!(
+            inner
+                .vertices
+                .iter()
+                .all(|v| v.layer & 0xFFFF == horizon_client::mobs::render::ARMOR_GLINT)
+        );
+        let corner = Vertex {
+            pos: [1.0, 0.0, 0.0],
+            normal: [127, 0, 0, 127],
+            ..bytemuck::Zeroable::zeroed()
+        };
+        let quad = [corner; 4];
+        let mut five = quad.to_vec();
+        five.push(corner);
+        outer.append_posed(&five);
+        assert_eq!(outer.vertices.len(), 4, "a part of a quad is left out");
+        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+        // +x turned a quarter about +y is -z, then halved, lifted a block and
+        // moved to the frame's origin (10 blocks along +x)
+        assert!(
+            close(outer.vertices[0].pos, [10.0, 1.0, -0.5]),
+            "{:?}",
+            outer.vertices[0].pos
+        );
+        assert_eq!(outer.vertices[0].normal, [0, 0, -127, 127]);
+        // A quad that is not finite under the pose is left out whole.
+        let bad = Vertex {
+            pos: [f32::NAN, 0.0, 0.0],
+            ..bytemuck::Zeroable::zeroed()
+        };
+        assert_eq!(outer.append_posed(&[bad; 4]), 0);
+        assert_eq!(outer.vertices.len(), 4);
+        // Under a nonuniform scale a normal takes the inverse transpose:
+        // (1, 1, 0) scaled by (2, 1, 1) heads (2, 1, 0) directly and
+        // (1, 2, 0) across its face.
+        let mut stretched = draw();
+        stretched.scale([2.0, 1.0, 1.0]);
+        let diagonal = Vertex {
+            normal: [90, 90, 0, 127],
+            ..bytemuck::Zeroable::zeroed()
+        };
+        assert_eq!(stretched.append_posed(&[diagonal; 4]), 4);
+        assert_eq!(stretched.vertices[0].normal, [57, 114, 0, 127]);
+        let first = NestedBlockEntity::enter().expect("nothing is drawn inside yet");
+        assert!(NestedBlockEntity::enter().is_none());
+        assert!(
+            NestedBlockEntity::enter().is_none(),
+            "a refused entry does not free the first guard"
+        );
+        drop(first);
+        assert!(NestedBlockEntity::enter().is_some());
+    }
+
+    #[test]
+    fn a_faded_item_moves_to_the_translucent_item_sheet_with_its_colours_multiplied() {
+        use horizon_client::gfx::{
+            FADED_GLINT_ITEM_OVERLAY, OIT_ENTITY, TRANSLUCENT_GLINT_ITEM_OVERLAY,
+            TRANSLUCENT_ITEM_OVERLAY,
+        };
+        let tier = 3u32 << 16;
+        let special_overlay = horizon_client::gfx::WATER_MASK_OVERLAY;
+        let mk = |layer: u32, color: u32| Vertex {
+            pos: [0.0; 3],
+            uv: [0.0; 2],
+            color,
+            light: 0x00F0_00F0,
+            normal: [0; 4],
+            layer,
+            glint_uv: [0.0; 2],
+        };
+        // Vertex colors are ABGR: A=0xFF, B=0x40, G=0x80, R=0xC0 -> 0xFF_40_80_C0.
+        let base_color = 0xFF_40_80_C0;
+        let translucent_base = 0x80_40_80_C0;
+
+        // Opaque tint (A = 0xFF): multiplies RGB in ABGR order without changing layers or OIT.
+        let mut opaque = vec![
+            mk(tier | OIT_ENTITY, base_color),
+            mk(7 | tier | OIT_ENTITY, base_color),
+            mk(TRANSLUCENT_ITEM_OVERLAY | tier, translucent_base),
+        ];
+        // ARGB: A=0xFF, R=0x80, G=0xFF, B=0x40.
+        tint_item_vertices(&mut opaque, 0xFF_80_FF_40);
+        // Expected ABGR: A=0xFF, B=0x40*0x40/255=0x10, G=0x80*0xFF/255=0x80, R=0xC0*0x80/255=0x60.
+        assert_eq!(opaque[0].color, 0xFF_10_80_60);
+        assert_eq!(opaque[0].layer, tier | OIT_ENTITY);
+        assert_eq!(opaque[1].color, 0xFF_10_80_60);
+        assert_eq!(opaque[1].layer, 7 | tier | OIT_ENTITY);
+        assert_eq!(opaque[2].color, 0x80_10_80_60);
+        assert_eq!(opaque[2].layer, TRANSLUCENT_ITEM_OVERLAY | tier);
+
+        // Translucent tint (A = 0x80 < 255): plain (0) moves to the translucent item overlay
+        // and foil (7, and an already-translucent glint quad) to the faded glint overlay, all
+        // preserving HDR tier bits and clearing OIT_ENTITY; already-translucent plain and
+        // special overlays keep their layer unchanged while multiplying colour + alpha.
+        let mut faded = vec![
+            mk(tier | OIT_ENTITY, base_color),
+            mk(7 | tier | OIT_ENTITY, base_color),
+            mk(TRANSLUCENT_ITEM_OVERLAY | tier, translucent_base),
+            mk(TRANSLUCENT_GLINT_ITEM_OVERLAY | tier, translucent_base),
+            mk(special_overlay | tier, base_color),
+        ];
+        tint_item_vertices(&mut faded, 0x80_80_FF_40);
+        assert_eq!(faded[0].color, 0x80_10_80_60);
+        assert_eq!(faded[0].layer, TRANSLUCENT_ITEM_OVERLAY | tier);
+        assert_eq!(faded[1].color, 0x80_10_80_60);
+        assert_eq!(faded[1].layer, FADED_GLINT_ITEM_OVERLAY | tier);
+        // 0x80 * 0x80 / 255 = 16384 / 255 = 64 = 0x40.
+        assert_eq!(faded[2].color, 0x40_10_80_60);
+        assert_eq!(faded[2].layer, TRANSLUCENT_ITEM_OVERLAY | tier);
+        assert_eq!(faded[3].color, 0x40_10_80_60);
+        assert_eq!(faded[3].layer, FADED_GLINT_ITEM_OVERLAY | tier);
+        assert_eq!(faded[4].color, 0x80_10_80_60);
+        assert_eq!(faded[4].layer, special_overlay | tier);
+    }
+
+    #[test]
+    fn special_light_inverts_vertex_light_for_every_packed_byte() {
+        for packed in 0..=u8::MAX {
+            let light = horizon_client::block_entity_render::vertex_light(packed);
+            assert_eq!(super::super::minecarts::special_light(light), packed);
+        }
+    }
+
+    #[test]
+    fn has_special_model_covers_special_blocks_and_excludes_plain_blocks() {
+        use super::super::text_displays::has_special_model;
+        for special in [
+            "chest",
+            "trapped_chest",
+            "ender_chest",
+            "copper_chest",
+            "oxidized_copper_chest",
+            "shulker_box",
+            "red_shulker_box",
+            "white_banner",
+            "white_wall_banner",
+            "skeleton_skull",
+            "zombie_head",
+            "bell",
+            "conduit",
+            "decorated_pot",
+            "enchanting_table",
+            "copper_golem_statue",
+            "end_portal",
+            "end_gateway",
+        ] {
+            assert!(has_special_model(special), "{special} should be special");
+        }
+        for plain in ["stone", "oak_planks", "piston_head", "air", "furnace"] {
+            assert!(!has_special_model(plain), "{plain} should not be special");
+        }
+    }
+
+    /// `item` drawn unlit is the item's own colours at full light: no face shaded by the level's
+    /// lights (a lit block item's side faces are), whatever light the draw has.
+    #[test]
+    #[ignore = "daily"]
+    fn an_unlit_item_is_unshaded_at_full_light() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.gui.atlas = horizon_client::hud::HudAtlas::build(
+                &horizon_assets::resource_source::ResourceSource::directory(
+                    game.options.resources.to_path_buf(),
+                ),
+            )
+            .unwrap();
+            let stack = ItemStack::new("minecraft:white_concrete", 1);
+            let drawn = |unlit: bool| {
+                let mut surface = draw();
+                surface.light = 0;
+                game.native_draw_unlit(&mut surface, unlit);
+                assert!(game.native_draw_item(
+                    &mut surface,
+                    &stack,
+                    DisplayContext::Ground,
+                    None,
+                    0
+                ));
+                surface.vertices
+            };
+            let lit = drawn(false);
+            assert!(!lit.is_empty());
+            assert!(lit.iter().all(|v| v.light == 0));
+            assert!(
+                lit.iter().any(|v| v.color != u32::MAX),
+                "a lit cube's side faces are shaded"
+            );
+            let unlit = drawn(true);
+            assert_eq!(unlit.len(), lit.len());
+            for v in &unlit {
+                assert_eq!(v.color, u32::MAX, "white, opaque, unshaded");
+                assert_eq!(v.light, 0xF0F0);
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn draw_block_draws_special_renderer_blocks_with_default_data() {
+        use super::super::host::draw::GameBlockEntityDrawContext;
+        use mod_api::BlockEntityDrawContext;
+
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.gui.atlas = horizon_client::hud::HudAtlas::build(
+                &horizon_assets::resource_source::ResourceSource::directory(
+                    game.options.resources.to_path_buf(),
+                ),
+            )
+            .unwrap();
+            let key = |name: &str| {
+                use crate::game::api_values::TryIntoApi;
+                let id = game.pack.assets.registry.default_state(name).unwrap();
+                id.try_into_api().unwrap().block()
+            };
+            let plain_count = |name: &str, props: &[(&str, &str)]| {
+                let registry = &game.pack.assets.registry;
+                let mut state = registry
+                    .default_state(name)
+                    .and_then(|id| registry.state(id))
+                    .cloned()
+                    .unwrap();
+                for (k, v) in props {
+                    *state.properties.get_mut(*k).unwrap() = (*v).to_owned();
+                }
+                let id = registry.id(&state).unwrap();
+                let mut out = Vec::new();
+                game.block_model_vertices(id, 42, Mat4::IDENTITY, 0xF0F0, true, &mut out);
+                out.len()
+            };
+
+            // Chest (single and double half), banner, and head draw special-renderer geometry
+            // with no block entity in the world.
+            for (name, props) in [
+                ("minecraft:chest", &[][..]),
+                ("minecraft:chest", &[("type", "left")][..]),
+                ("minecraft:white_banner", &[][..]),
+                ("minecraft:zombie_head", &[][..]),
+            ] {
+                let mut surface = draw();
+                let mut ctx = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut surface,
+                };
+                assert!(ctx.block(key(name), props), "{name} {props:?}");
+                assert!(
+                    surface.vertices.len() > plain_count(name, props),
+                    "{name} {props:?} should append special-renderer vertices"
+                );
+            }
+
+            // Enchanting table draws BOTH its plain blockstate faces and its special-renderer book.
+            let table_plain = plain_count("minecraft:enchanting_table", &[]);
+            assert!(table_plain > 0);
+            let mut table_surface = draw();
+            {
+                let mut ctx = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut table_surface,
+                };
+                assert!(ctx.block(key("minecraft:enchanting_table"), &[]));
+            }
+            assert!(
+                table_surface.vertices.len() > table_plain,
+                "enchanting table should emit plain faces plus special book geometry"
+            );
+
+            // Plain block emits only its baked faces.
+            let stone_plain = plain_count("minecraft:stone", &[]);
+            let mut stone_surface = draw();
+            {
+                let mut ctx = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut stone_surface,
+                };
+                assert!(ctx.block(key("minecraft:stone"), &[]));
+            }
+            assert_eq!(stone_surface.vertices.len(), stone_plain);
+
+            // Glint applies to the special-renderer geometry as well.
+            let mut glinted = draw();
+            {
+                let mut ctx = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut glinted,
+                };
+                ctx.set_glint(true);
+                assert!(ctx.block(key("minecraft:chest"), &[]));
+            }
+            assert!(!glinted.vertices.is_empty());
+            assert!(
+                glinted
+                    .vertices
+                    .iter()
+                    .all(|v| v.layer & 0xFFFF == horizon_client::mobs::render::ARMOR_GLINT),
+                "glint must cover special-renderer vertices"
+            );
+
+            // Unknown property keeps the false contract and emits nothing.
+            let mut bad = draw();
+            {
+                let mut ctx = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut bad,
+                };
+                assert!(!ctx.block(key("minecraft:chest"), &[("not_a_prop", "true")]));
+            }
+            assert!(bad.vertices.is_empty());
+        });
+    }
+
+    /// A mod block entity whose block no part draws for is skipped before its bounds and
+    /// submit calls (and not collected at all), while the block a part draws for collects
+    /// and draws as before, kept geometry included.
+    #[test]
+    #[ignore = "daily"]
+    fn unhandled_mod_block_entities_are_skipped_and_handled_ones_still_draw() {
+        use crate::game::execution_role::ExecutionRole;
+        use horizon_client::chunk::Chunk;
+        use mod_api::{
+            BlockEntityPart, BlockEntityRenderBoundingBoxEvent, BlockEntitySubmitEvent, BlockPart,
+            BlocksEvent, ClientHost, Hooks, Registrar, RegistrationContext,
+        };
+        use std::sync::{Arc, Mutex};
+
+        const BLOCK: &str = "draw_skip_machine:casing";
+        const KIND: &str = "draw_skip_machine:rotor";
+        static SUBMITS: Mutex<Vec<[i32; 3]>> = Mutex::new(Vec::new());
+        static BOUNDS: Mutex<Vec<[i32; 3]>> = Mutex::new(Vec::new());
+
+        struct Rotor;
+        #[mod_api::horizon_part]
+        impl BlockPart for Rotor {}
+        #[mod_api::horizon_part]
+        impl BlockEntityPart for Rotor {
+            fn block_entity_submit(
+                &self,
+                _: &dyn ClientHost,
+                event: &mut BlockEntitySubmitEvent<'_>,
+            ) {
+                SUBMITS.lock().unwrap().push(event.pos);
+                let draw = &mut *event.draw;
+                assert!(draw.quad(
+                    "block/stone",
+                    [
+                        [0.0, 0.75, 0.0],
+                        [0.0, 0.25, 0.0],
+                        [0.125, 0.25, 0.0],
+                        [0.125, 0.75, 0.0],
+                    ],
+                    [0.0, 0.0, 16.0, 16.0],
+                    0xFF_0000,
+                ));
+                draw.keep();
+            }
+            fn block_entity_render_bounding_box(
+                &self,
+                _: &dyn ClientHost,
+                event: &mut BlockEntityRenderBoundingBoxEvent<'_>,
+            ) {
+                BOUNDS.lock().unwrap().push(event.pos);
+            }
+        }
+        struct Machine;
+        #[mod_api::__subscriptions]
+        impl Hooks for Machine {
+            fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+                let kind = r.block_entity_type("rotor").blocks(&[BLOCK]).build();
+                r.block_entity_part(&kind, Rotor).unwrap();
+            }
+            fn blocks(&self, _: &RegistrationContext, event: &mut BlocksEvent<'_>) {
+                event
+                    .blocks
+                    .push(mod_api::Block::new(BLOCK, "minecraft:stone"));
+            }
+        }
+
+        if super::super::native_entity_refs::tests::run_fresh_cases(
+            "game::native_block_entity_draw::tests::unhandled_mod_block_entities_are_skipped_and_handled_ones_still_draw",
+            "HORIZON_BE_DRAW_SKIP_CHILD",
+            &["game"],
+        ) {
+            return;
+        }
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "draw_skip_machine",
+            Box::new(Machine),
+        )]
+        .into();
+        mod_platform::__private::install(mods.clone());
+        crate::game::api_values::install_parts(&mods).unwrap();
+        let base = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let root = crate::game::mods::content_root(&base, &Default::default())
+            .unwrap()
+            .prepared()
+            .to_path_buf();
+        super::super::native_entity_refs::tests::with_game_role(
+            root,
+            ExecutionRole::Client,
+            |game| {
+                let state = game.pack.assets.registry.default_state(BLOCK).unwrap();
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                game.world.set(0, 64, 0, state).unwrap();
+                game.world.set(2, 64, 0, stone).unwrap();
+                for pos in [[0, 64, 0], [2, 64, 0]] {
+                    game.world.block_entities.insert(
+                        (pos[0], pos[1], pos[2]),
+                        BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                            KIND.into(),
+                            Default::default(),
+                        ))),
+                    );
+                }
+                let camera = DVec3::new(0.5, 64.5, 0.5);
+                // Both blocks' templates have no block entity, so both would be collected
+                // for drawing; only the handled one's block has a draw part.
+                assert_eq!(
+                    game.untemplated_mod_block_entities(camera),
+                    vec![([0, 64, 0], state.0)]
+                );
+                let blocks = [([0, 64, 0], state.0), ([2, 64, 0], stone.0)];
+                let mut out = Vec::new();
+                game.mod_block_entity_geometry(blocks.iter(), camera, 0.0, &mut out);
+                assert_eq!(out.len(), 4, "the handled block's quad");
+                assert_eq!(*SUBMITS.lock().unwrap(), [[0, 64, 0]]);
+                assert_eq!(*BOUNDS.lock().unwrap(), [[0, 64, 0]]);
+                // Kept: the next pass draws the kept quad with no new submit or bounds call.
+                let mut out = Vec::new();
+                game.mod_block_entity_geometry(blocks.iter(), camera, 0.0, &mut out);
+                assert_eq!(out.len(), 4);
+                assert_eq!(SUBMITS.lock().unwrap().len(), 1);
+                assert_eq!(BOUNDS.lock().unwrap().len(), 1);
+            },
+        );
+    }
+
+    #[test]
+    fn prepared_model_gpu_vertex_encodes_baked_face_color() {
+        use super::super::minecarts::PreparedModelFace;
+        let mut quad = bake_flat_face(
+            [0.0; 3],
+            [16.0; 3],
+            [0.0, 0.0, 16.0, 16.0],
+            Direction::South,
+            Material {
+                sprite: String::new(),
+                force_translucent: false,
+            },
+            -1,
+        )
+        .unwrap();
+        let white = PreparedModelFace::new(&quad, sprite()).gpu_vertex(0);
+        assert_eq!(white.flags[2], 0);
+        assert_eq!(white.flags[2] ^ u32::MAX, u32::MAX);
+
+        quad.color = Some(0xFF80_4020u32 as i32);
+        let tinted = PreparedModelFace::new(&quad, sprite()).gpu_vertex(0);
+        assert_eq!(
+            tinted.flags[2] ^ u32::MAX,
+            horizon_client::hud_layout::abgr(0xFF80_4020)
+        );
+
+        quad.color = Some(0);
+        let zero = PreparedModelFace::new(&quad, sprite()).gpu_vertex(0);
+        assert_eq!(zero.flags[2] ^ u32::MAX, 0);
     }
 }

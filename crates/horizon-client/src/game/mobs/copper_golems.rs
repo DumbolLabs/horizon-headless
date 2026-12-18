@@ -42,7 +42,11 @@ impl Game<'_> {
     /// (`ContainerOpenersCounter.incrementOpeners` / `decrementOpeners`), and
     /// the clients see the block event (`openerCountChanged`).
     pub(super) fn golem_chest_open(&mut self, chest: [i32; 3], open: bool, mob: u32) {
-        let key = (chest[0], chest[1], chest[2]);
+        // Kept at the chest's stored position: every alias of a chest is the one chest.
+        let key = self
+            .world
+            .block_entities
+            .stored((chest[0], chest[1], chest[2]));
         let entry = self.world.chest_openers.entry(key).or_insert((0, 0.0));
         let before = entry.0;
         if open {
@@ -59,7 +63,14 @@ impl Game<'_> {
             self.world.chest_openers.remove(&key);
         }
         let who = Some(horizon_client::mobs::Who::Mob(mob));
-        if open && before == 0 {
+        if self.mod_menu_at(key).is_some()
+            || (!open
+                && self
+                    .mod_container_viewers
+                    .contains_key(&(self.dim.id(), key)))
+        {
+            self.mod_container_opener_changed(key, open, who);
+        } else if open && before == 0 {
             self.post_block_game_event("minecraft:container_open", chest, who, None);
         } else if !open && count == 0 {
             self.post_block_game_event("minecraft:container_close", chest, who, None);
@@ -75,8 +86,17 @@ impl Game<'_> {
         slot: usize,
         stack: Option<ItemStack>,
     ) {
+        let name = self
+            .res
+            .facts()
+            .get(self.world.block(chest[0], chest[1], chest[2]))
+            .name
+            .clone();
+        if !horizon_client::containers::is_chest_block(&name) {
+            return;
+        }
         let key = (chest[0], chest[1], chest[2]);
-        if let Some(e) = self.world.block_entities.get_mut(&key)
+        if let Some(e @ BlockEntity::Chest(_)) = self.world.block_entities.get_mut(&key)
             && let Some(s) = e.slots_mut().get_mut(slot)
         {
             *s = stack;
@@ -114,10 +134,20 @@ impl Game<'_> {
                 .filter(|m| {
                     m.species() == Species::CopperGolem
                         && !m.removed
-                        && m.extra
-                            .opened_chest
-                            .is_some_and(|o| o == p || Some(o) == other)
-                        && m.bounds().intersects(area)
+                        && m.extra.opened_chest.is_some_and(|o| {
+                            // A golem at an alias of the chest counts near its own copy.
+                            let stored = self.world.block_entities.stored((o[0], o[1], o[2]));
+                            let shift = [o[0] - stored.0, o[1] - stored.1, o[2] - stored.2];
+                            let (o, near) = (
+                                [stored.0, stored.1, stored.2],
+                                area.move_by(horizon_core::geometry::Vec3::new(
+                                    f64::from(shift[0]),
+                                    f64::from(shift[1]),
+                                    f64::from(shift[2]),
+                                )),
+                            );
+                            (o == p || Some(o) == other) && m.bounds().intersects(near)
+                        })
                 })
                 .count() as i32;
             let before = self.world.chest_openers.get(&key).map_or(0, |o| o.0);
@@ -128,7 +158,13 @@ impl Game<'_> {
             if count == 0 {
                 self.world.chest_openers.remove(&key);
                 self.golem_chest_sound(p, false);
-                self.post_block_game_event("minecraft:container_close", p, None, None);
+                if self.mod_menu_at(key).is_none()
+                    && !self
+                        .mod_container_viewers
+                        .contains_key(&(self.dim.id(), key))
+                {
+                    self.post_block_game_event("minecraft:container_close", p, None, None);
+                }
             } else if let Some(o) = self.world.chest_openers.get_mut(&key) {
                 o.0 = count;
             }
@@ -136,14 +172,28 @@ impl Game<'_> {
             self.lan_block_event(p, 1, count);
         }
     }
-    /// `ChestBlockEntity.playSound` for a chest the recheck closed.
+    /// `ChestBlockEntity.playSound` for a chest the recheck closed: a
+    /// double chest's left half is silent, its right half sounds from
+    /// half a block toward the left half (`facing.getCounterClockwise()`).
+    /// The recheck runs per half key, so both halves reach here.
     fn golem_chest_sound(&mut self, p: [i32; 3], open: bool) {
-        let name = self
-            .res
-            .facts()
-            .get(self.world.block(p[0], p[1], p[2]))
-            .name
-            .clone();
+        let block = self.world.block(p[0], p[1], p[2]);
+        let (half, facing) = self
+            .pack
+            .assets
+            .registry
+            .state(block)
+            .map(|s| {
+                (
+                    s.properties.get("type").cloned(),
+                    s.properties.get("facing").cloned(),
+                )
+            })
+            .unwrap_or_default();
+        if half.as_deref() == Some("left") {
+            return;
+        }
+        let name = self.res.facts().get(block).name.clone();
         let base = name
             .trim_start_matches("minecraft:")
             .trim_start_matches("waxed_");
@@ -157,11 +207,23 @@ impl Game<'_> {
             "copper_chest"
         };
         let side = if open { "open" } else { "close" };
-        let at = [
+        let mut at = [
             f64::from(p[0]) + 0.5,
             f64::from(p[1]) + 0.5,
             f64::from(p[2]) + 0.5,
         ];
+        if half.as_deref() == Some("right") {
+            // `facing.getCounterClockwise()`: north to west, west to
+            // south, south to east, east to north.
+            let (dx, dz) = match facing.as_deref() {
+                Some("north") => (-1, 0),
+                Some("south") => (1, 0),
+                Some("west") => (0, 1),
+                _ => (0, -1),
+            };
+            at[0] += f64::from(dx) * 0.5;
+            at[2] += f64::from(dz) * 0.5;
+        }
         let pitch = self.world.random.next_float() * 0.1 + 0.9;
         self.audio.play(
             &format!("minecraft:block.{kind}.{side}"),
@@ -230,7 +292,13 @@ impl Game<'_> {
         self.golem_drop_equipment(m);
         m.extra.opened_chest = None;
         if m.extra.leash.is_some() {
-            self.break_leash(m.id, true, false);
+            // `turnToStatue`: `dropLeash` only under `entity_drops`,
+            // else `removeLeash`.
+            let drop = self
+                .ui
+                .rules
+                .bool_at(horizon_client::gamerules::vanilla::ENTITY_DROPS);
+            self.break_leash(m.id, drop, false);
             m.extra.leash = None;
         }
         m.removed = true;
@@ -288,20 +356,45 @@ impl Game<'_> {
             raw.insert("CustomName".into(), name);
         }
     }
-    /// `Mob.dropPreservedEquipment`: the guaranteed drops in `EquipmentSlot`
-    /// order, the carried stack (main hand) then the antenna flower (saddle),
-    /// taken off the golem.
+    /// `Mob.dropPreservedEquipment`: every equipment slot whose drop chance
+    /// is preserved (> 1.0), in `EquipmentSlot` order, taken off the golem.
+    /// Clear the transport copy of the carried stack when the main hand went
+    /// with the preserved drops. The carried stack itself drops, not the
+    /// plain stack the generic port synthesizes for a count-1 held stack
+    /// with no components, so its provenance id survives; any enchantments
+    /// or trim the synthesized stack carried from the gear store stay on it.
+    /// That swap is only for the main hand the generic port took in this
+    /// call: on the death path `finish_death` may already have dropped and
+    /// cleared it while the transport copy remains, leaving a later
+    /// preserved slot first in the drops.
     pub(super) fn golem_preserved_equipment(m: &mut Mob) -> Vec<ItemStack> {
-        let mut stacks = Vec::new();
-        if let Some(stack) = held(m).cloned() {
+        let carried = held(m).cloned();
+        let preserved_mainhand = carried.is_some()
+            && horizon_client::mobs::drops::is_preserved(m, "mainhand")
+            && horizon_client::mobs::finalize::equipment_stack(
+                m,
+                horizon_core::equipment_slot::EquipmentSlot::MainHand,
+            )
+            .is_some_and(|s| s.count > 0 && &*s.item != "minecraft:air");
+        let mut dropped = horizon_client::mobs::drops::drop_preserved_equipment(m);
+        if preserved_mainhand
+            && let Some(stack) = dropped.first_mut()
+            && let Some(held_stack) = carried.as_ref()
+            && *stack.item == *held_stack.item
+        {
+            let mut held_stack = held_stack.clone();
+            if !stack.enchantments().is_empty() {
+                held_stack.set_crafting_enchantments(stack.enchantments().to_vec());
+            }
+            if let Some(trim) = stack.data().and_then(|d| d.trim.clone()) {
+                held_stack.data_mut().trim = Some(trim);
+            }
+            *stack = held_stack;
+        }
+        if m.extra.main_hand_stack().is_none() {
             set_held(m, None);
-            stacks.push(stack);
         }
-        if let Some(antenna) = m.saddle_item() {
-            m.set_saddle(None);
-            stacks.push(antenna);
-        }
-        stacks
+        dropped
     }
     /// `golem_preserved_equipment`, each `spawnAtLocation` at the golem's feet
     /// (a golem turning into a statue).
@@ -317,7 +410,7 @@ impl Game<'_> {
     /// wearing the axe. Weathered statues are scraped by the axe's own
     /// transform instead.
     pub(super) fn use_golem_statue(&mut self, pos: [i32; 3], held: Option<&ItemStack>) -> bool {
-        if !held.is_some_and(|s| s.item.ends_with("_axe")) {
+        if !held.is_some_and(|s| self.is_axe(&s.item)) {
             return false;
         }
         let registry = self.pack.assets.registry;
@@ -413,9 +506,11 @@ impl Game<'_> {
             return true;
         }
         let name = item;
-        let is_axe = name.ends_with("_axe");
+        let is_axe = self.is_axe(name);
         let waxed = self.mobs[index].extra.vector[0] as i64 == -2;
-        if name == "minecraft:shears" && self.golem_shearable(index) {
+        if self.held_shears(super::item_abilities::ability::SHEARS_HARVEST)
+            && self.golem_shearable(index)
+        {
             // CopperGolem.shear: the sound, the antenna slot emptied (an
             // unequip) and the flower dropped 1.5 up.
             // level.playSound(null, this, COPPER_GOLEM_SHEAR, PLAYERS, 1, 1).
@@ -474,6 +569,12 @@ impl Game<'_> {
         }
         false
     }
+    /// `ItemStack.is(ItemTags.AXES)` against the active item view (the
+    /// world's data packs and synced server tags included, via
+    /// [`Game::items`]), as the statue and golem axe interactions ask.
+    pub(super) fn is_axe(&self, item: &str) -> bool {
+        self.items().item_in_tag("minecraft:axes", item)
+    }
     /// `readyForShearing`: the antenna holds a flower shears take.
     pub(super) fn golem_shearable(&self, index: usize) -> bool {
         self.mobs[index].saddle_item().is_some_and(|a| {
@@ -489,6 +590,18 @@ impl Game<'_> {
 #[cfg(test)]
 #[path = "copper_golems/lifetime_tests.rs"]
 mod lifetime_tests;
+
+#[cfg(test)]
+#[path = "copper_golems/preserved_equipment_tests.rs"]
+mod preserved_equipment_tests;
+
+#[cfg(test)]
+#[path = "copper_golems/chest_sound_tests.rs"]
+mod chest_sound_tests;
+
+#[cfg(test)]
+#[path = "copper_golems/statue_leash_tests.rs"]
+mod statue_leash_tests;
 
 #[cfg(test)]
 #[path = "tests/golem_gift_tests.rs"]

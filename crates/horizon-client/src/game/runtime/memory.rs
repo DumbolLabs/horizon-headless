@@ -28,6 +28,12 @@ fn mb_signed(bytes: i64) -> f64 {
     (bytes as f64 / MB * 10.0).round() / 10.0
 }
 
+fn heap_tag_rows(tags: Vec<(&str, isize)>) -> Vec<(String, f64)> {
+    tags.into_iter()
+        .map(|(tag, bytes)| (tag.to_owned(), mb(bytes)))
+        .collect()
+}
+
 fn vec_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity() * size_of::<T>()
 }
@@ -230,6 +236,17 @@ struct Allocator {
     /// Committed minus the pages in use: committed memory no page holds, and any huge block.
     #[serde(skip_serializing_if = "Option::is_none")]
     overhead_mb: Option<f64>,
+    /// The arenas' address space and commit: what a render distance cycle leaves behind, in the
+    /// one figure that matches a memory map of the process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arena_reserved_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arena_committed_mb: Option<f64>,
+    /// Given back to the OS since the start, cumulative.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purged_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arenas: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -309,15 +326,118 @@ pub(super) struct MemoryReport {
     /// A build with the `alloc-census` feature: the live heap by the
     /// startup step, span or pool job that allocated it, else its thread.
     heap_by_tag_mb: Option<Vec<(String, f64)>>,
+    /// A build with the `heap-owner` feature: mimalloc's heaps, the thread that made each, and
+    /// the pages big enough to be one object.
+    heaps: Option<Heaps>,
+    /// The shared job pool's workers (`horizon_threads::jobs`): each holds a stack, an allocator heap and
+    /// its sources' buffers while it runs.
+    job_pool: JobPool,
     /// The columns, generation, entities, players, chunk send caches, queues, renderer CPU data and far tiles together.
     named_mb: f64,
     /// Resident memory minus `named_mb`: what no census reaches (it can be negative where the parts overlap).
     unattributed_mb: Option<f64>,
 }
 
+#[derive(Serialize)]
+struct JobPool {
+    max: usize,
+    target: usize,
+    live: usize,
+    peak_live: usize,
+    sleeping: usize,
+    started: u64,
+    ended: u64,
+    busy_s: f64,
+}
+
+impl JobPool {
+    fn now() -> Self {
+        let s = horizon_threads::jobs::pool().stats();
+        Self {
+            max: s.max,
+            target: s.target,
+            live: s.live,
+            peak_live: s.peak_live,
+            sleeping: s.sleeping,
+            started: s.started,
+            ended: s.ended,
+            busy_s: (s.busy.as_secs_f64() * 1000.0).round() / 1000.0,
+        }
+    }
+}
+
 /// `resident - named` in megabytes, None without a resident size.
 fn unattributed(resident: Option<u64>, named: usize) -> Option<f64> {
     resident.map(|r| mb_signed(r as i64 - named as i64))
+}
+
+/// mimalloc's heaps and their big pages, for a build with the `heap-owner` feature.
+#[derive(Serialize)]
+struct Heaps {
+    /// One row per thread that recorded itself: its name and the mimalloc identity its pages carry.
+    threads: Vec<ThreadRow>,
+    /// Pages of 8 MiB and up: where their blocks start, their bytes, and their owner.
+    big: Vec<BigPage>,
+    /// The same for pages no thread's queue holds: freed big pages not yet released.
+    abandoned: Vec<BigPage>,
+}
+
+#[derive(Serialize)]
+struct ThreadRow {
+    thread: String,
+    /// The mimalloc thread identity, as mimalloc writes it into the pages the thread owns.
+    id: String,
+}
+
+#[derive(Serialize)]
+struct BigPage {
+    at: String,
+    owner: String,
+    reserved_mb: f64,
+    committed_mb: f64,
+    /// Blocks in use in the page: one for a page that is a single object.
+    used_blocks: usize,
+    block_kb: usize,
+}
+
+/// The heaps as the report lists them: addresses in hex, so a memory map's regions and the
+/// report's pages can be lined up by eye and by script.
+fn heaps() -> Heaps {
+    let report = horizon_threads::heap_owner::report();
+    Heaps {
+        threads: report
+            .threads
+            .iter()
+            .map(|row| ThreadRow {
+                thread: row.thread.clone(),
+                id: format!("{:#x}", row.id),
+            })
+            .collect(),
+        big: report
+            .big
+            .iter()
+            .map(|area| BigPage {
+                at: format!("{:#x}", area.at),
+                owner: area.owner.clone(),
+                reserved_mb: mb(area.reserved),
+                committed_mb: mb(area.committed),
+                used_blocks: area.used,
+                block_kb: area.block_size / 1024,
+            })
+            .collect(),
+        abandoned: report
+            .abandoned
+            .iter()
+            .map(|area| BigPage {
+                at: format!("{:#x}", area.at),
+                owner: area.owner.clone(),
+                reserved_mb: mb(area.reserved),
+                committed_mb: mb(area.committed),
+                used_blocks: area.used,
+                block_kb: area.block_size / 1024,
+            })
+            .collect(),
+    }
 }
 
 /// `horizon-ctl memory`'s report as a capture's rows: `a.b` paths, `key[name]` for named
@@ -562,6 +682,7 @@ impl Game<'_> {
     pub(super) fn memory_report(&self) -> MemoryReport {
         let (commit, peak_commit) = horizon_threads::allocator_commit();
         let live = horizon_threads::allocator_stats::live_bytes();
+        let arenas = horizon_threads::allocator_stats::arenas();
         let resident = horizon_threads::process_memory::resident_bytes();
         let dedicated = self.options.dedicated.is_some();
         // The single-player server thread's own levels: a second copy of the
@@ -642,6 +763,10 @@ impl Game<'_> {
                 commit_mb: mb(commit),
                 peak_commit_mb: mb(peak_commit),
                 overhead_mb: live.map(|live| mb(commit.saturating_sub(live))),
+                arena_reserved_mb: arenas.map(|a| mb(a.reserved)),
+                arena_committed_mb: arenas.map(|a| mb(a.committed)),
+                purged_mb: arenas.map(|a| mb(a.purged)),
+                arenas: arenas.map(|a| a.count),
             },
             render_distance: self.streaming.radius,
             client_columns: window.as_ref().map(Columns::new),
@@ -656,13 +781,10 @@ impl Game<'_> {
             generation_queue: None,
             far_tiles: far.map(|f| f.0),
             renderer: renderer.map(|r| r.0),
-            heap_by_tag_mb: horizon_threads::HEAP_CENSUS.then(|| {
-                horizon_threads::heap_census::census()
-                    .into_iter()
-                    .take(60)
-                    .map(|(tag, bytes)| (tag.to_string(), mb(bytes.max(0) as u64)))
-                    .collect()
-            }),
+            heap_by_tag_mb: horizon_threads::HEAP_CENSUS
+                .then(|| heap_tag_rows(horizon_threads::heap_census::census())),
+            heaps: horizon_threads::HEAP_OWNER.then(heaps),
+            job_pool: JobPool::now(),
             named_mb: mb(named),
             unattributed_mb: unattributed(resident, named),
         };
@@ -690,8 +812,24 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{biggest, flatten_report, unattributed};
+    use super::{biggest, flatten_report, heap_tag_rows, unattributed};
     use serde_json::json;
+
+    #[test]
+    fn the_heap_report_keeps_tags_past_the_largest_sixty() {
+        let names: Vec<_> = (1..=64).rev().map(|mib| format!("tag-{mib}")).collect();
+        let tags = names
+            .iter()
+            .zip((1..=64).rev())
+            .map(|(name, mib)| (name.as_str(), mib << 20))
+            .collect();
+
+        let rows = heap_tag_rows(tags);
+        assert_eq!(rows.len(), 64);
+        assert_eq!(rows[0], ("tag-64".to_owned(), 64.0));
+        assert_eq!(rows[63], ("tag-1".to_owned(), 1.0));
+        assert_eq!(rows.iter().map(|(_, mib)| mib).sum::<f64>(), 2080.0);
+    }
 
     #[test]
     fn unattributed_is_resident_minus_the_named_bytes_and_may_be_negative() {
@@ -721,7 +859,7 @@ mod tests {
         use crate::game::test_pos_guest_tests::{GUEST, game};
         use horizon_client::mobs::Mob;
         let mut resources = None;
-        let mut game = game(&mut resources);
+        let (mut game, _rx) = game(&mut resources);
         game.options.dedicated = Some(Vec::new());
         for (id, kind) in [(1, "cow"), (2, "cow"), (3, "pig")] {
             let kind = game

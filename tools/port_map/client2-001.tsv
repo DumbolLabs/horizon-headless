@@ -39,7 +39,7 @@ EndFlashState.flashStartedThisTick	inline	crates/horizon-client/src/game/world/e
 FaceInfo.Extent.select	skip:data		corner selection; Horizon's unit-cube corner table PORTAL_FACES in block_entity_render.rs has the same order
 FaceInfo.VertexInfo.select	skip:data		corner selection; Horizon's unit-cube corner table PORTAL_FACES in block_entity_render.rs has the same order
 FirstPersonHandsAndItemsRenderer.calculateMapTilt	inline	crates/horizon-client/src/game/blocks/maps/mod.rs::Game::two_handed_map_geometry	tilt computed inline with the calculateMapTilt comment
-FirstPersonHandsAndItemsRenderer.renderPlayerHand	port	crates/horizon-client/src/game.rs::Game::hand_geometry	empty main hand's arm model with the player skin
+FirstPersonHandsAndItemsRenderer.renderPlayerHand	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::first_person_arm	empty-hand arm chosen by side and drawn with the player's skin, called by hand_geometry for each empty hand as renderPlayerHand dispatches to renderRightHand/renderLeftHand
 FirstPersonHandsAndItemsRenderer.renderMapHand	port	crates/horizon-client/src/first_person.rs::map_arm_poses	both arms behind a two-handed map, at the jar's rotations and offsets
 FirstPersonHandsAndItemsRenderer.renderOneHandedMap	port	crates/horizon-client/src/first_person.rs::one_handed_map_pose	the hand's pose; the arm under it is drawn from map_arm_poses in frame_geometry.rs::Game::hand_geometry
 FirstPersonHandsAndItemsRenderer.renderTwoHandedMap	port	crates/horizon-client/src/game/blocks/maps/mod.rs::Game::two_handed_map_geometry	gap: player: the arms that hold a two-handed map are not drawn
@@ -48,7 +48,7 @@ FirstPersonHandsAndItemsRenderer.applyEatTransform	port	crates/horizon-client/sr
 FirstPersonHandsAndItemsRenderer.applyBrushTransform	port	crates/horizon-client/src/first_person.rs::brush_transform	the brush sweep while brushing, term for term
 FirstPersonHandsAndItemsRenderer.applyItemArmAttackTransform	port	crates/horizon-client/src/first_person.rs::item_pose	attack swing rotation in the Swing pose
 FirstPersonHandsAndItemsRenderer.applyItemArmTransform	port	crates/horizon-client/src/first_person.rs::item_pose	base item-in-arm translation
-FirstPersonHandsAndItemsRenderer.submitHandsWithItems	port	crates/horizon-client/src/game/frame_geometry.rs::Game::hand_geometry	sway, both hands, empty-hand arm and item pose
+FirstPersonHandsAndItemsRenderer.submitHandsWithItems	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::hand_geometry	both hands in view space with sway, swing, hand heights, the empty-hand arm and each held item's pose, converted to camera-relative world space
 FirstPersonHandsAndItemsRenderer.swingArm	port	crates/horizon-client/src/first_person.rs::item_pose	attack swing translation and arm rotation
 GameRenderer.<init>	port	crates/horizon-client-render/src/gfx.rs::Renderer::new	lightmap, hand target, debug crosshair and screen effects are built here
 GameRenderer.close	skip:other		GPU resource teardown; wgpu drops the renderer's objects
@@ -73,8 +73,8 @@ GpuWarnlistManager.getAllWarnings	missing		minor: no GPU driver warnlist; Horizo
 GpuWarnlistManager.compilePatterns	missing		minor: no GPU driver warnlist patterns
 GpuWarnlistManager.parseJson	missing		minor: no GPU driver warnlist JSON
 GpuWarnlistManager.Preparations.matchAny	missing		minor: no GPU driver warnlist matching
-LevelEventHandler.playJukeboxSong	port	crates/horizon-client/src/game/blocks/jukebox.rs::Game::start_song	song starts and the now-playing overlay is shown
-LevelEventHandler.stopJukeboxSong	port	crates/horizon-client/src/game/blocks/jukebox.rs::Game::stop_song	song sound stops for that jukebox
+LevelEventHandler.playJukeboxSong	port	crates/horizon-client/src/game/blocks/jukebox.rs::Game::play_song	song starts and the now-playing overlay is shown
+LevelEventHandler.stopJukeboxSong	port	crates/horizon-client/src/game/blocks/jukebox.rs::Game::stop_sound	song sound stops for that jukebox
 LevelRenderer.<init>	port	crates/horizon-client-render/src/gfx.rs::Renderer::new	targets, pipelines and buffers built once
 LevelRenderer.submitFeatures	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	entities, block entities, crumbling, particles, outline and gizmos are submitted and drawn in the frame
 LevelRenderer.repositionCamera	port	crates/horizon-client-render/src/gfx/resident.rs::camera_column	camera section column that the section grid is centred on; gap: minor: world border invalidation is not part of it
@@ -82,7 +82,7 @@ LevelRenderer.addMainPass	port	crates/horizon-client-render/src/gfx.rs::Renderer
 LevelRenderer.executeAlwaysOnTop	port	crates/horizon-client/src/game.rs::Game::render	always-on-top debug lines and crosshair drawn over the world
 LevelRenderer.executeSolid	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_sections	solid section draws in arena page order
 LevelRenderer.prepareTranslucents	port	crates/horizon-client-render/src/gfx/translucency.rs::Sorter::sort	translucent quads sorted from the camera each frame
-LevelRenderer.executeOit	port	crates/horizon-client-render/src/gfx/oit.rs::Oit::run	translucent geometry is marked and resolved by the OIT pass
+LevelRenderer.executeOit	port	crates/horizon-client-render/src/gfx/oit.rs::Oit::run_stages	translucent geometry is marked and resolved by the OIT pass
 LevelRenderer.executeDepthBoundsCull	inline	crates/horizon-client-render/src/gfx/oit.rs::Oit::execute_depth_bounds_cull	part of the same pass
 LevelRenderer.executeOitWaterMask	port	crates/horizon-client-render/src/gfx/oit.rs::Oit::execute_water_mask	the water mask overlay of the same pass
 LevelRenderer.extractSectionDrawGroups	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	section draws grouped per layer and arena page from the visible sections
@@ -90,7 +90,7 @@ LevelRenderer.prepareChunkRenders	port	crates/horizon-client-render/src/gfx.rs::
 LevelRenderer.performTransientBlockRemovals	inline	crates/horizon-client/src/game/blocks/transient_blocks.rs::add_transient_block	transient blocks are tracked and dropped by that list
 LevelRenderer.prepareChunkRendersIndirect	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	indirect draw arguments written and multi-draw issued
 LevelRenderer.compileSections	port	crates/horizon-client-render/src/streaming.rs::Streaming::update	section meshing jobs queued for dirty sections nearest the camera
-LevelRenderer.submitEntities	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	entity models drawn with their batches
+LevelRenderer.submitEntities	port	crates/horizon-client/src/game/interface/entity_draw.rs::Game::joined_geometry	submit bodies in ClientLevel insertion order before block entities; the GPU batches are separate
 LevelRenderer.submitBlockEntities	port	crates/horizon-client-render/src/gfx.rs::Renderer::block_entities	block entity list submitted for drawing
 LevelRenderer.submitBlockDestroyAnimation	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	crumbling overlay drawn on the block being broken
 LevelRenderer.submitTransientBlocks	port	crates/horizon-client/src/game/blocks/transient_blocks.rs::Game::transient_block_geometry	the packet is handled and the block is drawn

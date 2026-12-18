@@ -61,6 +61,27 @@ macro_rules! gui_draw_value {
                 tex: *tex,
                 color: *color,
             },
+            $from::Texture {
+                id,
+                x,
+                y,
+                w,
+                h,
+                uv,
+                src,
+                tex,
+                color,
+            } => $to::Texture {
+                id: id.clone(),
+                x: *x,
+                y: *y,
+                w: *w,
+                h: *h,
+                uv: *uv,
+                src: *src,
+                tex: *tex,
+                color: *color,
+            },
             $from::Fill {
                 x0,
                 y0,
@@ -119,6 +140,24 @@ macro_rules! gui_draw_value {
             },
             $from::Push(ops) => $to::Push(ops.clone()),
             $from::Pop => $to::Pop,
+            $from::PlayerFace {
+                uuid,
+                x,
+                y,
+                size,
+                hat,
+                flip,
+                color,
+            } => $to::PlayerFace {
+                uuid: *uuid,
+                x: *x,
+                y: *y,
+                size: *size,
+                hat: *hat,
+                flip: *flip,
+                color: *color,
+            },
+            $from::Triangles(tris) => $to::Triangles(tris.clone()),
         }
     };
 }

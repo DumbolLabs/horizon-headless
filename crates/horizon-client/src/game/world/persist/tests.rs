@@ -3,6 +3,23 @@ use super::*;
 
 include!("position_load_tests.rs");
 
+/// `Entity.entityTags` is a HashSet: a loaded mob's tags are kept once,
+/// in the set's iteration order, which `/data get entity` and saves show
+/// (#15158, mob_command_damage_vibration).
+#[test]
+fn loaded_tags_take_the_hash_set_order() {
+    let s = |v: &str| Tag::String(v.into());
+    let mut tag = Tag::compound([(
+        "Tags",
+        Tag::List(vec![s("h113_actor"), s("h113_stationary"), s("h113_actor")]),
+    )]);
+    Game::normalize_loaded_mob_tags(&mut tag);
+    assert_eq!(
+        tag.get("Tags"),
+        Some(&Tag::List(vec![s("h113_stationary"), s("h113_actor")]))
+    );
+}
+
 #[test]
 #[ignore = "daily"]
 fn neutral_load_restores_only_the_saved_live_target_with_or_without_listeners() {
@@ -1058,5 +1075,45 @@ fn a_loaded_orbs_duplicate_tags_save_once() {
             .collect();
         tags.sort();
         assert_eq!(tags, ["a", "b", "c"]);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn entity_chunks_keep_stack_ids_while_the_network_tick_has_the_hub_out() {
+    // A panic in the network tick saves the world with the hub out of the game
+    // (`stop_after_crash`): the entities saved then still carry their anti-dupe IDs,
+    // as the chunks' block entities do, or the next start mints them again.
+    use horizon_client::{chunk::Chunk, items::ItemStack};
+    use horizon_core::provenance::StackId;
+    crate::game::native_guest_turn_tests::with_guests(|game| {
+        game.save.set_provenance(true);
+        game.world
+            .chunks
+            .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+        let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
+        sword.stack_id = StackId::from_raw(77);
+        game.dropped.push(crate::game::ItemEntity::new(
+            71,
+            sword,
+            horizon_core::geometry::Vec3::new(4.5, 64.0, 4.5),
+            horizon_core::geometry::Vec3::ZERO,
+            0.0,
+        ));
+        let hub = game.lan.take();
+        let saved = game.entity_chunks(&std::collections::HashSet::from([(0, 0)]), false);
+        game.lan = hub;
+        let item = saved
+            .iter()
+            .flat_map(|(_, tags)| tags)
+            .find_map(|tag| tag.get("Item"))
+            .expect("the dropped item is saved");
+        assert!(
+            matches!(
+                item.get(horizon_core::provenance::STACK_ID_NBT_KEY),
+                Some(horizon_core::nbt::Tag::Long(77))
+            ),
+            "{item:?}"
+        );
     });
 }

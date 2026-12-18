@@ -2,31 +2,57 @@
 
 use super::*;
 
+/// A dropped item spawned by `AddEntity` whose `ItemEntity.DATA_ITEM` stack
+/// has not arrived yet: keeps its position, motion, and any `DATA_NO_GRAVITY`
+/// flag received before the stack so the item inherits them on creation.
+pub(in crate::game) struct PendingItem {
+    pub(super) position: [f64; 3],
+    pub(super) velocity: Vec3,
+    pub(super) no_gravity: bool,
+}
+
 impl Game<'_> {
-    pub(super) fn remote_item_data_body(&mut self, id: i32, stack: &Option<Stack>) {
+    pub(super) fn remote_item_data_body(
+        &mut self,
+        id: i32,
+        stack: &Option<Stack>,
+        no_gravity: Option<bool>,
+    ) {
         let Some(stack) = self.to_stack(stack) else {
             return;
         };
-        let position = self
+        let pending = self
             .remote
             .as_mut()
             .and_then(|r| r.pending_items.remove(&id));
         if let Some(item) = self.dropped.iter_mut().find(|d| d.id == id as u32) {
             item.stack = stack;
+            if let Some(no_gravity) = no_gravity {
+                item.no_gravity = no_gravity;
+            }
             return;
         }
-        let Some((p, velocity)) = position else {
+        let Some(pending) = pending else {
             return;
         };
-        let at = Vec3::new(p[0], p[1], p[2]);
+        let at = Vec3::new(
+            pending.position[0],
+            pending.position[1],
+            pending.position[2],
+        );
         // ItemEntity's constructor draws bobOffs from the item's own random.
         let mut random = horizon_client::mobs::entity_random(id as u32, at);
         let bob =
             super::super::item_entities::bob_offset(at, random.next_float(), self.clock.still());
-        self.dropped.push(ItemEntity {
+        let mut item = ItemEntity {
+            no_gravity: pending.no_gravity,
             random,
-            ..ItemEntity::new(id as u32, stack, at, velocity, bob)
-        });
+            ..ItemEntity::new(id as u32, stack, at, pending.velocity, bob)
+        };
+        if let Some(no_gravity) = no_gravity {
+            item.no_gravity = no_gravity;
+        }
+        self.dropped.push(item);
     }
     /// `Entity.lerpMotion` (and `recreateFromPacket`'s motion) for the
     /// entities whose own tick moves them on a client: dropped items, experience
@@ -34,6 +60,36 @@ impl Game<'_> {
     pub(super) fn remote_motion_body(&mut self, id: i32, velocity: [f64; 3]) {
         self.remote_dragon_motion(id, velocity);
         let v = Vec3::new(velocity[0], velocity[1], velocity[2]);
+        // An item, falling block, primed TNT or experience orb goes straight
+        // to its own indexed list (#13007); a miss falls through to the
+        // searches below, as before.
+        match self.tracked_entity_kind(id) {
+            TrackedKind::Item => {
+                if let Some(i) = self.dropped_index.find(&self.dropped, |d| d.id, id as u32) {
+                    self.dropped.update(i, |d| d.velocity = v);
+                    return;
+                }
+            }
+            TrackedKind::FallingBlock => {
+                if let Some(i) = self.falling_index.find(&self.falling, |f| f.id, id as u32) {
+                    self.falling.update(i, |f| f.velocity = v);
+                    return;
+                }
+            }
+            TrackedKind::Tnt => {
+                if let Some(i) = self.tnt_index.find(&self.tnts, |t| t.id, id as u32) {
+                    self.tnts.update(i, |t| t.velocity = v);
+                    return;
+                }
+            }
+            TrackedKind::ExperienceOrb => {
+                if let Some(i) = self.orb_index.find(&self.orbs, |o| o.id, id as u32) {
+                    self.orbs.update(i, |o| o.velocity = v);
+                    return;
+                }
+            }
+            TrackedKind::Other => {}
+        }
         // `falling` and `tnts` are searched from the back: AddEntity calls this right after
         // appending the block or TNT, so a spawn doesn't walk the whole list.
         if let Some(m) = self.mob_index.get_mut(&mut self.mobs, id as u32) {
@@ -47,8 +103,19 @@ impl Game<'_> {
             t.velocity = v;
         } else if let Some(o) = self.orbs.iter_mut().find(|o| o.id == id as u32) {
             o.velocity = v;
+        } else if let Some(row) = self
+            .resident_entities
+            .general
+            .rows
+            .iter_mut()
+            .rev()
+            .find(|row| row.id == id as u32)
+        {
+            row.velocity = v;
         } else if let Some(i) = self.carts.iter().position(|c| c.id == id as u32) {
             self.carts.update(i, |c| c.velocity = v);
+        } else if let Some(i) = self.boats.iter().position(|b| b.id == id as u32) {
+            self.boats.update(i, |b| b.velocity = v);
         } else if let Some(i) = self
             .creatures
             .projectiles
@@ -83,7 +150,12 @@ impl Game<'_> {
             .as_mut()
             .and_then(|r| r.pending_items.get_mut(&id))
         {
-            p.1 = v;
+            p.velocity = v;
+        } else if self
+            .remote
+            .as_mut()
+            .is_some_and(|r| r.general_entities.set_motion(id, velocity))
+        {
         } else if !self.potions.remote_thrown_motion(id as u32, v) {
             self.end.remote_eye_motion(id as u32, velocity);
         }
@@ -144,20 +216,48 @@ impl Game<'_> {
         if p.from == EYES {
             from[1] += f64::from(player.dimensions.eye_height);
         }
+        // `ClientboundPlayerLookAtPacket.getPosition`: the named entity's
+        // live anchor (`Anchor.apply`) while this client tracks it — a mob,
+        // boat, cart, display, item or any other kind — else the point the
+        // packet carries.
         let to = p
             .entity
             .as_ref()
             .and_then(|e| {
-                let m = self.mobs.iter().find(|m| m.id == e.id as u32)?;
-                let y = if e.anchor == EYES {
-                    m.eye_y()
-                } else {
-                    m.position.y
-                };
-                Some([m.position.x, y, m.position.z])
+                if let Some(view) = self.camera_entities().view(e.id as u32) {
+                    let y = if e.anchor == EYES {
+                        view.position[1] + f64::from(view.eye_height)
+                    } else {
+                        view.position[1]
+                    };
+                    return Some([view.position[0], y, view.position[2]]);
+                }
+                // A thrown eye of ender flies in `end.eyes`, outside the
+                // camera view, but it is a tracked entity all the same:
+                // its live anchor (feet, or eyes at `EntityType.EYE_OF_ENDER`'s
+                // default eye height, 0.85 of its 0.25 height) applies too.
+                let (_, at) = self
+                    .end
+                    .eye_positions()
+                    .find(|(id, _)| *id == e.id as u32 && *id != 0)?;
+                let y = if e.anchor == EYES { at[1] + 0.2125 } else { at[1] };
+                Some([at[0], y, at[2]])
             })
             .unwrap_or(p.target);
-        (self.yaw, self.pitch) = look_at_rotation(from, to);
+        let (yaw, pitch) = look_at_rotation(from, to);
+        self.yaw = yaw;
+        self.pitch = pitch;
+        // `Entity.lookAt`: `yHeadRot` and `yRotO` take the new yaw with
+        // `yRot`, and `xRotO` the new pitch with `xRot`, so the model's
+        // head and the held lead's old look snap instead of easing.
+        self.rope_rot_old = (yaw, pitch);
+        if let Some(m) = self.player_model.as_mut() {
+            m.previous_yaw = yaw;
+            m.yaw = yaw;
+            m.head_yaw = yaw;
+            m.previous_head_pitch = pitch;
+            m.head_pitch = pitch;
+        }
     }
     /// ClientPacketListener.handleMovePlayer.
     pub(super) fn remote_teleport_body(&mut self, p: &play::PlayerPosition) -> Result<()> {
@@ -244,15 +344,35 @@ impl Game<'_> {
             }
         }
         entity_section_steps::player_teleport(self, had_player, current, position);
+        // setValuesFromPositionPacket: setOldPosAndRot puts the old position
+        // through the same relative rules, so a relative axis keeps the
+        // movement this tick made and an absolute one snaps to the target.
         if !self.replay.playing() {
-            self.previous_position = position;
+            self.previous_position = if had_player {
+                let old = self.previous_position;
+                Vec3::new(
+                    pick(rel::X, old.x, p.position[0]),
+                    pick(rel::Y, old.y, p.position[1]),
+                    pick(rel::Z, old.z, p.position[2]),
+                )
+            } else {
+                position
+            };
         }
         self.yaw = yaw;
         self.pitch = pitch;
-        // setValuesFromPositionPacket: setOldPosAndRot gives xRotO the same
-        // change, so a relative pitch keeps the model's ease and an absolute
-        // one snaps it.
+        // setValuesFromPositionPacket: setOldPosAndRot gives yRotO/xRotO the
+        // same change, so a relative axis keeps the model's ease and an
+        // absolute one snaps it. Head yaw is not written here (vanilla sets
+        // `yHeadRot` only in `Player.aiStep`), so it eases in the next tick.
+        let relative_yaw = p.relatives & rel::Y_ROT != 0;
         if let Some(m) = self.player_model.as_mut() {
+            m.previous_yaw = if relative_yaw {
+                m.previous_yaw + p.yaw
+            } else {
+                yaw
+            };
+            m.yaw = yaw;
             m.previous_head_pitch =
                 position_packet_pitch(m.previous_head_pitch, p.pitch, relative_pitch);
             m.head_pitch = pitch;

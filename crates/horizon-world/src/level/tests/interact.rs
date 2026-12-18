@@ -12,6 +12,7 @@ mod bed_border;
 /// the egg may pick, it stays where it is, with no level event and no block
 /// change; around the egg it moves as before.
 #[test]
+#[ignore = "daily"]
 fn a_dragon_egg_teleports_only_inside_the_world_border() {
     let mut w = world!();
     // A floor wide enough that the air and ground checks accept most picks,
@@ -45,6 +46,40 @@ fn a_dragon_egg_teleports_only_inside_the_world_border() {
     );
 }
 
+/// `CopperGolemStatueBlock.useItemOn`: an axe (`ItemStack.is(#minecraft:axes)`)
+/// leaves the pose alone; anything else turns it -- even an item merely
+/// named `*_axe` that no axes tag holds, and even an empty hand.
+#[test]
+#[ignore = "daily"]
+fn a_statue_turns_for_anything_but_an_axe() {
+    let mut w = world!();
+    let pos = BlockPos::new(0, 1, 0);
+    let standing = w.id(
+        "copper_golem_statue",
+        &[
+            ("facing", "north"),
+            ("copper_golem_pose", "standing"),
+            ("waterlogged", "false"),
+        ],
+    );
+    w.put(pos, standing);
+    assert_eq!(
+        w.use_item(pos, "minecraft:wooden_axe"),
+        InteractionResult::Pass,
+        "a vanilla axe does not turn the statue"
+    );
+    assert_eq!(w.prop(pos, "copper_golem_pose"), "standing");
+    assert_eq!(
+        w.use_item(pos, "minecraft:fake_axe"),
+        InteractionResult::Success,
+        "an *_axe name outside #minecraft:axes is no axe"
+    );
+    assert_eq!(w.prop(pos, "copper_golem_pose"), "sitting");
+    w.put(pos, standing);
+    assert_eq!(w.use_empty_hand(pos), InteractionResult::Success);
+    assert_eq!(w.prop(pos, "copper_golem_pose"), "sitting");
+}
+
 /// `BlockState.canSurvive` for a cactus flower standing at `pos`.
 fn survives(w: &mut World<'_>, pos: BlockPos) -> bool {
     let flower = w.id("cactus_flower", &[]);
@@ -58,6 +93,7 @@ fn survives(w: &mut World<'_>, pos: BlockPos) -> bool {
 /// `ShulkerBoxBlock.getBlockSupportShape`: an open box is the one-pixel plate
 /// opposite `facing`, not the closed full cube a shape cache would give.
 #[test]
+#[ignore = "daily"]
 fn a_cactus_flower_follows_a_shulker_boxs_live_support_shape() {
     let mut w = world!();
     let box_pos = BlockPos::new(0, 1, 0);
@@ -135,4 +171,51 @@ fn a_cactus_flower_follows_a_shulker_boxs_live_support_shape() {
         "the popped flower drops itself: {:?}",
         w.level.events
     );
+}
+
+/// The two statue classes split the honeycomb answer: an unwaxed statue is
+/// `WeatheringCopperGolemStatueBlock`, whose `useItemOn` passes honeycomb so
+/// the waxing applies; a waxed statue is the plain `CopperGolemStatueBlock`,
+/// which has no honeycomb branch and turns the pose like any other item.
+#[test]
+#[ignore = "daily"]
+fn honeycomb_passes_an_unwaxed_statue_but_turns_a_waxed_one() {
+    let mut w = world!();
+    let pos = BlockPos::new(0, 1, 0);
+    let pose = |w: &World<'_>| w.prop(pos, "copper_golem_pose");
+
+    let standing = [
+        ("facing", "north"),
+        ("copper_golem_pose", "standing"),
+        ("waterlogged", "false"),
+    ];
+    let unwaxed = w.id("copper_golem_statue", &standing);
+    w.put(pos, unwaxed);
+    assert_eq!(
+        w.use_item(pos, "minecraft:honeycomb"),
+        InteractionResult::Pass
+    );
+    assert_eq!(w.get(pos), unwaxed, "the pose does not turn");
+
+    let waxed = w.id("waxed_copper_golem_statue", &standing);
+    w.put(pos, waxed);
+    let before = pose(&w);
+    assert_eq!(
+        w.use_item(pos, "minecraft:honeycomb"),
+        InteractionResult::Success
+    );
+    assert_ne!(pose(&w), before, "the pose turns");
+
+    // An empty hand still turns the unwaxed statue, and an axe still passes
+    // the waxed one (the scrape is answered above this layer).
+    w.put(pos, unwaxed);
+    let before = pose(&w);
+    assert_eq!(w.use_empty_hand(pos), InteractionResult::Success);
+    assert_ne!(pose(&w), before);
+    w.put(pos, waxed);
+    assert_eq!(
+        w.use_item(pos, "minecraft:stone_axe"),
+        InteractionResult::Pass
+    );
+    assert_eq!(w.get(pos), waxed);
 }

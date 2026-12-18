@@ -20,7 +20,8 @@ fn diamonds(game: &Game<'_>) -> u32 {
 #[test]
 #[ignore = "daily"]
 fn give_that_fits_spawns_a_fake_item_that_is_never_picked_up() {
-    let mut game = server_game();
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
     let feet = Vec3::new(8.5, 100.0, 8.5);
     game.build_registries();
     game.player = Some(PlayerMotion::new(game.motion, feet).unwrap());
@@ -57,7 +58,8 @@ fn give_that_fits_spawns_a_fake_item_that_is_never_picked_up() {
 #[test]
 #[ignore = "daily"]
 fn give_that_fits_draws_from_the_players_random() {
-    let mut game = server_game();
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
     game.build_registries();
     game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 100.0, 8.5)).unwrap());
     game.set_allow_commands(true);
@@ -89,4 +91,29 @@ fn give_that_fits_draws_from_the_players_random() {
         random.state(),
         "six draws of the player's random, not a fresh stream"
     );
+}
+
+/// `GiveCommand.giveItem`: the too-many error names the prototype stack
+/// (`prototypeItemStack.getDisplayName()`), so a prototype carrying a
+/// `custom_name` shows that name, not the plain item name.
+#[test]
+#[ignore = "daily"]
+fn a_too_many_give_names_the_prototype_stack() {
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
+    game.build_registries();
+    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 100.0, 8.5)).unwrap());
+    game.set_allow_commands(true);
+    game.chat_capture = Some(Vec::new());
+    assert!(!game.run_command(
+        "give @s minecraft:stone[minecraft:custom_name=\"Shiny\"] 6401"
+    ));
+    let lines = game.chat_capture.take().unwrap();
+    let line = lines
+        .iter()
+        .find(|l| l.plain().contains("Can't give more than"))
+        .unwrap_or_else(|| panic!("no too-many reply in {lines:?}"));
+    let shown = line.plain();
+    assert!(shown.contains("[Shiny]"), "the prototype's name: {shown}");
+    assert!(!shown.contains("Stone"), "not the plain item name: {shown}");
 }

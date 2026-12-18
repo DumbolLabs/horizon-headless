@@ -54,9 +54,31 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             return new;
         }
         if suppressed || self.level.template_suppressed(state) {
+            self.level.send_block_updated(pos);
             return state;
         }
+        if self.b.data(state).declared_waterlogged {
+            self.waterlogged_tick(state, pos);
+        }
         self.update_shape_at(0, state, pos, direction, neighbour_pos, neighbour)
+    }
+
+    pub(crate) fn place_with_waterlogged(
+        &mut self,
+        block: BlockId,
+        ctx: &super::place::PlacementContext,
+    ) -> Option<BlockStateId> {
+        let state = self.placement_at(block, 0, ctx)?;
+        if self.b.block_data(block).declared_waterlogged {
+            let source = self.fluid_at(ctx.pos).kind() == FluidKind::Water;
+            Some(
+                self.b
+                    .table
+                    .set_bool(state, self.b.props.waterlogged, source),
+            )
+        } else {
+            Some(state)
+        }
     }
 
     pub(crate) fn schedule_water_tick(&mut self, pos: BlockPos) {
@@ -707,7 +729,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             Class::Repeater => {
                 if dir == Direction::Down && !self.can_support_rigid_block_on(npos, nstate) {
                     air
-                } else if axis_of(dir) != axis_of(b.facing(state)) {
+                } else if !self.level.is_client_side() && axis_of(dir) != axis_of(b.facing(state)) {
                     let locked = self.diode_is_locked(pos, state);
                     table.set_bool(state, p.locked, locked)
                 } else {
@@ -716,7 +738,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
             Class::Scaffolding => {
                 self.waterlogged_tick(state, pos);
-                self.schedule_tick(pos, block, 1);
+                if !self.level.is_client_side() {
+                    self.schedule_tick(pos, block, 1);
+                }
                 state
             }
             Class::Seagrass => {

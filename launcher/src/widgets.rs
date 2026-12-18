@@ -26,9 +26,13 @@ pub(crate) fn track_hover(el: Stateful<Div>, id: SharedString) -> Stateful<Div> 
 
 /// Whether `id` is the element [`hover_fade`] shows hovered now.
 pub(crate) fn hover_is(id: &SharedString) -> bool {
-    HOVER
+    hover_is_in(&HOVER, id)
+}
+
+fn hover_is_in(hover: &Mutex<HoverState>, id: &SharedString) -> bool {
+    hover
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .on
         .as_ref()
         .is_some_and(|(h, _)| h == id)
@@ -37,7 +41,7 @@ pub(crate) fn hover_is(id: &SharedString) -> bool {
 /// Records that `id` is now hovered or not, for [`hover_fade`]: an element whose own hover
 /// listener does more calls it.
 pub(crate) fn note_hover(id: &SharedString, hovered: bool, window: &mut Window) {
-    let mut state = HOVER.lock().unwrap();
+    let mut state = HOVER.lock().unwrap_or_else(|e| e.into_inner());
     let is_on = state.on.as_ref().is_some_and(|(h, _)| h == id);
     if hovered && !is_on {
         state.off = state.on.take();
@@ -84,7 +88,7 @@ pub(crate) fn hover_ease(
     paint: impl Fn(Div, f32) -> Div + 'static,
     on: horizon_theme::Motion,
 ) -> AnyElement {
-    let state = HOVER.lock().unwrap();
+    let state = HOVER.lock().unwrap_or_else(|e| e.into_inner());
     // Each transition gets its own animation id, from when it started, so it plays once.
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let start = *START.get_or_init(Instant::now);
@@ -119,7 +123,7 @@ pub(crate) fn hover_move(
     el: Stateful<Div>,
     paint: impl Fn(Stateful<Div>, f32) -> Stateful<Div> + 'static,
 ) -> AnyElement {
-    let state = HOVER.lock().unwrap();
+    let state = HOVER.lock().unwrap_or_else(|e| e.into_inner());
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let start = *START.get_or_init(Instant::now);
     let key = |dir: &str, at: Instant| {
@@ -215,26 +219,54 @@ pub(crate) fn mark(size: f32, t: &Theme) -> Div {
 pub(crate) static KEYBOARD: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Makes a control reachable with Tab, pressed with Enter or Space, with a ring when the keyboard
-/// put it in focus.
+/// Makes a control reachable with Tab and a controller's D-pad (`pad_nav`), pressed with Enter,
+/// Space or A, with a ring when the keyboard or the controller put it in focus.
 pub(crate) fn keyboard(el: Stateful<Div>, t: &Theme) -> Stateful<Div> {
-    let (ring, gap) = (t.accent, t.page);
-    // A ring with a gap of page colour, so it shows around filled buttons too. GPUI draws nothing
-    // for a shadow without blur: half a pixel keeps it crisp.
-    let shadow = |color, spread: f32| gpui::BoxShadow {
+    // A ring with a gap of page colour, so it shows around filled buttons too.
+    let ring = vec![
+        ring_shadow(t.accent, 4., false),
+        ring_shadow(t.page, 1.5, false),
+    ];
+    keyboard_ring(el, crate::pad_nav::Kind::Control, ring)
+}
+
+/// Play, filling a button that clips what is drawn outside it, beside the button's own menu:
+/// [`keyboard`] with the ring inside its edge in `ink`, the label's colour. Where a
+/// controller's focus starts when nothing has it.
+pub(crate) fn keyboard_home_inside(el: Stateful<Div>, ink: gpui::Hsla) -> Stateful<Div> {
+    keyboard_ring(
+        el,
+        crate::pad_nav::Kind::Home,
+        vec![ring_shadow(ink, 2., true)],
+    )
+}
+
+/// A ring `spread` wide around (or, `inset`, inside) a control's edge. GPUI draws nothing for a
+/// shadow without blur: half a pixel keeps it crisp.
+fn ring_shadow(color: gpui::Hsla, spread: f32, inset: bool) -> gpui::BoxShadow {
+    gpui::BoxShadow {
         color,
         offset: gpui::point(px(0.), px(0.)),
         blur_radius: px(0.5),
         spread_radius: px(spread),
-        inset: false,
-    };
-    el.tab_index(0).focus(move |s| {
-        if KEYBOARD.load(Ordering::Relaxed) {
-            s.shadow(vec![shadow(ring, 4.), shadow(gap, 1.5)])
-        } else {
-            s
-        }
-    })
+        inset,
+    }
+}
+
+fn keyboard_ring(
+    el: Stateful<Div>,
+    kind: crate::pad_nav::Kind,
+    ring: Vec<gpui::BoxShadow>,
+) -> Stateful<Div> {
+    el.child(crate::pad_nav::mark(kind))
+        .tab_index(0)
+        .focus(move |s| {
+            if KEYBOARD.load(Ordering::Relaxed) {
+                s.shadow(ring)
+            } else {
+                s
+            }
+        })
 }
 
 /// A button: a block with a light bevel on top and a darker lip below, its label in the pixel
@@ -253,10 +285,19 @@ pub(crate) fn button(
         return glass_ui::button(id, label, kind, t);
     }
     let t = *t;
+    // The hover fill rides GPUI's own `:hover` style (composited over the face here), not a
+    // tracked overlay layer: the layer is only drawn while tracked hover says the pointer is
+    // on the button, and that state flipping under a still pointer flickers the button
+    // (#23838). A `:hover` background never changes the button's size.
     let hover = match kind {
         Kind::Primary => t.on_face.opacity(0.10),
         Kind::Secondary => t.bevel.opacity(if t.glass { 0.10 } else { 0.35 }),
         Kind::Ghost => t.raised,
+    };
+    let hover_bg = match kind {
+        Kind::Primary => t.face.blend(hover.opacity(hover.a)),
+        Kind::Secondary => t.button.blend(hover.opacity(hover.a)),
+        Kind::Ghost => hover.opacity(hover.a),
     };
     let base = div()
         .id(id.clone())
@@ -270,22 +311,25 @@ pub(crate) fn button(
         .font_family(theme::PIXEL)
         .text_size(px(15.))
         .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
-        .child(hover_layer(&id, hover, 0., 0.));
+        .cursor_pointer();
     let base = match kind {
         Kind::Primary => base
             .border_2()
             .border_color(t.outline)
             .children(blocks::edges(t.face_bevel, t.face_lip, theme::LIP))
             .bg(t.face)
+            .hover(move |s| s.bg(hover_bg))
             .text_color(t.on_face),
         Kind::Secondary => base
             .border_2()
             .border_color(t.outline)
             .children(blocks::edges(t.button_bevel, t.lip, theme::LIP))
             .bg(t.button)
+            .hover(move |s| s.bg(hover_bg))
             .text_color(t.ink),
-        Kind::Ghost => base.text_color(t.muted).hover(move |s| s.text_color(t.ink)),
+        Kind::Ghost => base
+            .text_color(t.muted)
+            .hover(move |s| s.bg(hover_bg).text_color(t.ink)),
     };
     // The label sits on the block's face, above its lip; pressing pushes it down.
     let base = base.child(
@@ -300,13 +344,32 @@ pub(crate) fn button(
     keyboard(track_hover(base, id), &t).active(|s| s.opacity(theme::PRESSED).top(px(1.)))
 }
 
-/// Copies to the clipboard, or into `HORIZON_LAUNCHER_CLIPBOARD` when a test run sets it
-/// (`horizon_launcher::desktop_seams`).
-pub(crate) fn copy_to_clipboard(cx: &mut App, item: gpui::ClipboardItem) {
-    match item.text() {
-        Some(text) => glass_toast::say(trf("Copied {text}", &[("text", &text)])),
-        None => glass_toast::say(tr("Copied the picture")),
+/// Bytes of a copied single line shown whole in a confirmation toast; a longer line is cut
+/// to a preview of at most this many bytes.
+const COPY_PREVIEW_BYTES: usize = 80;
+
+/// What copying `text` says in the toast: short single-line text whole, as before; a long
+/// single line as a short preview cut on a char boundary; multi-line text by its line count.
+/// Only the wording is shortened — the caller still copies the full text.
+pub(crate) fn copied_message(text: &str) -> String {
+    let lines = text.lines().count();
+    if lines > 1 {
+        return trf("Copied {count} lines", &[("count", &lines.to_string())]);
     }
+    if text.len() <= COPY_PREVIEW_BYTES {
+        return trf("Copied {text}", &[("text", text)]);
+    }
+    let mut cut = COPY_PREVIEW_BYTES;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    trf("Copied {text}…", &[("text", &text[..cut])])
+}
+
+/// Copies to the clipboard, or into `HORIZON_LAUNCHER_CLIPBOARD` when a test run sets it
+/// (`horizon_launcher::desktop_seams`), without raising a toast. Use this when the button itself
+/// shows confirmation.
+pub(crate) fn copy_to_clipboard_quietly(cx: &mut App, item: gpui::ClipboardItem) {
     if let Some(file) = horizon_launcher::desktop_seams::clipboard_file() {
         let bytes = match item.entries().first() {
             Some(gpui::ClipboardEntry::Image(image)) => image.bytes.clone(),
@@ -322,6 +385,16 @@ pub(crate) fn copy_to_clipboard(cx: &mut App, item: gpui::ClipboardItem) {
     if let Some(text) = item.text() {
         sync_system_clipboard(text);
     }
+}
+
+/// Copies to the clipboard, or into `HORIZON_LAUNCHER_CLIPBOARD` when a test run sets it
+/// (`horizon_launcher::desktop_seams`).
+pub(crate) fn copy_to_clipboard(cx: &mut App, item: gpui::ClipboardItem) {
+    match item.text() {
+        Some(text) => glass_toast::say(copied_message(&text)),
+        None => glass_toast::say(tr("Copied the picture")),
+    }
+    copy_to_clipboard_quietly(cx, item);
 }
 
 /// GPUI's Wayland clipboard sends the last key press's serial, which a compositor ignores
@@ -662,6 +735,28 @@ pub(crate) fn row_menu_after_press(
     Some((id.to_owned(), false))
 }
 
+/// The row menu a press on row `id` leaves open when that same press may first have closed
+/// a menu from outside it: `closed_at` is where the press went down and whose menu it
+/// closed, `press_at` where this row's press went down. A press on the row whose menu just
+/// closed leaves it closed; a press on another row moves the menu there; any other press
+/// (a new one, at another position, or a keyboard click) toggles as
+/// [`row_menu_after_press`] does.
+pub(crate) fn row_menu_after_press_closed(
+    open: Option<(String, bool)>,
+    closed_at: Option<(Point<Pixels>, String)>,
+    press_at: Option<Point<Pixels>>,
+    id: &str,
+) -> Option<(String, bool)> {
+    let closed_owner = closed_at
+        .filter(|(at, _)| press_at.as_ref() == Some(at))
+        .map(|(_, owner)| owner);
+    match closed_owner.as_deref() {
+        Some(owner) if owner == id => None,
+        Some(_) => Some((id.to_owned(), false)),
+        None => row_menu_after_press(open, id),
+    }
+}
+
 pub(crate) fn disabled(b: Stateful<Div>) -> Stateful<Div> {
     b.opacity(theme::DISABLED).cursor_default().tab_stop(false)
 }
@@ -810,7 +905,18 @@ pub(crate) fn quiet_note(text_: impl Into<SharedString>, t: &Theme) -> Div {
 }
 
 /// Something went wrong: a dot in the danger colour, then what happened.
+/// The Copy button's id in a [`notice`]: two notices can share a page, so the id follows
+/// the text (the same error twice is the same banner anyway).
+pub(crate) fn notice_copy_id(text: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    format!("notice-copy-{:x}", hasher.finish())
+}
+
 pub(crate) fn notice(text_: String, t: &Theme) -> Div {
+    let copied = text_.clone();
+    let copy_id = notice_copy_id(&text_);
     plate(t)
         .flex()
         .gap(px(12.))
@@ -830,6 +936,11 @@ pub(crate) fn notice(text_: String, t: &Theme) -> Div {
         )
         .child(blocks::icon("info-box", 20., t.danger))
         .child(div().flex_1().min_w_0().child(text_))
+        .child(
+            button(copy_id, "Copy error", Kind::Ghost, t).on_click(move |_, _, cx| {
+                copy_to_clipboard(cx, gpui::ClipboardItem::new_string(copied.clone()));
+            }),
+        )
 }
 
 /// An empty state: a short sentence, and the one thing to do about it.
@@ -943,5 +1054,75 @@ pub(crate) fn progress_bar(fraction: Option<(f32, f32)>, t: &Theme) -> Div {
                 |d, p| d.left(relative(-0.3 + 1.3 * p)),
             ),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_notices_copy_button_id_follows_its_text() {
+        assert_eq!(notice_copy_id("boom"), notice_copy_id("boom"));
+        assert_ne!(notice_copy_id("boom"), notice_copy_id("other boom"));
+    }
+
+    #[test]
+    fn short_copied_text_is_shown_whole() {
+        assert_eq!(copied_message("hello"), "Copied hello");
+    }
+
+    #[test]
+    fn long_copied_line_is_previewed_on_a_char_boundary() {
+        let long = "a".repeat(200);
+        assert_eq!(copied_message(&long), format!("Copied {}…", "a".repeat(80)));
+
+        // `é` is 2 bytes (79..81), so an 80-byte cut lands inside it and backs off to 79.
+        let accented = format!("{}é{}", "a".repeat(79), "b".repeat(50));
+        assert_eq!(
+            copied_message(&accented),
+            format!("Copied {}…", "a".repeat(79))
+        );
+
+        // `🦀` is 4 bytes (78..82), so the cut backs off to 78.
+        let emoji = format!("{}🦀{}", "a".repeat(78), "b".repeat(50));
+        assert_eq!(
+            copied_message(&emoji),
+            format!("Copied {}…", "a".repeat(78))
+        );
+    }
+
+    /// Poisons `lock` with a scoped thread that panics holding it, as a panicking launcher thread would.
+    fn poison_lock<T: Send>(lock: &std::sync::Mutex<T>) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::thread::scope(|scope| {
+                let thread = scope.spawn(|| {
+                    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    panic!("deliberately poisoned lock");
+                });
+                let _ = thread.join();
+            });
+        }));
+        assert!(lock.lock().is_err(), "the lock is poisoned");
+    }
+
+    #[test]
+    fn a_poisoned_hover_state_recovers() {
+        let id: SharedString = "poisoned-hover-probe".into();
+        let other: SharedString = "not-hovered".into();
+        let hover = std::sync::Mutex::new(HoverState {
+            on: Some((id.clone(), Instant::now())),
+            off: None,
+        });
+        assert!(hover_is_in(&hover, &id));
+        poison_lock(&hover);
+        assert!(hover_is_in(&hover, &id));
+        assert!(!hover_is_in(&hover, &other));
+    }
+
+    #[test]
+    fn multiline_copied_text_is_reported_by_line_count() {
+        assert_eq!(copied_message("one\ntwo\nthree"), "Copied 3 lines");
+        assert_eq!(copied_message("one\r\ntwo"), "Copied 2 lines");
     }
 }

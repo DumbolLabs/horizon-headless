@@ -14,6 +14,14 @@ pub(super) fn is_in_tag(items: Option<&Items>, item: ItemKey, tag: TagKey) -> Op
         )
     })
 }
+pub(super) fn damage_type_in_tag(
+    items: Option<&Items>,
+    damage_type: &str,
+    tag: TagKey,
+) -> Option<bool> {
+    let items = items?;
+    mod_api::__private::with_tag_name(tag, |name| items.damage_type_in_tag(damage_type, name?))
+}
 pub(super) fn items(items: Option<&Items>, tag: TagKey) -> Option<Vec<ItemKey>> {
     let items = items?;
     mod_api::__private::with_tag_name(tag, |name| {
@@ -92,6 +100,28 @@ pub(super) fn fluid_tags(items: Option<&Items>, fluid: FluidKey) -> Option<Vec<T
     tags_holding(&items.fluid_tags, mod_api::__private::fluid_id(fluid)?)
 }
 
+/// Every bound tag name of `tags`, including empty tags, sorted by name, without interning
+/// `TagKey` slots. None, never a partial list, when any bound name is not a valid identifier.
+fn bound_tag_names(
+    tags: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+) -> Option<Vec<mod_api::Identifier>> {
+    let mut names: Vec<&str> = tags.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    names
+        .into_iter()
+        .map(|name| mod_api::Identifier::parse(name).ok())
+        .collect()
+}
+pub(super) fn item_tag_names(items: Option<&Items>) -> Option<Vec<mod_api::Identifier>> {
+    bound_tag_names(&items?.item_tags)
+}
+pub(super) fn block_tag_names(items: Option<&Items>) -> Option<Vec<mod_api::Identifier>> {
+    bound_tag_names(&items?.block_tags)
+}
+pub(super) fn fluid_tag_names(items: Option<&Items>) -> Option<Vec<mod_api::Identifier>> {
+    bound_tag_names(&items?.fluid_tags)
+}
+
 // A restricted host supplies the same authoritative item tables but cannot borrow Game.
 // Only that choice differs; key resolution, ordered reads and membership stay above.
 macro_rules! impl_tags {
@@ -106,6 +136,10 @@ macro_rules! impl_tags {
             fn is_in_tag(&self, item: mod_api::ItemKey, tag: mod_api::TagKey) -> Option<bool> {
                 let $this = self;
                 $crate::game::native_tags::is_in_tag($items, item, tag)
+            }
+            fn damage_type_in_tag(&self, damage_type: &str, tag: mod_api::TagKey) -> Option<bool> {
+                let $this = self;
+                $crate::game::native_tags::damage_type_in_tag($items, damage_type, tag)
             }
             fn items(&self, tag: mod_api::TagKey) -> Option<Vec<mod_api::ItemKey>> {
                 let $this = self;
@@ -130,6 +164,18 @@ macro_rules! impl_tags {
             fn fluid_tags(&self, fluid: mod_api::FluidKey) -> Option<Vec<mod_api::TagKey>> {
                 let $this = self;
                 $crate::game::native_tags::fluid_tags($items, fluid)
+            }
+            fn item_tag_names(&self) -> Option<Vec<mod_api::Identifier>> {
+                let $this = self;
+                $crate::game::native_tags::item_tag_names($items)
+            }
+            fn block_tag_names(&self) -> Option<Vec<mod_api::Identifier>> {
+                let $this = self;
+                $crate::game::native_tags::block_tag_names($items)
+            }
+            fn fluid_tag_names(&self) -> Option<Vec<mod_api::Identifier>> {
+                let $this = self;
+                $crate::game::native_tags::fluid_tag_names($items)
             }
         }
     };
@@ -334,5 +380,168 @@ mod tests {
         assert_eq!(items(Some(&table), missing), Some(vec![]));
         assert_eq!(is_in_tag(None, stone, tag), None);
         assert_eq!(items(None, tag), None);
+    }
+
+    #[test]
+    fn bound_tag_names_include_empty_tags_without_interning_keys() {
+        let is_interned = |target: &str| {
+            (0u32..)
+                .map_while(|slot| {
+                    horizon_mod_runtime::registry_keys::with_tag_name(slot, |name| {
+                        name.map(|n| n == target)
+                    })
+                })
+                .any(|matched| matched)
+        };
+        let populated = "test:bound_names_populated_no_intern";
+        let empty = "test:bound_names_empty_no_intern";
+        let empty_block = "test:bound_block_empty_no_intern";
+        let empty_fluid = "test:bound_fluid_empty_no_intern";
+        assert!(!is_interned(populated));
+        assert!(!is_interned(empty));
+        assert!(!is_interned(empty_block));
+        assert!(!is_interned(empty_fluid));
+
+        let mut table = Items::for_tests(
+            [
+                (populated.to_owned(), ["minecraft:stick".to_owned()].into()),
+                (empty.to_owned(), Default::default()),
+            ]
+            .into(),
+        );
+        table
+            .block_tags
+            .insert(empty_block.into(), Default::default());
+        table
+            .fluid_tags
+            .insert(empty_fluid.into(), Default::default());
+
+        struct TagView<'a>(Option<&'a Items>);
+        impl_tags!(TagView<'_>, view, view.0);
+
+        let id = |s: &str| mod_api::Identifier::parse(s).unwrap();
+        assert_eq!(
+            mod_api::Tags::item_tag_names(&TagView(Some(&table))),
+            Some(vec![id(empty), id(populated)])
+        );
+        assert_eq!(
+            mod_api::Tags::block_tag_names(&TagView(Some(&table))),
+            Some(vec![id(empty_block)])
+        );
+        assert_eq!(
+            mod_api::Tags::fluid_tag_names(&TagView(Some(&table))),
+            Some(vec![id(empty_fluid)])
+        );
+        assert_eq!(mod_api::Tags::item_tag_names(&TagView(None)), None);
+        assert_eq!(mod_api::Tags::block_tag_names(&TagView(None)), None);
+        assert_eq!(mod_api::Tags::fluid_tag_names(&TagView(None)), None);
+
+        assert!(
+            !is_interned(populated)
+                && !is_interned(empty)
+                && !is_interned(empty_block)
+                && !is_interned(empty_fluid),
+            "listing bound tag names must not intern TagKey slots"
+        );
+
+        table.item_tags.clear();
+        assert_eq!(
+            mod_api::Tags::item_tag_names(&TagView(Some(&table))),
+            Some(Vec::new())
+        );
+
+        table
+            .item_tags
+            .insert("Invalid Tag!".into(), Default::default());
+        assert_eq!(
+            mod_api::Tags::item_tag_names(&TagView(Some(&table))),
+            None,
+            "invalid tag identifier must not return a partial list"
+        );
+    }
+
+    #[test]
+    fn damage_type_tags_follow_binding_and_distinguish_unavailable_unknown_and_missing() {
+        let key = |name: &str| {
+            mod_api::__private::tag_key(&mod_api::Identifier::parse(name).unwrap()).unwrap()
+        };
+        let projectile = key("minecraft:is_projectile");
+        let hot = key("test:hot");
+        let missing = key("test:missing");
+
+        let mut table = Items::for_tests(Default::default());
+        assert_eq!(
+            damage_type_in_tag(None, "minecraft:arrow", projectile),
+            None
+        );
+        assert_eq!(
+            damage_type_in_tag(Some(&table), "minecraft:arrow", projectile),
+            None,
+            "unbound damage registry must answer None"
+        );
+
+        table.bind_damage_registry(
+            vec![
+                "minecraft:arrow".into(),
+                "minecraft:mob_attack".into(),
+                "test:shock".into(),
+            ],
+            [
+                (
+                    "minecraft:is_projectile".into(),
+                    ["minecraft:arrow".into()].into(),
+                ),
+                ("test:hot".into(), ["test:shock".into()].into()),
+            ]
+            .into(),
+        );
+        struct TagView<'a>(Option<&'a Items>);
+        impl_tags!(TagView<'_>, view, view.0);
+        let view = TagView(Some(&table));
+        assert_eq!(
+            mod_api::Tags::damage_type_in_tag(&view, "minecraft:arrow", projectile),
+            Some(true)
+        );
+        assert_eq!(
+            mod_api::Tags::damage_type_in_tag(&view, "minecraft:mob_attack", projectile),
+            Some(false)
+        );
+        assert_eq!(
+            mod_api::Tags::damage_type_in_tag(&view, "test:shock", hot),
+            Some(true)
+        );
+        assert_eq!(
+            mod_api::Tags::damage_type_in_tag(&view, "minecraft:arrow", missing),
+            Some(false)
+        );
+        assert_eq!(
+            mod_api::Tags::damage_type_in_tag(&view, "test:unknown", projectile),
+            None
+        );
+
+        table.bind_damage_registry(
+            vec![
+                "minecraft:arrow".into(),
+                "minecraft:mob_attack".into(),
+                "test:shock".into(),
+            ],
+            [(
+                "minecraft:is_projectile".into(),
+                ["minecraft:mob_attack".into()].into(),
+            )]
+            .into(),
+        );
+        assert_eq!(
+            damage_type_in_tag(Some(&table), "minecraft:arrow", projectile),
+            Some(false)
+        );
+        assert_eq!(
+            damage_type_in_tag(Some(&table), "minecraft:mob_attack", projectile),
+            Some(true)
+        );
+        assert_eq!(
+            damage_type_in_tag(Some(&table), "test:shock", hot),
+            Some(false)
+        );
     }
 }

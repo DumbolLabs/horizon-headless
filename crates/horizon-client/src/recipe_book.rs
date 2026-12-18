@@ -278,6 +278,67 @@ impl Entry {
     }
 }
 
+/// What a rebuilt book keeps of a recipe: its recipe id, and its display id among the entries
+/// that share the id. Its index in the book can move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecipeKey {
+    pub id: String,
+    pub display: i32,
+}
+
+/// The recipe book as the pad reads it: its entries by stable key, what each makes, and what the
+/// open menu can make of them. A snapshot of one moment, so the pad reads nothing of the game.
+pub struct RecipeBookView<'a> {
+    book: Option<&'a Book>,
+    /// The menu's stock, for `craftable`; none when only the entries are read.
+    stock: Option<crate::menu::place::Stacked>,
+}
+
+impl<'a> RecipeBookView<'a> {
+    pub fn new(book: Option<&'a Book>) -> Self {
+        Self { book, stock: None }
+    }
+
+    /// Counts the menu's stock too, so `craftable` can answer.
+    pub fn with_stock(mut self, stock: crate::menu::place::Stacked) -> Self {
+        self.stock = Some(stock);
+        self
+    }
+
+    /// The entry's key, by what a rebuilt book keeps of it.
+    pub fn key(&self, index: usize) -> Option<RecipeKey> {
+        let entry = self.book?.entries.get(index)?;
+        Some(RecipeKey {
+            id: entry.id.clone(),
+            display: entry.display_id,
+        })
+    }
+
+    /// Where the book holds the recipe now: none once it has it no more.
+    pub fn index_of(&self, key: &RecipeKey) -> Option<usize> {
+        self.book?
+            .entries
+            .iter()
+            .position(|e| e.id == key.id && e.display_id == key.display)
+    }
+
+    /// Whether the entry can be made from the stock, none when no stock was counted.
+    pub fn craftable(&self, index: usize) -> Option<bool> {
+        let stock = self.stock.as_ref()?;
+        let book = self.book?;
+        let entry = book.entries.get(index)?;
+        Some(book.can_craft(entry, stock))
+    }
+
+    /// What the entry makes: none when the book has no such entry.
+    pub fn results(&self, index: usize) -> &'a [ItemStack] {
+        match self.book.and_then(|book| book.entries.get(index)) {
+            Some(entry) => entry.results(),
+            None => &[],
+        }
+    }
+}
+
 /// `PlaceRecipeHelper.placeRecipe`: the grid index each entry goes to; a
 /// recipe smaller than half the grid is centred.
 pub fn place_cells<T: Clone>(
@@ -333,6 +394,18 @@ pub struct Collection {
 }
 
 /// Every recipe the menus' books can show.
+impl crate::menu::KnownRecipes for Book {
+    /// A remote session's known recipes (#21435): the server-confirmed
+    /// displays, since the local settings book never learns server recipes
+    /// (`remote_recipe_book_add` updates this book, not the settings).
+    fn knows(&self, recipe_id: &str) -> bool {
+        !self.confirmed_ids(recipe_id).is_empty()
+            || !self
+                .confirmed_ids(&crate::crafting::qualified(recipe_id))
+                .is_empty()
+    }
+}
+
 #[derive(Default)]
 pub struct Book {
     pub entries: Vec<Entry>,
@@ -392,7 +465,7 @@ impl Book {
                 // Custom recipes are never learnable; the others show one
                 // display per material count (TransmuteRecipe.display).
                 Recipe::Special(special) => {
-                    for shown in special.book_displays() {
+                    for shown in special.book_displays(items) {
                         entries.push(Entry {
                             id: crate::crafting::qualified(name),
                             display_id: -1,
@@ -465,15 +538,28 @@ impl Book {
     /// `RecipeDisplayEntry.canCraft`: the recipe's placement ingredients
     /// (`craftingRequirements`) can all be found in `stock`.
     pub fn can_craft(&self, entry: &Entry, stock: &crate::menu::place::Stacked) -> bool {
+        self.can_craft_with(
+            entry,
+            stock,
+            &mut crate::menu::place::CraftScratch::default(),
+        )
+    }
+    /// Like [`Self::can_craft`], reusing `scratch` across entries in a scan.
+    pub fn can_craft_with(
+        &self,
+        entry: &Entry,
+        stock: &crate::menu::place::Stacked,
+        scratch: &mut crate::menu::place::CraftScratch,
+    ) -> bool {
         // A server's entry: the ingredients it sent, none meaning not craftable.
         if let Some(requirements) = self.server_requirements.get(&entry.display_id) {
             return requirements
                 .as_ref()
-                .is_some_and(|r| stock.can_craft(&r.iter().collect::<Vec<_>>()));
+                .is_some_and(|r| stock.can_craft_with(r, scratch));
         }
-        self.placements.get(&entry.id).is_some_and(|p| {
-            !p.impossible() && stock.can_craft(&p.ingredients.iter().collect::<Vec<_>>())
-        })
+        self.placements
+            .get(&entry.id)
+            .is_some_and(|p| !p.impossible() && stock.can_craft_with(&p.ingredients, scratch))
     }
     /// Numbers the entries as `RecipeManager.unpackRecipeInfo` numbers the
     /// displays: every recipe in id order, each with its displays.
@@ -720,37 +806,127 @@ impl ClientBook {
     }
 }
 
+/// `SlotDisplay.DyedSlotDemo`: resolves target × dye pairs (targets cycling
+/// fastest, up to 16 stacks), colouring each target from the dye stack's
+/// effective `minecraft:dye` component and defaulting to white when absent.
+pub(crate) fn dyed_preview_stacks<'a>(
+    targets: &[ItemStack],
+    dyes: &[ItemStack],
+    default_dye: impl Fn(&str) -> Option<&'a str>,
+) -> Vec<ItemStack> {
+    if targets.is_empty() || dyes.is_empty() {
+        return Vec::new();
+    }
+    (0..targets.len().saturating_mul(dyes.len()))
+        .filter_map(|i| {
+            let target = &targets[i % targets.len()];
+            if target.count == 0 {
+                return None;
+            }
+            let mut stack = target.clone();
+            let dye = &dyes[i / targets.len()];
+            let color = crate::mobs::sheep_dye::dye_color(dye, default_dye(&dye.item)).unwrap_or(0)
+                as usize;
+            let current = stack.data().and_then(|d| d.dyed_color);
+            stack.data_mut().dyed_color = Some(crate::crafting::apply_dyes(current, &[color]));
+            Some(stack)
+        })
+        .take(16)
+        .collect()
+}
+
+/// Resolves a `crafting_dye` recipe's target and dye ingredients into preview stacks.
+pub(crate) fn dyed_recipe_preview(
+    target: &Ingredient,
+    dye: &Ingredient,
+    result: &crate::crafting::Template,
+    items: &Items,
+) -> Vec<ItemStack> {
+    let targets: Vec<ItemStack> = target.shown.clone().unwrap_or_else(|| {
+        target
+            .order
+            .iter()
+            .map(|id| {
+                let mut made = result.create();
+                made.item = std::sync::Arc::from(id.as_str());
+                made
+            })
+            .collect()
+    });
+    let dyes: Vec<ItemStack> = dye
+        .shown
+        .clone()
+        .unwrap_or_else(|| dye.order.iter().map(|id| ItemStack::new(id, 1)).collect());
+    dyed_preview_stacks(&targets, &dyes, |id| {
+        items.get(id).and_then(|info| info.dye.as_deref())
+    })
+}
+
 /// How a server's packet names things: an item by its registry id, a recipe
 /// book category by its id, and the items of a tag.
 pub struct PacketNames<'a> {
     pub item: &'a dyn Fn(i32) -> Option<String>,
     pub category: &'a dyn Fn(i32) -> Option<String>,
     pub tag: &'a dyn Fn(&str) -> Vec<String>,
+    /// Default `minecraft:dye` colour name of an item id, when known.
+    pub dye: Option<&'a dyn Fn(&str) -> Option<&'a str>>,
+    /// Decodes a `SlotDisplay::ItemStack` with its component patch, when known.
+    pub stack: Option<&'a dyn Fn(&horizon_protocol::item::Stack) -> Option<ItemStack>>,
 }
 impl PacketNames<'_> {
     fn holder_set(&self, set: &HolderSet) -> Vec<String> {
         match set {
-            HolderSet::Tag(tag) => (self.tag)(tag.strip_prefix('#').unwrap_or(tag)),
+            // A bare name is `minecraft`'s (`Identifier.read`), as an older
+            // Horizon server wrote a data pack's `#planks`.
+            HolderSet::Tag(tag) => (self.tag)(&horizon_core::identifier::parse_or_keep(
+                tag.strip_prefix('#').unwrap_or(tag),
+            )),
             HolderSet::Items(ids) => ids.iter().filter_map(|&id| (self.item)(id)).collect(),
         }
     }
     /// The stacks a slot display shows, in order (`SlotDisplay.resolveForStacks`):
-    /// what a display builds from a component or a dye is not reproduced, it
-    /// shows its source.
+    /// dyed displays colour their targets from each dye stack's effective
+    /// `minecraft:dye` component; potion and trim displays show their source.
     fn stacks(&self, display: &SlotDisplay, out: &mut Vec<ItemStack>) {
         match display {
             SlotDisplay::Empty | SlotDisplay::AnyFuel => {}
             SlotDisplay::Item(id) => out.extend((self.item)(*id).map(|n| ItemStack::new(&n, 1))),
-            SlotDisplay::ItemStack(stack) => out.extend(
-                (self.item)(stack.item).map(|n| ItemStack::new(&n, stack.count.max(1) as u32)),
-            ),
+            SlotDisplay::ItemStack(stack) => {
+                if let Some(decoded) = self.stack.and_then(|decode| decode(stack)) {
+                    out.push(decoded);
+                } else {
+                    out.extend(
+                        (self.item)(stack.item)
+                            .map(|n| ItemStack::new(&n, stack.count.max(1) as u32)),
+                    );
+                }
+            }
             SlotDisplay::Tag(set) => {
                 out.extend(self.holder_set(set).iter().map(|n| ItemStack::new(n, 1)))
             }
-            SlotDisplay::WithAnyPotion(source) | SlotDisplay::OnlyWithComponent(source, _) => {
-                self.stacks(source, out)
+            SlotDisplay::WithAnyPotion(source) => {
+                let mut base = Vec::new();
+                self.stacks(source, &mut base);
+                for stack in base {
+                    for potion in crate::brewing::POTIONS {
+                        out.push(
+                            stack
+                                .clone()
+                                .with_potion(&format!("minecraft:{}", potion.id)),
+                        );
+                    }
+                }
             }
-            SlotDisplay::Dyed { target, .. } => self.stacks(target, out),
+            SlotDisplay::OnlyWithComponent(source, _) => self.stacks(source, out),
+            SlotDisplay::Dyed { dye, target } => {
+                let mut targets = Vec::new();
+                let mut dyes = Vec::new();
+                self.stacks(target, &mut targets);
+                self.stacks(dye, &mut dyes);
+                out.extend(dyed_preview_stacks(&targets, &dyes, |id| {
+                    self.dye.and_then(|f| f(id))
+                }));
+            }
             SlotDisplay::SmithingTrim { base, .. } => self.stacks(base, out),
             SlotDisplay::WithRemainder { input, .. } => self.stacks(input, out),
             SlotDisplay::Composite(list) => list.iter().for_each(|d| self.stacks(d, out)),
@@ -767,6 +943,46 @@ impl PacketNames<'_> {
             }
         }
         Ingredient::of(items)
+    }
+    /// A server's stonecutter choices (`ClientboundUpdateRecipesPacket`) as the
+    /// stonecutter's table: one entry per choice, in the server's order, so a
+    /// recipe button's index is the one the server expects. A result no name
+    /// resolves stays, as air. `stack` decodes a result sent as a whole stack,
+    /// its components with it; one it cannot shows its item and count. Before
+    /// the server's item tags came (`item_tags`), a choice naming a tag waits.
+    pub fn stonecutting(
+        &self,
+        choices: &[(HolderSet, SlotDisplay)],
+        item_tags: bool,
+        stack: &dyn Fn(&horizon_protocol::item::Stack) -> Option<ItemStack>,
+    ) -> Vec<crate::stations::Stonecutting> {
+        choices
+            .iter()
+            .map(|(input, result)| {
+                let mut stacks = Vec::new();
+                if let SlotDisplay::ItemStack(sent) = result {
+                    stacks.extend(stack(sent));
+                }
+                // A stack the connection cannot decode shows its item and count.
+                if stacks.is_empty() {
+                    self.stacks(result, &mut stacks);
+                }
+                let waiting = !item_tags && matches!(input, HolderSet::Tag(_));
+                crate::stations::Stonecutting {
+                    id: String::new(),
+                    waiting,
+                    input: Ingredient::of(if waiting {
+                        Vec::new()
+                    } else {
+                        self.holder_set(input)
+                    }),
+                    result: stacks
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| ItemStack::new("minecraft:air", 0)),
+                }
+            })
+            .collect()
     }
 }
 
@@ -861,12 +1077,32 @@ fn sorted_sets(e: &Entry) -> Vec<Vec<&str>> {
     sets.sort_unstable();
     sets
 }
+/// Whether two recipe results have the same item and components (ignoring count,
+/// because `SlotDisplay::Item` carries no count, and ignoring cached `wire` bytes).
+fn same_result_stack(own: &ItemStack, server: &ItemStack) -> bool {
+    own.item == server.item
+        && own.damage == server.damage
+        && match (own.data(), server.data()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b,
+            (Some(a), None) => *a == crate::item_data::StackData::default(),
+            (None, Some(b)) => *b == crate::item_data::StackData::default(),
+        }
+}
 /// Whether the book's own entry is the recipe a server's entry describes: the
-/// same result, category and display. A shaped recipe must have the same size
-/// and each cell, empty ones included, accepting the same items; a shapeless or
-/// smelting one, the same ingredients in any order.
+/// same result (including components), category and display. A shaped recipe
+/// must have the same size and each cell, empty ones included, accepting the
+/// same items; a shapeless or smelting one, the same ingredients in any order.
 fn same_recipe(own: &Entry, server: &Entry) -> bool {
-    if own.category != server.category || own.result.item != server.result.item {
+    if own.category != server.category
+        || !same_result_stack(&own.result, &server.result)
+        || own.variants.len() != server.variants.len()
+        || !own
+            .variants
+            .iter()
+            .zip(&server.variants)
+            .all(|(a, b)| same_result_stack(a, b))
+    {
         return false;
     }
     match (&own.display, &server.display) {
@@ -1091,7 +1327,7 @@ impl RecipeIndex {
         let mut recipes = std::collections::BTreeMap::new();
         let mut insert = |id: String, v: &serde_json::Value| {
             let kind = v["type"].as_str().unwrap_or_default();
-            let special = mod_api::__private::parts_installation::crafting_recipe(kind).is_some()
+            let special = mod_api::__private::parts_installation::recipe_owner(kind).is_some_and(|(ty, _)| ty == "minecraft:crafting")
                 || kind.starts_with("minecraft:crafting_special_")
                 || kind == "minecraft:crafting_decorated_pot"
                 // A brewing recipe has no recipe book display of its own

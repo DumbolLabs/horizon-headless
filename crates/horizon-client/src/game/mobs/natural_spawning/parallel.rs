@@ -22,14 +22,26 @@ thread_local! {
     pub(super) static LANES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether any loaded mod intercepts a point that the parallel pass skips or cannot run off the
+/// server thread: the four natural-spawning hooks (`potential_spawns`, `mob_spawn_placement_check`,
+/// `mob_spawn_position_check`, `finalize_spawn`) and attached entity parts (whose `register_goals`,
+/// `register_behaviors` and `spawn_cluster_size` run on the server thread during mob creation and
+/// finalization). Post-commit hooks (`entity_constructing`, `entity_join_level`, `mob_spawned`)
+/// still run on the server thread inside [`Game::add_spawned`] after [`commit`].
+fn parallel_spawn_hooks() -> bool {
+    use mod_api::HookId;
+    mod_api::__private::listened(HookId::PotentialSpawns)
+        || mod_api::__private::listened(HookId::MobSpawnPlacementCheck)
+        || mod_api::__private::listened(HookId::MobSpawnPositionCheck)
+        || mod_api::__private::listened(HookId::FinalizeSpawn)
+        || mod_api::__private::has_entity_parts()
+}
+
 /// The lanes the pass runs in, or none for the serial pass: the parallel tick is on with two
 /// lanes or more, the chunks are many, nothing keeps the draws on one thread (a replayed seed
-/// sequence) and no mod hears the spawns (its hooks run on the server thread).
-pub(super) fn lanes_for<H: LevelHost>(
-    level: &Level<'_, H>,
-    chunks: usize,
-    spawning: bool,
-) -> Option<usize> {
+/// sequence) and no mod hears the spawns or attaches entity parts (their hooks run on the server
+/// thread).
+pub(super) fn lanes_for(chunks: usize, spawning: bool) -> Option<usize> {
     #[cfg(test)]
     let tested = LANES.with(std::cell::Cell::get);
     #[cfg(not(test))]
@@ -43,7 +55,7 @@ pub(super) fn lanes_for<H: LevelHost>(
     };
     let serial = !spawning
         || (tested.is_none() && lanes < 2)
-        || level.spawn_hooks()
+        || parallel_spawn_hooks()
         || horizon_client::random_source::repeating_per_thread();
     (!serial).then_some(lanes)
 }
@@ -69,8 +81,8 @@ pub(super) struct Made {
 }
 
 /// A lane's [`FinalizeLevel`]: what finalizeSpawn reads of the level from the lane's own world
-/// view and the shared borrows, with no `Game`. A lane runs only with no mod loaded, so the
-/// finalizeSpawn event has no listener to ask.
+/// view and the shared borrows, with no `Game`. A lane runs only when no mod listens to
+/// `finalize_spawn` or attaches entity parts, so the finalizeSpawn event has no listener to ask.
 struct LaneFinalize<'a, 'g> {
     l: &'a Level<'g, NoGame>,
     rides: Vec<(u32, u32)>,
@@ -104,7 +116,7 @@ impl FinalizeLevel for LaneFinalize<'_, '_> {
         .collect()
     }
     fn moon_phase(&self, _: [i32; 3]) -> usize {
-        (self.l.w.day_time.div_euclid(24000).rem_euclid(8)) as usize
+        self.l.w.dimension_type.moon_phase(self.l.w.day_time)
     }
     fn spawning_monsters(&self) -> bool {
         self.l.host.spawning_monsters
@@ -147,10 +159,10 @@ impl FinalizeLevel for LaneFinalize<'_, '_> {
         finalize::is_halloween()
     }
     fn create(&mut self, kind: &str, _: Reason) -> Option<Mob> {
-        if self.l.w.peaceful() && !finalize::allowed_in_peaceful(kind) {
+        let t = self.l.host.mob_types.get(kind)?.clone();
+        if self.l.w.peaceful() && !t.allowed_in_peaceful() {
             return None;
         }
-        let t = self.l.host.mob_types.get(kind)?.clone();
         Some(Mob::new(self.l.provisional_id(), t, Vec3::ZERO, 0.0))
     }
     fn spawn_data(&self) -> finalize::SpawnData<'_> {
@@ -183,7 +195,13 @@ impl Level<'_, NoGame> {
         } else {
             self.group.borrow().clone()
         };
-        let difficulty = super::super::creatures::local_difficulty_in(self.w.world, r.position);
+        let difficulty = super::super::creatures::local_difficulty_in(
+            self.w.world,
+            self.w.dimension_type,
+            r.position,
+            self.host.overworld_clock,
+            None,
+        );
         let mut level = LaneFinalize {
             l: self,
             rides: Vec::new(),
@@ -216,7 +234,11 @@ impl Level<'_, NoGame> {
                 school,
                 cluster_size: None,
             },
-            Made { mob, created, rides },
+            Made {
+                mob,
+                created,
+                rides,
+            },
         ))
     }
 }
@@ -247,8 +269,9 @@ pub(super) fn propose(
         (level.nearest.len() > PLAYERS_SCANNED).then(|| PlayerSquares::new(&level.nearest));
     let rebuild = prep::hookless(&level.w);
     let game_time = level.w.game_time;
-    let (host, players, nearest, costed) =
-        (&level.host, &level.players, &level.nearest, &level.costed);
+    // Listed here, once, for every lane (a lazy list is not shared between threads).
+    let (players, nearest): (&Vec<LevelPlayer>, &Vec<[f64; 3]>) = (&level.players, &level.nearest);
+    let (host, costed) = (&level.host, &level.costed);
     let attempts = AtomicU64::new(0);
     let part = |part: &[(i32, i32)], out: &mut Vec<Pack<Made>>| {
         let lane_level = Level {
@@ -258,8 +281,8 @@ pub(super) fn propose(
             shared_squares: squares.as_ref(),
             shared_chickens: Some(&chickens),
             w: rebuild(),
-            players: players.clone(),
-            nearest: nearest.clone(),
+            players: super::ready_list(players.clone()),
+            nearest: super::ready_list(nearest.clone()),
             player_squares: Default::default(),
             pending: Default::default(),
             pending_ids: Default::default(),
@@ -468,6 +491,126 @@ mod tests {
                 |id| taken.push(id),
             );
             assert_eq!(taken, [1]);
+        });
+    }
+
+    /// Parallel natural spawning stays enabled when loaded mods only listen to unrelated hooks
+    /// (such as post-commit `entity_join_level`), and falls back to serial when any mod listens to
+    /// one of the four spawn hooks or attaches an `EntityPart`.
+    #[test]
+    fn lanes_for_stays_parallel_until_a_spawn_hook_or_entity_part_is_loaded() {
+        struct UnrelatedMod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for UnrelatedMod {
+            fn entity_join_level(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                _: &mut mod_api::EntityJoinLevelEvent<'_>,
+            ) -> mod_api::Flow {
+                mod_api::Flow::Continue
+            }
+        }
+        struct PotentialSpawnsMod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for PotentialSpawnsMod {
+            fn potential_spawns(
+                &self,
+                _: &dyn mod_api::Host,
+                _: &mut mod_api::PotentialSpawnsEvent<'_>,
+            ) -> mod_api::Flow {
+                mod_api::Flow::Continue
+            }
+        }
+        struct PlacementCheckMod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for PlacementCheckMod {
+            fn mob_spawn_placement_check(
+                &self,
+                _: &dyn mod_api::Host,
+                _: &mut mod_api::MobSpawnPlacementCheckEvent<'_>,
+            ) {
+            }
+        }
+        struct PositionCheckMod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for PositionCheckMod {
+            fn mob_spawn_position_check(
+                &self,
+                _: &dyn mod_api::Host,
+                _: &mut mod_api::MobSpawnPositionCheckEvent<'_>,
+            ) {
+            }
+        }
+        struct FinalizeSpawnMod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for FinalizeSpawnMod {
+            fn finalize_spawn(
+                &self,
+                _: &dyn mod_api::Host,
+                _: &mut mod_api::FinalizeSpawnEvent<'_>,
+            ) -> mod_api::Flow {
+                mod_api::Flow::Continue
+            }
+        }
+        struct SilentPart;
+        #[mod_api::horizon_part]
+        impl mod_api::EntityPart for SilentPart {}
+        struct EntityPartMod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for EntityPartMod {
+            fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+                r.entity_part("minecraft:zombie", SilentPart);
+            }
+        }
+
+        let _reset = Reset;
+        LANES.with(|l| l.set(Some(4)));
+        assert_eq!(lanes_for(MIN_CHUNKS, true), Some(4));
+
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new("unrelated", Box::new(UnrelatedMod))].into(),
+            || assert_eq!(lanes_for(MIN_CHUNKS, true), Some(4)),
+        );
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "potential",
+                Box::new(PotentialSpawnsMod),
+            )]
+            .into(),
+            || assert_eq!(lanes_for(MIN_CHUNKS, true), None),
+        );
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "placement",
+                Box::new(PlacementCheckMod),
+            )]
+            .into(),
+            || assert_eq!(lanes_for(MIN_CHUNKS, true), None),
+        );
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "position",
+                Box::new(PositionCheckMod),
+            )]
+            .into(),
+            || assert_eq!(lanes_for(MIN_CHUNKS, true), None),
+        );
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "finalize",
+                Box::new(FinalizeSpawnMod),
+            )]
+            .into(),
+            || assert_eq!(lanes_for(MIN_CHUNKS, true), None),
+        );
+        let part_mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "entity-part",
+            Box::new(EntityPartMod),
+        )]
+        .into();
+        mod_platform::testing::with_mods(part_mods.clone(), || {
+            crate::game::api_values::install_parts(&part_mods).unwrap();
+            assert_eq!(lanes_for(MIN_CHUNKS, true), None);
         });
     }
 }

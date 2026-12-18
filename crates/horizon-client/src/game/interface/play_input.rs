@@ -1,5 +1,6 @@
 //! Key and mouse mappings in play: toggled sneak and sprint, keys after rebinding, keys held
 //! across screens, the hotbar's wheel and bumper steps, and mouse buttons while playing.
+use super::pad::{PadId, Played};
 use super::*;
 use horizon_client::input_source::{Factory, InputHost, InputSource};
 use horizon_client::{held::HeldKeys, keymapping::ToggleKeys};
@@ -21,6 +22,63 @@ fn mouse_hold_index(button: MouseButton) -> Option<usize> {
         MouseButton::Right => Some(1),
         _ => None,
     }
+}
+
+fn toggle_slot(key: KeyCode) -> Option<usize> {
+    match key {
+        KeyCode::ShiftLeft => Some(0),
+        KeyCode::ControlLeft => Some(1),
+        _ => None,
+    }
+}
+
+/// Update held-key and toggle state for a translated gameplay key.
+/// Returns `true` when the press should continue to `key_pressed`.
+#[allow(clippy::too_many_arguments)]
+fn apply_mapped_key_state(
+    key: KeyCode,
+    pressed: bool,
+    repeat: bool,
+    source: Source,
+    screen_open: bool,
+    toggle_options: [bool; 2],
+    held_elsewhere: bool,
+    keys: &mut HeldKeys,
+    toggles: &mut ToggleKeys,
+) -> bool {
+    // Sneak and sprint are ToggleKeyMappings: a press (or a key
+    // repeat) flips them when toggling; only releases reach them
+    // behind a screen (KeyboardHandler.keyPress).
+    if let Some(slot) = toggle_slot(key) {
+        let action = match (pressed, repeat) {
+            (false, _) => KeyAction::Release,
+            (_, false) => KeyAction::Press,
+            (_, true) => KeyAction::Repeat,
+        };
+        // One device letting go doesn't let go for the other still holding it.
+        if !pressed && held_elsewhere {
+            return false;
+        }
+        toggles.key(slot, action, screen_open, toggle_options[slot]);
+        let toggle_key = [KeyCode::ShiftLeft, KeyCode::ControlLeft][slot];
+        if toggles.is_down(slot) {
+            keys.insert(toggle_key);
+        } else {
+            keys.remove(&toggle_key);
+        }
+        if !pressed {
+            return false;
+        }
+        if keys.raw(&key) {
+            keys.press(key, source);
+        }
+    } else if !pressed {
+        keys.release(&key, source);
+        return false;
+    } else {
+        keys.press(key, source);
+    }
+    true
 }
 
 fn release_export_mapping(
@@ -77,6 +135,21 @@ fn studio_freecam_movement_key(key: KeyCode) -> bool {
     )
 }
 
+/// A gameplay tick's stick: the move vector, the one-tick square-movement opt-out, and the keys a
+/// stock stick holds (`Keys::stick`).
+pub(super) type TickMove = (Option<[f32; 2]>, bool, Option<[bool; 4]>);
+
+fn toggle_held_by_other_source(slot: usize, input_holds: bool, keys: &HeldKeys) -> bool {
+    let key = [KeyCode::ShiftLeft, KeyCode::ControlLeft][slot];
+    input_holds || keys.held_by(&key, Source::Mod) || keys.held_by(&key, Source::Agent)
+}
+
+fn should_sync_toggle(slot: usize, toggles: &ToggleKeys, keys: &HeldKeys) -> bool {
+    let key = [KeyCode::ShiftLeft, KeyCode::ControlLeft][slot];
+    toggles.is_down(slot)
+        || (!keys.held_by(&key, Source::Mod) && !keys.held_by(&key, Source::Agent))
+}
+
 impl Game<'_> {
     /// Keep the held-key state of toggled sneak and sprint in step with their mapping.
     /// `KeyMapping.resetToggleKeys`: every toggle mapping up, and the latched sneak and sprint
@@ -110,8 +183,12 @@ impl Game<'_> {
         if let Some(title) = &mut self.title {
             title.set_alt_down(state.alt_key());
         }
-        // Whether another device (the pad, or a registered source) still holds sneak or sprint.
-        let elsewhere = [self.input_holds("key.sneak"), self.input_holds("key.sprint")];
+        // Whether another device (the pad, a registered source, a mod, or the agent) still holds
+        // sneak or sprint.
+        let elsewhere = [
+            toggle_held_by_other_source(SNEAK, self.input_holds("key.sneak"), &self.keys),
+            toggle_held_by_other_source(SPRINT, self.input_holds("key.sprint"), &self.keys),
+        ];
         horizon_client_input::modifiers::reconcile(
             self.modifiers,
             &mut self.physical_keys,
@@ -120,8 +197,11 @@ impl Game<'_> {
             [self.settings.toggle_crouch, self.settings.toggle_sprint],
             elsewhere,
         );
-        self.sync_toggle(SNEAK);
-        self.sync_toggle(SPRINT);
+        for slot in [SNEAK, SPRINT] {
+            if should_sync_toggle(slot, &self.toggles, &self.keys) {
+                self.sync_toggle(slot);
+            }
+        }
     }
     /// Let a held sneak, sprint or modifier key go when the keyboard reports
     /// its modifier up. A release does not always reach the mapping: a screen
@@ -176,13 +256,9 @@ impl Game<'_> {
             };
             // A controller's stick click acts as the key without setting the modifier: it is held
             // while the pad holds it (or its release waits for a tick), not when the keyboard says.
-            // Nor does the modifier say anything of a mod's hold (`set_mapping_down`).
-            let pad = self.input_holds(mapping)
-                || self.keys.held_by(
-                    &[KeyCode::ShiftLeft, KeyCode::ControlLeft][slot],
-                    Source::Mod,
-                );
-            if !held && !pad {
+            // Nor does the modifier say anything of a mod's (`set_mapping_down`) or agent's
+            // (`--sneak`, `--sprint`) hold.
+            if !held && !toggle_held_by_other_source(slot, self.input_holds(mapping), &self.keys) {
                 self.toggles.0[slot].set_down(false, needs_toggle);
                 self.sync_toggle(slot);
             }
@@ -199,12 +275,7 @@ impl Game<'_> {
                     && self.input_source.is_none();
                 !pad_latch && self.input_holds(["key.sneak", "key.sprint"][slot])
             }
-            Source::Pad => self.physical_keys.iter().any(|physical| {
-                self.settings
-                    .keys
-                    .translate_all(*physical)
-                    .contains(&Ok(key))
-            }),
+            Source::Pad => self.physical_input_holds(Ok(key)),
             Source::Agent | Source::Mod => false,
         }
     }
@@ -215,10 +286,25 @@ impl Game<'_> {
         pressed: bool,
         repeat: bool,
     ) -> Result<()> {
+        // The Extras shader pack key (`shaderPackKey`) is Horizon's own binding, read
+        // from the physical key before translation: comparing it with the translated
+        // key would fire it for a press of the key its key was rebound from. A held
+        // key's repeats do not toggle again. It is not swallowed: a key it shares with
+        // a mapping still drives that mapping, as `key.fullbright` does.
+        if pressed && !repeat {
+            self.pressed_in_play(Played::KeyboardMouse);
+            if let Some(name) = horizon_client::keybinds::key_name(key) {
+                self.shader_pack_key_press(name);
+            }
+        }
         for mapped in self.settings.keys.translate_all(key) {
             match mapped {
                 Ok(k) => {
-                    self.mapped_key(k, pressed, repeat, key, Source::Keyboard)?;
+                    // One physical press can feed several mappings. An open
+                    // container handles it once, like Screen.keyPressed.
+                    if self.dispatch_mapped_key(k, pressed, repeat, key, Source::Keyboard)? {
+                        break;
+                    }
                 }
                 Err(button) => {
                     let action = match (pressed, repeat) {
@@ -236,7 +322,7 @@ impl Game<'_> {
                     ) {
                         if self.shared_default_acts(button, horizon_client::keybinds::key_name(key))
                         {
-                            self.mouse_mapping(button, pressed, Source::Keyboard)?;
+                            self.apply_mouse_mapping(button, pressed, Source::Keyboard)?;
                         }
                     } else if container_key_clones(button, action) {
                         self.inventory_pick_key();
@@ -245,6 +331,17 @@ impl Game<'_> {
             }
         }
         Ok(())
+    }
+    /// A button went down, not a repeat: while playing, it says what plays (`Pads::played`).
+    pub(super) fn pressed_in_play(&mut self, with: Played<PadId>) {
+        let playing = gameplay_has_keyboard(
+            self.screen,
+            self.title.is_some(),
+            self.screen_over_playing(),
+        );
+        if playing {
+            self.pad.played = with;
+        }
     }
     /// A key event after rebinding, as the default key of its mapping (the
     /// keyboard and controllers both end here). `raw` is the physical key
@@ -261,65 +358,64 @@ impl Game<'_> {
         raw: KeyCode,
         source: Source,
     ) -> Result<()> {
+        // A physical press that reaches a mapping this way (the window mouse path for a
+        // button bound to a key) says what plays, as `mapped_key_event` records for keys.
+        // Pad and repeated/agent presses are not the keyboard's.
+        if pressed && !repeat && matches!(source, Source::Keyboard) {
+            self.pressed_in_play(Played::KeyboardMouse);
+        }
+        self.dispatch_mapped_key(key, pressed, repeat, raw, source)
+            .map(|_| ())
+    }
+
+    fn dispatch_mapped_key(
+        &mut self,
+        key: KeyCode,
+        pressed: bool,
+        repeat: bool,
+        raw: KeyCode,
+        source: Source,
+    ) -> Result<bool> {
         if self.screen == Screen::Playing && self.replay.playing() {
             if !pressed {
                 self.keys.release(&key, source);
-                return Ok(());
+                return Ok(false);
             }
             if studio_replay_shortcut(key) {
                 if !repeat {
                     self.key_pressed(key, raw)?;
                 }
-                return Ok(());
+                return Ok(false);
             }
             if !studio_freecam_movement_key(key) || !self.studio.flying() {
-                return Ok(());
+                return Ok(false);
             }
         }
-        // Sneak and sprint are ToggleKeyMappings: a press (or a key
-        // repeat) flips them when toggling; only releases reach them
-        // behind a screen (KeyboardHandler.keyPress).
-        let toggle = match key {
-            KeyCode::ShiftLeft => Some((0, self.settings.toggle_crouch)),
-            KeyCode::ControlLeft => Some((1, self.settings.toggle_sprint)),
-            _ => None,
-        };
-        if let Some((slot, option)) = toggle {
-            let action = match (pressed, repeat) {
-                (false, _) => KeyAction::Release,
-                (_, false) => KeyAction::Press,
-                (_, true) => KeyAction::Repeat,
-            };
-            // One device letting go doesn't let go for the other still holding it.
-            if !pressed && self.toggle_held_elsewhere(slot, key, source) {
-                return Ok(());
-            }
-            let screen_open = !gameplay_has_keyboard(
-                self.screen,
-                self.title.is_some(),
-                self.screen_over_playing(),
-            );
-            self.toggles.key(slot, action, screen_open, option);
-            self.sync_toggle(slot);
-            if !pressed {
-                return Ok(());
-            }
-            if self.keys.raw(&key) {
-                self.keys.press(key, source);
-            }
-        } else if !pressed {
-            self.keys.release(&key, source);
-            return Ok(());
-        } else {
-            self.keys.press(key, source);
+        let toggle_options = [self.settings.toggle_crouch, self.settings.toggle_sprint];
+        let held_elsewhere = !pressed
+            && toggle_slot(key).is_some_and(|slot| self.toggle_held_elsewhere(slot, key, source));
+        let screen_open = !gameplay_has_keyboard(
+            self.screen,
+            self.title.is_some(),
+            self.screen_over_playing(),
+        );
+        if !apply_mapped_key_state(
+            key,
+            pressed,
+            repeat,
+            source,
+            screen_open,
+            toggle_options,
+            held_elsewhere,
+            &mut self.keys,
+            &mut self.toggles,
+        ) {
+            return Ok(false);
         }
-        // KeyboardHandler.keyPress: a repeat (InputConstants.REPEAT) reaches
-        // Screen.keyPressed and KeyMapping.click like a press, so holding
-        // key.drop keeps throwing, in game and over a menu slot.
-        if repeat && key != KeyCode::KeyQ {
-            return Ok(());
+        if repeat && !repeat_clicks(key) {
+            return Ok(false);
         }
-        self.key_pressed(key, raw)
+        self.dispatch_key_press(key, raw)
     }
     /// `KeyMapping.releaseAll` when a screen opens and
     /// `restoreToggleStatesOnScreenClosed` when it closes.
@@ -374,7 +470,7 @@ impl Game<'_> {
                 self.physical_buttons.contains(&MouseButton::Middle),
                 self.physical_buttons.contains(&MouseButton::Right),
             ],
-            [self.cursor.0, self.cursor.1],
+            [self.cursor.input().0, self.cursor.input().1],
             glfw_modifiers(self.modifiers),
             &mut canceled,
         );
@@ -419,6 +515,18 @@ impl Game<'_> {
     /// the mapping, so letting go of one can't end what the other still presses, as for keys
     /// (`HeldKeys`).
     pub(super) fn mouse_mapping(
+        &mut self,
+        button: MouseButton,
+        pressed: bool,
+        source: Source,
+    ) -> Result<()> {
+        if pressed && matches!(source, Source::Keyboard | Source::Agent) {
+            self.pressed_in_play(Played::KeyboardMouse);
+        }
+        self.apply_mouse_mapping(button, pressed, source)
+    }
+    /// `mouse_mapping`, for a key bound to it too: that one repeats while held.
+    fn apply_mouse_mapping(
         &mut self,
         button: MouseButton,
         pressed: bool,
@@ -620,9 +728,15 @@ impl Game<'_> {
         }
     }
 
-    /// The gameplay tick's stick and its one-tick square-movement opt-out.
-    pub(super) fn input_move_for_tick(&self, external_server: bool) -> (Option<[f32; 2]>, bool) {
+    /// The gameplay tick's stick, its one-tick square-movement opt-out and the keys a stock stick
+    /// holds (`Keys::stick`).
+    pub(super) fn input_move_for_tick(&self, external_server: bool) -> TickMove {
         self.pad_move_for_tick(external_server)
+    }
+
+    /// The gameplay tick doesn't take the stick (`pad_stick_rest`).
+    pub(super) fn input_move_rest(&self) {
+        self.pad_stick_rest();
     }
 
     /// Read the actual session, not the last server's reconnect address.
@@ -721,10 +835,13 @@ impl Game<'_> {
         if self.keys.raw(&key) {
             return true;
         }
-        let Some(stick) = self.input_move() else {
-            return false;
+        // The pad's as the last tick moved and sent them; another source's by its own heading.
+        let [forward, backward, left, right] = match &self.input_source {
+            None => self.pad_movement_keys(),
+            Some(_) => self
+                .input_move()
+                .map_or([false; 4], horizon_client::gamepad::eight_direction_keys),
         };
-        let [forward, backward, left, right] = horizon_client::gamepad::eight_direction_keys(stick);
         match key {
             KeyCode::KeyW => forward,
             KeyCode::KeyS => backward,
@@ -772,12 +889,24 @@ impl InputHost for Game<'_> {
     }
 }
 
+/// `KeyboardHandler.keyPress`: a repeat (`InputConstants.REPEAT`) reaches `Screen.keyPressed`
+/// and `KeyMapping.set` + `KeyMapping.click` like a press, so holding a key acts again at the
+/// system's repeat rate: key.drop keeps throwing, F5 keeps cycling the camera, F swaps the
+/// hands, F1 hides and shows the HUD, E opens and closes the inventory, L the advancements,
+/// and a hotbar key over a container slot swaps it again (`checkHotbarKeyPressed`).
+/// `key` is the vanilla default of the mapping. Not repeated: `handleGlobalKeyPress`'s
+/// fullscreen key, taken on the first press only (`action == 1`), and Horizon's emote key,
+/// whose wheel a hold keeps open until the key is let go.
+fn repeat_clicks(key: KeyCode) -> bool {
+    !matches!(key, KeyCode::F11 | KeyCode::KeyB)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         HashSet, HeldKeys, KeyCode, ModifiersState, MouseButton, Source, ToggleKeys,
-        release_export_mapping, release_export_modifiers, studio_freecam_movement_key,
-        studio_replay_shortcut,
+        apply_mapped_key_state, release_export_mapping, release_export_modifiers,
+        studio_freecam_movement_key, studio_replay_shortcut,
     };
 
     #[test]
@@ -855,5 +984,115 @@ mod tests {
             assert!(!studio_replay_shortcut(key));
         }
         assert!(!studio_freecam_movement_key(KeyCode::KeyI));
+    }
+
+    #[test]
+    fn mouse_bound_toggle_sprint_and_sneak_stay_toggled_on_release() {
+        let mut binds = horizon_client::keybinds::KeyBinds::default();
+        binds.set("key.sprint", "key.mouse.5");
+        binds.set("key.sneak", "key.mouse.4");
+
+        let mut keys = HeldKeys::default();
+        let mut toggles = ToggleKeys::default();
+        let toggle_on = [true, true];
+
+        for (button, expected_key) in [
+            (MouseButton::Forward, KeyCode::ControlLeft),
+            (MouseButton::Back, KeyCode::ShiftLeft),
+        ] {
+            let mapped = binds.translate_mouse_all(button);
+            assert_eq!(mapped, vec![Ok(expected_key)]);
+
+            // Press toggles on; release keeps it active.
+            assert!(apply_mapped_key_state(
+                expected_key,
+                true,
+                false,
+                Source::Keyboard,
+                false,
+                toggle_on,
+                false,
+                &mut keys,
+                &mut toggles,
+            ));
+            assert!(keys.raw(&expected_key));
+            assert!(!apply_mapped_key_state(
+                expected_key,
+                false,
+                false,
+                Source::Keyboard,
+                false,
+                toggle_on,
+                false,
+                &mut keys,
+                &mut toggles,
+            ));
+            assert!(keys.raw(&expected_key));
+
+            // Second press toggles off; release keeps it off.
+            assert!(apply_mapped_key_state(
+                expected_key,
+                true,
+                false,
+                Source::Keyboard,
+                false,
+                toggle_on,
+                false,
+                &mut keys,
+                &mut toggles,
+            ));
+            assert!(!keys.raw(&expected_key));
+            assert!(!apply_mapped_key_state(
+                expected_key,
+                false,
+                false,
+                Source::Keyboard,
+                false,
+                toggle_on,
+                false,
+                &mut keys,
+                &mut toggles,
+            ));
+            assert!(!keys.raw(&expected_key));
+
+            // Hold mode still releases immediately.
+            let hold_mode = [false, false];
+            assert!(apply_mapped_key_state(
+                expected_key,
+                true,
+                false,
+                Source::Keyboard,
+                false,
+                hold_mode,
+                false,
+                &mut keys,
+                &mut toggles,
+            ));
+            assert!(keys.raw(&expected_key));
+            assert!(!apply_mapped_key_state(
+                expected_key,
+                false,
+                false,
+                Source::Keyboard,
+                false,
+                hold_mode,
+                false,
+                &mut keys,
+                &mut toggles,
+            ));
+            assert!(!keys.raw(&expected_key));
+        }
+    }
+
+    #[test]
+    fn agent_sneak_is_preserved_across_latch_healing_and_modifier_sync() {
+        let mut keys = HeldKeys::default();
+        let toggles = ToggleKeys::default();
+        keys.press(KeyCode::ShiftLeft, Source::Agent);
+        assert!(super::toggle_held_by_other_source(0, false, &keys));
+        assert!(!super::should_sync_toggle(0, &toggles, &keys));
+        keys.release(&KeyCode::ShiftLeft, Source::Agent);
+        assert!(!super::toggle_held_by_other_source(0, false, &keys));
+        assert!(super::should_sync_toggle(0, &toggles, &keys));
     }
 }

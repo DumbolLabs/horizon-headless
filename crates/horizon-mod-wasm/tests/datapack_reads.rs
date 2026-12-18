@@ -1,6 +1,4 @@
 //! Run the declaring guest through Wasmtime and the generated Host imports.
-#[path = "support/no_hooks.rs"]
-mod no_hooks;
 use mod_api::__private::game::BackendRefOf;
 use mod_api::*;
 struct World(
@@ -15,6 +13,7 @@ impl Host for World {
 }
 impl Backend for World {}
 mod_api::impl_backend_areas!(World, except(levels));
+impl mod_api::prelude::LevelsClientBackend for World {}
 mod_api::impl_host_areas!(World, except(levels, keys));
 impl mod_api::prelude::LevelsHost for World {
     fn is_loaded(&self, id: &str) -> bool {

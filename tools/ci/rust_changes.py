@@ -32,7 +32,10 @@ RUST_DECIDES = {"tools/ci/rust_changes.py", "tools/release_train.py"}
 # Rust files that embed it: a change to one selects what a change to those files would. Kept exact by
 # tests/test_ci_rust_changes.py, which finds every embed in the Rust sources.
 EMBEDDED = {
+    "crates/horizon-chunk-codec/format.md": ("crates/horizon-chunk-codec/src/lib.rs",),
+    "crates/horizon-chunk-native/README.md": ("crates/horizon-chunk-native/src/lib.rs",),
     "crates/horizon-mod-api-gen/coverage-notes.md": ("crates/horizon-mod-api-gen/src/wire/host.rs",),
+    "docs/anticheat.md": ("crates/horizon-anticheat/src/recorder.rs",),
     "docs/media/nether.webp": ("launcher/src/glass_server_dialog.rs",),
     "docs/media/underwater.webp": ("launcher/src/glass_server_dialog.rs",),
     "docs/media/village.webp": ("launcher/src/glass_server_dialog.rs",),
@@ -41,6 +44,7 @@ EMBEDDED = {
         "crates/horizon-client/src/advancements/tests.rs",
         "crates/horizon-client/src/game/interface/advancements/mod.rs",
     ),
+    "docs/play-with-friends.md": ("crates/horizon-relay/src/lib.rs",),
 }
 
 
@@ -85,7 +89,8 @@ WINDOWS_WASM_CHECK = {".github/workflows/ci.yml", "tools/ci/rust_changes.py", "t
 
 
 def needs_windows_wasm_cache(paths):
-    return any(path in WINDOWS_WASM_CHECK or path.startswith(("crates/horizon-mod-wasm/", ".cargo/"))
+    return any(path in WINDOWS_WASM_CHECK or path.startswith(("crates/horizon-mod-wasm/",
+                                                             "crates/horizon-chunk-store/", ".cargo/"))
                for path in paths)
 
 

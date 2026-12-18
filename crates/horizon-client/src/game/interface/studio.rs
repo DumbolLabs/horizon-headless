@@ -106,6 +106,7 @@ impl Game<'_> {
             || self.lan_acting.is_some()
             || self.player.is_none()
             || self.screen_over_playing()
+            || self.dialog_open()
             || self.remote_loading();
         if let Some(open) = studio_screen_opens(self.screen, blocked) {
             return open;
@@ -122,6 +123,10 @@ impl Game<'_> {
     pub(super) fn close_studio_screen(&mut self) {
         if self.screen == Screen::Studio {
             self.screen = Screen::Playing;
+            if !self.dialog_open() {
+                self.audio.resume();
+                self.sound_paused = self.pause;
+            }
             self.capture(true);
         }
     }
@@ -599,18 +604,19 @@ impl Game<'_> {
 impl Game<'_> {
     /// The top bar and the timeline over the HUD, while Studio is up in play.
     pub(super) fn draw_studio_bars(&mut self, batch: &mut super::HudBatch) {
+        let cursor = self.cursor.pixel();
         if !EDITOR || self.ui.hide_gui || self.screen != Screen::Playing || !self.studio_up() {
             return;
         }
         self.studio.topbar.render(
             batch,
             &self.gui.atlas,
-            self.cursor,
+            cursor,
             self.studio.freecam.locked_to_path,
         );
         self.studio
             .timeline
-            .render(batch, &self.gui.atlas, self.cursor, &self.studio.freecam);
+            .render(batch, &self.gui.atlas, cursor, &self.studio.freecam);
     }
 
     /// The camera path among the debug lines, while Studio is up.
@@ -634,10 +640,11 @@ impl Game<'_> {
         {
             return false;
         }
-        let action =
-            self.studio
-                .timeline
-                .handle_mouse_drag(self.cursor, width, &mut self.studio.freecam);
+        let action = self.studio.timeline.handle_mouse_drag(
+            self.cursor.input(),
+            width,
+            &mut self.studio.freecam,
+        );
         if matches!(action, TimelineAction::KeyframeMoved) {
             self.studio.camera_track_dirty = true;
         }
@@ -651,6 +658,7 @@ impl Game<'_> {
         pressed: bool,
         button: winit::event::MouseButton,
     ) -> bool {
+        let cursor = self.cursor.input();
         if !EDITOR {
             return self.screen == Screen::Playing && self.replay.playing();
         }
@@ -669,11 +677,11 @@ impl Game<'_> {
                     self.settings.gui_scale_inputs(),
                 );
                 if self.studio.timeline.visible
-                    && self.cursor.1 >= batch.height - self.studio.timeline.height()
+                    && cursor.1 >= batch.height - self.studio.timeline.height()
                 {
                     if pressed
                         && let Some(index) = self.studio.timeline.keyframe_at_cursor(
-                            self.cursor,
+                            cursor,
                             batch.width,
                             batch.height,
                             &self.studio.freecam,
@@ -719,17 +727,17 @@ impl Game<'_> {
             let topbar_action =
                 self.studio
                     .topbar
-                    .handle_mouse_click(self.cursor, batch.width, batch.height);
+                    .handle_mouse_click(cursor, batch.width, batch.height);
             if !matches!(topbar_action, horizon_client::studio::TopBarAction::None) {
                 self.handle_studio_topbar_action(topbar_action);
                 return true;
             }
-            if had_open_menu || self.cursor.1 <= self.studio.topbar.height {
+            if had_open_menu || cursor.1 <= self.studio.topbar.height {
                 return true;
             }
             if self.studio.timeline.visible {
                 let action = self.studio.timeline.handle_mouse_down(
-                    self.cursor,
+                    cursor,
                     batch.width,
                     batch.height,
                     &self.studio.freecam,
@@ -738,7 +746,7 @@ impl Game<'_> {
                     self.handle_studio_timeline_action(action);
                     return true;
                 }
-                if self.cursor.1 >= batch.height - self.studio.timeline.height() {
+                if cursor.1 >= batch.height - self.studio.timeline.height() {
                     return true;
                 }
             }

@@ -15,6 +15,45 @@ fn stack(sword: bool) -> ItemStack {
 
 #[test]
 #[ignore = "daily"]
+fn paused_piglin_only_notices_gold_on_resume() {
+    use crate::game::native_entity_refs::tests::prepare_entity_ticking_neighborhood;
+    use horizon_core::position::ChunkPos;
+
+    mod_platform::testing::with_mods(Vec::new().into(), || {
+        with_game(|g| {
+            g.options.dedicated = Some(Vec::new());
+            g.build_registries();
+            g.set_allow_commands(true);
+            g.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            g.block_ticks.add_empty_chunk(ChunkPos::new(0, 0)).unwrap();
+            prepare_entity_ticking_neighborhood(g, ChunkPos::new(0, 0));
+            for command in [
+                "tick freeze",
+                "forceload add 0 0 15 15",
+                "fill 0 99 0 15 99 15 stone",
+                "summon piglin 2.5 100 2.5 {PersistenceRequired:1b}",
+            ] {
+                assert!(g.run_command(command), "{command}");
+            }
+            g.spawn_item(stack(false), [7.5, 100.0, 2.5], [0.0; 3], 0);
+            for paused in [true, false] {
+                g.mobs[0].ai.ai_paused = paused;
+                assert!(g.run_command("tick step 1"));
+                g.tick_server(false).unwrap();
+                let m = &g.mobs[0];
+                assert_eq!(m.extra.piglin.seen_admire > 0, !paused);
+                assert_eq!(m.extra.point.is_some(), !paused);
+                assert_eq!(m.extra.counter2, i32::from(!paused));
+            }
+        })
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn piglin_admire_preserves_components_on_death_and_finish() {
     mod_platform::testing::with_mods(Vec::new().into(), || {
         with_game(|g| {
@@ -105,7 +144,6 @@ fn piglin_admire_hit_keeps_baby_gold_and_cancels_adult_barter() {
                 horizon_client::mobs::ai::after_hurt(
                     &mut g.mobs[0],
                     &horizon_client::mobs::Damage::player([1.0, 100.0, 0.0]),
-                    &horizon_client::health::Attack::default(),
                 );
                 let events = std::mem::take(&mut g.mobs[0].outbox);
                 g.handle_mob_events(events).unwrap();
@@ -116,6 +154,51 @@ fn piglin_admire_hit_keeps_baby_gold_and_cancels_adult_barter() {
                 );
                 assert!(g.dropped.is_empty());
             }
+        })
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn piglin_inside_scaffolding_sees_gold_outside_reach() {
+    mod_platform::testing::with_mods(Vec::new().into(), || {
+        with_game(|g| {
+            g.build_registries();
+            let loot = horizon_world::loot::LootData::load(
+                &g.options.resources,
+                &Default::default(),
+                g.res.item_defaults(),
+            )
+            .unwrap();
+            g.server_loot.set(Some(std::sync::Arc::new(loot)));
+            g.set_allow_commands(true);
+            g.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            assert!(g.run_command("setblock 0 99 0 minecraft:stone"));
+            assert!(g.run_command("setblock 0 100 0 minecraft:scaffolding"));
+            assert!(g.run_command("setblock 1 98 0 minecraft:stone"));
+
+            assert!(
+                g.run_command("summon minecraft:piglin 0.5 100 0.5 {IsImmuneToZombification:1b}")
+            );
+            g.mobs[0].extra.set_main_hand(None);
+            g.mobs[0].extra.age = 0;
+            let id = g.mobs[0].id;
+            g.creatures.ticked.insert(id);
+            g.spawn_item(
+                ItemStack::new("minecraft:gold_ingot", 1),
+                [1.95, 99.0, 0.5],
+                [0.0; 3],
+                0,
+            );
+            g.piglin_pickups();
+            assert_eq!(
+                g.mobs[0].extra.point,
+                Some([1.95, 99.0, 0.5]),
+                "piglin standing inside scaffolding should see gold outside immediate reach"
+            );
         })
     });
 }
@@ -173,7 +256,12 @@ fn piglin_picks_up_wanted_item_in_reach_without_line_of_sight() {
             g.creatures.ticked.insert(id);
 
             // Block line of sight with a stone pillar between the piglin and the item.
-            let stone = g.pack.assets.registry.default_state("minecraft:stone").unwrap();
+            let stone = g
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
             g.world.set(1, 64, 1, stone).unwrap();
             g.world.set(1, 65, 1, stone).unwrap();
 
@@ -189,7 +277,10 @@ fn piglin_picks_up_wanted_item_in_reach_without_line_of_sight() {
             let w = g.mob_world();
             let eye = horizon_core::geometry::Vec3::new(1.5, g.mobs[0].eye_y(), 1.5);
             let at = horizon_core::geometry::Vec3::new(0.875, 65.0 + 0.2125, 0.875);
-            assert!(!w.line_of_sight(eye, at), "line of sight should be obstructed");
+            assert!(
+                !w.line_of_sight(eye, at),
+                "line of sight should be obstructed"
+            );
 
             // Piglin should still pick up the item because it is in reach (#20557).
             g.piglin_pickups();
@@ -199,3 +290,58 @@ fn piglin_picks_up_wanted_item_in_reach_without_line_of_sight() {
     });
 }
 
+/// `Mob.aiStep` pickup reach (#20559): a piglin whose brain did not turn this
+/// tick (NoAI, paused, or a DAB-skipped turn) still takes a wanted item whose
+/// box overlaps its box grown by (1, 0, 1), and leaves one that does not --
+/// sideways, above its head, and below its feet. Sensing an item stays with
+/// the brain turn (paused_piglin_only_notices_gold_on_resume).
+#[test]
+#[ignore = "daily"]
+fn a_piglin_without_a_brain_turn_picks_up_by_box_reach() {
+    use horizon_core::geometry::Vec3;
+
+    mod_platform::testing::with_mods(Vec::new().into(), || {
+        with_game(|g| {
+            g.build_registries();
+            g.set_allow_commands(true);
+            g.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            // (piglin feet, item position, takes): centres may be up to
+            // width/2 + 1 + 0.125 apart sideways, and the item's box may lie
+            // from 0.25 below the feet to the mob's height above them.
+            for (piglin, item, takes) in [
+                ([0.5, 100.0, 0.5], [1.85, 100.0, 0.5], true),
+                ([0.5, 100.0, 0.5], [2.0, 100.0, 0.5], false),
+                ([0.5, 100.0, 0.5], [1.5, 101.5, 0.5], true),
+                ([0.5, 100.5, 0.5], [1.5, 100.0, 0.5], false),
+            ] {
+                g.mobs.clear();
+                g.dropped.clear();
+                assert!(
+                    g.run_command("summon minecraft:piglin 0 100 0 {IsImmuneToZombification:1b}")
+                );
+                g.mobs[0].extra.set_main_hand(None);
+                g.mobs[0].position = Vec3::new(piglin[0], piglin[1], piglin[2]);
+                g.mobs[0].no_ai = true;
+                g.mobs[0].age = 10;
+                assert_ne!(g.mobs[0].extra.piglin.brain_tick, g.mobs[0].age);
+                let id = g.mobs[0].id;
+                g.creatures.ticked.insert(id);
+                g.spawn_item(ItemStack::new("minecraft:gold_ingot", 1), item, [0.0; 3], 0);
+                g.piglin_pickups();
+                assert_eq!(
+                    item_stack(&g.mobs[0], OFFHAND).is_some(),
+                    takes,
+                    "piglin {piglin:?} item {item:?}"
+                );
+                assert_eq!(
+                    g.dropped.is_empty(),
+                    takes,
+                    "piglin {piglin:?} item {item:?}"
+                );
+            }
+        })
+    });
+}

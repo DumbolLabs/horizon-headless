@@ -30,10 +30,7 @@ pub use refs::who_by_uuid;
 
 use {
     horizon_core::nbt::{Compound, Tag},
-    horizon_world::{
-        chunk::BlockState,
-        registry::{BlockRegistry, BlockStateId},
-    },
+    horizon_world::registry::{BlockRegistry, BlockStateId},
 };
 
 /// Saved data carried by `ConversionType.convertCommon` outside the modelled
@@ -208,6 +205,76 @@ pub fn write_saved_flags(tag: &mut Tag, on_ground: bool, no_gravity: bool) {
     }
 }
 
+/// Per-entity save keys an older Minecraft wrote and the datafixer renamed or
+/// dropped (`datafix::fixes_b`, `fixes_old`, `fixes_a`, `fixes_legacy`), which
+/// vanilla 26.3 reads for backward compatibility where it reads them at all
+/// and never writes in `addAdditionalSaveData`. The modern name beside each
+/// is the only one a 26.3 save carries. Keys another kind does write stay:
+/// `Size` is a slime's, `Variant` a horse's or axolotl's, `Facing` an item
+/// frame's, `Type` a fox's.
+fn legacy_keys(id: &str) -> &'static [&'static str] {
+    match id.strip_prefix("minecraft:").unwrap_or(id) {
+        "vex" => &["BoundX", "BoundY", "BoundZ", "LifeTicks"],
+        "phantom" => &["AX", "AY", "AZ", "Size"],
+        "pig" | "strider" => &["Saddle", "saddle"],
+        "horse" => &["Saddle", "SaddleItem", "saddle", "ArmorItem"],
+        "donkey" | "mule" | "skeleton_horse" | "zombie_horse" => {
+            &["Saddle", "SaddleItem", "saddle"]
+        }
+        "camel" | "camel_husk" => &["SaddleItem", "saddle"],
+        "llama" | "trader_llama" => &["SaddleItem", "saddle", "DecorItem"],
+        // Added with the `equipment` slots, so no legacy saddle key of their
+        // own; a carried one is still one 26.3 never writes.
+        "happy_ghast" | "nautilus" | "zombie_nautilus" => &["Saddle", "SaddleItem", "saddle"],
+        "frog" => &["Variant"],
+        "cat" => &["CatType"],
+        "turtle" => &[
+            "HasEgg",
+            "HomePosX",
+            "HomePosY",
+            "HomePosZ",
+            "TravelPosX",
+            "TravelPosY",
+            "TravelPosZ",
+        ],
+        "wolf" | "iron_golem" | "polar_bear" | "enderman" | "zombified_piglin" => {
+            &["AngerTime", "AngryAt"]
+        }
+        "bee" => &["AngerTime", "AngryAt", "HivePos", "FlowerPos"],
+        "wandering_trader" => &["WanderTarget"],
+        "witch" | "ravager" | "pillager" | "illusioner" | "evoker" | "vindicator" => {
+            &["PatrolTarget"]
+        }
+        "item_frame" | "glow_item_frame" | "leash_knot" => &["TileX", "TileY", "TileZ"],
+        "painting" => &["TileX", "TileY", "TileZ", "Motive", "Facing"],
+        "tnt" => &["TNTFuse"],
+        "armor_stand" => &[
+            "HandItems",
+            "ArmorItems",
+            "HandDropChances",
+            "ArmorDropChances",
+        ],
+        _ => &[],
+    }
+}
+
+/// Strip the loaded compound's obsolete per-entity keys ([`legacy_keys`]) and
+/// the `FallDistance` every entity renamed to `fall_distance`. Encoding
+/// overlays onto the loaded compound, so without this the legacy keys linger
+/// in fresh saves and `/data get entity` where vanilla's fresh
+/// `saveWithoutId` output carries only the current fields. Unowned keys
+/// (command tags, `CustomData`, mod data) are not touched.
+pub fn strip_legacy_entity_keys(tag: &mut Tag) {
+    let Tag::Compound(map) = tag else { return };
+    map.remove(&horizon_core::nbt::JavaString::from("FallDistance"));
+    let Some(id) = text(map.get(&"id".into())) else {
+        return;
+    };
+    for key in legacy_keys(&id) {
+        map.remove(&horizon_core::nbt::JavaString::from(*key));
+    }
+}
+
 /// `Entity.saveWithoutId` fields every entity has, over the loaded compound.
 struct Base<'a> {
     id: &'a str,
@@ -217,6 +284,18 @@ struct Base<'a> {
     rotation: [f32; 2],
     on_ground: bool,
     fall_distance: f64,
+}
+fn numeric_i64(t: &Tag) -> Option<i64> {
+    match t {
+        Tag::Byte(v) => Some(i64::from(*v)),
+        Tag::Short(v) => Some(i64::from(*v)),
+        Tag::Int(v) => Some(i64::from(*v)),
+        Tag::Long(v) => Some(*v),
+        // `FloatTag`/`DoubleTag` intValue floors before narrowing.
+        Tag::Float(v) => Some(i64::from(f32::from_bits(*v).floor() as i32)),
+        Tag::Double(v) => Some(i64::from(f64::from_bits(*v).floor() as i32)),
+        _ => None,
+    }
 }
 impl Base<'_> {
     fn tag(&self, raw: Option<&Tag>) -> Tag {
@@ -255,9 +334,25 @@ impl Base<'_> {
             ] {
                 map.entry(key.into()).or_insert(value);
             }
+            // Vanilla saves these from typed fields (getShortOr/getIntOr on
+            // load): a raw value of another numeric type is rewritten in
+            // the field's own type, wrapping on narrowing.
+            for key in ["Fire", "Air"] {
+                if let Some(v) = map.get_mut(&horizon_core::nbt::JavaString::from(key))
+                    && let Some(n) = numeric_i64(v)
+                {
+                    *v = Tag::Short(n as i16);
+                }
+            }
+            if let Some(v) = map.get_mut(&horizon_core::nbt::JavaString::from("PortalCooldown"))
+                && let Some(n) = numeric_i64(v)
+            {
+                *v = Tag::Int(n as i32);
+            }
         }
         let no_gravity = flag(&tag, "NoGravity");
         write_saved_flags(&mut tag, self.on_ground, no_gravity);
+        strip_legacy_entity_keys(&mut tag);
         tag
     }
     /// Preserve Entity data without flags owned by Mob's save writer.
@@ -451,7 +546,7 @@ fn warden_anger_from_nbt(tag: &Tag) -> Vec<([i32; 4], i32)> {
 }
 /// `ResolvableProfile.CODEC`: the name, id and properties of a profile, then the
 /// skin's texture ids and model (`PlayerSkin.Patch`: "texture", "cape", "elytra", "model").
-fn profile_nbt(p: &horizon_protocol::entity_data::Profile) -> Tag {
+pub fn profile_nbt(p: &horizon_protocol::entity_data::Profile) -> Tag {
     let mut entries: Vec<(&'static str, Tag)> = Vec::new();
     if let Some(name) = &p.name {
         entries.push(("name", string(name)));
@@ -500,7 +595,7 @@ fn profile_nbt(p: &horizon_protocol::entity_data::Profile) -> Tag {
 }
 /// `ResolvableProfile.CODEC` read back: the compound `profile_nbt` writes, or a
 /// bare player name (`Codec.withAlternative(FULL_CODEC, PLAYER_NAME, ...)`).
-fn profile_from_nbt(tag: &Tag) -> Option<horizon_protocol::entity_data::Profile> {
+pub(crate) fn profile_from_nbt(tag: &Tag) -> Option<horizon_protocol::entity_data::Profile> {
     if let Tag::String(name) = tag {
         return Some(horizon_protocol::entity_data::Profile {
             name: Some(name.to_string_lossy()),
@@ -585,29 +680,41 @@ pub fn state_to_nbt(registry: &BlockRegistry, state: BlockStateId) -> Tag {
         None => string("minecraft:air"),
     }
 }
+/// A modern saved entry read tolerantly: a bare block name, or
+/// `{id, properties}` with its string-valued properties. `None` when the
+/// entry carries no readable block name.
+fn modern_name_properties(tag: &Tag) -> Option<(String, Vec<(String, String)>)> {
+    match tag {
+        Tag::String(name) => Some((name.to_string_lossy(), Vec::new())),
+        _ => {
+            let Tag::String(name) = tag.get("id")? else {
+                return None;
+            };
+            Some((
+                name.to_string_lossy(),
+                horizon_world::registry::string_properties(tag, "properties"),
+            ))
+        }
+    }
+}
 /// `BlockState.CODEC` read back: a block name or `{id, properties}` (or the
-/// legacy `{Name, Properties}`). A name the registry knows only as a block
-/// reads as its default state, and one it does not know at all as `None`.
+/// legacy `{Name, Properties}`), resolved with
+/// [`BlockRegistry::tolerant_state_id`]: missing properties take their
+/// defaults, unknown keys are ignored, and an invalid value keeps only its
+/// own property's default. A name the registry does not know is `None`.
 pub fn state_from_nbt(registry: &BlockRegistry, tag: &Tag) -> Option<BlockStateId> {
-    let state = match tag.get("Name") {
-        Some(Tag::String(name)) => BlockState {
-            name: name.to_string_lossy(),
-            properties: match tag.get("Properties") {
-                Some(Tag::Compound(p)) => p
-                    .iter()
-                    .filter_map(|(k, v)| match v {
-                        Tag::String(v) => Some((k.to_string_lossy(), v.to_string_lossy())),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => Default::default(),
-            },
-        },
-        _ => BlockState::from_nbt(tag).ok()?,
+    let (name, properties) = match tag.get("Name") {
+        Some(Tag::String(name)) => (
+            name.to_string_lossy(),
+            horizon_world::registry::string_properties(tag, "Properties"),
+        ),
+        _ => modern_name_properties(tag)?,
     };
-    registry
-        .id(&state)
-        .or_else(|| registry.default_state(&state.name))
+    let properties: Vec<(&str, &str)> = properties
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    registry.tolerant_state_id(&name, &properties)
 }
 /// `BlockState.isAir`: air, cave air and void air.
 fn is_air(registry: &BlockRegistry, state: BlockStateId) -> bool {
@@ -706,16 +813,19 @@ pub fn mob_to_nbt(
         );
         // `angry_at` only while there is an anger target: the UUID of the one
         // the level has (`uuid_of`). A mob target read from the save that is
-        // not in the world (`Who::Mob(0)`) keeps the loaded UUID.
-        match m.extra.angry_at {
-            Some(crate::mobs::Who::Mob(0)) => {}
-            target => match target.and_then(|who| who_uuid(who, &mut uuid_of)) {
-                Some(uuid) => put(&mut tag, "angry_at", Tag::IntArray(uuid.to_vec())),
-                None => {
-                    if let Tag::Compound(map) = &mut tag {
-                        map.remove(&"angry_at".into());
+        // not yet resolved in the world keeps the loaded UUID.
+        match m.extra.angry_at_ref {
+            Some(uuid) => put(&mut tag, "angry_at", Tag::IntArray(uuid.to_vec())),
+            None => match m.extra.angry_at {
+                Some(crate::mobs::Who::Mob(0)) => {}
+                target => match target.and_then(|who| who_uuid(who, &mut uuid_of)) {
+                    Some(uuid) => put(&mut tag, "angry_at", Tag::IntArray(uuid.to_vec())),
+                    None => {
+                        if let Tag::Compound(map) = &mut tag {
+                            map.remove(&"angry_at".into());
+                        }
                     }
-                }
+                },
             },
         }
     }
@@ -873,6 +983,37 @@ pub fn mob_to_nbt(
         "current_impulse_context_reset_grace_time".into(),
         Tag::Int(m.impulse_grace_time),
     );
+    // `LivingEntity.addAdditionalSaveData`:
+    // `storeNullable(current_explosion_impact_pos, …)` writes no key for a
+    // null impact point, so a stale loaded copy goes too.
+    match m.impulse_impact_pos {
+        Some(pos) => {
+            map.insert(
+                "current_explosion_impact_pos".into(),
+                crate::save::doubles(&[pos.x, pos.y, pos.z]),
+            );
+        }
+        None => {
+            map.remove(&"current_explosion_impact_pos".into());
+        }
+    }
+    // `LivingEntity.addAdditionalSaveData`: `lastHurtByPlayer` and its memory
+    // time, only while the reference stands; otherwise neither key (a stale
+    // loaded copy included). The mob reference beside it is the game layer's
+    // save-time projection (`put_last_hurt_by_mob`).
+    match m.ai.last_hurt_by_player_ref {
+        Some(uuid) => {
+            map.insert("last_hurt_by_player".into(), Tag::IntArray(uuid.to_vec()));
+            map.insert(
+                "last_hurt_by_player_memory_time".into(),
+                Tag::Int(m.ai.last_hurt_by_player),
+            );
+        }
+        None => {
+            map.remove(&"last_hurt_by_player".into());
+            map.remove(&"last_hurt_by_player_memory_time".into());
+        }
+    }
     // What the mob's class saves: a content mod's living type saves as its
     // template does (the `id` written above stays its own).
     let id = m.kind.class_id();
@@ -930,13 +1071,15 @@ pub fn mob_to_nbt(
     if species == crate::mobs::Species::Chicken {
         map.insert("EggLayTime".into(), Tag::Int(m.extra.egg_time));
     }
-    let sounds = crate::mobs::finalize::sound_variants(species);
-    if !sounds.is_empty() {
-        let sound = m.extra.sound_variant.and_then(|i| sounds.get(i as usize));
-        let sound = sound.copied().unwrap_or("classic");
+    if !crate::mobs::finalize::sound_variants(species).is_empty() {
+        let sound = m
+            .extra
+            .sound_variant
+            .and_then(|i| crate::mobs::finalize::sound_name(species, i));
+        let sound = sound.unwrap_or("classic");
         map.insert(
             "sound_variant".into(),
-            string(&format!("minecraft:{sound}")),
+            string(&crate::mobs::pack_variants::qualified(sound)),
         );
     }
     match id {
@@ -1058,7 +1201,7 @@ pub fn mob_to_nbt(
                 );
             }
             if id == "minecraft:piglin" {
-                crate::mobs::piglin::write_guarded_anger(m, map);
+                crate::mobs::piglin::write_brain(m, map);
                 // InventoryCarrier.writeInventoryToTag.
                 map.insert(
                     "Inventory".into(),
@@ -1136,7 +1279,8 @@ pub fn mob_to_nbt(
             }
         }
         "minecraft:bat" => {
-            map.insert("BatFlags".into(), Tag::Byte(i8::from(m.extra.flag)));
+            // Bat.addAdditionalSaveData
+            map.insert("BatFlags".into(), Tag::Byte(m.extra.bat_flags));
         }
         "minecraft:turtle" => {
             map.insert("has_egg".into(), Tag::Byte(i8::from(m.extra.flag)));
@@ -1195,6 +1339,9 @@ pub fn mob_to_nbt(
                         p[2].floor() as i32,
                     ]),
                 );
+            } else {
+                // `storeNullable`: no target, no key.
+                map.remove(&"wander_target".into());
             }
         }
         "minecraft:axolotl" => {
@@ -1532,10 +1679,31 @@ pub fn mob_to_nbt(
             .iter()
             .any(|t| text(t.get("id")).as_deref() == Some(attr_id.as_str()))
         {
-            list.push(Tag::compound([
-                ("id", string(&attr_id)),
-                ("base", Tag::Double(base.to_bits())),
-            ]));
+            // `AttributeMap.pack`'s order for the instances construction
+            // makes: in `Attr::ALL` order among the known attributes
+            // (movement_speed before armor), not appended after them.
+            let made = crate::mobs::finalize::Attr::ALL
+                .iter()
+                .position(|a| *a == attr)
+                .unwrap_or(usize::MAX);
+            let at = list
+                .iter()
+                .position(|t| {
+                    let name = text(t.get("id")).unwrap_or_default();
+                    let name = name.strip_prefix("minecraft:").unwrap_or(&name);
+                    crate::mobs::finalize::Attr::ALL
+                        .iter()
+                        .position(|a| a.name() == name)
+                        .is_some_and(|i| i > made)
+                })
+                .unwrap_or(list.len());
+            list.insert(
+                at,
+                Tag::compound([
+                    ("id", string(&attr_id)),
+                    ("base", Tag::Double(base.to_bits())),
+                ]),
+            );
         }
         map.insert("attributes".into(), Tag::List(list));
     }
@@ -1688,18 +1856,21 @@ fn put_attributes(map: &mut Compound, m: &Mob) {
                 .iter()
                 .any(|modifier| modifier.attr == attr)
             {
-                saved_attributes::forget_stale_modifiers(&mut list, attr);
+                saved_attributes::forget_stale_modifiers(
+                    &mut list,
+                    attr,
+                    m.species() == crate::mobs::Species::SulfurCube,
+                );
             }
         }
     }
     for (id, entry) in attribute_entries(m) {
-        match list
-            .iter_mut()
-            .find(|t| text(t.get("id")).as_deref() == Some(id.as_str()))
-        {
-            Some(t) => *t = entry,
-            None => list.push(entry),
-        }
+        // Every saved entry for the attribute goes, not just the first: a
+        // duplicate left behind would overwrite this one on the next load
+        // (the load takes the last entry). One entry is written, from the
+        // store, as vanilla's pack writes one per attribute.
+        list.retain(|t| text(t.get("id")).as_deref() != Some(id.as_str()));
+        list.push(entry);
     }
     map.insert("attributes".into(), Tag::List(list));
 }
@@ -1752,13 +1923,10 @@ fn put_sulfur_attributes(map: &mut Compound, m: &Mob) {
             entry.push(("modifiers", Tag::List(modifiers)));
         }
         let entry = Tag::compound(entry);
-        match list
-            .iter_mut()
-            .find(|t| text(t.get("id")).as_deref() == Some(id))
-        {
-            Some(t) => *t = entry,
-            None => list.push(entry),
-        }
+        // As in `put_attributes`: duplicate saved entries for the id all
+        // go, so a stale later one cannot overwrite this pack on reload.
+        list.retain(|t| text(t.get("id")).as_deref() != Some(id));
+        list.push(entry);
         changed = true;
     }
     if changed {
@@ -1888,7 +2056,13 @@ fn mob_from_nbt_at(
                         v,
                     )
                 }
-                "minecraft:max_health" => m.attrs.max_health = v as f32,
+                "minecraft:max_health" => {
+                    crate::mobs::finalize::clear_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::MaxHealth,
+                    );
+                    m.attrs.max_health = v as f32
+                }
                 "minecraft:movement_speed"
                     if cube
                         || crate::mobs::finalize::default_value(
@@ -1902,7 +2076,13 @@ fn mob_from_nbt_at(
                         v,
                     )
                 }
-                "minecraft:movement_speed" => m.attrs.speed = v,
+                "minecraft:movement_speed" => {
+                    crate::mobs::finalize::clear_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::MovementSpeed,
+                    );
+                    m.attrs.speed = v
+                }
                 "minecraft:attack_damage"
                     if cube
                         || crate::mobs::finalize::default_value(
@@ -1916,10 +2096,132 @@ fn mob_from_nbt_at(
                         v,
                     )
                 }
-                "minecraft:attack_damage" => m.attrs.attack_damage = v as f32,
+                "minecraft:attack_damage" => {
+                    crate::mobs::finalize::clear_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::AttackDamage,
+                    );
+                    m.attrs.attack_damage = v as f32
+                }
                 "minecraft:attack_knockback" => m.attrs.attack_knockback = v,
-                "minecraft:armor" if cube => {
+                // Every modelled attribute's saved base the same way: a base
+                // other than the type's default is the store's base (which
+                // also refreshes the field gameplay reads); the default
+                // itself needs no entry, and clears one an earlier entry for
+                // the same attribute stored, so the last entry wins as
+                // `AttributeMap.apply` leaves it. Armor is the store's too,
+                // except a sulfur cube's, whose own map keeps it.
+                "minecraft:follow_range"
+                    if crate::mobs::finalize::default_value(
+                        &m,
+                        crate::mobs::finalize::Attr::FollowRange,
+                    ) != Some(v) =>
+                {
+                    crate::mobs::finalize::set_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::FollowRange,
+                        v,
+                    )
+                }
+                "minecraft:follow_range" => {
+                    crate::mobs::finalize::clear_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::FollowRange,
+                    );
+                    m.attrs.follow_range = v
+                }
+                "minecraft:knockback_resistance"
+                    if crate::mobs::finalize::default_value(
+                        &m,
+                        crate::mobs::finalize::Attr::KnockbackResistance,
+                    ) != Some(v) =>
+                {
+                    crate::mobs::finalize::set_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::KnockbackResistance,
+                        v,
+                    )
+                }
+                "minecraft:knockback_resistance" => {
+                    crate::mobs::finalize::clear_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::KnockbackResistance,
+                    );
+                    m.attrs.knockback_resistance = v
+                }
+                "minecraft:spawn_reinforcements"
+                    if crate::mobs::finalize::default_value(
+                        &m,
+                        crate::mobs::finalize::Attr::SpawnReinforcements,
+                    )
+                    .is_some_and(|d| d != v) =>
+                {
+                    crate::mobs::finalize::set_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::SpawnReinforcements,
+                        v,
+                    )
+                }
+                "minecraft:spawn_reinforcements"
+                    if crate::mobs::finalize::default_value(
+                        &m,
+                        crate::mobs::finalize::Attr::SpawnReinforcements,
+                    )
+                    .is_some() =>
+                {
+                    crate::mobs::finalize::clear_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::SpawnReinforcements,
+                    );
+                    m.attrs.spawn_reinforcements = v
+                }
+                "minecraft:jump_strength"
+                    if crate::mobs::finalize::default_value(
+                        &m,
+                        crate::mobs::finalize::Attr::JumpStrength,
+                    ) != Some(v) =>
+                {
+                    crate::mobs::finalize::set_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::JumpStrength,
+                        v,
+                    )
+                }
+                "minecraft:jump_strength" => {
+                    crate::mobs::finalize::clear_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::JumpStrength,
+                    );
+                    m.attrs.jump_strength = v
+                }
+                "minecraft:burning_time"
+                    if crate::mobs::finalize::default_value(
+                        &m,
+                        crate::mobs::finalize::Attr::BurningTime,
+                    ) != Some(v) =>
+                {
+                    crate::mobs::finalize::set_base(
+                        &mut m,
+                        crate::mobs::finalize::Attr::BurningTime,
+                        v,
+                    )
+                }
+                "minecraft:burning_time" => crate::mobs::finalize::clear_base(
+                    &mut m,
+                    crate::mobs::finalize::Attr::BurningTime,
+                ),
+                "minecraft:armor"
+                    if cube
+                        || (m.species() != crate::mobs::Species::SulfurCube
+                            && crate::mobs::finalize::default_value(
+                                &m,
+                                crate::mobs::finalize::Attr::Armor,
+                            ) != Some(v)) =>
+                {
                     crate::mobs::finalize::set_base(&mut m, crate::mobs::finalize::Attr::Armor, v)
+                }
+                "minecraft:armor" if m.species() != crate::mobs::Species::SulfurCube => {
+                    crate::mobs::finalize::clear_base(&mut m, crate::mobs::finalize::Attr::Armor)
                 }
                 "minecraft:flying_speed"
                     if crate::mobs::finalize::default_value(
@@ -1933,6 +2235,10 @@ fn mob_from_nbt_at(
                         v,
                     )
                 }
+                "minecraft:flying_speed" => crate::mobs::finalize::clear_base(
+                    &mut m,
+                    crate::mobs::finalize::Attr::FlyingSpeed,
+                ),
                 _ => {}
             }
         }
@@ -1944,10 +2250,14 @@ fn mob_from_nbt_at(
         use crate::mobs::finalize::Attr;
         saved_attributes::read_attribute_modifiers(&mut m, tag);
         // An attribute the type lacks is skipped (`AttributeMap.apply`).
+        // The modelled store took every `Attr` above (armor included, except
+        // a sulfur cube's, whose own map keeps it in the live list).
+        let sulfur_cube = m.species() == crate::mobs::Species::SulfurCube;
         let kind = m.kind.clone();
         m.extra.live.load(tag.get("attributes"), |id| {
             kind.attributes.contains_key(id)
-                && !Attr::ALL.iter().any(|a| *a != Attr::Armor && a.id() == id)
+                && ((sulfur_cube && id == "minecraft:armor")
+                    || !Attr::ALL.iter().any(|a| a.id() == id))
         });
     }
     m.health = float(tag.get("Health")).map_or(m.attrs.max_health, |h| h as f32);
@@ -1989,8 +2299,12 @@ fn mob_from_nbt_at(
     }
     mob_death::read(&mut m, tag);
     m.ai.ai_paused = ai_pause::read(tag);
-    m.impulse_grace_time =
-        number(tag.get("current_impulse_context_reset_grace_time")).unwrap_or(0) as i32;
+    // `LivingEntity.readAdditionalSaveData`: the grace time
+    // (`getIntOr(…, 0)`) and the impact point (`read(…).orElse(null)`), as
+    // `save::saved_impulse` reads them for a player.
+    let impulse = crate::save::saved_impulse(Some(tag));
+    m.impulse_grace_time = impulse.reset_grace_time;
+    m.impulse_impact_pos = impulse.impact_position;
     // Mob.readAdditionalSaveData overrides what the constructor set (copper
     // golems and elder guardians start persistent).
     m.persistent = flag(tag, "PersistenceRequired");
@@ -2003,8 +2317,14 @@ fn mob_from_nbt_at(
     if persistent_anger(m.species()) {
         m.extra.anger_end = number(tag.get("anger_end_time")).unwrap_or(-1);
         // Anger at an entity other than the player is anger at a mob that may
-        // not be here (`EntityReference`): it still is not `isAngryAtAllPlayers`.
-        m.extra.angry_at = match uuid_from_tag(tag.get("angry_at")) {
+        // not be resolved yet (`EntityReference`): kept as its UUID beside
+        // the `Who::Mob(0)` sentinel, and still not `isAngryAtAllPlayers`.
+        let angry_at_uuid = uuid_from_tag(tag.get("angry_at"));
+        m.extra.angry_at_ref = match angry_at_uuid {
+            Some(uuid) if uuid != player_uuid() => Some(uuid),
+            _ => None,
+        };
+        m.extra.angry_at = match angry_at_uuid {
             Some(uuid) if uuid == player_uuid() => Some(crate::mobs::Who::Player),
             Some(_) => Some(crate::mobs::Who::Mob(0)),
             None => None,
@@ -2136,8 +2456,8 @@ fn mob_from_nbt_at(
         _ => 0,
     };
     if m.species() == crate::mobs::Species::Bat {
-        // Bat.readAdditionalSaveData: BatFlags bit 0, resting.
-        m.extra.flag = number(tag.get("BatFlags")).unwrap_or(0) & 1 != 0;
+        // Bat.readAdditionalSaveData
+        m.extra.bat_flags = tag.get("BatFlags").and_then(int_value).unwrap_or(0) as i8;
     }
     if m.species() == crate::mobs::Species::Creeper {
         m.extra.charged = flag(tag, "powered");
@@ -2171,10 +2491,13 @@ fn mob_from_nbt_at(
             | crate::mobs::Species::PiglinBrute
             | crate::mobs::Species::Hoglin
     ) {
+        if tag.get("Brain").is_some() {
+            crate::mobs::piglin::delay_sensors(&mut m);
+        }
         m.extra.flag2 = flag(tag, "IsImmuneToZombification");
         m.extra.counter2 = number(tag.get("TimeInOverworld")).unwrap_or(0) as i32;
         if m.species() == crate::mobs::Species::Piglin {
-            crate::mobs::piglin::read_guarded_anger(&mut m, tag);
+            crate::mobs::piglin::read_brain(&mut m, tag);
         }
         if m.species() == crate::mobs::Species::Hoglin {
             m.extra.cannot_be_hunted = flag(tag, "CannotBeHunted");
@@ -2205,7 +2528,7 @@ fn mob_from_nbt_at(
         m.extra.bred = flag(tag, "Bred");
         // `setEating(getBooleanOr("EatingHaystack", false))`, every equine.
         m.extra.flag = flag(tag, "EatingHaystack");
-        m.extra.owner = crate::save::uuid_from_tag(tag.get("Owner"));
+        m.extra.owner = crate::save::owner_uuid_from_tag(tag.get("Owner"));
         let v = number(tag.get("Variant")).unwrap_or(0) as i32;
         (m.extra.variant, m.extra.variant2) = crate::mobs::equine::horse_look(v);
         if crate::mobs::llama::is_llama(m.species()) {
@@ -2233,20 +2556,25 @@ fn mob_from_nbt_at(
             };
         }
     }
+    // `VariantUtils.readVariant(...).ifPresent(setVariant)`: a name the world's
+    // registry lacks leaves the variant as it was.
     if crate::mobs::finalize::saves_variant_name(m.species())
         && let Some(v) = text(tag.get("variant"))
+        && let Some(i) = crate::mobs::finalize::world_variant_index(m.species(), &v)
     {
-        m.extra.variant = crate::mobs::finalize::variant_index(m.species(), &v);
+        m.extra.variant = i;
     }
     if m.species() == crate::mobs::Species::Chicken
         && let Some(t) = number(tag.get("EggLayTime"))
     {
         m.extra.egg_time = t as i32;
     }
-    if let Some(v) = text(tag.get("sound_variant")) {
-        let v = v.trim_start_matches("minecraft:");
-        let sounds = crate::mobs::finalize::sound_variants(m.species());
-        m.extra.sound_variant = sounds.iter().position(|n| *n == v).map(|i| i as u8);
+    // As the variant above: a name the world's registry lacks leaves the
+    // sound variant as it was, instead of clearing it.
+    if let Some(v) = text(tag.get("sound_variant"))
+        && let Some(i) = crate::mobs::finalize::world_sound_index(m.species(), &v)
+    {
+        m.extra.sound_variant = Some(i);
     }
     match m.species() {
         crate::mobs::Species::Fox => {
@@ -2308,7 +2636,7 @@ fn mob_from_nbt_at(
         m.extra.trusting = flag(tag, "Trusting");
     }
     if m.species() == crate::mobs::Species::Cat {
-        m.extra.owner = crate::save::uuid_from_tag(tag.get("Owner"));
+        m.extra.owner = crate::save::owner_uuid_from_tag(tag.get("Owner"));
         m.extra.tame = m.extra.owner.is_some();
         crate::mobs::tame::restore_sitting(&mut m, flag(tag, "Sitting"));
         let legacy = |c: i64| u8::try_from(c as i8).ok().filter(|c| *c < 16).unwrap_or(0);
@@ -2320,12 +2648,12 @@ fn mob_from_nbt_at(
         m.extra.variant2 = gene("HiddenGene");
     }
     if m.species() == crate::mobs::Species::Parrot {
-        m.extra.owner = crate::save::uuid_from_tag(tag.get("Owner"));
+        m.extra.owner = crate::save::owner_uuid_from_tag(tag.get("Owner"));
         m.extra.tame = m.extra.owner.is_some();
         crate::mobs::tame::restore_sitting(&mut m, flag(tag, "Sitting"));
     }
     if m.species() == crate::mobs::Species::Wolf {
-        m.extra.owner = crate::save::uuid_from_tag(tag.get("Owner"));
+        m.extra.owner = crate::save::owner_uuid_from_tag(tag.get("Owner"));
         // TamableAnimal.readAdditionalSaveData: with an owner `setTame(true,
         // false)`, the flag alone, so the max health stays as saved; without
         // one `setTame(false, true)`, whose side effect sets its base to 8.
@@ -2721,6 +3049,13 @@ fn item_entity_to_nbt_saved(e: &ItemEntity, uuid: [i32; 4], raw: Option<&Tag>, i
     } else if let Tag::Compound(map) = &mut tag {
         map.remove(&"Owner".into());
     }
+    // Entity.saveWithoutId writes NoGravity from the live flag, only when set: a
+    // loaded raw copy must not outlive a flag cleared since.
+    if e.no_gravity {
+        put(&mut tag, "NoGravity", Tag::Byte(1));
+    } else if let Tag::Compound(map) = &mut tag {
+        map.remove(&"NoGravity".into());
+    }
     tag
 }
 /// `PrimedTnt.readAdditionalSaveData`: `explosion_power`, 4 by default and
@@ -2855,6 +3190,7 @@ pub fn item_entity_from_nbt(tag: &Tag, id: u32, bob_offset: f32) -> Option<ItemE
         attachment_lifetime: Default::default(),
         rotation: rotation(tag),
         join: Default::default(),
+        section_order: 0,
         no_gravity: flag(tag, "NoGravity"),
         health: i32::from(short("Health", 5)),
         fire_ticks: i32::from(short("Fire", 0)),
@@ -2866,6 +3202,7 @@ pub fn item_entity_from_nbt(tag: &Tag, id: u32, bob_offset: f32) -> Option<ItemE
         previous: position,
         velocity: motion(tag),
         on_ground: flag(tag, "OnGround"),
+        support: Default::default(),
         vertical_collision: false,
         horizontal_collision: false,
         // Entity.load: getDoubleOr, any number widened.
@@ -2879,6 +3216,7 @@ pub fn item_entity_from_nbt(tag: &Tag, id: u32, bob_offset: f32) -> Option<ItemE
         was_touching_water: false,
         // The caller gives it the own random that drew its UUID and bobOffs.
         random: horizon_core::random::EntityRandom::own(LegacyRandom::new(0)),
+        size_answer: None,
     })
 }
 
@@ -2931,7 +3269,7 @@ pub fn ominous_item_spawner_from_nbt(tag: &Tag) -> Option<(crate::items::ItemSta
     Some((item, position(tag)?, after))
 }
 
-/// `ExperienceOrb`: Fire, Health, Age, Value, Count.
+/// `ExperienceOrb.addAdditionalSaveData`: Health, Age and Value narrow to shorts.
 pub fn orb_to_nbt(o: &ExperienceOrb, uuid: [i32; 4]) -> Tag {
     let base = Base {
         id: "minecraft:experience_orb",
@@ -2947,7 +3285,7 @@ pub fn orb_to_nbt(o: &ExperienceOrb, uuid: [i32; 4]) -> Tag {
         ("Fire", Tag::Short(o.fire_ticks as i16)),
         ("Health", Tag::Short(o.health as i16)),
         ("Air", Tag::Short(o.air as i16)),
-        ("Age", Tag::Short(o.age.min(i16::MAX as u32) as i16)),
+        ("Age", Tag::Short(o.age as i16)),
         ("Value", Tag::Short(o.value as i16)),
         ("Count", Tag::Int(o.count.min(i32::MAX as u32) as i32)),
     ] {
@@ -2959,7 +3297,7 @@ pub fn orb_to_nbt(o: &ExperienceOrb, uuid: [i32; 4]) -> Tag {
     }
     tag
 }
-/// One orb with its merged `Count`.
+/// `ExperienceOrb.readAdditionalSaveData`: one orb with its merged `Count`.
 pub fn orbs_from_nbt(tag: &Tag) -> Vec<ExperienceOrb> {
     let Some(position) = position(tag) else {
         return Vec::new();
@@ -2977,10 +3315,11 @@ pub fn orbs_from_nbt(tag: &Tag) -> Vec<ExperienceOrb> {
         position,
         previous: position,
         velocity: motion(tag),
-        // `getShortOr("Value", 0)`, unclamped.
+        // `getShortOr` narrows numeric tags before widening the signed short.
         value: tag.get("Value").and_then(int_value).unwrap_or(0) as i16 as i32,
-        age: number(tag.get("Age")).unwrap_or(0).max(0) as u32,
+        age: tag.get("Age").and_then(int_value).unwrap_or(0) as i16 as i32,
         on_ground: flag(tag, "OnGround"),
+        support: Default::default(),
         count,
         ticks: 0,
         health: number(tag.get("Health")).unwrap_or(5) as i32,
@@ -2988,6 +3327,7 @@ pub fn orbs_from_nbt(tag: &Tag) -> Vec<ExperienceOrb> {
         // ExperienceOrb's followingPlayer is transient: never saved, so a
         // loaded orb starts without one.
         following: None,
+        size_answer: None,
     };
     vec![orb]
 }
@@ -3058,7 +3398,7 @@ pub fn arrow_to_nbt(
     }
     // `Projectile.addAdditionalSaveData`: the actual decoded predicate,
     // never a stale source compound or the pickup item's component patch.
-    if let Some(predicate) = &a.can_break {
+    if let Some(predicate) = &p.can_break {
         put(&mut tag, "can_break", predicate.clone());
     }
     if p.left_owner {
@@ -3120,16 +3460,9 @@ pub fn arrow_from_nbt(
     a.has_been_shot = flag(tag, "HasBeenShot");
     // `Projectile.readAdditionalSaveData`: one block predicate or a nonempty
     // list. Unsupported conjuncts remain saved, but cannot grant permission.
-    a.can_break = tag
+    p.can_break = tag
         .get("can_break")
-        .filter(|predicate| match predicate {
-            Tag::Compound(_) => true,
-            Tag::List(list) => {
-                !list.is_empty() && list.iter().all(|p| matches!(p, Tag::Compound(_)))
-            }
-            _ => false,
-        })
-        .cloned();
+        .and_then(crate::projectiles::can_break_predicate);
     a.spectral = spectral;
     // `SpectralArrow.readAdditionalSaveData`: absent Duration defaults to 200.
     if spectral {
@@ -3193,11 +3526,14 @@ pub fn fireball_to_nbt(
     Some(tag)
 }
 
-/// `Projectile.addAdditionalSaveData`: Owner, LeftOwner only when set, and
-/// the explicit HasBeenShot flag.
+/// `Projectile.addAdditionalSaveData`: Owner, LeftOwner only when set, the
+/// explicit HasBeenShot flag, and the can_break predicate when one is set.
 fn put_projectile(tag: &mut Tag, p: &Projectile, owner: Option<[i32; 4]>) {
     if let Tag::Compound(map) = tag {
         map.remove(&"LeftOwner".into());
+        // The predicate is written from the live field only, never kept
+        // from the compound it was loaded out of.
+        map.remove(&"can_break".into());
     }
     if p.left_owner {
         put(tag, "LeftOwner", Tag::Byte(1));
@@ -3207,6 +3543,9 @@ fn put_projectile(tag: &mut Tag, p: &Projectile, owner: Option<[i32; 4]>) {
         put(tag, "NoGravity", Tag::Byte(1));
     }
     put(tag, "HasBeenShot", Tag::Byte(i8::from(p.has_been_shot)));
+    if let Some(predicate) = &p.can_break {
+        put(tag, "can_break", predicate.clone());
+    }
     if let Some(owner) = owner {
         put(tag, "Owner", Tag::IntArray(owner.to_vec()));
     }
@@ -3276,7 +3615,7 @@ pub fn saved_with_chunk(p: &Projectile) -> bool {
         ProjectileKind::Arrow { .. } => p.arrow.is_some(),
         // Not written yet: tridents save from their own list. Wither skulls and
         // bullets are written now.
-        ProjectileKind::Trident => false,
+        ProjectileKind::Trident { .. } => false,
     }
 }
 
@@ -3336,15 +3675,21 @@ pub fn throwable_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<Project
     [p.yaw, p.pitch] = rotation(tag);
     p.left_owner = flag(tag, "LeftOwner");
     p.has_been_shot = flag(tag, "HasBeenShot");
+    // `Projectile.readAdditionalSaveData`'s can_break.
+    p.can_break = tag
+        .get("can_break")
+        .and_then(crate::projectiles::can_break_predicate);
     p.owner_uuid = owner;
     p.no_gravity = flag(tag, "NoGravity");
     load_projectile_entity_fields(&mut p, tag);
     p.on_ground = flag(tag, "OnGround");
-    if !matches!(p.kind, ProjectileKind::Potion(..))
-        && let Some(item) = tag.get("Item").and_then(item_from_nbt)
-    {
+    if !matches!(p.kind, ProjectileKind::Potion(..)) {
+        // `readAdditionalSaveData`: `setItem(Item orElseGet(default item))`.
         // Kept on the projectile: the tag it was loaded from is found by its
         // position, so it is gone once the projectile has moved.
+        let item = tag.get("Item").and_then(item_from_nbt).unwrap_or_else(|| {
+            crate::items::ItemStack::new(p.thrown_default_item().unwrap_or(p.kind.id()), 1)
+        });
         p.set_thrown_item(&item);
     }
     Some(p)
@@ -3353,8 +3698,12 @@ pub fn throwable_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<Project
 /// `LlamaSpit` and `ShulkerBullet` as `/summon` or a chunk loads them, with
 /// `ShulkerBullet.readAdditionalSaveData`'s `Dir`, `Steps` and per-axis target
 /// deltas: `Projectile`'s `Owner`, `LeftOwner`, `NoGravity` and the motion.
-/// `target` is the entity the caller resolved from `Target`; a bullet loaded
-/// without one falls (`ShulkerBullet.tick`).
+/// `target` is the entity the caller resolved from `Target` at load; the
+/// bullet also keeps the `Target` UUID itself (`target_uuid`), until its
+/// first tick: the game layer resolves it then, and a lookup that answers
+/// nothing drops it for good (vanilla latches `finalTarget` null), while a
+/// save before that tick writes it back. A bullet with neither falls
+/// (`ShulkerBullet.tick`).
 pub fn spit_or_bullet_from_nbt(
     tag: &Tag,
     player: Option<[i32; 4]>,
@@ -3389,6 +3738,15 @@ pub fn spit_or_bullet_from_nbt(
     p.velocity = motion(tag);
     [p.yaw, p.pitch] = rotation(tag);
     p.owner_uuid = owner;
+    // `EntityReference.read`: the `Target` UUID is kept even while the entity
+    // it names is not in the level; `target` above is only its first answer.
+    if matches!(p.kind, ProjectileKind::ShulkerBullet { .. }) {
+        p.target_uuid = bullet_target(tag);
+    }
+    // `Projectile.readAdditionalSaveData`'s can_break.
+    p.can_break = tag
+        .get("can_break")
+        .and_then(crate::projectiles::can_break_predicate);
     projectile_fields::load_projectile_flags_and_entity_fields(&mut p, tag);
     p.on_ground = flag(tag, "OnGround");
     Some(p)
@@ -3422,8 +3780,10 @@ pub fn spit_or_bullet_to_nbt(
     put_projectile(&mut tag, p, owner);
     put_projectile_entity_fields(&mut tag, p);
     // `ShulkerBullet.addAdditionalSaveData`: the target it homes on (written
-    // only while it has one), the step it is on (omitted while it has not
-    // chosen one), the steps left and the per-axis target deltas.
+    // while it has one — the retained `Target` UUID even while that entity is
+    // away, which the caller's resolved `target` only stands in for), the step
+    // it is on (omitted while it has not chosen one), the steps left and the
+    // per-axis target deltas.
     if let ProjectileKind::ShulkerBullet {
         dir, steps, delta, ..
     } = &p.kind
@@ -3432,7 +3792,7 @@ pub fn spit_or_bullet_to_nbt(
             map.remove(&"Target".into());
             map.remove(&"Dir".into());
         }
-        if let Some(target) = target {
+        if let Some(target) = p.target_uuid.or(target) {
             put(&mut tag, "Target", uuid_tag(target));
         }
         if let Some(dir) = dir {
@@ -3483,6 +3843,10 @@ pub fn fireball_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<Projecti
     [p.yaw, p.pitch] = rotation(tag);
     p.left_owner = flag(tag, "LeftOwner");
     p.has_been_shot = flag(tag, "HasBeenShot");
+    // `Projectile.readAdditionalSaveData`'s can_break.
+    p.can_break = tag
+        .get("can_break")
+        .and_then(crate::projectiles::can_break_predicate);
     p.owner_uuid = owner;
     p.no_gravity = flag(tag, "NoGravity");
     if projectile_fields::keeps_entity_fields(&p) {
@@ -3517,8 +3881,12 @@ pub struct RocketNbt {
     pub rotation: [f32; 2],
     /// `Projectile.hasBeenShot`: false until its first tick posts `projectile_shoot`.
     pub has_been_shot: bool,
+    /// `Projectile.canBreak`, saved as the top-level `can_break` key.
+    pub can_break: Option<Tag>,
     /// `Entity.isSilent`: no launch sound.
     pub silent: bool,
+    /// `Entity.load`'s `Fire` (remaining fire ticks).
+    pub fire_ticks: i32,
     /// `Entity.load`'s fall_distance.
     pub fall_distance: f64,
 }
@@ -3537,7 +3905,12 @@ pub fn firework_rocket_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<R
         on_ground: flag(tag, "OnGround"),
         rotation: rotation(tag),
         has_been_shot: flag(tag, "HasBeenShot"),
+        // `Projectile.readAdditionalSaveData`'s can_break.
+        can_break: tag
+            .get("can_break")
+            .and_then(crate::projectiles::can_break_predicate),
         silent: flag(tag, "Silent"),
+        fire_ticks: number(tag.get("Fire")).unwrap_or(0) as i16 as i32,
         fall_distance: float(tag.get("fall_distance")).unwrap_or(0.0),
     })
 }
@@ -3557,6 +3930,10 @@ pub struct RocketSave<'a> {
     /// `Entity.onGround`, from the rocket's last `Entity.move`.
     pub on_ground: bool,
     pub has_been_shot: bool,
+    /// `Projectile.canBreak`: written only when set.
+    pub can_break: Option<&'a Tag>,
+    /// `Entity.remainingFireTicks`, the saved `Fire`.
+    pub fire_ticks: i32,
     /// `Entity.fallDistance`.
     pub fall_distance: f64,
 }
@@ -3571,12 +3948,19 @@ pub fn firework_rocket_to_nbt(r: &RocketSave, uuid: [i32; 4], raw: Option<&Tag>)
         fall_distance: r.fall_distance,
     }
     .tag(raw);
+    if let Tag::Compound(map) = &mut tag {
+        map.remove(&"can_break".into());
+    }
+    if let Some(predicate) = r.can_break {
+        put(&mut tag, "can_break", predicate.clone());
+    }
     for (key, value) in [
         ("Life", Tag::Int(r.life)),
         ("LifeTime", Tag::Int(r.lifetime)),
         ("FireworksItem", item_to_nbt(r.item)),
         ("ShotAtAngle", Tag::Byte(i8::from(r.angled))),
         ("HasBeenShot", Tag::Byte(i8::from(r.has_been_shot))),
+        ("Fire", Tag::Short(r.fire_ticks as i16)),
     ] {
         put(&mut tag, key, value);
     }
@@ -3641,17 +4025,21 @@ pub fn falling_block_from_nbt(tag: &Tag) -> Option<(Tag, Vec3, Vec3, i32, f64)> 
     ))
 }
 
-/// FallingBlockEntity.readAdditionalSaveData uses the modern state codec.
+/// `FallingBlockEntity.readAdditionalSaveData` uses the modern state codec,
+/// resolved with [`BlockRegistry::tolerant_state_id`] after normalizing the
+/// block name as an identifier. Sand is kept only for a missing or
+/// unparseable state or one naming an unknown block.
 pub fn falling_state_from_nbt(registry: &BlockRegistry, tag: &Tag) -> Option<BlockStateId> {
-    BlockState::from_nbt(tag)
-        .ok()
-        .and_then(|mut state| {
-            state.name = horizon_core::identifier::Identifier::parse(&state.name)
+    modern_name_properties(tag)
+        .and_then(|(name, properties)| {
+            let name = horizon_core::identifier::Identifier::parse(&name)
                 .ok()?
                 .to_string();
-            registry
-                .id(&state)
-                .or_else(|| registry.default_state(&state.name))
+            let properties: Vec<(&str, &str)> = properties
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            registry.tolerant_state_id(&name, &properties)
         })
         .or_else(|| registry.default_state("minecraft:sand"))
 }
@@ -3669,8 +4057,8 @@ pub fn cushion_to_nbt(c: &Cushion, uuid: [i32; 4], raw: Option<&Tag>) -> Tag {
         id: "minecraft:cushion",
         uuid,
         position: c.position,
-        motion: Vec3::ZERO,
-        // The cushion never turns: its saved pitch is the one it was loaded with.
+        // `BlockAttachedEntity.tick` leaves the loaded motion and pitch alone.
+        motion: raw.map_or(Vec3::ZERO, loaded_motion),
         rotation: [c.yaw, raw.map_or(0.0, |t| loaded_rotation(t)[1])],
         on_ground,
         fall_distance,
@@ -3708,6 +4096,7 @@ pub fn cushion_from_nbt(tag: &Tag, id: u32) -> Option<Cushion> {
         color,
         check_interval: 0,
         custom_name: tag.get("CustomName").cloned(),
+        size_answer: None,
     })
 }
 
@@ -3788,6 +4177,7 @@ pub fn item_frame_from_nbt(tag: &Tag, id: u32) -> Option<ItemFrame> {
         check_interval: 0,
         custom_name: tag.get("CustomName").cloned(),
         random: horizon_core::random::EntityRandom::own(crate::random_source::entity()),
+        size_answer: None,
     })
 }
 /// ArmorStand.addAdditionalSaveData with LivingEntity's `equipment`.
@@ -3805,6 +4195,30 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
     // `equipment` is saved only when something is worn, `Marker` only when set.
     if let Tag::Compound(map) = &mut tag {
         a.equipment.store(map);
+    }
+    // LivingEntity.addAdditionalSaveData: `active_effects` only when there
+    // are any. (Hidden chains are not modeled on stands.)
+    if let Tag::Compound(map) = &mut tag {
+        if a.effects.is_empty() {
+            map.remove(&horizon_core::nbt::JavaString::from("active_effects"));
+        } else {
+            let effects = a.effects.iter().map(|effect| {
+                let mut e = vec![("id", string(crate::brewing::namespaced(effect.id)))];
+                if effect.amplifier != 0 {
+                    e.push((
+                        "amplifier",
+                        Tag::Byte(effect.amplifier.clamp(0, 255) as u8 as i8),
+                    ));
+                }
+                e.push(("duration", Tag::Int(effect.duration)));
+                if a.hidden_effects.contains(&effect.id) {
+                    e.push(("show_particles", Tag::Byte(0)));
+                }
+                e.push(("show_icon", Tag::Byte(i8::from(effect.show_icon))));
+                Tag::compound(e)
+            });
+            map.insert("active_effects".into(), Tag::List(effects.collect()));
+        }
     }
     put(&mut tag, "DisabledSlots", Tag::Int(a.disabled_slots));
     for (key, value) in [
@@ -3842,6 +4256,19 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
         );
     }
     put(&mut tag, "Health", Tag::Float(a.health.to_bits()));
+    // LivingEntity.addAdditionalSaveData and Entity.saveWithoutId: the live
+    // counters, `(short)` casts, over whatever the loaded compound held.
+    put(&mut tag, "DeathTime", Tag::Short(a.death_time as i16));
+    put(&mut tag, "HurtTime", Tag::Short(a.hurt_time as i16));
+    put(
+        &mut tag,
+        "AbsorptionAmount",
+        Tag::Float(a.absorption_amount.to_bits()),
+    );
+    put(&mut tag, "FallFlying", Tag::Byte(i8::from(a.fall_flying)));
+    put(&mut tag, "Air", Tag::Short(a.air_supply as i16));
+    // PortalCooldown is not written here: the game layer's portal state
+    // (`Game::portals`) owns it and overwrites it at save (`save_portal_cooldown`).
     put(&mut tag, "Fire", Tag::Short(a.fire_ticks as i16));
     // ArmorStand.addAdditionalSaveData: the `Pose` parts that are not default.
     let pose: Vec<(&str, Tag)> = ArmorStand::POSE_KEYS
@@ -3855,10 +4282,6 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
     // LivingEntity.addAdditionalSaveData and ArmorStand's own fields.
     if let Tag::Compound(map) = &mut tag {
         for (key, value) in [
-            ("HurtTime", Tag::Short(0)),
-            ("DeathTime", Tag::Short(0)),
-            ("AbsorptionAmount", Tag::Float(0)),
-            ("FallFlying", Tag::Byte(0)),
             ("current_impulse_context_reset_grace_time", Tag::Int(0)),
             ("attributes", Tag::List(Vec::new())),
             (
@@ -3901,13 +4324,29 @@ fn normalize_pitch(pitch: f32) -> f32 {
 pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
     let rot = rotation(tag);
     let mut a = ArmorStand::new(id, position(tag)?, rot[0]);
+    // Entity.load sets yaw/head yaw from Rotation without writing yBodyRot,
+    // so a freshly loaded stand starts with zero current body yaw.
+    a.body_yaw = 0.0;
+    a.previous_body_yaw = 0.0;
     a.pitch = normalize_pitch(rot[1]);
+    a.previous_pitch = a.pitch;
     a.enchantment_fall_distance = float(tag.get("fall_distance")).unwrap_or(0.0);
     // AttributeMap.load makes an instance for each saved attribute.
     a.speed_instance = matches!(tag.get("attributes"), Some(Tag::List(list))
         if list.iter().any(|attr| text(attr.get("id")).as_deref() == Some(SPEED_ATTRIBUTE)));
     a.velocity = loaded_motion(tag);
-    a.health = float(tag.get("Health")).unwrap_or(20.0) as f32;
+    // LivingEntity.setHealth clamps at 0: a negative saved health loads as 0.
+    let health = float(tag.get("Health")).unwrap_or(20.0) as f32;
+    a.health = if health < 0.0 { 0.0 } else { health };
+    // LivingEntity.readAdditionalSaveData: `(short)` counters, unclamped absorption.
+    a.death_time = i32::from(number(tag.get("DeathTime")).unwrap_or(0) as i16);
+    a.hurt_time = i32::from(number(tag.get("HurtTime")).unwrap_or(0) as i16);
+    a.absorption_amount = float(tag.get("AbsorptionAmount")).unwrap_or(0.0) as f32;
+    // Entity.load: `getIntOr("Air", getMaxAirSupply())`. PortalCooldown is
+    // restored by the game layer's portal state (`restore_portal_cooldown`),
+    // not by the stand.
+    a.air_supply = number(tag.get("Air")).map_or(300, |air| air as i32);
+    a.fall_flying = flag(tag, "FallFlying");
     a.fire_ticks = i32::from(number(tag.get("Fire")).unwrap_or(0) as i16);
     a.custom_name = tag.get("CustomName").map(name_text);
     a.name_visible = flag(tag, "CustomNameVisible");
@@ -3915,6 +4354,27 @@ pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
         a.equipment = horizon_items::equipment::Equipment::read(eq);
     }
     a.live.load(tag.get("attributes"), |_| true);
+    // LivingEntity.readAdditionalSaveData: the saved `active_effects`, the
+    // last entry of an effect winning (hidden chains are not modeled).
+    if let Some(Tag::List(effects)) = tag.get("active_effects") {
+        for e in effects {
+            let Some(def) = text(e.get("id")).and_then(|id| crate::brewing::effect(&id)) else {
+                continue;
+            };
+            let effect = crate::brewing::namespaced(def.id);
+            let duration = number(e.get("duration")).unwrap_or(0) as i32;
+            let amplifier = saved_amplifier(e);
+            let particles = number(e.get("show_particles")) != Some(0);
+            let mut stored = crate::mobs::StoredEffect::new(effect, duration, amplifier);
+            stored.show_icon = number(e.get("show_icon")).map_or(particles, |v| v != 0);
+            a.effects.retain(|x| x.id != effect);
+            a.effects.push(stored);
+            a.hidden_effects.retain(|h| *h != effect);
+            if !particles {
+                a.hidden_effects.push(effect);
+            }
+        }
+    }
     a.small = flag(tag, "Small");
     a.show_arms = flag(tag, "ShowArms");
     a.disabled_slots = number(tag.get("DisabledSlots")).unwrap_or(0) as i32;
@@ -4128,12 +4588,8 @@ fn put_memories(map: &mut Compound, m: &Mob) {
     );
 }
 fn read_villager(m: &mut Mob, tag: &Tag) {
-    use crate::{merchant::Trader, mobs::render::VILLAGER_TYPES};
+    use crate::merchant::Trader;
     if let Some(data @ Tag::Compound(_)) = tag.get("VillagerData") {
-        let name = |key| text(data.get(key)).map(|s| s.trim_start_matches("minecraft:").to_owned());
-        if let Some(t) = name("type").and_then(|t| VILLAGER_TYPES.iter().position(|v| *v == t)) {
-            m.extra.variant = t as u8;
-        }
         crate::mobs::villager::professions::save::read_identity(m, data);
         m.extra.villager_level = number(data.get("level"))
             .unwrap_or(1)
@@ -4156,7 +4612,9 @@ fn read_villager(m: &mut Mob, tag: &Tag) {
         crate::mobs::villager::read_nbt(m, tag);
     }
     if m.species() == crate::mobs::Species::WanderingTrader {
-        // WanderingTrader.readAdditionalSaveData: both default to idle.
+        // WanderingTrader.readAdditionalSaveData: both default to idle,
+        // and a trader's age is clamped to an adult on load.
+        m.extra.age = m.extra.age.max(0);
         m.extra.ints[5] = number(tag.get("DespawnDelay")).unwrap_or(0) as i32;
         m.extra.point = match tag.get("wander_target") {
             Some(Tag::IntArray(a)) if a.len() == 3 => {
@@ -4190,7 +4648,7 @@ mod spell_ticks_nbt_tests;
 #[cfg(test)]
 mod tests;
 
-/// `Brain`'s two measured Warden Unit memories, using actual existing slots.
+/// `Brain`'s measured Warden Unit memories, using actual existing slots.
 fn write_warden_owned_memories(m: &Mob, map: &mut Compound) {
     let brain = map
         .entry("Brain".into())
@@ -4206,6 +4664,10 @@ fn write_warden_owned_memories(m: &Mob, map: &mut Compound) {
     for (key, slot) in [
         ("minecraft:is_emerging", mem.map(|mem| &mem.is_emerging)),
         ("minecraft:dig_cooldown", mem.map(|mem| &mem.dig_cooldown)),
+        (
+            "minecraft:sonic_boom_cooldown",
+            mem.map(|mem| &mem.sonic_boom_cooldown),
+        ),
     ] {
         if let Some(slot) = slot.filter(|slot| slot.present()) {
             let mut entry = Tag::compound([("value", Tag::Compound(Compound::new()))]);
@@ -4227,6 +4689,10 @@ fn restore_warden_owned_memories(m: &mut Mob, tag: &Tag) {
     for (key, slot) in [
         ("minecraft:is_emerging", &mut st.brain.mem.is_emerging),
         ("minecraft:dig_cooldown", &mut st.brain.mem.dig_cooldown),
+        (
+            "minecraft:sonic_boom_cooldown",
+            &mut st.brain.mem.sonic_boom_cooldown,
+        ),
     ] {
         let Some(entry) = memories.and_then(|memories| memories.get(key)) else {
             // Fresh Java read/load: absent entries do not retain finalize's slot.
@@ -4375,7 +4841,7 @@ fn restore_axolotl_memories(m: &mut Mob, tag: &Tag) {
 /// `Axolotl.Variant` names, by id.
 pub const AXOLOTL_VARIANTS: [&str; 5] = ["lucy", "wild", "gold", "cyan", "blue"];
 /// `Salmon.Variant` names, by id.
-const SALMON_SIZES: [&str; 3] = ["small", "medium", "large"];
+pub(crate) const SALMON_SIZES: [&str; 3] = ["small", "medium", "large"];
 /// `TropicalFish.Pattern` names in enum order: the six small patterns, then
 /// the six large ones (the order of `extra.variant`).
 pub const TROPICAL_PATTERNS: [&str; 12] = [
@@ -4619,7 +5085,10 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
         _ => (None, None),
     };
     if let Some(name) = variant.and_then(|id| text(components.other(id))) {
-        m.extra.variant = crate::mobs::finalize::variant_index(species, &name);
+        // As the network path (`remote_mob_data`): an entry this process has
+        // not added yet (a server's pack variant on a spawn egg's component)
+        // takes its index instead of falling back to the default.
+        m.extra.variant = crate::mobs::finalize::add_variant(species, &name);
     }
     // Cat and Wolf.applyImplicitComponent also read the collar colour.
     if matches!(
@@ -4633,11 +5102,9 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
         m.extra.color = id as u8;
     }
     if let Some(name) = sound.and_then(|id| text(components.other(id)))
-        && let Some(i) = crate::mobs::finalize::sound_variants(species)
-            .iter()
-            .position(|v| *v == name.trim_start_matches("minecraft:"))
+        && let Some(i) = crate::mobs::finalize::add_sound_index(species, &name)
     {
-        m.extra.sound_variant = Some(i as u8);
+        m.extra.sound_variant = Some(i);
     }
     // MushroomCow.applyImplicitComponents: `Variant.DEFAULT` is red, as the
     // save's `Type` reads it.
@@ -4655,13 +5122,27 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
     {
         m.extra.color = i as u8;
     }
+    // Villager and ZombieVillager.applyImplicitComponent(VILLAGER_VARIANT):
+    // the egg's type replaces the one `finalizeSpawn` took from the biome,
+    // and `setVillagerDataFinalized(true)`.
+    if matches!(
+        species,
+        crate::mobs::Species::Villager | crate::mobs::Species::ZombieVillager
+    ) && let Some(name) = text(components.other("minecraft:villager/variant"))
+        && let Some(t) = crate::mobs::render::VILLAGER_TYPES
+            .iter()
+            .position(|v| *v == name.trim_start_matches("minecraft:"))
+    {
+        m.extra.variant = t as u8;
+        crate::mobs::villager::ext_mut(m).data_finalized = true;
+    }
 }
 
 #[cfg(test)]
 mod axolotl_nbt_tests;
 
 #[cfg(test)]
-mod sheep_nbt_tests;
+pub(crate) mod sheep_nbt_tests;
 
 #[cfg(test)]
 mod item_component_tests;
@@ -4722,6 +5203,9 @@ mod carrier_inventory_tests;
 mod sulfur_attribute_save_tests;
 
 #[cfg(test)]
+mod sulfur_cube_fuse_save_tests;
+
+#[cfg(test)]
 mod mob_hidden_speed_tests {
     use super::*;
     use crate::mobs::{Species, sensor_scan_tests::kind};
@@ -4763,6 +5247,33 @@ mod mob_hidden_speed_tests {
             Some(&Tag::Int(200)),
             "real decoder must retain weaker duration without raw input"
         );
+    }
+    #[test]
+    fn base_fields_save_with_their_vanilla_tag_types() {
+        let raw = horizon_core::nbt::parse_snbt("{Fire:40000,Air:-1,PortalCooldown:0b}")
+            .unwrap()
+            .0;
+        let base = Base {
+            id: "minecraft:pig",
+            uuid: [202, 0, 0, 1],
+            position: horizon_core::geometry::Vec3::new(2.5, 200.0, 4.5),
+            motion: horizon_core::geometry::Vec3::ZERO,
+            rotation: [0.0, 0.0],
+            on_ground: false,
+            fall_distance: 0.0,
+        };
+        let tag = base.tag(Some(&raw));
+        assert_eq!(tag.get("Fire"), Some(&Tag::Short(-25536)));
+        assert_eq!(tag.get("Air"), Some(&Tag::Short(-1)));
+        assert_eq!(tag.get("PortalCooldown"), Some(&Tag::Int(0)));
+        // A negative fractional float floors (FloatTag.intValue), it does
+        // not round toward zero.
+        let raw = horizon_core::nbt::parse_snbt("{Fire:-1.5f,PortalCooldown:-1.5}")
+            .unwrap()
+            .0;
+        let tag = base.tag(Some(&raw));
+        assert_eq!(tag.get("Fire"), Some(&Tag::Short(-2)));
+        assert_eq!(tag.get("PortalCooldown"), Some(&Tag::Int(-2)));
     }
     // Added after the frozen old proof: modeled mutation and stale raw controls.
     #[test]
@@ -4812,6 +5323,9 @@ mod camel_inherited_saved_tests;
 mod equine_temper_preservation_tests;
 
 #[cfg(test)]
+mod legacy_keys_tests;
+
+#[cfg(test)]
 mod sulfur_bucket_content_tests {
     use super::*;
     use crate::mobs::Species;
@@ -4832,7 +5346,7 @@ mod sulfur_bucket_content_tests {
         let mut cube = mob(Species::SulfurCube, "minecraft:sulfur_cube");
         cube.extra.set_body(Some("minecraft:oak_planks".into()));
         let mut bucket = crate::items::ItemStack::new("minecraft:sulfur_cube_bucket", 1);
-        bucket.extra = Some(Box::new(bucket_components(&cube)));
+        bucket.extra = Some(std::sync::Arc::new(bucket_components(&cube)));
         let bucket = item_from_nbt(&item_to_nbt(&bucket)).unwrap();
 
         let mut released = mob(Species::SulfurCube, "minecraft:sulfur_cube");

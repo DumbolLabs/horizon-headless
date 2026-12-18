@@ -2,10 +2,27 @@
 
 use super::*;
 
+const DROP_COST: u32 = 20;
+const LOCAL_DROP_THRESHOLD: u32 = 1280;
+
 impl Game<'_> {
+    /// `LocalPlayer.canDropItems`: check before each take, not after charging it.
+    /// Only creative screen drops cost anything. An ordinary menu still checks
+    /// the player's throttle, but sends ContainerClick even if prediction stops.
+    pub(in crate::game) fn local_throw_limit(&self) -> Option<u32> {
+        let count = self.remote.as_ref()?.creative_drops;
+        if count >= LOCAL_DROP_THRESHOLD {
+            Some(0)
+        } else if self.creative && self.screen == Screen::Creative {
+            Some((LOCAL_DROP_THRESHOLD - count).div_ceil(DROP_COST))
+        } else {
+            None
+        }
+    }
+
     /// The server's open menu: its window id and menu type (0, "inventory"
     /// when none is open).
-    pub(super) fn remote_menu_body(&self) -> (i32, String) {
+    pub(in crate::game) fn remote_menu_body(&self) -> (i32, String) {
         match self.remote.as_ref().and_then(|r| r.menu.as_ref().cloned()) {
             Some((id, name)) => (id, name),
             None => (0, "inventory".to_owned()),
@@ -19,6 +36,11 @@ impl Game<'_> {
     /// engine doesn't model sends the clicks unpredicted. False when a click's
     /// slot isn't one of the menu's.
     pub(super) fn remote_menu_ops_body(&mut self, ops: &[(Option<usize>, i32, Input)]) -> bool {
+        if self.detached_menu().is_some() {
+            // The menu the shown mod screen was over is closed: its slot
+            // sends are refused, so a kept screen cannot act on it.
+            return false;
+        }
         // CrafterScreen.slotClicked: a slot toggle goes out before the click.
         if let [(Some(slot), button, input)] = ops {
             self.crafter_slot_clicked(*slot, *button, *input);
@@ -73,6 +95,9 @@ impl Game<'_> {
     /// the server (`broadcastChanges`), the answer the next step waits for.
     /// A prediction the server agrees with gets no answer at all.
     pub(super) fn remote_quick_move_unpredicted_body(&mut self, internal: usize) -> bool {
+        if self.detached_menu().is_some() {
+            return false;
+        }
         let (container, menu) = self.remote_menu();
         let Some(slot) = Self::menu_slot_index(&menu, internal) else {
             return false;
@@ -85,6 +110,9 @@ impl Game<'_> {
     /// A Shift double click on a server (`AbstractContainerScreen.mouseReleased`):
     /// a predicted QUICK_MOVE for every slot the engine moves, each sent.
     pub(super) fn remote_quick_move_all_body(&mut self, slot: usize, moved: &ItemStack) {
+        if self.detached_menu().is_some() {
+            return;
+        }
         let (container, _) = self.remote_menu();
         let mut sent: Vec<Predicted> = Vec::new();
         self.menu_session(|m, env, to_menu| {
@@ -103,6 +131,12 @@ impl Game<'_> {
         self.send_clicks(container, sent);
     }
     pub(super) fn send_clicks_body(&mut self, container: i32, clicks: Vec<Predicted>) {
+        if self
+            .detached_menu()
+            .is_some_and(|detached| container == detached.container)
+        {
+            return;
+        }
         // A result the engine claims to have changed is the one the server
         // agrees to (`click_agreed`), so it sends none: keep it. A result the
         // engine doesn't claim (a recipe it doesn't know) the server sends.
@@ -117,7 +151,10 @@ impl Game<'_> {
                 }
             }
         }
-        let state = self.remote.as_ref().map_or(0, |r| r.state_id);
+        let state = self
+            .remote
+            .as_ref()
+            .map_or(0, |r| r.state_id_for(container));
         let hashed = |g: &Self, s: &Option<ItemStack>| g.hashed_stack(s);
         for (slot, button, input, changed, carried) in clicks {
             let changed = changed.iter().map(|(i, s)| (*i, hashed(self, s))).collect();
@@ -166,7 +203,10 @@ impl Game<'_> {
             self.swing_arm();
         }
         let carried = self.hashed_stack(&self.carried);
-        let state = self.remote.as_ref().map_or(0, |r| r.state_id);
+        let state = self
+            .remote
+            .as_ref()
+            .map_or(0, |r| r.state_id_for(container));
         self.send(S::ContainerClick(play::ContainerClick {
             container,
             state,
@@ -182,6 +222,9 @@ impl Game<'_> {
     /// one of it) is dropped through `handleCreativeModeItemDrop`, a SetCreativeModeSlot to slot
     /// -1, and the hand swings as `Player.drop` predicts.
     pub(super) fn remote_creative_drop_body(&mut self, right: bool) {
+        if self.local_throw_limit() == Some(0) {
+            return;
+        }
         let one = right && !self.creative_inventory_open();
         let Some(carried) = self.carried.as_mut() else {
             return;
@@ -201,15 +244,20 @@ impl Game<'_> {
     /// screen goes to the server as a SetCreativeModeSlot to slot -1, which drops it from the
     /// player's hand; the client only swings (`Player.drop` on a client).
     pub(super) fn remote_creative_throw_body(&mut self, thrown: ItemStack) {
-        if !self.creative {
+        if !self.instabuild()
+            || self.screen == Screen::Inventory
+            || self.local_throw_limit() == Some(0)
+            || thrown.count == 0
+            || &*thrown.item == "minecraft:air"
+        {
             return;
         }
         self.swing_arm();
-        let item = self.to_network(&Some(thrown));
-        self.send(S::SetCreativeModeSlot(play::SetCreativeModeSlot {
-            slot: -1,
-            item,
-        }));
+        if self.send_creative_slot(-1, Some(thrown))
+            && let Some(remote) = &mut self.remote
+        {
+            remote.creative_drops += DROP_COST;
+        }
     }
     pub(super) fn remote_close_container_body(&mut self) {
         let id = self
@@ -220,11 +268,28 @@ impl Game<'_> {
         self.send(S::ContainerClose(play::ContainerClose { container: id }));
         self.remote_close_local();
     }
+    /// `ClientPacketListener.handleRespawn`: `if (oldPlayer.hasContainerOpen())
+    /// oldPlayer.closeContainer()` — sends `ServerboundContainerClose` once for
+    /// an open server container (window != 0) and clears the client menu state.
+    pub(in crate::game) fn remote_close_open_container(&mut self) {
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.menu.as_ref().is_some_and(|(id, _)| *id != 0))
+        {
+            self.remote_close_container();
+        }
+    }
     /// `MultiPlayerGameMode.handleInventoryButtonClick`: button `button` of
     /// the menu the server opened goes to it (`ContainerButtonClick`), whose
     /// menu decides what it does (`clickMenuButton`). No sound: that is the
     /// screen's. False while no such menu is open.
     pub(super) fn remote_button_click_body(&self, button: i32) -> bool {
+        if self.detached_menu().is_some() {
+            // The menu the shown mod screen was over is closed: its button
+            // sends are refused, as its slot sends are.
+            return false;
+        }
         let Some(container) = self
             .remote
             .as_ref()
@@ -240,12 +305,166 @@ impl Game<'_> {
         true
     }
     pub(super) fn remote_reject_container_body(&mut self, container: i32) {
+        let was_mod_over_menu = self.mod_screen_menu().is_some();
         self.remote_close_local();
-        if self.screen == Screen::Inventory {
+        if self.screen == Screen::Inventory || was_mod_over_menu {
             self.set_screen(Screen::Playing);
             self.capture(true);
         }
         self.send(S::ContainerClose(play::ContainerClose { container }));
+    }
+    /// Detaches the open menu for a shown mod screen (`Screen::Mod`): a
+    /// copy of its window id and type and its title, taken before
+    /// `remote_close_local` clears the live menu. The screen's reads and
+    /// title are served from it while the screen stays up (a
+    /// `screen_opening` veto kept it, or during that vetoed close itself);
+    /// gameplay keeps treating the menu as closed, and the snapshot drops
+    /// when the screen is removed.
+    fn detached_snapshot(&self) -> Option<DetachedMenu> {
+        if self.screen != Screen::Mod {
+            return None;
+        }
+        let r = self.remote.as_ref()?;
+        let (container, menu) = r.menu.as_ref()?;
+        Some(DetachedMenu {
+            container: *container,
+            menu: menu.clone(),
+            title: r.menu_title.clone(),
+            title_snapshot: r.menu_title_snapshot.clone(),
+        })
+    }
+    /// The detached menu a shown mod screen reads its identity and title
+    /// from: only while `Screen::Mod` is showing and no live menu has
+    /// replaced the closed one (a live menu's own reads win, and submits
+    /// against it go ahead).
+    pub(in crate::game) fn detached_menu(&self) -> Option<&DetachedMenu> {
+        if self.screen != Screen::Mod {
+            return None;
+        }
+        // Only against this connection's cleared menu: no connection (left
+        // or not yet made) has no menu this snapshot could be served for.
+        if !self
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.menu.as_ref().is_none())
+        {
+            return None;
+        }
+        self.mod_screen_detached_menu.as_ref()
+    }
+    /// `LocalPlayer.clientSideCloseContainer`: the menu goes back to the
+    /// inventory's (`Player.closeContainer`), then `Gui.setScreen(null)` takes
+    /// down whatever screen is open, whichever window the server named. Each
+    /// screen goes as its `removed` lets it go, not as its own close (Escape)
+    /// would: no packet a close would send, no return to a parent screen. A
+    /// sign editor sends its text (`AbstractSignEditScreen.removed`), the chat
+    /// keeps its draft (INTERRUPTED), the Advancements screen tells the server
+    /// it closed, and a dead player gets a new death screen instead of none.
+    /// Horizon's own screens (a mod's, the HUD editor, Studio, the emote wheel)
+    /// close as a Java mod's screen would; the HUD editor keeps its layout.
+    pub(super) fn remote_client_side_close_container(&mut self) {
+        // Before the close clears the menu: if a mod's screen is showing
+        // over it, capture its identity and title for that screen, whose
+        // reads must outlive the menu while it stays up.
+        // `remote_close_local` drops any detached snapshot (a replacement
+        // or a non-detaching close must not resurrect it later), so the
+        // captured one is stored after it; a repeated close with no live
+        // menu left keeps the snapshot already detached.
+        let detached = self.detached_snapshot();
+        let prior = self.mod_screen_detached_menu.take();
+        self.remote_close_local();
+        self.mod_screen_detached_menu = detached.or(prior);
+        let before = self.screen;
+        let overlay = self.screen_over_playing() || self.ui.chat_screen.is_some();
+        if before == Screen::Playing && !overlay {
+            // No screen is open: `setScreen(null)` has nothing to take down.
+            return;
+        }
+        // The screens kept beside `Screen` are vanilla's `Minecraft.screen`
+        // too: a dialog (its waiting and warning screens with it), the
+        // prompts (their callbacks don't run), a book or lectern, the sign
+        // editor, and the chat a dialog or prompt opened over.
+        self.close_dialogs();
+        self.link_prompt = None;
+        self.command_prompt = None;
+        self.server_packs.prompt = None;
+        self.book = None;
+        if self.sign_edit.is_some() {
+            self.close_sign_editor();
+        }
+        if before == Screen::Dead {
+            // `Gui.setScreen(null)` for a dying player: a new DeathScreen,
+            // its buttons waiting again (`DeathScreen.init`).
+            self.close_chat_interrupted();
+            self.ui.death_time = 0;
+            self.ui.death_confirm = None;
+            return;
+        }
+        self.set_screen(Screen::Playing);
+        if self.screen == before && before != Screen::Playing {
+            // A mod's `screen_opening` kept the screen, and a kept chat its box.
+            return;
+        }
+        self.close_chat_interrupted();
+        match before {
+            Screen::Inventory | Screen::Creative => self.mod_browser_closed(),
+            Screen::Paused => self.pause_focus = None,
+            Screen::Options => {
+                // OptionsSubScreen.removed: `Options.save`.
+                self.settings.save(&Self::options_path());
+                self.panel.recipes_settings_return = None;
+                self.options_to_world_options = false;
+                self.dragging = false;
+            }
+            Screen::WorldOptions => {
+                self.world_options = None;
+                self.options_to_world_options = false;
+            }
+            Screen::Advancements => self.advancements_removed(),
+            Screen::Win => {
+                // Only `removed`: `onFinished`'s respawn is the screen's own close.
+                let _ = self.win_screen_removed();
+            }
+            Screen::GameModeSwitcher => self.gamemode_switcher = None,
+            Screen::CommandBlock => self.command_block_screen = None,
+            Screen::BlockEditor => self.block_editor = None,
+            Screen::DebugOptions => self.debug_options = None,
+            Screen::Mod => {
+                self.native_mod_screen = None;
+                self.native_replaced_screen = None;
+                self.native_mod_screen_menu = None;
+                // The screen is actually removed now: its detached menu
+                // drops with it. (Kept by a veto, the early return above
+                // leaves both up until a later close removes them.)
+                self.mod_screen_detached_menu = None;
+            }
+            Screen::Overlay(id) => self.overlay_dismissed(id),
+            Screen::HudEditor => {
+                self.pvp.editor = None;
+                self.settings.save(&Self::options_path());
+            }
+            Screen::Playing
+            | Screen::Chat
+            | Screen::Dead
+            | Screen::Stats
+            | Screen::Friends
+            | Screen::Social
+            | Screen::ServerLinks
+            | Screen::ConfirmLink
+            | Screen::DialogWarning
+            | Screen::DemoIntro
+            | Screen::Studio => {}
+        }
+        if self.screen == Screen::Playing {
+            self.capture(true);
+        }
+    }
+    /// An open chat goes with the INTERRUPTED reason: its text stays the draft.
+    fn close_chat_interrupted(&mut self) {
+        if self.ui.chat_screen.is_some() {
+            self.chat_screen_interrupted();
+            self.ui.in_bed_chat = false;
+        }
     }
     pub(super) fn remote_close_local_body(&mut self) {
         // `Gui.setScreen` clears the focus of the screen it takes down: the
@@ -253,8 +472,17 @@ impl Game<'_> {
         // inventory moves the focus and closes the container in one press).
         self.pad_clear_focus();
         self.recipe_ui.reset_screen();
+        // Any menu detached for a shown mod screen is stale now: the
+        // server-close path stores its fresh capture after this, every
+        // other close or replacement leaves it dropped.
+        self.native_mod_screen_menu = None;
+        if self.native_replaced_screen == Some(Screen::Inventory) {
+            self.native_replaced_screen = None;
+        }
+        self.mod_screen_detached_menu = None;
         if let Some(r) = self.remote.as_mut() {
             r.menu.set(None);
+            r.menu_state_id = 0;
             r.set_menu_title(None);
             r.craft_result = None;
         }
@@ -283,9 +511,13 @@ impl Game<'_> {
         title: String,
         text: horizon_client::text::Text,
     ) {
+        self.remote_close_local();
+        self.book = None;
+        self.mod_screen = None;
         if let Some(r) = self.remote.as_mut() {
             r.menu
                 .set(Some((container, "minecraft:merchant".to_owned())));
+            r.menu_state_id = 0;
             r.set_menu_title(Some(text.clone()));
         }
         let mut session = horizon_client::merchant::Session::new(Vec::new(), true);
@@ -367,8 +599,12 @@ impl Game<'_> {
             .map_or(target, |e| e.pos.map(|p| (p[0], p[1], p[2])));
         if menu == "minecraft:lectern" {
             // LecternScreen: the book and page come in the menu's content and data.
+            self.remote_close_local();
+            self.book = None;
+            self.mod_screen = None;
             if let Some(r) = self.remote.as_mut() {
                 r.menu.set(Some((p.container, menu)));
+                r.menu_state_id = 0;
                 r.set_menu_title(None);
             }
             // A menu whose screen opens replaces a dialog, as below.
@@ -379,6 +615,9 @@ impl Game<'_> {
         if let Some(kind) = Self::remote_station_kind(&menu) {
             let title = menu_title(&p.title);
             let pos = target.map_or([0, 0, 0], |t| [t.0, t.1, t.2]);
+            self.remote_close_local();
+            self.book = None;
+            self.mod_screen = None;
             self.close_dialogs();
             self.remote_open_station(p.container, menu, kind, title, pos);
             return;
@@ -459,10 +698,14 @@ impl Game<'_> {
         };
         // `MenuScreens.create` ends in `Gui.setScreen`: the menu's screen replaces a dialog
         // (and its waiting or warning screen), it does not open under it.
+        self.remote_close_local();
+        self.book = None;
+        self.mod_screen = None;
         self.close_dialogs();
         let title = menu_title(&p.title);
         if let Some(r) = self.remote.as_mut() {
             r.menu.set(Some((p.container, menu.clone())));
+            r.menu_state_id = 0;
             r.set_menu_title(Some(title));
         }
         self.craft_size = if menu == "minecraft:crafting" { 3 } else { 2 };
@@ -492,10 +735,10 @@ impl Game<'_> {
             } else {
                 target
             };
-            self.open_native_screen(key, layout_target, p.container, &menu, extra);
+            let opened = self.open_native_screen(key, layout_target, p.container, &menu, extra);
             // A mod menu type shows through its mod's screen only: without one
             // (`MenuScreens.create` finds no screen) the window closes again.
-            if self.mod_screen.is_none() && mod_type.is_some() {
+            if opened.is_err() || (self.mod_screen.is_none() && mod_type.is_some()) {
                 self.world.block_entities.remove(&key);
                 self.container = None;
                 if let Some(r) = self.remote.as_mut() {
@@ -512,19 +755,297 @@ impl Game<'_> {
         self.capture(false);
     }
     /// `ClientPacketListener.handleMountScreenOpen`: a horse's or llama's
-    /// inventory; for another entity the window is closed again.
+    /// inventory, with every chest column the packet supplied. For another
+    /// entity (or none) vanilla sets no screen and no menu, leaving the
+    /// player's open screen as it was; Horizon answers with a close for
+    /// this packet's container only, so the server does not keep a window
+    /// the client never showed, and the local menu is not closed.
     pub(super) fn remote_open_mount_body(&mut self, p: play::MountScreenOpen) {
-        let columns = usize::try_from(p.columns).unwrap_or(0).min(5);
+        let columns = super::super::mount_menu::remote_mount_columns(p.columns);
+        // Captured before `open_remote_mount_menu`: showing the mount menu
+        // already drops `self.container`, but the prior container's copied
+        // block-entity slots still need clearing (as `remote_close_local_body` does).
+        let prior_container = self.container;
         if !self.open_remote_mount_menu(p.entity as u32, columns) {
-            self.remote_reject_container(p.container);
+            self.send(S::ContainerClose(play::ContainerClose {
+                container: p.container,
+            }));
             return;
+        }
+        // Clear any prior screen/container/station state without resetting the new mount menu.
+        self.pad_clear_focus();
+        self.recipe_ui.reset_screen();
+        // This path never calls `remote_close_local`, which drops a
+        // detached menu; the mount menu replaces any prior one.
+        self.native_mod_screen_menu = None;
+        self.mod_screen_detached_menu = None;
+        self.station = None;
+        self.book = None;
+        self.mod_screen = None;
+        self.craft_grid.fill(None);
+        self.carried = None;
+        self.craft_size = 2;
+        if let Some(key) = prior_container
+            && let Some(entity) = self.world.block_entities.get_mut(&key)
+        {
+            for s in entity.slots_mut() {
+                *s = None;
+            }
         }
         // `handleMountScreenOpen` sets the mount's inventory screen, over a dialog too.
         self.close_dialogs();
         if let Some(r) = self.remote.as_mut() {
             r.menu
                 .set(Some((p.container, format!("{MOUNT_MENU}{columns}"))));
+            r.menu_state_id = 0;
+            r.craft_result = None;
             r.set_menu_title(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{connect_menu_test, spawn_menu_test};
+    use crate::game::{Game, Screen, native_entity_refs::tests::with_game};
+    use horizon_client::{items::ItemStack, menu::Input};
+    use horizon_protocol::{
+        connection::ConnReader,
+        packets::{
+            Empty,
+            play::{self, Clientbound as C, Serverbound as S},
+        },
+    };
+
+    // End the batch with an ordered packet, so absence never depends on a timeout.
+    fn creative_edits(game: &Game<'_>, reader: &mut ConnReader) -> Vec<(i16, i32)> {
+        game.send(S::ClientTickEnd(Empty));
+        let mut edits = Vec::new();
+        loop {
+            let (id, body) = reader.recv().unwrap();
+            match S::decode(id, &body).unwrap() {
+                S::ClientTickEnd(_) => return edits,
+                S::SetCreativeModeSlot(p) => edits.push((p.slot, p.item.map_or(0, |s| s.count))),
+                _ => {}
+            }
+        }
+    }
+
+    fn creative_player(game: &mut Game<'_>) -> play::SpawnInfo {
+        let spawn = spawn_menu_test(game);
+        game.handle_packet(C::PlayerPosition(play::PlayerPosition {
+            teleport: 1,
+            position: [0.5, 65.0, 0.5],
+            delta: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            relatives: 0,
+        }))
+        .unwrap();
+        game.set_mode_id(1);
+        game.screen = Screen::Creative;
+        game.remote.as_mut().unwrap().loaded_sent = true;
+        game.remote_synced();
+        spawn
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn creative_drop_limit_preserves_the_cursor_and_slot_until_a_player_tick() {
+        with_game(|game| {
+            let (mut reader, _writer) = connect_menu_test(game);
+            let mut spawn = creative_player(game);
+            game.inventory[0] = Some(ItemStack::new("minecraft:stone", 5));
+            game.remote_synced();
+            game.carried = Some(ItemStack::new("minecraft:dirt", 64));
+            for _ in 0..63 {
+                game.throw_click(true, Input::Pickup);
+            }
+            assert!(game.click_open_inventory(Some(0), 0, Input::Throw));
+            let mut expected = vec![(-1, 1); 64];
+            expected.push((36, 4));
+            assert_eq!(creative_edits(game, &mut reader), expected);
+
+            game.throw_click(false, Input::Pickup);
+            assert!(game.click_open_inventory(Some(0), 1, Input::Throw));
+            assert_eq!(game.carried, Some(ItemStack::new("minecraft:dirt", 1)));
+            game.carried = None;
+            assert!(game.click_open_inventory(Some(0), 0, Input::Throw));
+            assert_eq!(
+                game.inventory[0],
+                Some(ItemStack::new("minecraft:stone", 4))
+            );
+            assert!(creative_edits(game, &mut reader).is_empty());
+
+            // Outside the creative screen only the prediction is gated.
+            game.screen = Screen::Inventory;
+            assert!(game.click_open_inventory(Some(0), 0, Input::Throw));
+            let (id, body) = reader.recv().unwrap();
+            let S::ContainerClick(click) = S::decode(id, &body).unwrap() else {
+                panic!("expected an ordinary container click");
+            };
+            assert_eq!((click.slot, click.input), (36, 4));
+            assert!(click.changed.is_empty());
+            game.screen = Screen::Creative;
+
+            // 1280 -> 1279 permits one more, then 1299 needs twenty more ticks.
+            game.tick_remote_player(true, false).unwrap();
+            for _ in 0..2 {
+                assert!(game.click_open_inventory(Some(0), 0, Input::Throw));
+            }
+            assert_eq!(creative_edits(game, &mut reader), [(-1, 1), (36, 3)]);
+            for _ in 0..19 {
+                game.tick_remote_player(true, false).unwrap();
+            }
+            assert!(game.click_open_inventory(Some(0), 0, Input::Throw));
+            assert!(creative_edits(game, &mut reader).is_empty());
+            game.tick_remote_player(true, false).unwrap();
+            assert!(game.click_open_inventory(Some(0), 1, Input::Throw));
+            assert_eq!(creative_edits(game, &mut reader), [(-1, 3), (36, 0)]);
+
+            spawn.game_type = 1;
+            game.handle_packet(C::Respawn(play::Respawn { spawn, keep: 3 }))
+                .unwrap();
+            game.screen = Screen::Creative;
+            game.carried = Some(ItemStack::new("minecraft:stone", 5));
+            game.throw_click(false, Input::Pickup);
+            assert_eq!(creative_edits(game, &mut reader), [(-1, 5)]);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn creative_drop_and_slot_edits_follow_connection_features() {
+        use std::sync::Arc;
+
+        with_game(|game| {
+            let (mut reader, _writer) = connect_menu_test(game);
+            creative_player(game);
+            let mut items = game.items().clone();
+            Arc::make_mut(&mut items.items)
+                .get_mut("minecraft:stone")
+                .unwrap()
+                .required_features = vec!["minecraft:redstone_experiments".into()];
+            game.server_items = Some(Arc::new(items));
+            game.level.enabled_features = [
+                "minecraft:vanilla".to_string(),
+                "minecraft:redstone_experiments".to_string(),
+            ]
+            .into();
+            let stone = ItemStack::new("minecraft:stone", 2);
+            game.inventory[0] = Some(stone.clone());
+            game.send_creative_slots();
+            game.inventory[1] = Some(stone.clone());
+            game.remote_send_state(0);
+            game.carried = Some(stone.clone());
+            game.throw_click(true, Input::Pickup);
+            assert!(creative_edits(game, &mut reader).is_empty());
+
+            game.remote.as_mut().unwrap().features = game.level.enabled_features.clone();
+            game.inventory[2] = Some(stone);
+            game.send_creative_slots();
+            game.throw_click(false, Input::Pickup);
+            assert_eq!(creative_edits(game, &mut reader), [(38, 2), (-1, 1)]);
+            game.carried = Some(ItemStack::new("minecraft:dirt", 63));
+            for _ in 0..63 {
+                game.throw_click(true, Input::Pickup);
+            }
+            assert_eq!(creative_edits(game, &mut reader), vec![(-1, 1); 63]);
+        });
+    }
+
+    /// `ClientPacketListener.handlePlayerCombatKill` opens the death screen without
+    /// closing an open container menu, and `handleRespawn` closes it once for its
+    /// window id before building the replacement player.
+    #[test]
+    #[ignore = "daily"]
+    fn death_leaves_open_container_and_respawn_closes_it_once() {
+        use horizon_core::nbt::Tag;
+
+        with_game(|game| {
+            let (mut reader, _writer) = connect_menu_test(game);
+            let spawn = spawn_menu_test(game);
+            game.handle_packet(C::PlayerPosition(play::PlayerPosition {
+                teleport: 1,
+                position: [0.5, 65.0, 0.5],
+                delta: [0.0; 3],
+                yaw: 0.0,
+                pitch: 0.0,
+                relatives: 0,
+            }))
+            .unwrap();
+            assert!(game.player.is_some());
+            reader
+                .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+                .unwrap();
+            let closed_windows = |reader: &mut horizon_protocol::connection::ConnReader| {
+                let mut windows = Vec::new();
+                while let Ok((id, body)) = reader.recv() {
+                    if let Ok(S::ContainerClose(close)) = S::decode(id, &body) {
+                        windows.push(close.container);
+                    }
+                }
+                windows
+            };
+            let chest = game
+                .remote
+                .as_ref()
+                .unwrap()
+                .builtin
+                .get("minecraft:menu")
+                .unwrap()
+                .id("minecraft:generic_9x3")
+                .unwrap();
+            closed_windows(&mut reader);
+
+            for with_chat in [false, true] {
+                game.handle_packet(C::OpenScreen(play::OpenScreen {
+                    container: 12,
+                    menu: chest,
+                    title: Tag::String("Chest".into()),
+                }))
+                .unwrap();
+                assert_eq!(game.screen, Screen::Inventory);
+                assert_eq!(
+                    game.remote
+                        .as_ref()
+                        .and_then(|r| r.menu.as_ref().map(|(id, _)| *id)),
+                    Some(12)
+                );
+                if with_chat {
+                    game.begin_chat_screen("draft", false);
+                    assert_eq!(game.screen, Screen::Chat);
+                }
+                // Death opens the death screen without closing the open chest.
+                game.handle_packet(C::PlayerCombatKill(play::PlayerCombatKill {
+                    id: 7,
+                    message: Tag::String("died".into()),
+                }))
+                .unwrap();
+                assert_eq!(game.screen, Screen::Dead);
+                assert!(
+                    closed_windows(&mut reader).is_empty(),
+                    "death sends no ContainerClose (with_chat={with_chat})"
+                );
+                // Respawn closes the open chest once for its window id.
+                game.handle_packet(C::Respawn(play::Respawn {
+                    spawn: spawn.clone(),
+                    keep: 0,
+                }))
+                .unwrap();
+                assert_eq!(
+                    closed_windows(&mut reader),
+                    vec![12],
+                    "respawn closes the chest once (with_chat={with_chat})"
+                );
+                assert!(game.remote.as_ref().unwrap().menu.as_ref().is_none());
+                assert_eq!(game.screen, Screen::Playing);
+            }
+
+            // Respawning with no container open sends no ContainerClose.
+            game.handle_packet(C::Respawn(play::Respawn { spawn, keep: 0 }))
+                .unwrap();
+            assert!(closed_windows(&mut reader).is_empty());
+        });
     }
 }

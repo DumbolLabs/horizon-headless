@@ -133,8 +133,8 @@ pub(super) fn rewrite_dependencies(
                 // The build always supplies the SDK, so no feature can switch it off. Taking a
                 // local crate's optional one out would leave its `dep:` and `/` entries in
                 // `[features]` naming a dependency the manifest no longer has, which Cargo
-                // rejects. The root crate may keep one: its `[features]` are refused outright
-                // (`prebuilt`), so nothing can name it, and existing mods keep building.
+                // rejects. The root crate may keep one: `prebuilt` first refuses its feature
+                // entries that refer to the SDK, so existing mods keep building.
                 if local && dep.get("optional").and_then(toml::Value::as_bool) == Some(true) {
                     return Err(crate::i18n::trf(
                         "{manifest}: {key} can't be optional; the build always supplies the mod API",
@@ -204,6 +204,10 @@ pub(super) fn generate(bundle: &Bundle, update: bool) -> Result<(), String> {
     let work = tempfile::tempdir_in(super::root()).map_err(|e| e.to_string())?;
     stage(bundle, work.path())?;
     let rust = crate::rust_toolchain::install(|_| {})?;
+    // Cargo resolves in the Cargo home: a moved one is held while it does, as a build holds it
+    // (#16702), so another build folder's cleanup leaves it.
+    let _cargo_home =
+        crate::rust_toolchain::share_moved_cargo_home().map_err(super::cache_error)?;
     let command = super::cargo(&rust, work.path(), "generate-lockfile");
     super::run(command, "Resolving registry dependency pins", |_| {})?;
     let text = super::read_lock(work.path())?;
@@ -413,10 +417,16 @@ mod tests {
         write_helper(
             "api={package='horizon-mod-api',path='../../../.horizon/sdk/api/crates/horizon-mod-api',optional=true}\n[features]\nwith-api=['dep:api']",
         );
-        let error = rewrite("src/crates/helper").0.unwrap_err();
+        // Named as staging names it: the crate's folder with the platform's separators.
+        let crate_dir: PathBuf = ["src", "crates", "helper"].iter().collect();
+        let error = rewrite(crate_dir.to_str().unwrap()).0.unwrap_err();
+        let manifest = crate_dir.join("Cargo.toml");
         assert_eq!(
             error,
-            "src/crates/helper/Cargo.toml: api can't be optional; the build always supplies the mod API"
+            format!(
+                "{}: api can't be optional; the build always supplies the mod API",
+                manifest.display()
+            )
         );
         assert_eq!(stage(&bundle, output.path()).unwrap_err(), error);
         write_helper("itoa='1'");
@@ -454,10 +464,11 @@ mod tests {
         let error =
             proc_macro("horizon-mod-api={path='../../../.horizon/sdk/api/crates/horizon-mod-api'}")
                 .unwrap_err();
-        assert!(
-            error.starts_with("src/crates/helper: a proc-macro crate can't depend on the mod API"),
-            "{error}"
+        let refused = format!(
+            "{}: a proc-macro crate can't depend on the mod API",
+            crate_dir.display()
         );
+        assert!(error.starts_with(&refused), "{error}");
         proc_macro("itoa='1'").unwrap();
 
         // The root crate still names its SDK from the mod's folder, and queues its local crates.

@@ -47,7 +47,7 @@ impl Game<'_> {
             }
             _ => return false,
         };
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
         true
     }
 
@@ -65,9 +65,35 @@ impl Game<'_> {
         };
         frame.rotation = (rotation % 8) as i8;
         let pos = frame.pos;
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
         self.frame_output_changed(pos);
         true
+    }
+    /// Item frames and paintings whose boxes meet `bounds`, in list order.
+    pub(super) fn append_hanging_query_ids(
+        &self,
+        bounds: horizon_core::geometry::Aabb,
+        ids: &mut Vec<u32>,
+    ) {
+        use horizon_core::geometry::{Aabb, Vec3};
+        let meets = |(lo, hi): ([f64; 3], [f64; 3])| {
+            bounds.intersects(Aabb::new(
+                Vec3::new(lo[0], lo[1], lo[2]),
+                Vec3::new(hi[0], hi[1], hi[2]),
+            ))
+        };
+        ids.extend(
+            self.item_frames
+                .iter()
+                .filter(|f| f.id != 0 && meets(f.bounds()))
+                .map(|f| f.id),
+        );
+        ids.extend(
+            self.paintings
+                .iter()
+                .filter(|p| p.id != 0 && meets(p.bounds()))
+                .map(|p| p.id),
+        );
     }
 }
 

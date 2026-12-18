@@ -119,6 +119,8 @@ impl WasmMod {
         encode: impl FnOnce(&mut Writer),
         decode: impl FnOnce(&mut Reader<'_>) -> Result<R, WireError>,
     ) -> Option<R> {
+        static INSTALL_HOOKS: std::sync::Once = std::sync::Once::new();
+        INSTALL_HOOKS.call_once(|| guest::set_test_hooks(&Mod));
         // Each mock Cx models a fresh store; real stores own their guest string table.
         guest::reset_static_strings();
         let mut cx = Box::new(boundary::Cx::default());
@@ -205,10 +207,6 @@ impl LoopContext for Context {
     fn mod_recipe_property_contains(&self, _: &str, _: mod_api::ItemKey) -> bool {
         false
     }
-}
-#[unsafe(no_mangle)]
-fn __horizon_mod_hooks() -> Box<dyn Hooks> {
-    Box::new(Mod)
 }
 #[derive(Debug)]
 struct Piece;
@@ -1397,6 +1395,12 @@ fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeba
     mod_api::__private::initialize().unwrap();
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
     use mod_api::*;
+    struct NoopBlockProvider;
+    impl<T: ?Sized> BlockCapabilityProvider<T> for NoopBlockProvider {
+        fn provide(&self, _: &mut dyn ServerHost, _: BlockSide) -> Option<Box<T>> {
+            None
+        }
+    }
     struct Table;
     impl CapabilityProviders for Table {}
     impl BlocksCapabilityProviders for Table {
@@ -1412,9 +1416,7 @@ fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeba
                 (Some(_), None) => {
                     *index += 1;
                     Some((
-                        BlockProviderOf::EnergyHandler(Arc::new(
-                            |_: &mut dyn ServerHost, _: BlockSide| None::<Box<dyn EnergyHandler>>,
-                        )),
+                        BlockProviderOf::EnergyHandler(Arc::new(NoopBlockProvider)),
                         "test:block",
                         true,
                     ))
@@ -1422,11 +1424,7 @@ fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeba
                 (None, Some(_)) => {
                     *index += 4;
                     Some((
-                        BlockProviderOf::ResourceHandlerItemResource(Arc::new(
-                            |_: &mut dyn ServerHost, _: BlockSide| {
-                                None::<Box<dyn ResourceHandler<ItemResource>>>
-                            },
-                        )),
+                        BlockProviderOf::ResourceHandlerItemResource(Arc::new(NoopBlockProvider)),
                         "test:plain_block",
                         false,
                     ))

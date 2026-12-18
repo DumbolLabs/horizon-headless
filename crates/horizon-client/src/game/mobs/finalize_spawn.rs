@@ -44,8 +44,21 @@ impl finalize::FinalizeLevel for FinalizeGame<'_, '_> {
         biome_or_plains(self.biome_name(pos))
     }
     fn biome_tag(&self, tag: &str, pos: [i32; 3]) -> bool {
-        self.biome_name(pos)
-            .is_some_and(|b| self.game.res.mob_data().biome_has(tag, &b))
+        let Some(biome) = self.biome_name(pos) else {
+            return false;
+        };
+        // The world's packs' biome tags over the game's own, as the server binds
+        // them: a pack's variant may name a tag only its pack defines.
+        if let Some(tags) = self
+            .game
+            .world_tables
+            .as_ref()
+            .and_then(|t| t.pack_tags.get("worldgen/biome"))
+        {
+            let tag = horizon_client::mobs::pack_variants::qualified(tag);
+            return tags.get(&tag).is_some_and(|t| t.contains(&biome));
+        }
+        self.game.res.mob_data().biome_has(tag, &biome)
     }
     fn structures_with_piece_at(&self, pos: [i32; 3]) -> Vec<String> {
         self.game.structures_at(pos)
@@ -91,12 +104,12 @@ impl finalize::FinalizeLevel for FinalizeGame<'_, '_> {
         self.game.finalize_spawn_event_result(mob, reason)
     }
     fn create(&mut self, kind: &str, _: Reason) -> Option<Mob> {
+        let t = self.game.res.mob_types().get(kind)?.clone();
         if self.game.world.health_rules.difficulty == Difficulty::Peaceful
-            && !finalize::allowed_in_peaceful(kind)
+            && !t.allowed_in_peaceful()
         {
             return None;
         }
-        let t = self.game.res.mob_types().get(kind)?.clone();
         self.game.next_entity += 1;
         Some(Mob::new(self.game.next_entity, t, Vec3::ZERO, 0.0))
     }
@@ -105,10 +118,20 @@ impl finalize::FinalizeLevel for FinalizeGame<'_, '_> {
     }
 }
 
+impl super::natural_spawning::SpawnHost<'_> {
+    pub(super) fn allowed_in_peaceful(&self, entity: &str, s: Species) -> bool {
+        self.mob_types.get(entity).map_or_else(
+            || horizon_client::mobs::spawn_rules::allowed_in_peaceful(s),
+            |t| t.allowed_in_peaceful(),
+        )
+    }
+}
+
 impl Game<'_> {
-    /// `DimensionType.moonPhase` at the level's day time.
+    /// `EnvironmentAttributes.MOON_PHASE` at the level's day time: the full moon
+    /// where the level's dimension has no `minecraft:moon` timeline.
     pub(super) fn finalize_moon_phase(&self) -> usize {
-        (self.world.day_time.div_euclid(24000).rem_euclid(8)) as usize
+        self.dimension_type().moon_phase(self.world.day_time)
     }
     /// The level's game time (`Level.getDayTime`).
     pub(super) fn finalize_game_time(&self) -> i64 {
@@ -132,13 +155,23 @@ impl Game<'_> {
     pub(super) fn finalize_halloween(&self) -> bool {
         finalize::is_halloween()
     }
+    /// The world's variant registries (its packs' over the game's own), or the
+    /// game's when no world tables are loaded.
+    pub(in crate::game) fn spawn_registries(
+        &self,
+    ) -> &horizon_client::mobs::finalize::SpawnRegistries {
+        match &self.world_tables {
+            Some(tables) => &tables.spawn_registries,
+            None => self.res.spawn_registries(),
+        }
+    }
     /// The tables a finalizeSpawn `Ctx` borrows: the variant registries, the
     /// enchantments and items its gear rolls need, and `EntityTypes.CAMEL_HUSK`'s
     /// dimensions if the table has the type.
     pub(super) fn finalize_spawn_data(&self) -> finalize::SpawnData<'_> {
         let game = self;
         finalize::SpawnData {
-            registries: game.res.spawn_registries(),
+            registries: game.spawn_registries(),
             enchantments: &world_stations!(game).enchantments,
             items: world_items!(game),
             camel_husk_size: game

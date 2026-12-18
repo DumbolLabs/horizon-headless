@@ -1,20 +1,21 @@
 //! Typed reads of data maps (NeoForge's `DataMapType` and `IWithData.getData`): the value the
 //! server's data packs and mods' files gave a registry entry, after every pack was applied.
 use crate::{
-    AttachmentCodec, AttachmentError, AttachmentType, Backend, BiomeKey, BlockEntityTypeKey, BlockKey, DataMapType,
-    EffectKey, EnchantmentKey, EntityTypeKey, FluidKey, Holder, Host, ItemKey, NoBackend,
+    AttachmentCodec, AttachmentError, AttachmentType, Backend, BiomeKey, BlockEntityTypeKey,
+    BlockKey, DataMapEntryKey, DataMapMerger, DataMapRemover, DataMapSync, DataMapType, EffectKey,
+    EnchantmentKey, EntityTypeKey, FluidKey, Holder, Host, Identifier, ItemKey, NoBackend,
     ProfessionKey, ServerHost,
 };
 use horizon_core::nbt::{Limits, NamedTag, Tag};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A data map a mod registers and reads, typed (NeoForge's `DataMapType<R, T>`): its id, the
 /// registry its entries are in (through [`DataMap::Entry`]), and how a value decodes.
 ///
 /// Builtin maps are already registered. They return canonical codec NBT compounds,
-/// including Float distances (with infinity preserved) and Int frequencies. This store
-/// is server-only, shared by native and wasm hosts, not network-synced to clients.
-/// Mod-defined maps retain the JSON-to-NBT mapping below.
+/// including Float distances (with infinity preserved) and Int frequencies. Mod-defined
+/// maps retain the JSON-to-NBT mapping below and may opt into client sync through
+/// [`DataMap::sync`] / [`DataMapType::sync`].
 ///
 /// Register a mod-defined map in `data_map_types` with [`DataMap::ty`], then read an entry's value with its
 /// key's `data` ([`ItemKey::data`], [`EntityTypeKey::data`]...), or by name with
@@ -54,12 +55,30 @@ pub trait DataMap {
     fn id(&self) -> &str;
     /// Decode an entry's value, refusing one of another shape.
     fn decode(&self, value: &Tag) -> Option<Self::Value>;
-    /// The type to push in `data_map_types`: this map's id, for its entries' registry.
+    /// How layered files merge values for the same entry.
+    fn merger(&self) -> DataMapMerger {
+        DataMapMerger::Replace
+    }
+    /// How a file's `remove` list removes values for an entry.
+    fn remover(&self) -> DataMapRemover {
+        DataMapRemover::WholeEntry
+    }
+    /// How entry keys in the map's JSON files are resolved.
+    fn entry_key(&self) -> DataMapEntryKey {
+        DataMapEntryKey::RegistryId
+    }
+    /// Whether and how the server syncs this map to clients.
+    fn sync(&self) -> DataMapSync {
+        DataMapSync::ServerOnly
+    }
+    /// The type to push in `data_map_types`: this map's id, for its entries' registry,
+    /// carrying its merger, remover, entry-key and sync choices.
     fn ty(&self) -> DataMapType {
-        DataMapType {
-            id: self.id().to_owned(),
-            registry: <Self::Entry as entry::Entry>::REGISTRY.to_owned(),
-        }
+        DataMapType::new(self.id(), <Self::Entry as entry::Entry>::REGISTRY)
+            .merger(self.merger())
+            .remover(self.remover())
+            .entry_key(self.entry_key())
+            .sync(self.sync())
     }
 }
 
@@ -184,7 +203,7 @@ impl ProfessionKey {
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
 pub enum DataMapError {
-    /// No data maps are loaded here: a client (data maps are not synced to clients), a server
+    /// No data maps are loaded here: a client with no synced data maps, a server
     /// before its world's data first loads, or a host with no game behind it.
     Unavailable,
     /// No mod registered the map for the entry's registry in the current data load
@@ -243,6 +262,188 @@ pub fn data_map_entries(
     backend.data_map_entries(registry, map)
 }
 
+/// Read-only registry and tag view for inspecting or merging raw data-map values.
+///
+/// Supports both the map's own entry registry ([`DataMapContext::registry`]) and
+/// cross-registry lookups (for example, an item-keyed map whose values reference
+/// another registry's entries or `#tag` holder sets).
+pub trait DataMapContext {
+    /// The canonical identifier of the map's own entry registry.
+    fn registry(&self) -> &Identifier;
+
+    /// Whether `entry` is a known entry of `registry` in the active registry tables.
+    fn contains_entry(&self, registry: &Identifier, entry: &Identifier) -> bool;
+
+    /// The members of `tag` in `registry` in holder order.
+    ///
+    /// Returns `Some(members)` for any bound tag (including `Some(vec![])` for a bound
+    /// empty tag), and `None` for an unbound tag or unknown registry.
+    fn tag_members(&self, registry: &Identifier, tag: &Identifier) -> Option<Vec<Identifier>>;
+
+    /// Expand a holder-set value (`#tag`, an admitted direct entry ID, or a list) in `registry`,
+    /// preserving order and deduplicating first occurrences.
+    ///
+    /// Returns `None` when `value` references an unbound tag, an unknown direct ID, or has an
+    /// invalid shape.
+    fn holder_set(&self, registry: &Identifier, value: &Tag) -> Option<Vec<Identifier>> {
+        expand_holder_set(self, registry, value)
+    }
+}
+
+fn push_unique(seen: &mut BTreeSet<Identifier>, out: &mut Vec<Identifier>, id: Identifier) {
+    if seen.insert(id.clone()) {
+        out.push(id);
+    }
+}
+
+fn expand_holder_ref<C: DataMapContext + ?Sized>(
+    ctx: &C,
+    registry: &Identifier,
+    text: &str,
+    seen: &mut BTreeSet<Identifier>,
+    out: &mut Vec<Identifier>,
+) -> Option<()> {
+    if let Some(tag) = text.strip_prefix('#') {
+        let tag_id = Identifier::parse(tag).ok()?;
+        let members = ctx.tag_members(registry, &tag_id)?;
+        for member in members {
+            push_unique(seen, out, member);
+        }
+        return Some(());
+    }
+    let entry_id = Identifier::parse(text).ok()?;
+    if !ctx.contains_entry(registry, &entry_id) {
+        return None;
+    }
+    push_unique(seen, out, entry_id);
+    Some(())
+}
+
+fn expand_holder_set<C: DataMapContext + ?Sized>(
+    ctx: &C,
+    registry: &Identifier,
+    value: &Tag,
+) -> Option<Vec<Identifier>> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    match value {
+        Tag::String(text) => {
+            let text = text.to_string().ok()?;
+            expand_holder_ref(ctx, registry, &text, &mut seen, &mut out)?;
+            Some(out)
+        }
+        Tag::List(items) => {
+            for item in items {
+                let Tag::String(text) = item else {
+                    return None;
+                };
+                let text = text.to_string().ok()?;
+                expand_holder_ref(ctx, registry, &text, &mut seen, &mut out)?;
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// A read-only [`DataMapContext`] backed by a live [`Host`], built with [`data_map_context`].
+// no wire: borrows the active host backend for read-only registry and tag queries.
+// exhaustive: fields are private; constructed only through `data_map_context`.
+pub struct HostDataMapContext<'a> {
+    backend: &'a dyn Backend,
+    registry: Identifier,
+}
+
+impl DataMapContext for HostDataMapContext<'_> {
+    fn registry(&self) -> &Identifier {
+        &self.registry
+    }
+
+    fn contains_entry(&self, registry: &Identifier, entry: &Identifier) -> bool {
+        self.backend
+            .data_map_contains_entry(&registry.to_string(), &entry.to_string())
+            .unwrap_or(false)
+    }
+
+    fn tag_members(&self, registry: &Identifier, tag: &Identifier) -> Option<Vec<Identifier>> {
+        self.backend
+            .data_map_tag_members(&registry.to_string(), &tag.to_string())
+            .ok()
+            .flatten()
+    }
+}
+
+/// Build a read-only [`DataMapContext`] for data map `map` of `registry` against `host`.
+///
+/// Returns [`DataMapError::Unavailable`] when data maps are not loaded on `host`, and
+/// [`DataMapError::UnknownType`] when `map` is not registered for `registry`.
+pub fn data_map_context<'a>(
+    host: &'a dyn Host,
+    registry: &str,
+    map: &str,
+) -> Result<HostDataMapContext<'a>, DataMapError> {
+    let backend = crate::backend_of(host).ok_or_else(DataMapError::no_backend)?;
+    let registry = backend.data_map_registry(registry, map)?;
+    Ok(HostDataMapContext { backend, registry })
+}
+
+/// Why one entry yielded by [`data_map_decoded_entries`] could not be decoded.
+// no wire: yielded in-process by the decoded-entries iterator; entries cross as Tag values, never this error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DataMapEntryDecodeError {
+    /// The full id (or literal key) of the offending entry.
+    pub entry: String,
+}
+
+/// Typed iterator over every entry of a [`DataMap`], in id order.
+///
+/// Each item yields `Ok((entry_id, decoded_value))`, or `Err(DataMapEntryDecodeError { entry })`
+/// when [`DataMap::decode`] returns `None`. An undecodable entry is reported as its own error
+/// item without stopping the walk, so remaining entries still arrive.
+// no wire: a borrowed in-process iterator over entries already fetched through the host; it is never serialized.
+// exhaustive: its fields are private, so mods cannot build or destructure it
+pub struct DataMapDecodedEntries<'a, M: DataMap> {
+    map: &'a M,
+    entries: std::vec::IntoIter<(String, Tag)>,
+}
+
+impl<M: DataMap> Iterator for DataMapDecodedEntries<'_, M> {
+    type Item = Result<(String, M::Value), DataMapEntryDecodeError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (entry, raw) = self.entries.next()?;
+        Some(match self.map.decode(&raw) {
+            Some(value) => Ok((entry, value)),
+            None => Err(DataMapEntryDecodeError { entry }),
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.entries.size_hint()
+    }
+}
+
+impl<M: DataMap> ExactSizeIterator for DataMapDecodedEntries<'_, M> {}
+impl<M: DataMap> std::iter::FusedIterator for DataMapDecodedEntries<'_, M> {}
+
+/// Read every entry of `map`, decoded, in id order.
+///
+/// Returns `Err(DataMapError)` when data maps are unavailable or `map` was not registered for
+/// its registry. Otherwise returns a typed iterator that yields each entry in id order and
+/// reports any undecodable entry as its own `Err(DataMapEntryDecodeError)` item without
+/// stopping the walk.
+pub fn data_map_decoded_entries<'a, M: DataMap>(
+    host: &dyn Host,
+    map: &'a M,
+) -> Result<DataMapDecodedEntries<'a, M>, DataMapError> {
+    let entries = data_map_entries(host, <M::Entry as entry::Entry>::REGISTRY, map.id())?;
+    Ok(DataMapDecodedEntries {
+        map,
+        entries: entries.into_iter(),
+    })
+}
+
 /// Why a data map could not be projected into a client-safe value.
 // no wire: a server-side read and attachment write failure, never sent to a client.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,14 +489,11 @@ pub fn project_data_map<M: DataMap>(
     host: &dyn Host,
     map: &M,
 ) -> Result<BTreeMap<String, M::Value>, DataMapProjectionError> {
-    let entries = data_map_entries(host, &map.ty().registry, map.id())?;
     let mut projected = BTreeMap::new();
-    for (entry, value) in entries {
-        let decoded = map
-            .decode(&value)
-            .ok_or_else(|| DataMapProjectionError::Malformed {
-                entry: entry.clone(),
-            })?;
+    for item in data_map_decoded_entries(host, map)? {
+        let (entry, decoded) = item.map_err(|error| DataMapProjectionError::Malformed {
+            entry: error.entry,
+        })?;
         projected.insert(entry, decoded);
     }
     Ok(projected)
@@ -304,7 +502,10 @@ pub fn project_data_map<M: DataMap>(
 /// The bytes an attachment value takes when the engine encodes its sync
 /// message. A value too large for the connection is never written, so other
 /// pending changes for the holder still reach clients.
-fn encoded_projection_len<T>(codec: &AttachmentCodec<T>, value: &T) -> Result<usize, AttachmentError> {
+fn encoded_projection_len<T>(
+    codec: &AttachmentCodec<T>,
+    value: &T,
+) -> Result<usize, AttachmentError> {
     let compound = (codec.encode)(value)?;
     let named = NamedTag {
         name: "".into(),
@@ -428,9 +629,48 @@ mod tests {
                 ("minecraft:item", "test:emc") => Ok(vec![
                     ("test:coal".into(), Tag::Int(10)),
                     ("test:stick".into(), Tag::String("ten".into())),
+                    ("test:zinc".into(), Tag::Long(25)),
                 ]),
                 _ => Err(DataMapError::UnknownType),
             }
+        }
+        fn data_map_registry(&self, registry: &str, map: &str) -> Result<Identifier, DataMapError> {
+            let canonical = Identifier::parse(registry).map_err(|_| DataMapError::UnknownType)?;
+            match (canonical.to_string().as_str(), map) {
+                ("minecraft:item", "test:emc") | ("minecraft:block", "test:hardness") => {
+                    Ok(canonical)
+                }
+                _ => Err(DataMapError::UnknownType),
+            }
+        }
+        fn data_map_contains_entry(
+            &self,
+            registry: &str,
+            entry: &str,
+        ) -> Result<bool, DataMapError> {
+            Ok(matches!(
+                (registry, entry),
+                (
+                    "minecraft:item",
+                    "test:coal" | "test:stick" | "minecraft:oak_log"
+                ) | ("minecraft:block", "test:stone" | "test:dirt")
+                    | ("mekanism:module", "mekanism:laser" | "mekanism:vision")
+            ))
+        }
+        fn data_map_tag_members(
+            &self,
+            registry: &str,
+            tag: &str,
+        ) -> Result<Option<Vec<Identifier>>, DataMapError> {
+            let ids = |list: &[&str]| list.iter().map(|s| Identifier::parse(s).unwrap()).collect();
+            Ok(match (registry, tag) {
+                ("minecraft:item", "test:fuels") => Some(ids(&["test:stick", "test:coal"])),
+                ("minecraft:item", "test:empty") => Some(Vec::new()),
+                ("mekanism:module", "mekanism:all_modules") => {
+                    Some(ids(&["mekanism:vision", "mekanism:laser"]))
+                }
+                _ => None,
+            })
         }
     }
     impl crate::host::keys::KeysBackend for Maps {
@@ -582,14 +822,29 @@ mod tests {
 
     #[test]
     fn a_maps_type_names_its_entries_registry() {
-        assert_eq!(
-            Emc.ty(),
-            DataMapType {
-                id: "test:emc".into(),
-                registry: "minecraft:item".into(),
-            }
-        );
+        assert_eq!(Emc.ty(), DataMapType::new("test:emc", "minecraft:item"));
         assert_eq!(Hardness.ty().registry, "minecraft:block");
+    }
+
+    #[test]
+    fn decoded_entries_yields_in_order_and_reports_malformed_items_without_stopping() {
+        let items: Vec<_> = data_map_decoded_entries(&Maps, &Emc)
+            .expect("registered map")
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                Ok(("test:coal".into(), 10)),
+                Err(DataMapEntryDecodeError {
+                    entry: "test:stick".into(),
+                }),
+                Ok(("test:zinc".into(), 25)),
+            ]
+        );
+        assert!(matches!(
+            data_map_decoded_entries(&Bare, &Emc),
+            Err(DataMapError::Unavailable)
+        ));
     }
 
     #[test]
@@ -606,5 +861,97 @@ mod tests {
             data_map_entries(&Bare, "minecraft:block", "test:hardness"),
             Err(DataMapError::Unavailable)
         );
+    }
+
+    #[test]
+    fn context_supplies_registry_identity_entry_checks_and_holder_sets() {
+        let id = |s: &str| Identifier::parse(s).unwrap();
+        assert_eq!(
+            data_map_context(&Bare, "minecraft:item", "test:emc").err(),
+            Some(DataMapError::Unavailable)
+        );
+        assert_eq!(
+            data_map_context(&Maps, "minecraft:item", "test:unregistered").err(),
+            Some(DataMapError::UnknownType)
+        );
+
+        let ctx = data_map_context(&Maps, "item", "test:emc").expect("registered map");
+        assert_eq!(ctx.registry(), &id("minecraft:item"));
+
+        // Same-registry and cross-registry entry checks.
+        let items = ctx.registry().clone();
+        let modules = id("mekanism:module");
+        assert!(ctx.contains_entry(&items, &id("test:coal")));
+        assert!(!ctx.contains_entry(&items, &id("test:missing")));
+        assert!(ctx.contains_entry(&modules, &id("mekanism:laser")));
+        assert!(!ctx.contains_entry(&modules, &id("mekanism:missing")));
+
+        // Tag members preserve holder order and distinguish bound empty tags from unbound tags.
+        assert_eq!(
+            ctx.tag_members(&items, &id("test:fuels")),
+            Some(vec![id("test:stick"), id("test:coal")])
+        );
+        assert_eq!(ctx.tag_members(&items, &id("test:empty")), Some(vec![]));
+        assert_eq!(ctx.tag_members(&items, &id("test:unbound")), None);
+        assert_eq!(
+            ctx.tag_members(&modules, &id("mekanism:all_modules")),
+            Some(vec![id("mekanism:vision"), id("mekanism:laser")])
+        );
+
+        // Holder-set expansion: #tag, direct ID (including default minecraft namespace), lists with dedup.
+        assert_eq!(
+            ctx.holder_set(&items, &Tag::String("#test:fuels".into())),
+            Some(vec![id("test:stick"), id("test:coal")])
+        );
+        assert_eq!(
+            ctx.holder_set(&items, &Tag::String("#test:empty".into())),
+            Some(vec![])
+        );
+        assert_eq!(
+            ctx.holder_set(&items, &Tag::String("oak_log".into())),
+            Some(vec![id("minecraft:oak_log")])
+        );
+        assert_eq!(
+            ctx.holder_set(
+                &items,
+                &Tag::List(vec![
+                    Tag::String("#test:fuels".into()),
+                    Tag::String("test:coal".into()),
+                    Tag::String("minecraft:oak_log".into()),
+                ])
+            ),
+            Some(vec![
+                id("test:stick"),
+                id("test:coal"),
+                id("minecraft:oak_log"),
+            ])
+        );
+        assert_eq!(
+            ctx.holder_set(&modules, &Tag::String("#mekanism:all_modules".into())),
+            Some(vec![id("mekanism:vision"), id("mekanism:laser")])
+        );
+        assert_eq!(ctx.holder_set(&items, &Tag::List(vec![])), Some(vec![]));
+
+        // Unbound tags, unknown direct IDs, and invalid shapes return None.
+        assert_eq!(
+            ctx.holder_set(&items, &Tag::String("#test:unbound".into())),
+            None
+        );
+        assert_eq!(
+            ctx.holder_set(&items, &Tag::String("test:missing".into())),
+            None
+        );
+        assert_eq!(
+            ctx.holder_set(
+                &items,
+                &Tag::List(vec![
+                    Tag::String("test:coal".into()),
+                    Tag::String("test:missing".into()),
+                ])
+            ),
+            None
+        );
+        assert_eq!(ctx.holder_set(&items, &Tag::Int(42)), None);
+        assert_eq!(ctx.holder_set(&items, &Tag::List(vec![Tag::Int(1)])), None);
     }
 }

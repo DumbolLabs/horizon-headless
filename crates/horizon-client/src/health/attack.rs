@@ -1,14 +1,53 @@
 use super::{Attack, HurtSource, names_its_projectile};
 use crate::mobs::{Damage, DamageKind, Who};
 
+/// The living handle and direct entity of one damage source. `Who` is the
+/// level's handle, not a network id: a local player need not have an id.
+pub(crate) struct MobEntities {
+    pub causing: Option<Who>,
+    pub is_direct: bool,
+    pub living_direct: bool,
+    pub projectile: bool,
+}
+
 impl Attack {
+    /// `DamageSource.getEntity`: an explicit source names its own cause.
+    /// An implicit factory can run inside another hit (e.g. `magic()` during
+    /// projectile impact), so it keeps the living handle passed to it.
+    fn causing_entity(&self, damage: &Damage) -> Option<Who> {
+        if self.direct.is_some() {
+            self.living_cause.or(damage.attacker)
+        } else {
+            damage.attacker
+        }
+    }
+
+    /// `DamageSource.getDirectEntity` and `DamageSource.isDirect`: use the
+    /// projectile the source actually names, not one in an outer hit.
+    pub(crate) fn mob_entities(&self, damage: &Damage) -> MobEntities {
+        let hit = mob_source(damage, self);
+        let causing = self.causing_entity(damage);
+        let is_direct = hit.direct == hit.causing
+            && (hit.direct != 0
+                || self.direct_is_living
+                || (self.direct.is_none() && melee(damage.kind)));
+        MobEntities {
+            causing,
+            is_direct,
+            living_direct: (is_direct && causing.is_some())
+                || (self.direct_is_living && self.direct == Some(hit.direct)),
+            projectile: self.is_projectile(hit.direct),
+        }
+    }
+
+    fn is_projectile(&self, direct: i32) -> bool {
+        direct != 0 && self.projectile == Some(direct)
+    }
+
     /// `WitherBoss.hurtServer` / `Shulker.hurtServer`: test the direct entity's
     /// `AbstractArrow` family, independently of the damage type's name or tags.
     pub fn direct_is_arrow(&self, damage: &Damage) -> bool {
-        self.projectile_is_arrow
-            && self
-                .projectile
-                .is_some_and(|entity| entity != 0 && mob_source(damage, self).direct == entity)
+        self.projectile_is_arrow && self.is_projectile(mob_source(damage, self).direct)
     }
     /// `DamageSource.getWeaponItem`: melee's direct living entity or a projectile's saved weapon.
     pub fn weapon_of(&self, direct: i32) -> Option<&crate::items::ItemStack> {
@@ -50,7 +89,8 @@ impl Attack {
     }
 }
 /// The damage type id of a Horizon damage kind. `caused`: the source has a
-/// causing entity (only a blast asks).
+/// causing entity (a blast's and a fireball's type depend on it:
+/// `DamageSources.explosion`, `DamageSources.fireball`).
 pub fn damage_type(kind: DamageKind, caused: bool) -> &'static str {
     use crate::mobs::DamageKind as K;
     match kind {
@@ -63,7 +103,8 @@ pub fn damage_type(kind: DamageKind, caused: bool) -> &'static str {
         K::Arrow => "minecraft:arrow",
         K::Trident => "minecraft:trident",
         K::Thrown => "minecraft:thrown",
-        K::Fireball => "minecraft:fireball",
+        K::Fireball if caused => "minecraft:fireball",
+        K::Fireball => "minecraft:unattributed_fireball",
         K::Explosion if caused => "minecraft:player_explosion",
         K::Explosion => "minecraft:explosion",
         K::Fall => "minecraft:fall",
@@ -120,13 +161,16 @@ pub fn melee(kind: DamageKind) -> bool {
 /// the attacker in melee, or the projectile when this damage type names one
 /// (`arrow`, `wither_skull`). `magic()` does not, even during the impact.
 pub fn mob_source(damage: &Damage, attack: &Attack) -> HurtSource<'static> {
-    let causing = match damage.attacker {
+    let causing = match attack.causing_entity(damage) {
         Some(Who::Mob(id)) => id as i32,
         Some(Who::Player) => attack.attacker,
-        None if matches!(
-            damage.kind,
-            DamageKind::FallingBlock | DamageKind::FallingAnvil | DamageKind::FallingStalactite
-        ) =>
+        // Explicit sources can also name a nonliving cause (e.g. /damage by
+        // a projectile without `from`), which has no `Who` but still has an id.
+        None if attack.direct.is_some()
+            || matches!(
+                damage.kind,
+                DamageKind::FallingBlock | DamageKind::FallingAnvil | DamageKind::FallingStalactite
+            ) =>
         {
             attack.attacker
         }

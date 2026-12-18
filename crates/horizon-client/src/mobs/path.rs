@@ -11,6 +11,7 @@ use crate::chunk::Chunk;
 use crate::fast_hash::FxHashMap;
 use horizon_core::geometry::{Aabb, Vec3};
 use horizon_core::position::BlockPos;
+use horizon_core::random::{EntityRandom, RandomSource};
 use horizon_world::registry::BlockStateId;
 use smallvec::SmallVec;
 use std::cell::Cell;
@@ -21,16 +22,19 @@ pub use mod_api::PathType;
 pub const PATH_TYPES: usize = PathType::COUNT;
 const _: () = assert!(PathType::COUNT <= u32::BITS as usize);
 
-/// Pre-checked view of the `#minecraft:fire` block tag so `check_neighbours`
-/// avoids 24 HashMap + HashSet string lookups per node on the vanilla tag.
-#[derive(Clone, Copy)]
+/// Borrowed for one search (or one standalone neighbour scan). A new tag map
+/// or state table always starts with fresh membership answers.
 enum FireTag<'a> {
     /// Exact vanilla tag: `{"minecraft:fire", "minecraft:soul_fire"}`.
     Vanilla,
     /// Tag is absent or empty.
     Empty,
-    /// Custom datapack or fixture tag; checked directly per block name.
-    Custom(&'a HashSet<String>),
+    /// A few states (e.g. air and the floor) recur across most of the 24
+    /// neighbour reads. Cache both hits and misses without a registry-sized table.
+    Custom {
+        names: &'a HashSet<String>,
+        slots: [Cell<u64>; 8],
+    },
 }
 impl<'a> FireTag<'a> {
     #[inline]
@@ -45,7 +49,31 @@ impl<'a> FireTag<'a> {
             {
                 Self::Vanilla
             }
-            Some(set) => Self::Custom(set),
+            Some(names) => Self::Custom {
+                names,
+                slots: [const { Cell::new(u64::MAX) }; 8],
+            },
+        }
+    }
+
+    #[inline]
+    fn contains(&self, w: &MobWorld<'_>, state: BlockStateId, flags: u8) -> bool {
+        match self {
+            Self::Vanilla => flags & data::ADJ_VANILLA_FIRE != 0,
+            Self::Empty => false,
+            Self::Custom { names, slots } => {
+                // Full u32 id above the membership bit. Even u32::MAX cannot
+                // match an empty slot; a collision just replaces the old entry.
+                let slot = &slots[state.0 as usize % slots.len()];
+                let entry = slot.get();
+                let id = u64::from(state.0);
+                if entry >> 1 == id {
+                    return entry & 1 != 0;
+                }
+                let member = names.contains(&*w.facts.get(state).name);
+                slot.set((id << 1) | u64::from(member));
+                member
+            }
         }
     }
 }
@@ -130,8 +158,40 @@ impl MobWorld<'_> {
     /// A mod's supplied path is classified through here, so every block step
     /// saturates: a finite coordinate at `i32::MIN` or `i32::MAX` is never
     /// refused, and never overflows a checked build either (arismoko/horizon#4443).
+    ///
+    /// Keep raw lookups in vanilla order, including after silent writes
+    /// followed by eviction. Only the final neighbour scan is memoized.
     pub fn path_type_static(&self, x: i32, y: i32, z: i32) -> PathType {
-        let t = self.path_type_from_state(x, y, z);
+        self.path_type_static_given(x, y, z, None)
+    }
+    /// [`Self::path_type_static`] for a cell whose state the caller already
+    /// fetched (and has not let change since): the classification compute
+    /// reads that state instead of looking the cell up again. The cache key,
+    /// the hooks asked and the neighbour scan are the same.
+    pub fn path_type_static_with_state(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        state: BlockStateId,
+    ) -> PathType {
+        self.path_type_static_given(x, y, z, Some(state))
+    }
+    fn path_type_static_given(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        given: Option<BlockStateId>,
+    ) -> PathType {
+        let t = match given {
+            Some(state) => self.world.cached_path_type(BlockPos::new(x, y, z), || {
+                self.mob_hooks
+                    .and_then(|hooks| hooks.block_path_type(state, [x, y, z]))
+                    .unwrap_or_else(|| self.data.path_type(state))
+            }),
+            None => self.path_type_from_state(x, y, z),
+        };
         if t == PathType::Open && y > self.world.bottom_y() {
             match self.path_type_from_state(x, y.saturating_sub(1), z) {
                 PathType::Open | PathType::Water | PathType::Lava | PathType::Walkable => {
@@ -143,11 +203,24 @@ impl MobWorld<'_> {
                 PathType::PowderSnow => PathType::OnTopOfPowderSnow,
                 PathType::DamageCautious => PathType::DamageCautious,
                 PathType::Trapdoor => PathType::OnTopOfTrapdoor,
+                _ if self.caches_walk_path_type(&FireTag::of(self.block_tags)) => self
+                    .world
+                    .cached_static_path_type(BlockPos::new(x, y, z), || {
+                        self.check_neighbours(x, y, z, PathType::Walkable)
+                    }),
                 _ => self.check_neighbours(x, y, z, PathType::Walkable),
             }
         } else {
             t
         }
+    }
+    /// Whether the static walk type depends only on blocks (no positional
+    /// path-type hooks and the exact vanilla `#minecraft:fire` tag).
+    fn caches_walk_path_type(&self, fire_tag: &FireTag<'_>) -> bool {
+        matches!(fire_tag, FireTag::Vanilla)
+            && !self
+                .mob_hooks
+                .is_some_and(|hooks| hooks.positional_path_type_hooks())
     }
     /// WalkNodeEvaluator.checkNeighbourBlocks: the first neighbour that gives a node a type
     /// (`getAdjacentBlockPathType`) decides it. The neighbour step saturates, so a
@@ -155,7 +228,7 @@ impl MobWorld<'_> {
     pub fn check_neighbours(&self, x: i32, y: i32, z: i32, t: PathType) -> PathType {
         let resolved = self.data.resolved_states(self.facts);
         let fire_tag = FireTag::of(self.block_tags);
-        self.check_neighbours_with([x, y, z], t, resolved, fire_tag, |bx, by, bz| {
+        self.check_neighbours_with([x, y, z], t, resolved, &fire_tag, |bx, by, bz| {
             self.world.block(bx, by, bz)
         })
     }
@@ -165,7 +238,7 @@ impl MobWorld<'_> {
         origin: [i32; 3],
         t: PathType,
         resolved: &[ResolvedState],
-        fire_tag: FireTag<'_>,
+        fire_tag: &FireTag<'_>,
         mut block_at: impl FnMut(i32, i32, i32) -> BlockStateId,
     ) -> PathType {
         for dx in -1..=1 {
@@ -184,68 +257,41 @@ impl MobWorld<'_> {
                         || data::adjacent_flags_for_facts(self.facts.get(state)),
                         ResolvedState::adjacent_flags,
                     );
-                    if let Some(hooks) = self.mob_hooks {
+                    let default = if flags == 0 && !matches!(fire_tag, FireTag::Custom { .. }) {
+                        None
+                    } else if flags & data::ADJ_SWEET_BERRY_BUSH != 0 {
+                        Some(PathType::DamagingInNeighbor)
+                    } else if flags & data::ADJ_ALWAYS_BURNING != 0
+                        || fire_tag.contains(self, state, flags)
+                    {
+                        Some(PathType::FireInNeighbor)
+                    } else {
+                        None
+                    };
+                    let own = if let Some(hooks) = self.mob_hooks {
                         let own = self.path_type_from_loaded_state(pos, state, resolved);
-                        let default = if flags & data::ADJ_SWEET_BERRY_BUSH != 0 {
-                            Some(PathType::DamagingInNeighbor)
-                        } else if flags & data::ADJ_ALWAYS_BURNING != 0
-                            || match fire_tag {
-                                FireTag::Vanilla => flags & data::ADJ_VANILLA_FIRE != 0,
-                                FireTag::Empty => false,
-                                FireTag::Custom(set) => set.contains(&*self.facts.get(state).name),
-                            }
-                        {
-                            Some(PathType::FireInNeighbor)
-                        } else {
-                            None
-                        };
                         if let Some(adjacent) =
                             hooks.adjacent_block_path_type(state, pos, own, default)
                         {
                             return adjacent;
                         }
-                        // A declined block answer keeps this neighbour's fluid
-                        // contribution before the vanilla type mappings.
-                        if flags & data::ADJ_WATER_FLUID != 0 && self.fluid_water_border(state, own)
-                        {
-                            return PathType::WaterBorder;
-                        }
-                        if let Some(adjacent) = data::vanilla_adjacent(own) {
-                            return adjacent;
-                        }
+                        own
                     } else {
-                        if flags != 0 {
-                            if flags & data::ADJ_SWEET_BERRY_BUSH != 0 {
-                                return PathType::DamagingInNeighbor;
-                            }
-                            if flags & data::ADJ_ALWAYS_BURNING != 0
-                                || (matches!(fire_tag, FireTag::Vanilla)
-                                    && flags & data::ADJ_VANILLA_FIRE != 0)
-                            {
-                                return PathType::FireInNeighbor;
-                            }
-                            if let FireTag::Custom(set) = fire_tag
-                                && set.contains(&*self.facts.get(state).name)
-                            {
-                                return PathType::FireInNeighbor;
-                            }
-                            if flags & data::ADJ_WATER_FLUID != 0
-                                && self.fluid_water_border(
-                                    state,
-                                    self.path_type_from_loaded_state(pos, state, resolved),
-                                )
-                            {
-                                return PathType::WaterBorder;
-                            }
-                        } else if let FireTag::Custom(set) = fire_tag
-                            && set.contains(&*self.facts.get(state).name)
-                        {
-                            return PathType::FireInNeighbor;
-                        }
-                        let own = self.path_type_from_loaded_state(pos, state, resolved);
-                        if let Some(adjacent) = data::vanilla_adjacent(own) {
+                        if let Some(adjacent) = default {
                             return adjacent;
                         }
+                        // No hooks: the type is the state's own, which the world's
+                        // per-position cache only holds because it computed it from the same
+                        // state (and drops it when the block changes).
+                        self.classify_state_resolved(state, pos, resolved)
+                    };
+                    // A declined block answer keeps this neighbour's fluid
+                    // contribution before the vanilla type mappings.
+                    if flags & data::ADJ_WATER_FLUID != 0 && self.fluid_water_border(state, own) {
+                        return PathType::WaterBorder;
+                    }
+                    if let Some(adjacent) = data::vanilla_adjacent(own) {
+                        return adjacent;
                     }
                 }
             }
@@ -289,6 +335,9 @@ pub struct PathMob {
     pub can_walk_over_fences: bool,
     /// Striders stand on lava (`canStandOnFluid`).
     pub stands_on_lava: bool,
+    /// A heart-bound creaking's heart (`Creaking.getHomePos`): its
+    /// `HomeNodeEvaluator` keeps paths within 32 blocks of it.
+    pub home: Option<[i32; 3]>,
 }
 impl PathMob {
     pub fn malus(&self, t: PathType) -> f32 {
@@ -362,6 +411,11 @@ impl Node {
         );
         (dx * dx + dy * dy + dz * dz).sqrt()
     }
+    /// `Node.distanceToXZ`: the distance with the height left out.
+    fn distance_xz(&self, x: i32, z: i32) -> f32 {
+        let (dx, dz) = ((x - self.x) as f32, (z - self.z) as f32);
+        (dx * dx + dz * dz).sqrt()
+    }
     fn manhattan(&self, x: i32, y: i32, z: i32) -> f32 {
         ((x - self.x).abs() + (y - self.y).abs() + (z - self.z).abs()) as f32
     }
@@ -422,7 +476,7 @@ impl Path {
     /// raised to the rim's height too when it is not above the cauldron, so a
     /// route that ends on a cauldron (a leatherworker's job site) aims at the
     /// top face instead of into the block.
-    pub fn raise_cauldron_nodes(&mut self, is_cauldron: impl Fn(i32, i32, i32) -> bool) {
+    pub fn raise_cauldron_nodes(&mut self, mut is_cauldron: impl FnMut(i32, i32, i32) -> bool) {
         for i in 0..self.nodes.len() {
             let node = self.nodes[i];
             if !is_cauldron(node.x, node.y, node.z) {
@@ -451,12 +505,31 @@ struct Target {
     pos: [i32; 3],
 }
 
+#[path = "path_heap.rs"]
+mod path_heap;
+pub use path_heap::{BinaryHeap, HeapNode};
+
+impl HeapNode for Node {
+    fn heap_idx(&self) -> i32 {
+        self.heap
+    }
+    fn set_heap_idx(&mut self, idx: i32) {
+        self.heap = idx;
+    }
+    fn f_cost(&self) -> f32 {
+        self.f
+    }
+    fn set_f_cost(&mut self, cost: f32) {
+        self.f = cost;
+    }
+}
+
 /// Reusable allocation buffers for pathfinding queries.
 #[derive(Default)]
 pub struct FinderBuffers {
     pub nodes: Vec<Node>,
     pub index: FxHashMap<(i32, i32, i32), u32>,
-    pub heap: Vec<u32>,
+    pub heap: BinaryHeap,
     pub types: FxHashMap<(i32, i32, i32), PathType>,
     pub statics: std::cell::RefCell<FxHashMap<(i32, i32, i32), PathType>>,
     pub collisions: FxHashMap<[u64; 6], bool>,
@@ -467,7 +540,7 @@ impl FinderBuffers {
         Self {
             nodes: Vec::with_capacity(256),
             index: FxHashMap::default(),
-            heap: Vec::with_capacity(256),
+            heap: BinaryHeap::with_capacity(256),
             types: FxHashMap::default(),
             statics: std::cell::RefCell::new(FxHashMap::default()),
             collisions: FxHashMap::default(),
@@ -495,7 +568,7 @@ pub struct Finder<'a, 'w> {
     eval: Evaluator,
     nodes: Vec<Node>,
     index: FxHashMap<(i32, i32, i32), u32>,
-    heap: Vec<u32>,
+    heap: BinaryHeap,
     types: FxHashMap<(i32, i32, i32), PathType>,
     /// `path_type` of each position asked during this query: it reads up to
     /// 26 blocks, and overlapping mob boxes ask for the same positions.
@@ -507,7 +580,16 @@ pub struct Finder<'a, 'w> {
     resolved: &'w [ResolvedState],
     fire_tag: FireTag<'w>,
     last_chunk: Cell<Option<CachedChunk<'w>>>,
+    /// The last section `check_neighbours` asked about: its chunk, its number, and whether none of
+    /// its block states can give a neighbour a type.
+    inert_section: Cell<Option<((i32, i32), usize, bool)>>,
     mob_on_rail: Cell<Option<bool>>,
+    /// `PathFinder.distance` costs a step by its horizontal distance only:
+    /// the warden's path finder (`Warden.createNavigation`).
+    horizontal_step_cost: bool,
+    /// The mob's own random (`Mob.getRandom`), for the small flyer's start
+    /// candidates. `None` for a finder that only classifies positions.
+    random: Option<&'a mut EntityRandom>,
 }
 
 impl<'a, 'w> Drop for Finder<'a, 'w> {
@@ -617,7 +699,7 @@ impl<'a, 'w> Finder<'a, 'w> {
                 (
                     Vec::with_capacity(128),
                     FxHashMap::default(),
-                    Vec::with_capacity(128),
+                    BinaryHeap::with_capacity(128),
                     FxHashMap::default(),
                     std::cell::RefCell::new(FxHashMap::default()),
                     FxHashMap::default(),
@@ -640,8 +722,25 @@ impl<'a, 'w> Finder<'a, 'w> {
             resolved: w.data.resolved_states(w.facts),
             fire_tag: FireTag::of(w.block_tags),
             last_chunk: Cell::new(None),
+            inert_section: Cell::new(None),
             mob_on_rail: Cell::new(None),
+            horizontal_step_cost: false,
+            random: None,
         }
+    }
+    /// `Warden.createNavigation`'s `PathFinder`, whose `distance` is
+    /// `Node.distanceToXZ`: a step's walked distance and `g` cost leave its
+    /// height out. The heuristic and the start cut-off stay 3D.
+    pub fn horizontal_step_cost(mut self, on: bool) -> Self {
+        self.horizontal_step_cost = on;
+        self
+    }
+    /// Give the search the mob's own random, which vanilla's flying start
+    /// draws from (`FlyNodeEvaluator.iteratePathfindingStartNodeCandidatePositions`).
+    /// Without it a small flyer's start falls back to its box's corners.
+    pub fn with_random(mut self, random: &'a mut EntityRandom) -> Self {
+        self.random = Some(random);
+        self
     }
     /// Mob.getPathfindingMalus; AmphibiousNodeEvaluator.prepare overrides three
     /// maluses for the duration of the query.
@@ -664,9 +763,9 @@ impl<'a, 'w> Finder<'a, 'w> {
     }
     // --- world access -------------------------------------------------
     #[inline(always)]
-    fn block(&self, x: i32, y: i32, z: i32) -> BlockStateId {
+    fn chunk_at(&self, x: i32, z: i32) -> Option<&'w Chunk> {
         let key = (x >> 4, z >> 4);
-        let chunk = match self.last_chunk.get() {
+        match self.last_chunk.get() {
             Some(cached) if cached.key == key => cached.chunk,
             _ => {
                 let fetched = self.w.world.chunks.get_chunk(key.0, key.1);
@@ -676,8 +775,11 @@ impl<'a, 'w> Finder<'a, 'w> {
                 }));
                 fetched
             }
-        };
-        match chunk {
+        }
+    }
+    #[inline(always)]
+    fn block(&self, x: i32, y: i32, z: i32) -> BlockStateId {
+        match self.chunk_at(x, z) {
             Some(chunk) => chunk.block(x & 15, y, z & 15),
             None => self.w.world.air,
         }
@@ -746,6 +848,9 @@ impl<'a, 'w> Finder<'a, 'w> {
         t
     }
     fn compute_path_type(&self, x: i32, y: i32, z: i32) -> PathType {
+        if self.beyond_home(x, y, z) {
+            return PathType::Blocked;
+        }
         match self.eval {
             Evaluator::Fly => self.fly_path_type(x, y, z),
             Evaluator::Amphibious { .. } => {
@@ -776,6 +881,22 @@ impl<'a, 'w> Finder<'a, 'w> {
             _ => self.walk_path_type(x, y, z),
         }
     }
+    /// `Creaking.HomeNodeEvaluator.getPathType`: a node more than 32 blocks
+    /// (`MAX_DISTANCE_TO_HOME_SQ`) from the heart is blocked, unless it is
+    /// closer to the heart than the block the creaking stands in.
+    fn beyond_home(&self, x: i32, y: i32, z: i32) -> bool {
+        const MAX_DISTANCE_TO_HOME_SQ: f64 = 1024.0;
+        let Some(home) = self.mob.home else {
+            return false;
+        };
+        let dist_sqr = |p: [i32; 3]| {
+            let d = |a: i32, b: i32| f64::from(a) - f64::from(b);
+            let (dx, dy, dz) = (d(home[0], p[0]), d(home[1], p[1]), d(home[2], p[2]));
+            dx * dx + dy * dy + dz * dz
+        };
+        let distance = dist_sqr([x, y, z]);
+        distance > MAX_DISTANCE_TO_HOME_SQ && distance >= dist_sqr(self.mob.block_position())
+    }
     pub fn walk_path_type(&self, x: i32, y: i32, z: i32) -> PathType {
         let t = self.type_from_state(x, y, z);
         if t == PathType::Open && y > self.w.world.bottom_y() {
@@ -789,6 +910,12 @@ impl<'a, 'w> Finder<'a, 'w> {
                 PathType::PowderSnow => PathType::OnTopOfPowderSnow,
                 PathType::DamageCautious => PathType::DamageCautious,
                 PathType::Trapdoor => PathType::OnTopOfTrapdoor,
+                _ if self.w.caches_walk_path_type(&self.fire_tag) => self
+                    .w
+                    .world
+                    .cached_static_path_type(BlockPos::new(x, y, z), || {
+                        self.check_neighbours(x, y, z, PathType::Walkable)
+                    }),
                 _ => self.check_neighbours(x, y, z, PathType::Walkable),
             }
         } else {
@@ -796,10 +923,61 @@ impl<'a, 'w> Finder<'a, 'w> {
         }
     }
     fn check_neighbours(&self, x: i32, y: i32, z: i32, t: PathType) -> PathType {
+        if self.neighbourhood_is_inert(x, y, z) {
+            return t;
+        }
         self.w
-            .check_neighbours_with([x, y, z], t, self.resolved, self.fire_tag, |bx, by, bz| {
+            .check_neighbours_with([x, y, z], t, self.resolved, &self.fire_tag, |bx, by, bz| {
                 self.block(bx, by, bz)
             })
+    }
+    /// Whether the 26 neighbours of a position are all in one section none of whose block states
+    /// can give a node a neighbour type (a hazard, a fire, water, lava): `check_neighbours_with`
+    /// then reads all of them and answers `t`, so none need be read. The section's palette is
+    /// asked once; a palette holds every state the section has, and more for states long gone.
+    /// Only without mod hooks and a custom fire tag, where a state alone decides.
+    fn neighbourhood_is_inert(&self, x: i32, y: i32, z: i32) -> bool {
+        if self.w.mob_hooks.is_some() || matches!(self.fire_tag, FireTag::Custom { .. }) {
+            return false;
+        }
+        // The column of the neighbours stays in the chunk, and the three levels in one section.
+        if !(1..15).contains(&(x & 15)) || !(1..15).contains(&(z & 15)) {
+            return false;
+        }
+        let Some(chunk) = self.chunk_at(x, z) else {
+            return false;
+        };
+        let (Some((below, _)), Some((above, blocks))) = (
+            chunk.section_blocks(y.saturating_sub(1)),
+            chunk.section_blocks(y.saturating_add(1)),
+        ) else {
+            return false;
+        };
+        let key = (x >> 4, z >> 4);
+        if let Some((k, s, inert)) = self.inert_section.get()
+            && k == key
+            && s == above
+        {
+            return below == above && inert;
+        }
+        // A global palette lists every state there is; leave such a section to the reads.
+        let inert = blocks.bits() <= 8
+            && !blocks.maybe_has(|v| {
+                let state = BlockStateId(v);
+                let flags = self.resolved.get(v as usize).map_or_else(
+                    || data::adjacent_flags_for_facts(self.w.facts.get(state)),
+                    ResolvedState::adjacent_flags,
+                );
+                flags != 0
+                    || data::vanilla_adjacent(self.w.classify_state_resolved(
+                        state,
+                        [x, y, z],
+                        self.resolved,
+                    ))
+                    .is_some()
+            });
+        self.inert_section.set(Some((key, above, inert)));
+        below == above && inert
     }
     fn fly_path_type(&self, x: i32, y: i32, z: i32) -> PathType {
         let mut t = self.type_from_state(x, y, z);
@@ -981,14 +1159,10 @@ impl<'a, 'w> Finder<'a, 'w> {
                 } else {
                     start_y = (p.y + 0.5).floor() as i32;
                 }
-                if !self.can_start_at(bx, start_y, bz) {
-                    let by = p.y.floor() as i32;
-                    for (cx, cz) in [(lo.x, lo.z), (lo.x, hi.z), (hi.x, lo.z), (hi.x, hi.z)] {
-                        let (cx, cz) = (cx.floor() as i32, cz.floor() as i32);
-                        if self.can_start_at(cx, by, cz) {
-                            return Some(self.start_node(cx, by, cz));
-                        }
-                    }
+                if !self.can_start_at(bx, start_y, bz)
+                    && let Some([cx, cy, cz]) = self.fly_start_candidate(b)
+                {
+                    return Some(self.start_node(cx, cy, cz));
                 }
                 return Some(self.start_node(bx, start_y, bz));
             }
@@ -1037,6 +1211,54 @@ impl<'a, 'w> Finder<'a, 'w> {
             }
         }
         Some(self.start_node(bx, start_y, bz))
+    }
+    /// `FlyNodeEvaluator.iteratePathfindingStartNodeCandidatePositions`, walked
+    /// as `getStart` walks it: the first candidate the mob can start at. A box
+    /// whose sides average 1 or more tries its four corners at the mob's block
+    /// height. A smaller one grows each side to at least 1.1 and tries up to 10
+    /// random blocks in that box (`BlockPos.randomBetweenClosed`: x, y, z, one
+    /// `nextInt` each from the mob's random), drawn one at a time, so it stops
+    /// drawing at the first that passes.
+    fn fly_start_candidate(&mut self, b: Aabb) -> Option<[i32; 3]> {
+        let (lo, hi) = (b.min_position(), b.max_position());
+        if b.average_size() >= 1.0 || self.random.is_none() {
+            let by = self.mob.position.y.floor() as i32;
+            for (cx, cz) in [(lo.x, lo.z), (lo.x, hi.z), (hi.x, lo.z), (hi.x, hi.z)] {
+                let (cx, cz) = (cx.floor() as i32, cz.floor() as i32);
+                if self.can_start_at(cx, by, cz) {
+                    return Some([cx, by, cz]);
+                }
+            }
+            return None;
+        }
+        let size = b.size();
+        let pad = |side: f64| (f64::from(1.1f32) - side).max(0.0);
+        let grown = b.inflate(Vec3::new(pad(size.x), pad(size.y), pad(size.z)));
+        let (min, max) = (grown.min_position(), grown.max_position());
+        let min = [
+            min.x.floor() as i32,
+            min.y.floor() as i32,
+            min.z.floor() as i32,
+        ];
+        let max = [
+            max.x.floor() as i32,
+            max.y.floor() as i32,
+            max.z.floor() as i32,
+        ];
+        for _ in 0..10 {
+            let random = self.random.as_deref_mut()?;
+            let mut draw = |axis: usize| {
+                min[axis]
+                    + random
+                        .next_int_bound(max[axis] - min[axis] + 1)
+                        .unwrap_or(0)
+            };
+            let candidate = [draw(0), draw(1), draw(2)];
+            if self.can_start_at(candidate[0], candidate[1], candidate[2]) {
+                return Some(candidate);
+            }
+        }
+        None
     }
     // --- walking neighbours ----------------------------------------------
     fn node_update_max(&mut self, x: i32, y: i32, z: i32, t: PathType, cost: f32) -> u32 {
@@ -1537,89 +1759,6 @@ impl<'a, 'w> Finder<'a, 'w> {
             && m(self, west_down);
         push(self, swd, ok, out);
     }
-    // --- binary heap (vanilla BinaryHeap) --------------------------------
-    fn heap_insert(&mut self, n: u32) {
-        let i = self.heap.len();
-        self.heap.push(n);
-        self.nodes[n as usize].heap = i as i32;
-        self.up_heap(i);
-    }
-    fn heap_pop(&mut self) -> u32 {
-        let popped = self.heap[0];
-        let last = self.heap.pop().unwrap_or(popped);
-        if !self.heap.is_empty() {
-            self.heap[0] = last;
-            self.nodes[last as usize].heap = 0;
-            self.down_heap(0);
-        }
-        self.nodes[popped as usize].heap = -1;
-        popped
-    }
-    fn change_cost(&mut self, n: u32, cost: f32) {
-        let old = self.nodes[n as usize].f;
-        self.nodes[n as usize].f = cost;
-        let i = self.nodes[n as usize].heap as usize;
-        if cost < old {
-            self.up_heap(i);
-        } else {
-            self.down_heap(i);
-        }
-    }
-    fn up_heap(&mut self, mut i: usize) {
-        let node = self.heap[i];
-        let cost = self.nodes[node as usize].f;
-        while i > 0 {
-            let parent_i = (i - 1) >> 1;
-            let parent = self.heap[parent_i];
-            if cost >= self.nodes[parent as usize].f {
-                break;
-            }
-            self.heap[i] = parent;
-            self.nodes[parent as usize].heap = i as i32;
-            i = parent_i;
-        }
-        self.heap[i] = node;
-        self.nodes[node as usize].heap = i as i32;
-    }
-    fn down_heap(&mut self, mut i: usize) {
-        let node = self.heap[i];
-        let cost = self.nodes[node as usize].f;
-        let size = self.heap.len();
-        loop {
-            let left_i = 1 + (i << 1);
-            let right_i = left_i + 1;
-            if left_i >= size {
-                break;
-            }
-            let left = self.heap[left_i];
-            let left_cost = self.nodes[left as usize].f;
-            let (right, right_cost) = if right_i >= size {
-                (u32::MAX, f32::INFINITY)
-            } else {
-                (
-                    self.heap[right_i],
-                    self.nodes[self.heap[right_i] as usize].f,
-                )
-            };
-            if left_cost < right_cost {
-                if left_cost >= cost {
-                    break;
-                }
-                self.heap[i] = left;
-                self.nodes[left as usize].heap = i as i32;
-                i = left_i;
-            } else {
-                if right_cost >= cost {
-                    break;
-                }
-                self.heap[i] = right;
-                self.nodes[right as usize].heap = i as i32;
-                i = right_i;
-            }
-        }
-        self.heap[i] = node;
-        self.nodes[node as usize].heap = i as i32;
-    }
     // --- PathFinder.findPath ------------------------------------------------
     fn best_h(&self, n: u32, targets: &mut [Target]) -> f32 {
         let mut best = f32::MAX;
@@ -1665,7 +1804,7 @@ impl<'a, 'w> Finder<'a, 'w> {
         self.nodes[from as usize].h = h;
         self.nodes[from as usize].f = h;
         self.heap.clear();
-        self.heap_insert(from);
+        self.heap.insert(&mut self.nodes, from);
         let mut count = 0;
         let mut neighbors = Neighbors::new();
         let (fx, fy, fz) = {
@@ -1677,7 +1816,7 @@ impl<'a, 'w> Finder<'a, 'w> {
             if count >= max_visited {
                 break;
             }
-            let current = self.heap_pop();
+            let current = self.heap.pop(&mut self.nodes);
             self.nodes[current as usize].closed = true;
             let mut any = false;
             for t in targets.iter_mut() {
@@ -1705,7 +1844,12 @@ impl<'a, 'w> Finder<'a, 'w> {
                     let c = &self.nodes[current as usize];
                     (c.x, c.y, c.z, c.g, c.walked)
                 };
-                let distance = self.nodes[neighbor as usize].distance(cx, cy, cz);
+                // `PathFinder.distance(current, neighbor)`.
+                let distance = if self.horizontal_step_cost {
+                    self.nodes[neighbor as usize].distance_xz(cx, cz)
+                } else {
+                    self.nodes[neighbor as usize].distance(cx, cy, cz)
+                };
                 let walked = cw + distance;
                 self.nodes[neighbor as usize].walked = walked;
                 let tentative = cg + distance + self.nodes[neighbor as usize].cost_malus;
@@ -1718,17 +1862,32 @@ impl<'a, 'w> Finder<'a, 'w> {
                     let h = self.best_h(neighbor, &mut targets) * 1.5;
                     self.nodes[neighbor as usize].h = h;
                     if in_open {
-                        self.change_cost(neighbor, tentative + h);
+                        self.heap
+                            .change_cost(&mut self.nodes, neighbor, tentative + h);
                     } else {
                         self.nodes[neighbor as usize].f = tentative + h;
-                        self.heap_insert(neighbor);
+                        self.heap.insert(&mut self.nodes, neighbor);
                     }
                 }
             }
         }
-        let build = |s: &Self, t: &Target, reached: bool| -> Option<Path> {
-            let mut n = t.best?;
-            let mut nodes = vec![];
+        let measure = |s: &Self, t: &Target| -> Option<(usize, f32)> {
+            let best = t.best?;
+            let end = &s.nodes[best as usize];
+            let dist = ((end.x - t.pos[0]).abs()
+                + (end.y - t.pos[1]).abs()
+                + (end.z - t.pos[2]).abs()) as f32;
+            let mut len = 1usize;
+            let mut n = best;
+            while let Some(c) = s.nodes[n as usize].came_from {
+                len += 1;
+                n = c;
+            }
+            Some((len, dist))
+        };
+        let build = |s: &Self, t: &Target, len: usize, reached: bool| -> Path {
+            let mut n = t.best.expect("measured target has best node");
+            let mut nodes = Vec::with_capacity(len);
             loop {
                 let node = &s.nodes[n as usize];
                 nodes.push(PathNode {
@@ -1743,23 +1902,21 @@ impl<'a, 'w> Finder<'a, 'w> {
                 }
             }
             nodes.reverse();
-            Some(Path::new(nodes, t.pos, reached))
+            Path::new(nodes, t.pos, reached)
         };
         if targets.iter().any(|t| t.reached) {
             targets
                 .iter()
                 .filter(|t| t.reached)
-                .filter_map(|t| build(&self, t, true))
-                .min_by_key(|p| p.nodes.len())
+                .filter_map(|t| measure(&self, t).map(|(len, _)| (t, len)))
+                .min_by_key(|&(_, len)| len)
+                .map(|(t, len)| build(&self, t, len, true))
         } else {
             targets
                 .iter()
-                .filter_map(|t| build(&self, t, false))
-                .min_by(|a, b| {
-                    a.dist_to_target
-                        .total_cmp(&b.dist_to_target)
-                        .then(a.nodes.len().cmp(&b.nodes.len()))
-                })
+                .filter_map(|t| measure(&self, t).map(|(len, dist)| (t, len, dist)))
+                .min_by(|a, b| a.2.total_cmp(&b.2).then(a.1.cmp(&b.1)))
+                .map(|(t, len, _)| build(&self, t, len, false))
         }
     }
 }
@@ -2065,7 +2222,7 @@ mod tests {
 
         let partial: HashSet<String> = ["minecraft:fire"].into_iter().map(str::to_owned).collect();
         tags.insert("minecraft:fire".to_owned(), partial);
-        assert!(matches!(FireTag::of(&tags), FireTag::Custom(_)));
+        assert!(matches!(FireTag::of(&tags), FireTag::Custom { .. }));
 
         let superset: HashSet<String> =
             ["minecraft:fire", "minecraft:soul_fire", "minecraft:stone"]
@@ -2073,14 +2230,14 @@ mod tests {
                 .map(str::to_owned)
                 .collect();
         tags.insert("minecraft:fire".to_owned(), superset);
-        assert!(matches!(FireTag::of(&tags), FireTag::Custom(_)));
+        assert!(matches!(FireTag::of(&tags), FireTag::Custom { .. }));
 
         let replaced: HashSet<String> = ["minecraft:fire", "minecraft:stone"]
             .into_iter()
             .map(str::to_owned)
             .collect();
         tags.insert("minecraft:fire".to_owned(), replaced);
-        assert!(matches!(FireTag::of(&tags), FireTag::Custom(_)));
+        assert!(matches!(FireTag::of(&tags), FireTag::Custom { .. }));
     }
 
     #[test]
@@ -2136,7 +2293,9 @@ mod tests {
                     if let Some(adjacent) = default {
                         return adjacent;
                     }
-                    if matches!(facts.fluid, Fluid::Water | Fluid::Modded) {
+                    // With no positional hooks vanilla uses the neighbour's
+                    // WATER path type below, not water in a waterlogged solid.
+                    if facts.fluid == Fluid::Modded {
                         return PathType::WaterBorder;
                     }
                     if let Some(adjacent) = data::vanilla_adjacent(own) {
@@ -2163,7 +2322,194 @@ mod tests {
             can_pass_doors: true,
             can_walk_over_fences: false,
             stands_on_lava: false,
+            home: None,
         }
+    }
+
+    /// `Warden.createNavigation`: its path finder walks a staircase of eight
+    /// one-block steps on eight blocks of `walkedDistance`, so a 10-block
+    /// path limit reaches the top; the shared finder walks it on 8·√2 ≈ 11.3.
+    #[test]
+    #[ignore = "daily"]
+    fn horizontal_step_cost_leaves_a_climbs_height_out_of_the_walked_distance() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                world
+                    .chunks
+                    .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for x in 0..=12 {
+                    for z in 0..=4 {
+                        world.set(x, 64, z, stone).unwrap();
+                    }
+                }
+                // Columns rising one block a step along x = 3..=10.
+                for step in 1..=8 {
+                    for y in 65..65 + step {
+                        world.set(2 + step, y, 2, stone).unwrap();
+                    }
+                }
+            },
+            |w, _| {
+                let mob = test_path_mob(Vec3::new(2.5, 65.0, 2.5), 0.6, 1.8);
+                let top = [[10, 73, 2]];
+                let find = |horizontal: bool| {
+                    Finder::new(w, &mob, Evaluator::Walk)
+                        .horizontal_step_cost(horizontal)
+                        .find(&top, 10.0, 0, 512)
+                };
+                let shared = find(false).expect("a partial path");
+                assert!(!shared.reached, "3D steps walk past the 10-block limit");
+                let warden = find(true).expect("a path");
+                assert!(warden.reached, "horizontal steps stay inside the limit");
+                assert_eq!(warden.nodes.last().map(|n| [n.x, n.y, n.z]), Some(top[0]));
+            },
+        );
+        assert!(
+            ran,
+            "prepared vanilla test resources required for daily test"
+        );
+    }
+
+    /// `Creaking.HomeNodeEvaluator`: a path stops 32 blocks from the heart,
+    /// but a creaking already past that line may still walk back towards it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_heart_bound_path_stays_within_32_blocks_of_the_heart() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                for cx in -1..=3 {
+                    for cz in -1..=0 {
+                        world
+                            .chunks
+                            .insert((cx, cz), std::sync::Arc::new(Chunk::empty(cx, cz)));
+                    }
+                }
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for x in -2..=48 {
+                    for z in -2..=2 {
+                        world.set(x, 64, z, stone).unwrap();
+                    }
+                }
+            },
+            |w, _| {
+                let home = [0, 65, 0];
+                let dist_sqr = |n: &PathNode| {
+                    let (dx, dy, dz) = (n.x - home[0], n.y - home[1], n.z - home[2]);
+                    dx * dx + dy * dy + dz * dz
+                };
+                let free = test_path_mob(Vec3::new(25.5, 65.0, 0.5), 0.9, 2.7);
+                let mut bound = free.clone();
+                bound.home = Some(home);
+
+                let unbound =
+                    Finder::new(w, &free, Evaluator::Walk).find(&[[40, 65, 0]], 32.0, 0, 560);
+                assert!(
+                    unbound.is_some_and(|p| p.reached),
+                    "without a heart the creaking reaches x = 40"
+                );
+
+                let path = Finder::new(w, &bound, Evaluator::Walk)
+                    .find(&[[40, 65, 0]], 32.0, 0, 560)
+                    .expect("a partial path towards the target");
+                assert!(!path.reached, "x = 40 is 40 blocks from the heart");
+                let end = path.end().unwrap();
+                // The body's box is checked too (`getPathTypeWithinMobBB`):
+                // at x = 32 the block above the feet is 1025 from the heart.
+                assert_eq!(
+                    (end.x, end.y, end.z),
+                    (31, 65, 0),
+                    "the path ends at the 32-block line"
+                );
+                assert!(path.nodes.iter().all(|n| dist_sqr(n) <= 1024));
+
+                let mut outside = bound.clone();
+                outside.position = Vec3::new(36.5, 65.0, 0.5);
+                let back =
+                    Finder::new(w, &outside, Evaluator::Walk).find(&[[20, 65, 0]], 32.0, 0, 560);
+                assert!(
+                    back.is_some_and(|p| p.reached),
+                    "past the line it may still walk back to the heart"
+                );
+            },
+        );
+        assert!(
+            ran,
+            "prepared vanilla test resources required for daily test"
+        );
+    }
+
+    /// `FlyNodeEvaluator.iteratePathfindingStartNodeCandidatePositions`: a bee
+    /// (0.7 x 0.6) that can't start in the water it sits in starts from the first
+    /// of up to 10 random blocks of its grown box (3 x 3 x 3 here) it can start
+    /// at, drawn x, y, z from its own random; a large flyer draws nothing.
+    #[test]
+    #[ignore = "daily"]
+    fn a_small_flyer_in_water_starts_from_a_random_block_of_its_grown_box() {
+        use horizon_core::random::LegacyRandom;
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            for cx in -1..=0 {
+                for cz in -1..=0 {
+                    world
+                        .chunks
+                        .insert((cx, cz), std::sync::Arc::new(Chunk::empty(cx, cz)));
+                }
+            }
+            let water = registry.default_state("minecraft:water").unwrap();
+            // Water fills the box's two lower layers; only y = 66 is open.
+            for x in -1..=1 {
+                for y in 64..=65 {
+                    for z in -1..=1 {
+                        world.set(x, y, z, water).unwrap();
+                    }
+                }
+            }
+        };
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, _| {
+            let mut bee = test_path_mob(Vec3::new(0.5, 65.0, 0.5), 0.7, 0.6);
+            bee.can_float = false;
+            bee.malus[PathType::Water as usize] = Some(-1.0);
+            for seed in [1_i64, 42, 2026] {
+                // BlockPos.randomBetweenClosed over (-1, 64, -1)..=(1, 66, 1).
+                let mut reference = LegacyRandom::new(seed);
+                let mut expected = None;
+                for _ in 0..10 {
+                    let x = -1 + reference.next_int_bound(3).unwrap();
+                    let y = 64 + reference.next_int_bound(3).unwrap();
+                    let z = -1 + reference.next_int_bound(3).unwrap();
+                    if y == 66 {
+                        expected = Some((x, y, z));
+                        break;
+                    }
+                }
+                let mut random = EntityRandom::own(LegacyRandom::new(seed));
+                let mut finder = Finder::new(w, &bee, Evaluator::Fly).with_random(&mut random);
+                let start = finder.start().unwrap();
+                let node = &finder.nodes[start as usize];
+                let start = (node.x, node.y, node.z);
+                drop(finder);
+                // No open candidate in 10 draws: the block it is in.
+                assert_eq!(start, expected.unwrap_or((0, 65, 0)), "seed {seed}");
+                assert_eq!(random.next_long(), reference.next_long(), "seed {seed}");
+            }
+            // A box averaging 1 or more tries its corners and draws nothing.
+            let big = PathMob {
+                malus: bee.malus,
+                ..test_path_mob(Vec3::new(0.5, 65.0, 0.5), 1.0, 1.0)
+            };
+            let mut random = EntityRandom::own(LegacyRandom::new(7));
+            let mut finder = Finder::new(w, &big, Evaluator::Fly).with_random(&mut random);
+            finder.start().unwrap();
+            drop(finder);
+            assert_eq!(random.next_long(), LegacyRandom::new(7).next_long());
+        });
+        assert!(
+            ran,
+            "prepared vanilla test resources required for daily test"
+        );
     }
 
     #[test]
@@ -2297,6 +2643,37 @@ mod tests {
                             w_custom.check_neighbours(x, 65, z, PathType::Walkable),
                             reference_check_neighbours(&w_custom, x, 65, z, PathType::Walkable)
                         );
+                    }
+
+                    // Replace a tag in place, keeping its size and the same
+                    // block facts. Each search must see only the current set.
+                    for name in ["minecraft:oak_fence", "minecraft:air", "minecraft:stone"] {
+                        let names = custom_tags.get_mut("minecraft:fire").unwrap();
+                        names.clear();
+                        names.insert(name.to_owned());
+                        let mut view = w.clone();
+                        view.block_tags = &custom_tags;
+                        let finder = Finder::new(&view, &probe_mob, Evaluator::Walk);
+                        for (x, z) in [(15, 2), (10, 10), (15, 2)] {
+                            assert_eq!(
+                                finder.walk_path_type(x, 65, z),
+                                reference_check_neighbours(&view, x, 65, z, PathType::Walkable)
+                            );
+                        }
+                        // All property variants, colliding IDs and unknown
+                        // states (which have air's facts) use the name oracle.
+                        let ids =
+                            (0..view.facts.states.len() as u32).chain([u32::MAX, 0, u32::MAX]);
+                        for id in ids {
+                            let state = BlockStateId(id);
+                            let facts = view.facts.get(state);
+                            let flags = data::adjacent_flags_for_facts(facts);
+                            assert_eq!(
+                                finder.fire_tag.contains(&view, state, flags),
+                                view.has_tag("minecraft:fire", &facts.name),
+                                "state {id} under fire tag [{name}]"
+                            );
+                        }
                     }
 
                     // 3. Multi-evaluator A* paths (including big mob, rail-on/off, door-open, and >4 targets).
@@ -2460,6 +2837,111 @@ mod tests {
                     2,
                     "at sea level 63 the frog rises into the shallow water and only its start and target stay deep: {path:?}"
                 );
+            },
+        );
+        assert!(
+            ran,
+            "prepared vanilla resources are needed for this daily test"
+        );
+    }
+
+    /// `Finder::check_neighbours` reads no block of a section whose palette holds no state that
+    /// types a neighbour; the water one level above the section's top is in another section and
+    /// must still give the cells under it their border.
+    #[test]
+    #[ignore = "daily"]
+    fn a_section_without_hazards_still_sees_a_hazard_in_the_next_section() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                world.enable_path_type_cache();
+                world
+                    .chunks
+                    .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                let water = registry.default_state("minecraft:water").unwrap();
+                // Sections cover y 64..=79 and 80..=95: a floor in each, and water in the upper.
+                for x in 0..16 {
+                    for z in 0..16 {
+                        world.set(x, 64, z, stone).unwrap();
+                        world.set(x, 78, z, stone).unwrap();
+                    }
+                }
+                world.set(8, 80, 8, water).unwrap();
+            },
+            |w, _| {
+                let mob = test_path_mob(Vec3::new(0.5, 65.0, 0.5), 0.6, 1.8);
+                let finder = Finder::new(w, &mob, Evaluator::Walk);
+                for y in [65, 79] {
+                    for x in 1..15 {
+                        for z in 1..15 {
+                            assert_eq!(
+                                finder.walk_path_type(x, y, z),
+                                w.path_type_static(x, y, z),
+                                "({x}, {y}, {z})"
+                            );
+                        }
+                    }
+                }
+                // Independent of both paths: nothing touches the lower floor's neighbours, and the
+                // water is the next section's, beside the cell above the upper floor.
+                assert_eq!(finder.walk_path_type(3, 65, 3), PathType::Walkable);
+                assert_eq!(finder.walk_path_type(7, 79, 7), PathType::WaterBorder);
+                assert_eq!(finder.walk_path_type(5, 79, 5), PathType::Walkable);
+            },
+        );
+        assert!(
+            ran,
+            "prepared vanilla resources are needed for this daily test"
+        );
+    }
+
+    /// The world's path-type cache keeps an entry across a write that does not tell it
+    /// (`path_type_cache.rs`: raw writes do not clear it). Without hooks, a neighbour's type
+    /// comes from its state now, as vanilla reads it (it has no cache), so a retained
+    /// `Water` where the block is air no longer gives the cell a water border.
+    #[test]
+    #[ignore = "daily"]
+    fn a_retained_cache_entry_no_longer_outvotes_the_block_beside_a_cell() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                world.enable_path_type_cache();
+                world
+                    .chunks
+                    .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                let water = registry.default_state("minecraft:water").unwrap();
+                let air = registry.default_state("minecraft:air").unwrap();
+                for x in 0..16 {
+                    for z in 0..16 {
+                        world.set(x, 64, z, stone).unwrap();
+                    }
+                }
+                // Water at (7, 64, 7) answered once, then a write that tells nothing makes it air.
+                world.set(7, 64, 7, water).unwrap();
+                let at = BlockPos::new(7, 64, 7);
+                assert_eq!(
+                    world.cached_path_type(at, || PathType::Water),
+                    PathType::Water
+                );
+                world.set(7, 64, 7, air).unwrap();
+            },
+            |w, _| {
+                assert_eq!(
+                    w.world
+                        .cached_path_type(BlockPos::new(7, 64, 7), || PathType::Open),
+                    PathType::Water,
+                    "the entry is still there"
+                );
+                // (8, 65, 8) has (7, 64, 7) among its neighbours and nothing else of note.
+                assert_eq!(
+                    w.check_neighbours(8, 65, 8, PathType::Walkable),
+                    PathType::Walkable
+                );
+                let mob = test_path_mob(Vec3::new(8.5, 65.0, 8.5), 0.6, 1.8);
+                let finder = Finder::new(w, &mob, Evaluator::Walk);
+                assert_eq!(finder.walk_path_type(8, 65, 8), PathType::Walkable);
             },
         );
         assert!(

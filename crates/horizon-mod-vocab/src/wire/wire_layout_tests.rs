@@ -2,6 +2,7 @@
 use super::*;
 use crate::*;
 use horizon_core::nbt::{Compound, JavaString};
+use std::collections::BTreeSet;
 
 pub(super) fn install_layout_resources() {
     let _ = crate::wire::install_resource_access(crate::wire::ResourceAccess {
@@ -67,7 +68,19 @@ fn checked_records_have_declared_field_bytes() {
     let key = ItemKey::from_slot(0).unwrap();
     let mut stack = ItemStack::new(key, 7).unwrap();
     stack.set_damage(11);
-    fields(stack.clone(), (key, 7u32, Some(11u32), None::<Components>));
+    let mut tracked = stack.clone();
+    crate::__private::set_item_stack_origin(
+        &mut tracked,
+        horizon_core::provenance::StackId::new(1, 7),
+    );
+    fields(
+        tracked.clone(),
+        (key, 7u32, Some(11u32), None::<Components>),
+    );
+    let mut encoded = Writer::new();
+    encoded.put(&tracked);
+    let decoded: ItemStack = Reader::decode(encoded.bytes()).unwrap();
+    assert!(!crate::__private::item_stack_origin(&decoded).is_tracked());
     fields(
         ItemResource::of(&stack),
         (ItemStack::new(key, 1)
@@ -97,6 +110,25 @@ fn checked_records_have_declared_field_bytes() {
             running: true,
         },
         (-3i32, "example:goal".to_owned(), true),
+    );
+    let enchantment_description = Text::translate("enchantment.minecraft.sharpness", Vec::new());
+    fields(
+        EnchantmentInfo::new(
+            "minecraft:sharpness".to_owned(),
+            5,
+            10,
+            1,
+            false,
+            enchantment_description.clone(),
+        ),
+        (
+            "minecraft:sharpness".to_owned(),
+            5u32,
+            10u32,
+            1u32,
+            false,
+            enchantment_description,
+        ),
     );
     fields(
         Corners {
@@ -217,6 +249,7 @@ fn handle_records_have_declared_field_bytes() {
     fields(ModelRef::from_parts(31, 7).unwrap(), (31u64, 7u32));
     fields(InstanceGroupRef::from_parts(37, 9).unwrap(), (37u64, 9u32));
     fields(RenderPipelineRef::from_parts(41, 5).unwrap(), (41u64, 5u32));
+    fields(RenderTypeRef::from_id(43).unwrap(), (43u64,));
     fields(AttachmentHolder::Entity(entity), (0u32, entity));
     fields(AttachmentHolder::Player(player), (1u32, player));
     fields(
@@ -592,7 +625,11 @@ fn registration_and_attribute_records_have_declared_field_bytes() {
     let named = ItemAttributeModifier::named(
         id("minecraft:luck"),
         AttributeModifier::new(id("example:ring"), 1.0, AttributeOperation::AddValue),
-        NamedSlotGroup::new("curios:ring").unwrap(),
+        NamedSlotGroup::new(
+            "curios:ring",
+            Some(BTreeSet::from([EquipmentSlot::OffHand])),
+        )
+        .unwrap(),
     );
     fields(
         named.clone(),
@@ -600,7 +637,13 @@ fn registration_and_attribute_records_have_declared_field_bytes() {
             id("minecraft:luck"),
             AttributeModifier::new(id("example:ring"), 1.0, AttributeOperation::AddValue),
             EquipmentSlotGroup::Any,
-            Some(NamedSlotGroup::new("curios:ring").unwrap()),
+            Some(
+                NamedSlotGroup::new(
+                    "curios:ring",
+                    Some(BTreeSet::from([EquipmentSlot::OffHand])),
+                )
+                .unwrap(),
+            ),
         ),
     );
     fields(
@@ -1014,6 +1057,7 @@ fn every_attachment_error_and_write_case_has_declared_tag_type() {
         AttachmentError::UnsupportedHolder("dragonpart"),
         (8u32, "dragonpart"),
     );
+    fields(AttachmentError::ReadOnlyHolder, (9u32,));
     fields(AttachmentRowError::HolderBusy, (2u32,));
     fields(
         AttachmentRowError::UnsupportedHolder("dragonpart"),
@@ -1135,6 +1179,7 @@ fn out_of_scan_projections_keep_their_fields_both_ways() {
 
     both_ways(ModelRef(31, 7), (31u64, 7u32));
     both_ways(RenderPipelineRef(41, 5), (41u64, 5u32));
+    both_ways(RenderTypeRef(43), (43u64,));
     both_ways(InstanceGroupRef(37, 9), (37u64, 9u32));
 
     both_ways(ItemKey(1), (1u32,));
@@ -1189,9 +1234,20 @@ fn out_of_scan_projections_keep_their_fields_both_ways() {
         },
     ]));
     let before = TEST_CONTROLLERS.replace(Some(table));
-    let controller = TicketController { slot: 1 };
+    let controller = TicketController {
+        slot: 1,
+        registered_id: "",
+    };
     assert_eq!(controller.slot(), 1);
-    both_ways(controller, (1u32,));
+    assert_eq!(controller.id(), "example:pump");
+    both_ways(controller, (1u32, "example:pump".to_string()));
+    // Host decoding still refuses a slot outside the installed table.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut out = Writer::new();
+        out.put(&(7u32, "example:unknown".to_string()));
+        assert!(Reader::decode::<TicketController>(out.bytes()).is_err());
+    }
     TEST_CONTROLLERS.set(before);
 
     let holder = AttachmentHolder::Entity(EntityRef::new(WorldEpoch::new(43), 29));
@@ -1313,4 +1369,86 @@ fn the_derive_compiles_where_prelude_names_are_shadowed_and_means_the_same() {
         Reader::decode::<plain::Choice>(out.bytes()).unwrap_err(),
         Reader::decode::<shadowed::Choice>(out.bytes()).unwrap_err()
     );
+}
+
+/// A general entity type's category travels as its variant's tag: `Misc` first, as it was
+/// alone, then the spawning categories in their order. A reorder would read a mod's monster
+/// as another category.
+#[test]
+fn general_entity_category_tags_are_pinned() {
+    for (category, tag) in [
+        (GeneralEntityCategory::Misc, 0u32),
+        (GeneralEntityCategory::Monster, 1),
+        (GeneralEntityCategory::Creature, 2),
+        (GeneralEntityCategory::WaterCreature, 3),
+    ] {
+        let mut encoded = Writer::new();
+        encoded.put(&category);
+        let mut expected = Writer::new();
+        expected.put(&tag);
+        assert_eq!(encoded.bytes(), expected.bytes(), "{category:?}");
+        let mut reader = Reader::new(encoded.bytes());
+        assert_eq!(reader.take::<GeneralEntityCategory>().unwrap(), category);
+    }
+}
+
+#[test]
+fn a_node_command_is_its_command_bytes_then_its_node() {
+    // `register_commands` and `register_client_commands` share `Command`, which carries no node:
+    // the node travels in `NodeCommand`, beside it, so a plain command's bytes do not change.
+    let bytes = |put: &dyn Fn(&mut Writer)| {
+        let mut out = Writer::new();
+        put(&mut out);
+        out.bytes().to_vec()
+    };
+    assert_eq!(
+        bytes(&|out| out.put(&Command::op("pay <amount:integer>", 3))),
+        bytes(&|out| {
+            out.put(&"pay <amount:integer>".to_owned());
+            out.put(&3u8);
+            out.put(&None::<String>);
+            // Then the alias list (empty) and the secret flag (off).
+            out.put(&Vec::<String>::new());
+            out.put(&false);
+        })
+    );
+    let node = PermissionNode {
+        name: "economy.pay".to_owned(),
+        value_type: PermissionValueType::Boolean,
+    };
+    let with_node = Command::new("pay").with_node(&node);
+    assert_eq!(with_node.command, Command::new("pay"));
+    assert_eq!(with_node.node, node);
+    assert_eq!(
+        bytes(&|out| out.put(&with_node)),
+        bytes(&|out| {
+            out.put(&Command::new("pay"));
+            out.put(&node);
+        })
+    );
+}
+
+#[test]
+fn enchantment_info_wire_fields_match_declared_order() {
+    let description = Text::translate("enchantment.minecraft.sharpness", Vec::new());
+    let info = EnchantmentInfo::new(
+        "minecraft:sharpness".to_owned(),
+        5,
+        10,
+        1,
+        false,
+        description.clone(),
+    );
+    let mut encoded = Writer::new();
+    encoded.put(&info);
+    let mut expected = Writer::new();
+    expected.put(&"minecraft:sharpness".to_owned());
+    expected.put(&5u32);
+    expected.put(&10u32);
+    expected.put(&1u32);
+    expected.put(&false);
+    expected.put(&description);
+    assert_eq!(encoded.bytes(), expected.bytes());
+    let decoded: EnchantmentInfo = Reader::decode(encoded.bytes()).unwrap();
+    assert_eq!(decoded, info);
 }

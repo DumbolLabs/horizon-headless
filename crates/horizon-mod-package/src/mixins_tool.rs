@@ -1,21 +1,22 @@
 //! The horizon-mixins tool the launcher runs for `[[native.mixin]]` builds: the pinned source
-//! ([`REV`]), the one change carried on it until upstream takes it ([`PATCH`], which narrows the
-//! tool's "calls beneath a reference" rule from the whole function to the site a hook rewrites),
-//! and the names of its prebuilt release. The launcher can consume an existing matching prebuilt,
-//! or build the same patched source once per pin/patch/platform where none exists. The old unsigned
-//! prebuilt-tool publishing workflow is deliberately not enabled; `xtask mixins-tool` retains the
-//! shared pin, patch applier and identity contract for source builds and delivery canaries.
+//! ([`REV`]), any carried patch on top of it ([`PATCH`], currently empty since the narrowed
+//! reference rule was upstreamed in `horizon-mixins#34`), and the names of its prebuilt release.
+//! The launcher can consume an existing matching prebuilt, or build the same source once per
+//! pin/patch/platform where none exists. The old unsigned prebuilt-tool publishing workflow is
+//! deliberately not enabled; `xtask mixins-tool` retains the shared pin, patch applier and
+//! identity contract for source builds and delivery canaries.
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
 /// The horizon-mixins commit the tool is built from.
-pub const REV: &str = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0";
+pub const REV: &str = "4b21053b491513f3991272cca1898e39889de06c";
 
-pub const PATCH: &str = include_str!("../../../tools/mixins/narrow-reference-rule.patch");
-pub const PATCH_NAME: &str = "tools/mixins/narrow-reference-rule.patch";
+pub const PATCH: &str = "";
+pub const PATCH_NAME: &str = "";
 
 /// The file inside a prebuilt archive that says what it was built from.
 pub const IDENTITY: &str = "identity.txt";
@@ -45,6 +46,9 @@ pub fn identity(target: &str) -> String {
 /// Applies the unified diff `patch` to the files under `root`. Every hunk must find its old
 /// lines exactly where the diff says; nothing is written unless every file's hunks apply.
 pub fn apply(root: &Path, patch: &str) -> Result<(), String> {
+    if patch.is_empty() {
+        return Ok(());
+    }
     let mut changed = Vec::new();
     let mut lines = patch.lines().peekable();
     while let Some(line) = lines.next() {
@@ -60,7 +64,24 @@ pub fn apply(root: &Path, patch: &str) -> Result<(), String> {
         {
             return Err(format!("{path}: the patch names a path outside its root"));
         }
-        let file = root.join(path);
+        // A source tree can hold links: the file and every folder between it and `root` must be
+        // real ones, so the patch neither reads nor writes outside `root`.
+        let relative = Path::new(path);
+        let mut file = root.to_path_buf();
+        let mut components = relative.components().peekable();
+        while let Some(part) = components.next() {
+            file.push(part);
+            match fs::symlink_metadata(&file) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!("{path}: the patch names a linked path"));
+                }
+                Ok(meta) if components.peek().is_some() && !meta.is_dir() => {
+                    return Err(format!("{path}: the patch path is not a directory"));
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+        horizon_core::no_follow::check_parents(&file, root).map_err(|e| format!("{path}: {e}"))?;
         let text = fs::read_to_string(&file).map_err(|e| format!("{path}: {e}"))?;
         let old: Vec<&str> = text.lines().collect();
         let mut new: Vec<String> = Vec::new();
@@ -108,8 +129,14 @@ pub fn apply(root: &Path, patch: &str) -> Result<(), String> {
     if changed.is_empty() {
         return Err("the patch changes no file".into());
     }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).truncate(true);
     for (file, text) in changed {
-        fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))?;
+        horizon_core::no_follow::check_parents(&file, root)
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+        horizon_core::no_follow::open(&options, &file)
+            .and_then(|mut out| out.write_all(text.as_bytes()))
+            .map_err(|e| format!("{}: {e}", file.display()))?;
     }
     Ok(())
 }
@@ -143,6 +170,42 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(),
             "one\ntwo\nthree, narrowed\nthree and a half\nfour\nfive\n"
+        );
+    }
+
+    /// A source file that is a link, or sits in a linked folder, is refused: the file it names
+    /// keeps its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_source_is_refused_and_its_target_left_alone() {
+        let outside = tree("one\ntwo\nthree\nfour\n");
+        let linked_file = tempfile::tempdir().unwrap();
+        fs::create_dir_all(linked_file.path().join("src")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("src/lib.rs"),
+            linked_file.path().join("src/lib.rs"),
+        )
+        .unwrap();
+        let linked_folder = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path().join("src"), linked_folder.path().join("src"))
+            .unwrap();
+        for root in [linked_file.path(), linked_folder.path()] {
+            let why = apply(root, DIFF).unwrap_err();
+            assert!(why.contains("linked path"), "{why}");
+        }
+        assert_eq!(
+            fs::read_to_string(outside.path().join("src/lib.rs")).unwrap(),
+            "one\ntwo\nthree\nfour\n"
+        );
+    }
+
+    #[test]
+    fn empty_patch_is_a_noop() {
+        let dir = tree("one\ntwo\n");
+        apply(dir.path(), "").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(),
+            "one\ntwo\n"
         );
     }
 

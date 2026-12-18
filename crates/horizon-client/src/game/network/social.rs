@@ -24,6 +24,9 @@ pub(super) struct Social {
     /// `discoveredNamesToUUID`, the other way: the names of the players seen, so a hidden player
     /// who left is still listed by name.
     names: HashMap<u128, String>,
+    /// `PlayerSocialManager.discoveredNamesToUUID`: every player name the tab list has carried,
+    /// kept after they leave, so `guessChatUUID` can match a `<Name>` system line.
+    discovered: HashMap<String, u128>,
     page: Page,
     pub(super) search: EditBox,
     /// `PlayerEntry.TOOLTIP_DELAY`: the row buttons' tooltips wait 500 ms.
@@ -40,6 +43,7 @@ impl Default for Social {
         Self {
             hidden: HashSet::new(),
             names: HashMap::new(),
+            discovered: HashMap::new(),
             page: Page::All,
             search,
             tooltip: Default::default(),
@@ -69,15 +73,68 @@ impl Game<'_> {
             }
         }
     }
+    /// `PlayerSocialManager.addPlayer`: the name a new player-list entry carries joins
+    /// `discoveredNamesToUUID`, and stays after the entry is removed.
+    pub(super) fn social_add_player(&mut self, id: u128, name: &str) {
+        self.social.discovered.insert(name.to_owned(), id);
+    }
+    /// `ChatListener.guessChatUUID`: the plain text between the first `<` and the next `>`,
+    /// looked up in `discoveredNamesToUUID`; 0 is `Util.NIL_UUID`.
+    fn guess_chat_uuid(&self, message: &Text) -> u128 {
+        let plain = message.plain();
+        let Some(open) = plain.find('<') else {
+            return 0;
+        };
+        let after = &plain[open + '<'.len_utf8()..];
+        let Some(close) = after.find('>') else {
+            return 0;
+        };
+        self.social
+            .discovered
+            .get(&after[..close])
+            .copied()
+            .unwrap_or(0)
+    }
+    /// `ChatListener.handleSystemMessage`'s first check: with Hide Matched Names on (its
+    /// default), a system line whose `<Name>` is a hidden or blocked player is dropped.
+    pub(super) fn hides_matched_name(&mut self, message: &Text) -> bool {
+        if !self.settings.file.bool("hideMatchedNames") {
+            return false;
+        }
+        let id = self.guess_chat_uuid(message);
+        id != 0 && self.social_hides(id)
+    }
     /// `Minecraft.isBlocked`: whether a player's chat is hidden by the player
     /// or the account has blocked them (`PlayerSocialManager
     /// .shouldHideMessageFrom`), never for the player's own.
+    /// The local player's id the sender checks compare against: the remote
+    /// profile on a connection, else the level's player uuid. Reading it
+    /// directly (instead of through `social_players`) keeps a chat line from
+    /// rebuilding the tab list just to discard it.
+    fn social_me(&self) -> u128 {
+        if self.remote.is_some() {
+            self.remote.as_ref().map_or(0, |r| r.profile())
+        } else {
+            self.level.player_uuid.map_or(0, |u| {
+                u.iter()
+                    .fold(0u128, |a, &w| (a << 32) | u128::from(w as u32))
+            })
+        }
+    }
     pub(super) fn social_hides(&mut self, id: u128) -> bool {
         if !self.social.hidden.contains(&id) && !social::is_blocked_player(id) {
             return false;
         }
-        let (_, me) = self.social_players();
-        id != me
+        id != self.social_me()
+    }
+    /// `Minecraft.isFriendOnlyRestricted`: with chat limited to friends
+    /// (`UserFlag.CHAT_FRIENDS_ONLY`), a sender who is not the local player
+    /// is restricted unless the friend list is enabled and holds them.
+    pub(super) fn friend_only_restricted(&mut self, id: u128) -> bool {
+        if !social::chat_friends_only() {
+            return false;
+        }
+        id != self.social_me() && (!social::is_friend_list_enabled() || !social::is_friend(id))
     }
     /// `new SocialInteractionsScreen(lastScreen)`: it opens on All, with an empty search.
     pub(super) fn open_social(&mut self, from_pause: bool) {
@@ -164,14 +221,14 @@ impl Game<'_> {
     }
     /// The server's name: a local world's name, a server's entry in the list.
     fn social_server_name(&self) -> String {
-        match (&self.integrated, self.server_address()) {
+        match (&self.integrated, self.last_server.address()) {
             (Some(server), _) => server.world_name.clone(),
             (None, Some(address)) if self.remote.is_some() => address.to_owned(),
             _ => self.level.name.clone(),
         }
     }
     pub(super) fn draw_social_screen(&mut self, batch: &mut horizon_client::hud::HudBatch) {
-        self.flush_skin_slots();
+        let cursor = self.cursor.pixel();
         let view = self.social_view();
         horizon_client::widgets::begin_screen(|| {
             horizon_client::widgets::ScreenInfo::new("social", social_screen::TITLE)
@@ -181,19 +238,19 @@ impl Game<'_> {
         let tooltip = social_screen::draw_contents(
             batch,
             &self.gui.atlas,
-            self.cursor,
+            cursor,
             &view,
             &mut self.social.search,
             &mut self.social.tooltip,
         );
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
         if let Some(tooltip) = tooltip {
-            horizon_client::ui::tooltip(batch, &self.gui.atlas, &[tooltip], self.cursor);
+            horizon_client::ui::tooltip(batch, &self.gui.atlas, &[tooltip], cursor);
         }
     }
     pub(super) fn social_click(&mut self) {
         let size = self.gui_size();
-        let cursor = self.cursor;
+        let cursor = self.cursor.input();
         let view = self.social_view();
         let Some(kind) = social_screen::click_kind(size, cursor, &view) else {
             return;
@@ -251,14 +308,19 @@ impl Game<'_> {
         let PhysicalKey::Code(key) = event.physical_key else {
             return;
         };
+        self.social_key_code(key, event.text.as_deref());
+    }
+    /// `social_key`'s press on `key` (`text`: what it types).
+    fn social_key_code(&mut self, key: KeyCode, text: Option<&str>) {
         match key {
             KeyCode::Escape => self.close_social(),
             _ => {
-                // `EditBox.keyPressed`: Backspace, Delete, the arrows, Home and End.
-                let (ctrl, shift) = (self.has_control_down(), self.has_shift_down());
+                // `EditBox.keyPressed`: Backspace, Delete, the arrows, Home and End;
+                // the word modifier is `hasControlDownWithQuirk`.
+                let (ctrl, shift) = (self.has_control_down_with_quirk(), self.has_shift_down());
                 if !self.social.search.key(key, ctrl, shift)
                     && self.types_text()
-                    && let Some(text) = event.text.as_deref()
+                    && let Some(text) = text
                 {
                     self.social_type(text);
                 }
@@ -275,5 +337,38 @@ impl Game<'_> {
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
         self.social.search.insert_text(&text);
         self.social.scroll = 0.0;
+    }
+}
+
+#[cfg(test)]
+mod quirk_tests {
+    use super::Game;
+    use std::sync::Arc;
+    use winit::keyboard::KeyCode;
+
+    fn test_game(resources: &mut Option<Arc<crate::game::Resources>>) -> Option<Game<'_>> {
+        std::env::var_os("HORIZON_TEST_RESOURCES")?;
+        Some(crate::game::game_tests::tests::server_game(resources))
+    }
+
+    /// `EditBox.keyPressed` word-steps on `hasControlDownWithQuirk`, so a
+    /// physically held edit modifier (no modifiers word bit) deletes the
+    /// word from the social search box, where plain Ctrl would delete one
+    /// character.
+    #[test]
+    fn a_word_modifier_backspace_deletes_the_word_on_the_social_search() {
+        let mut resources = None;
+        let Some(mut game) = test_game(&mut resources) else {
+            return;
+        };
+        game.social.search.set_value("hello world");
+        game.modifiers = winit::keyboard::ModifiersState::empty();
+        if cfg!(target_os = "macos") {
+            game.physical_keys.insert(KeyCode::SuperLeft);
+        } else {
+            game.physical_keys.insert(KeyCode::ControlLeft);
+        }
+        game.social_key_code(KeyCode::Backspace, None);
+        assert_eq!(game.social.search.value, "hello ");
     }
 }

@@ -8,30 +8,33 @@ impl Items {
         let enchantments = Arc::new(crate::enchant::Enchantments::load_with(
             root, overlay, defaults,
         )?);
+        let entity_type_tags = load_tags(root, "entity_type", overlay)?;
         let mut items = Self {
-            items: HashMap::new(),
+            items: Default::default(),
             block_items: Default::default(),
-            component_registry: component_registry(
-                root,
-                &enchantments,
-                &load_tags(root, "entity_type", overlay)?,
-            )?,
+            stew_holders: Arc::new(crate::flowers::SuspiciousStewHolders::load(root)?),
+            component_registry: component_registry(root, &enchantments, &entity_type_tags)?,
             component_defaults: component_defaults(defaults)?,
             mob_visibility: HashMap::new(),
             order: Vec::new(),
             registry_order: Vec::new(),
-            block_tags: load_tags(root, "block", overlay)?,
-            item_tags: load_tags(root, "item", overlay)?,
-            fluid_tags: load_tags(root, "fluid", overlay)?,
-            item_tag_order: load_tag_lists(root, "item", overlay)?,
-            block_tag_order: load_tag_lists(root, "block", overlay)?,
-            fluid_tag_order: load_tag_lists(root, "fluid", overlay)?,
+            block_tags: Default::default(),
+            item_tags: Default::default(),
+            fluid_tags: Default::default(),
+            item_tag_order: Default::default(),
+            block_tag_order: Default::default(),
+            fluid_tag_order: Default::default(),
+            biome_tag_order: load_tag_lists(root, "worldgen/biome", overlay)?,
+            structure_tag_order: load_tag_lists(root, "worldgen/structure", overlay)?,
+            entity_type_tags: Arc::new(entity_type_tags),
             loot: Default::default(),
             predicates: Default::default(),
             songs: HashMap::new(),
             instruments: HashMap::new(),
+            instrument_tag_order: load_tag_lists(root, "instrument", overlay)?,
             enchantments,
         };
+        items.load_registry_tags(root, overlay)?;
         load_component_damage_registry(root, overlay, &mut items)?;
         Ok(items)
     }
@@ -55,6 +58,42 @@ impl Items {
                 tags: catalog.tags().map(str::to_owned).collect(),
             },
         );
+    }
+
+    /// Bind a synced `minecraft:damage_type` registry and its tags (for a connected client).
+    pub fn bind_damage_registry(
+        &mut self,
+        mut ids: Vec<String>,
+        damage_tags: HashMap<String, HashSet<String>>,
+    ) {
+        ids.sort();
+        ids.dedup();
+        let tags = damage_tags.keys().cloned().collect();
+        let registry = Arc::make_mut(&mut self.component_registry);
+        registry.by_registry.insert(
+            "minecraft:damage_type".into(),
+            horizon_client_core::registries::RegistryIds { ids, tags },
+        );
+        Arc::make_mut(&mut self.enchantments).damage_tags = damage_tags;
+    }
+
+    /// Whether `damage_type` is in the damage type tag `tag` (`DamageSource.is(TagKey)`).
+    /// `None` if no damage type registry is bound or `damage_type` is not in it; `Some(false)`
+    /// for a tag no data defines.
+    pub fn damage_type_in_tag(&self, damage_type: &str, tag: &str) -> Option<bool> {
+        let registry = self
+            .component_registry
+            .by_registry
+            .get("minecraft:damage_type")?;
+        if !registry.ids.iter().any(|id| id == damage_type) {
+            return None;
+        }
+        Some(
+            self.enchantments
+                .damage_tags
+                .get(tag)
+                .is_some_and(|members| members.contains(damage_type)),
+        )
     }
 }
 
@@ -154,11 +193,13 @@ pub(super) fn component_registry(
                 .ids = entries.keys().cloned().collect();
         }
     }
-    registry.enchantments = enchantments
-        .list
-        .iter()
-        .map(|entry| entry.id.to_string())
-        .collect();
+    registry.set_enchantment_ids(
+        enchantments
+            .list
+            .iter()
+            .map(|entry| entry.id.to_string())
+            .collect(),
+    );
     // The prepared entity table includes content-mod types, unlike a vanilla-only
     // command export. Re-read it for each catalog/load, including pack reload.
     let path = root.join("entity-types.json");

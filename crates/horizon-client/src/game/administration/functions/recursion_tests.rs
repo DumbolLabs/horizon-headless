@@ -28,8 +28,8 @@ fn score(game: &Game<'_>, holder: &str) -> Option<i32> {
     game.score.board.score(holder, "t").map(|s| s.value)
 }
 
-fn game() -> Game<'static> {
-    let mut game = crate::game::native_machines::tests::server_game();
+fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
+    let mut game = crate::game::native_machines::tests::server_game(resources);
     game.build_registries();
     game.set_allow_commands(true);
     game.fns.loaded = true;
@@ -46,7 +46,8 @@ fn a_deep_recursion_runs_to_its_end_and_a_runaway_one_ends_at_the_quota_or_the_n
 }
 
 fn deep_recursion() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     add_function(
         &mut game,
         "t:countdown",
@@ -83,7 +84,8 @@ fn deep_recursion() {
 #[test]
 #[ignore = "daily"]
 fn a_function_tag_condition_stops_at_its_first_return() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     add_function(&mut game, "t:first", &["return 1"]);
     add_function(&mut game, "t:second", &["scoreboard players add #c t 1"]);
     add_function(
@@ -92,7 +94,11 @@ fn a_function_tag_condition_stops_at_its_first_return() {
         &["scoreboard players add #failing t 1", "return fail"],
     );
     add_function(&mut game, "t:third", &["scoreboard players add #third t 1"]);
-    let tag = |ids: &[&str]| ids.iter().map(|id| ((*id).to_owned(), true, false)).collect();
+    let tag = |ids: &[&str]| {
+        ids.iter()
+            .map(|id| ((*id).to_owned(), true, false))
+            .collect()
+    };
     let tags = &mut game.fns.store.function_tags;
     tags.insert("t:p".into(), tag(&["t:first", "t:second"]));
     tags.insert("t:r".into(), tag(&["t:failing", "t:third"]));

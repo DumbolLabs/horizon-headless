@@ -22,19 +22,16 @@ fn num(n: impl std::fmt::Display) -> Text {
 
 fn read_template_data(
     saved: &std::path::Path,
-    prepared: &std::path::Path,
-    resource: Option<horizon_assets::resource_source::Resource>,
+    resource: impl FnOnce() -> Option<horizon_assets::resource_source::Resource>,
 ) -> Option<Tag> {
     let saved = std::iter::once_with(|| std::fs::read(saved).ok());
-    let resources = std::iter::once_with(|| match resource {
-        Some(resource) => resource.read().ok(),
-        None => std::fs::read(prepared).ok(),
-    });
+    let resources = std::iter::once_with(|| resource()?.read().ok());
     for bytes in saved.chain(resources).flatten() {
         let Ok(raw) = Compression::Gzip.decode(&bytes, 1 << 28) else {
             continue;
         };
-        if let Ok((named, _)) = nbt::read_named(&raw, Limits::templates()) {
+        if let Ok((mut named, _)) = nbt::read_named(&raw, Limits::templates()) {
+            horizon_world::datafix::update_structure(&mut named.tag);
             return Some(named.tag);
         }
     }
@@ -56,9 +53,10 @@ impl Game<'_> {
             })
             .as_ref()
     }
-    /// A saved world template, or the winning passive/world-pack resource.
+    /// `StructureTemplateManager.tryLoad`: saved world first, then the
+    /// selected resource manager (`ResourceManagerTemplateSource.load`).
     pub(in crate::game) fn read_template_tag(&self, id: &str) -> Option<Tag> {
-        use horizon_assets::resource_source::{Resource, stays_inside};
+        use horizon_assets::resource_source::stays_inside;
         let (ns, path) = id.split_once(':').unwrap_or(("minecraft", id));
         if !stays_inside(ns) || !stays_inside(path) {
             return None;
@@ -69,20 +67,51 @@ impl Game<'_> {
             .join(ns)
             .join("structures")
             .join(format!("{path}.nbt"));
-        let prepared = self
-            .options
-            .resources
-            .join("worldgen/structure")
-            .join(ns)
-            .join(format!("{path}.nbt"));
-        let name = format!("data/{ns}/structure/{path}.nbt");
-        let resource = self.fns.data_resource(&name).or_else(|| {
-            self.pack
-                .data_source
-                .contains(&name)
-                .then(|| Resource::file(self.pack.data_source.clone(), name))
-        });
-        read_template_data(&saved, &prepared, resource)
+        read_template_data(&saved, || {
+            self.fns
+                .data_resource(&format!("data/{ns}/structure/{path}.nbt"))
+        })
+    }
+    /// `/place structure` for a mod (`level.generate_structure`): `Structure.generate` for the
+    /// chunk of `pos`, then `placeInChunk` for every chunk of the start's box. `None` when
+    /// `structure` is not in the structure registry; `Some(false)` when it found no start, a chunk
+    /// of its box is not loaded, or a piece failed to place. The entities its pieces carry are
+    /// spawned. No feedback goes anywhere: the caller is a mod, not a command source.
+    pub(in crate::game) fn place_structure_for_mod(
+        &mut self,
+        structure: &str,
+        pos: [i32; 3],
+    ) -> Option<bool> {
+        if !self
+            .ui
+            .registries
+            .ids("minecraft:worldgen/structure")
+            .iter()
+            .any(|id| id == structure)
+        {
+            return None;
+        }
+        let Some(terrain) = self.end.locator() else {
+            return Some(false);
+        };
+        let Some(start) = terrain.structure_start(structure, pos[0] >> 4, pos[2] >> 4) else {
+            return Some(false);
+        };
+        let (min, max) = (start.bounding_box.min, start.bounding_box.max);
+        for cx in (min[0] >> 4)..=(max[0] >> 4) {
+            for cz in (min[2] >> 4)..=(max[2] >> 4) {
+                if !self.world.chunks.contains_key(&(cx, cz)) {
+                    return Some(false);
+                }
+            }
+        }
+        let (placed, entities) =
+            self.with_level(|b, level, ticks| b.place_structure(level, ticks, &start));
+        for entity in entities {
+            self.spawn_entity_from_nbt(Tag::Compound(entity));
+        }
+        let _ = self.process_level_events();
+        Some(placed)
     }
     /// `BlockPosArgument.getLoadedBlockPos(pos)`, or the source's block.
     fn place_pos(&self, ctx: &Context, name: &str) -> R<[i32; 3]> {
@@ -122,11 +151,14 @@ impl Game<'_> {
                         .map_err(|_| err("command.failed", &[]))?;
                     let json = horizon_client::scoreboard::tag_to_json(&tag).to_string();
                     let at = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
-                    let placed = self
+                    let (placed, entities) = self
                         .with_level(|b, level, ticks| {
                             b.place_inline_feature(level, ticks, &json, at)
                         })
                         .ok_or_else(|| err("command.failed", &[]))?;
+                    for entity in entities {
+                        self.spawn_entity_from_nbt(Tag::Compound(entity));
+                    }
                     self.process_level_events()
                         .map_err(|_| err("command.failed", &[]))?;
                     if !placed {
@@ -144,9 +176,13 @@ impl Game<'_> {
                     format!("minecraft:{raw}")
                 };
                 let at = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
-                let placed = self
+                let (placed, entities) = self
                     .with_level(|b, level, ticks| b.place_feature(level, ticks, &name, at))
                     .ok_or_else(|| err("command.failed", &[]))?;
+                // `level.addFreshEntity` in the feature (an End spike's crystals).
+                for entity in entities {
+                    self.spawn_entity_from_nbt(Tag::Compound(entity));
+                }
                 self.process_level_events()
                     .map_err(|_| err("command.failed", &[]))?;
                 if !placed {
@@ -329,10 +365,8 @@ mod source_tests {
                 .encode(&nbt::write_named(&named, Limits::templates()).unwrap())
                 .unwrap()
         };
-        let prepared = scratch.0.join("prepared.nbt");
         let saved = scratch.0.join("saved/probe.nbt");
         let jar = scratch.0.join("templates.jar");
-        std::fs::write(&prepared, bytes("base")).unwrap();
         {
             let mut archive = zip::ZipWriter::new(std::fs::File::create(&jar).unwrap());
             archive
@@ -347,7 +381,7 @@ mod source_tests {
         let source = ResourceSource::archive(&jar).unwrap();
         let resource = Resource::file(source, "data/example/structure/probe.nbt".into());
         let marker = |resource| {
-            read_template_data(&saved, &prepared, resource)
+            read_template_data(&saved, || resource)
                 .unwrap()
                 .get("marker")
                 .cloned()
@@ -367,17 +401,73 @@ mod source_tests {
         );
         std::fs::remove_file(&saved).unwrap();
         assert!(
-            read_template_data(
-                &saved,
-                &prepared,
-                Some(Resource::bytes(b"invalid gzip".to_vec()))
-            )
-            .is_none()
+            read_template_data(&saved, || Some(Resource::bytes(b"invalid gzip".to_vec())))
+                .is_none()
         );
-        assert_eq!(marker(None), Tag::String("base".into()));
+        assert!(read_template_data(&saved, || None).is_none());
         std::fs::remove_file(&jar).unwrap();
         assert_eq!(marker(Some(resource)), Tag::String("archive".into()));
         assert!(!scratch.0.join("data").exists());
+    }
+
+    #[test]
+    fn read_template_data_upgrades_older_template_fixture() {
+        let root = std::env::temp_dir().join(format!(
+            "horizon-command-template-upgrade-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(root);
+        let old = nbt::parse_snbt(
+            "{DataVersion: 2500, size: [1, 1, 1], \
+              palette: [{Name: \"minecraft:grass\"}], \
+              blocks: [{pos: [0, 0, 0], state: 0}], \
+              entities: [{pos: [0.5d, 0.0d, 0.5d], blockPos: [0, 0, 0], \
+                          nbt: {id: \"minecraft:zombie_pigman\"}}]}",
+        )
+        .unwrap()
+        .0;
+        let bytes = Compression::Gzip
+            .encode(
+                &nbt::write_named(
+                    &nbt::NamedTag {
+                        name: "".into(),
+                        tag: old,
+                    },
+                    Limits::templates(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let saved = scratch.0.join("saved.nbt");
+        std::fs::write(&saved, bytes).unwrap();
+
+        let loaded = read_template_data(&saved, || None).expect("upgraded template");
+        assert_eq!(
+            loaded.get("DataVersion"),
+            Some(&Tag::Int(horizon_world::datafix::CURRENT))
+        );
+        let Tag::List(palette) = loaded.get("palette").expect("palette") else {
+            panic!("palette list");
+        };
+        assert_eq!(
+            palette[0].get("id"),
+            Some(&Tag::String("minecraft:short_grass".into()))
+        );
+        let Tag::List(entities) = loaded.get("entities").expect("entities") else {
+            panic!("entities list");
+        };
+        assert_eq!(
+            entities[0].get("nbt").and_then(|n| n.get("id")),
+            Some(&Tag::String("minecraft:zombified_piglin".into()))
+        );
     }
 }
 

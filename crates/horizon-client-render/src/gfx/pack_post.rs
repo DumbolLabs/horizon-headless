@@ -175,7 +175,8 @@ enum SamplerKind {
     Nearest,
     Repeat,
     NearestRepeat,
-    /// The block atlas: nearest texels, blended between the two nearest levels.
+    /// The block atlas: nearest texels, blended between the two nearest levels; linear with the
+    /// player's anisotropy when anisotropic filtering is on (`atlas_sampler_descriptor`).
     Atlas,
     /// colortex buffers: linear, blended between the two nearest levels.
     Buffer,
@@ -195,7 +196,8 @@ impl SamplerKind {
             | Source::WaterMask => Self::Nearest,
             Source::Noise => Self::Repeat,
             Source::Shadow | Source::ShadowDepth(_, true) => Self::Comparison,
-            // Blocks look as the game draws them: nearest texels. Between levels, Iris 1.11.7
+            // Blocks look as the game draws them: nearest texels without anisotropic filtering,
+            // the player's anisotropy (linear) with it (#23294). Between levels, Iris 1.11.7
             // blends `gtexture`'s two nearest (our probe packs, #9307: a read at level 1.25 is
             // levels 1 and 2 mixed 3:1).
             Source::Atlas if filtering => Self::Atlas,
@@ -504,8 +506,10 @@ struct Pass {
     /// (`RenderTypes.waterMask`: depth only, so no water shows inside a hull).
     water_mask: Option<Slot<wgpu::RenderPipeline>>,
     /// The beam program without depth writes, for the beams' translucent glow
-    /// (`RenderTypes.beaconBeam(true)`); the opaque core keeps the program's own pipeline.
+    /// (`RenderTypes.beaconBeam(true)`); the opaque core keeps the program's own pipeline. The
+    /// block program's also blends, for banner patterns (`ExtraPipeline::TranslucentPart`).
     no_depth_write: Option<Slot<wgpu::RenderPipeline>>,
+    text_offset: Option<Slot<wgpu::RenderPipeline>>,
     layout: wgpu::BindGroupLayout,
     ubo: wgpu::Buffer,
     block: Vec<u8>,
@@ -543,6 +547,9 @@ struct Pass {
     groups: HashMap<u64, wgpu::BindGroup>,
     /// The same for End portal draws, with `end_portal.png` bound as the atlas.
     portal_groups: HashMap<u64, wgpu::BindGroup>,
+    /// Separate UBO for End portal draws so `portal_group` writes the cropped portal texture's
+    /// `atlasSize` without overwriting the entity pass's `ubo`.
+    portal_ubo: Option<wgpu::Buffer>,
     /// (binding, target) of each image: for a buffer, the side its sampler reads.
     images: Vec<(u32, Image)>,
     /// Binds the pack's storage buffers in set 4.
@@ -628,8 +635,8 @@ struct Targets {
 pub(super) struct World<'a> {
     /// The block atlas and its size.
     pub atlas: Option<(wgpu::TextureView, [u32; 2])>,
-    /// Of a stitched block atlas, each sprite layer's place (`PackAtlas::rects_table`); empty
-    /// for a grid.
+    /// Each sprite's place for storage-backed programs (`PackAtlas::rects_table`);
+    /// empty when attributes supply the material instead.
     pub sprite_rects: &'a [u32],
     pub material_maps: Option<[wgpu::TextureView; 2]>,
     pub lightmap: wgpu::TextureView,
@@ -694,6 +701,10 @@ struct ShadowCacheKey {
     ticks: u64,
     day_time: i64,
     shadow_uniforms_hash: u64,
+    /// The far tiles casting into this frame's shadow map (`gfx.rs`'s
+    /// `shadow_lods`, key and fade each): a tile finishing its upload inside
+    /// the shadow box changes the map without touching any input above.
+    shadow_lods_hash: u64,
 }
 
 pub struct PackPost {
@@ -704,6 +715,9 @@ pub struct PackPost {
     shadow_cache: ShadowCache,
     /// Immutable eligibility of the finalized shadow programs for temporal reuse.
     shadow_cache_eligible: bool,
+    /// Hash of this frame's far-tile shadow casters, set by the renderer
+    /// before the frame draws (see `ShadowCacheKey::shadow_lods_hash`).
+    shadow_lods_hash: u64,
     /// What draws terrain (`gbuffers_terrain` or its fallback), between `prepare` and `deferred`;
     /// when the pack draws terrain in two parts, solid terrain only (`gbuffers_terrain_solid` or
     /// its fallback).
@@ -776,7 +790,9 @@ pub struct PackPost {
     down: HashMap<wgpu::TextureFormat, (wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     /// The per-draw uniforms of gbuffers programs.
     draws: DrawUniforms,
-    /// Set 3 of flat terrain: an unknown-source fallback and immutable state/sprite tables.
+    /// On devices using the attribute stream, resolve model/fluid ids at upload.
+    pub(super) attribute_ids: Option<Vec<i32>>,
+    /// Set 3 of pulled terrain: an unknown-source fallback and immutable state/sprite tables.
     /// Each page's bind group tracks both its vertex buffer and optional source sidecar.
     block_ids: Option<(wgpu::BindGroupLayout, wgpu::Buffer, wgpu::Buffer)>,
     page_groups: HashMap<u32, (wgpu::Buffer, Option<wgpu::Buffer>, wgpu::BindGroup)>,
@@ -822,6 +838,8 @@ pub struct PackPost {
     images: Vec<pack_images::PackImage>,
     /// Set 5 of programs with a geometry stage.
     indices: Option<wgpu::BindGroupLayout>,
+    /// Cached set-5 index bindings for geometry-stage terrain draws.
+    geometry_indices: GeometryIndicesCache,
     shadow_culling: horizon_shaders::ShadowCulling,
     gpu: Gpu,
     /// Zeros to clear images by copying, where the device has no `clear_texture`.
@@ -839,6 +857,8 @@ pub struct PackPost {
     repeat: wgpu::Sampler,
     nearest_repeat: wgpu::Sampler,
     atlas_sampler: wgpu::Sampler,
+    /// The anisotropy `atlas_sampler` was made with: 1 unless anisotropic filtering is on.
+    atlas_anisotropy: u16,
     /// colortex buffers' (`SamplerKind::Buffer`).
     buffer_sampler: wgpu::Sampler,
     /// None when it would write nothing: colortex0 holds integers and there is no depth to copy
@@ -1064,6 +1084,7 @@ fn texture(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     queue.write_texture(
         tex.as_image_copy(),
@@ -1092,6 +1113,30 @@ fn sampler(
         min_filter: filter,
         ..Default::default()
     })
+}
+
+/// The block atlas's sampler: nearest texels, blended between the two nearest levels, as our
+/// probe packs read `gtexture` without anisotropic filtering (#9307). With anisotropic filtering
+/// on, the filters and anisotropy follow vanilla's `LevelRenderer.chunkLayerSampler`: linear,
+/// with the player's anisotropy (#23294); the repeat addressing stays as it was. wgpu requires
+/// every filter to be linear when the anisotropy is above 1.
+fn atlas_sampler_descriptor(anisotropy: u16) -> wgpu::SamplerDescriptor<'static> {
+    let anisotropy = anisotropy.max(1);
+    let filter = if anisotropy > 1 {
+        wgpu::FilterMode::Linear
+    } else {
+        wgpu::FilterMode::Nearest
+    };
+    wgpu::SamplerDescriptor {
+        label: Some("Shader pack atlas"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        mag_filter: filter,
+        min_filter: filter,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        anisotropy_clamp: anisotropy,
+        ..Default::default()
+    }
 }
 
 /// Runs `create` and returns its validation error, if any, or the backend's (a shader the
@@ -1289,6 +1334,40 @@ impl TerrainList {
     }
 }
 
+/// The cached group 5 binding for a geometry-stage terrain pass.
+#[derive(Default)]
+pub(super) struct GeometryIndicesCache {
+    group: Option<((wgpu::Buffer, wgpu::BindGroupLayout), wgpu::BindGroup)>,
+}
+
+impl GeometryIndicesCache {
+    pub(super) fn get_or_create<'a>(
+        &'a mut self,
+        device: &wgpu::Device,
+        buffer: &wgpu::Buffer,
+        layout: &wgpu::BindGroupLayout,
+    ) -> &'a wgpu::BindGroup {
+        let matches = self
+            .group
+            .as_ref()
+            .is_some_and(|((old_buffer, old_layout), _)| {
+                old_buffer == buffer && old_layout == layout
+            });
+        if !matches {
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Shader pack geometry indices"),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            self.group = Some(((buffer.clone(), layout.clone()), group));
+        }
+        &self.group.as_ref().unwrap().1
+    }
+}
+
 /// Draws the game's terrain of one list into a pass; calls its third argument with each arena
 /// page before drawing from it.
 /// Draws a list's terrain: indexed, or for a program with a geometry stage, without indices and
@@ -1298,6 +1377,7 @@ pub(super) type TerrainDraw<'a> = dyn FnMut(
         TerrainList,
         &dyn Fn(&mut wgpu::RenderPass<'_>, u32),
         Option<(u32, &wgpu::BindGroupLayout)>,
+        &mut GeometryIndicesCache,
     ) + 'a;
 
 /// An arena page's key, native vertices and optional per-quad source records.
@@ -1387,6 +1467,9 @@ struct Resources<'a> {
     storable: u16,
     /// Shadow buffers whose actual format supports storage binding on this device.
     shadow_storable: u16,
+    /// Buffer formats this adapter can't blend though every device may (`Rgba8Snorm` on
+    /// llvmpipe): their outputs draw unblended rather than fail the program.
+    unblendable: Vec<wgpu::TextureFormat>,
     /// The buffers of a three-channel format (`rgb`): they have no alpha to write, and read 1.
     rgb: u16,
     /// The bits per channel a buffer of a small packed format keeps ([`packed::bits`]).
@@ -1444,6 +1527,9 @@ enum ExtraPipeline {
     WaterMask,
     /// `Pass::no_depth_write`.
     NoDepthWrite,
+    /// `Pass::no_depth_write`, blending as `RenderPipelines.BANNER_PATTERN` does where the
+    /// program has no `blend.*` of its own (`PostProgram::vanilla_translucent_parts`).
+    TranslucentPart,
 }
 
 /// A pipeline, made once: `Pipeline`'s, filled by its `Job`.
@@ -2048,7 +2134,22 @@ fn build_pass(
             let blendable = format
                 .guaranteed_format_features(features)
                 .flags
-                .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE);
+                .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)
+                && !pack.unblendable.contains(&format);
+            let wants = own.map_or(p.blend, |(_, b)| *b).is_some()
+                || (extra == ExtraPipeline::TranslucentPart && p.vanilla_translucent_parts);
+            if wants && pack.unblendable.contains(&format) {
+                let name = if p.group.shadow() {
+                    "shadowcolor"
+                } else {
+                    "colortex"
+                };
+                let note =
+                    format!("{name}{buffer} ({format:?}) can't blend on this GPU; drawn unblended");
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
             if let (Some(t), Some(b)) = (&mut state, own.map_or(p.blend, |(_, b)| *b))
                 && blendable
             {
@@ -2211,13 +2312,54 @@ fn build_pass(
                 },
             )
         });
-        // The beam glow's pipeline: the same program, without depth writes.
-        let no_depth_write = (extra == ExtraPipeline::NoDepthWrite).then(|| {
+        // The beam glow's pipeline: the same program, without depth writes. Banner patterns'
+        // too (`RenderPipelines.BANNER_PATTERN`), blending translucently where the program has
+        // no `blend.*` of its own, a buffer's own `blend.<program>.<buffer>` kept; with one, Iris
+        // overrides only the blend.
+        let translucent = extra == ExtraPipeline::TranslucentPart && p.vanilla_translucent_parts;
+        let no_depth_write = matches!(
+            extra,
+            ExtraPipeline::NoDepthWrite | ExtraPipeline::TranslucentPart
+        )
+        .then(|| {
+            let blend = blend_state(horizon_shaders::TRANSLUCENT_BLEND);
+            let targets = (job.targets.iter().enumerate())
+                .map(|(l, t)| {
+                    let (own, blendable) = own_blends.get(l).copied().unwrap_or((None, false));
+                    t.clone().map(|t| wgpu::ColorTargetState {
+                        blend: if translucent {
+                            own.or(blendable.then_some(blend))
+                        } else {
+                            t.blend
+                        },
+                        ..t
+                    })
+                })
+                .collect();
+            pack.render_pipeline(
+                device,
+                RenderJob {
+                    targets,
+                    depth_stencil: job.depth_stencil.clone().map(|d| wgpu::DepthStencilState {
+                        depth_write_enabled: Some(false),
+                        ..d
+                    }),
+                    ..job.clone()
+                },
+            )
+        });
+        // `gbuffers_block` writes GL depth, so the offset is negative. Keep every
+        // attachment, blend and discard of the original program.
+        let text_offset = (extra == ExtraPipeline::TranslucentPart).then(|| {
             pack.render_pipeline(
                 device,
                 RenderJob {
                     depth_stencil: job.depth_stencil.clone().map(|d| wgpu::DepthStencilState {
-                        depth_write_enabled: Some(false),
+                        bias: wgpu::DepthBiasState {
+                            constant: -10,
+                            slope_scale: -1.0,
+                            clamp: 0.0,
+                        },
                         ..d
                     }),
                     ..job.clone()
@@ -2230,9 +2372,10 @@ fn build_pass(
             sky_parts,
             water_mask,
             no_depth_write,
+            text_offset,
         )
     });
-    let (layout, pipeline, sky_parts, water_mask, no_depth_write) = match created {
+    let (layout, pipeline, sky_parts, water_mask, no_depth_write, text_offset) = match created {
         Ok(created) => created,
         Err(e) => {
             notes.push(format!("{}: skipped: {e}", p.name));
@@ -2275,6 +2418,7 @@ fn build_pass(
         sky_parts,
         water_mask,
         no_depth_write,
+        text_offset,
         layout,
         samplers,
         writes,
@@ -2290,6 +2434,7 @@ fn build_pass(
         ids: geometry.is_some_and(|g| g.ids.is_some()),
         groups: HashMap::new(),
         portal_groups: HashMap::new(),
+        portal_ubo: None,
         copies: (image_buffers(&images)
             | if p.group == Group::Translucent {
                 written
@@ -2334,20 +2479,11 @@ fn build_compute(
     custom: &[(String, String)],
     pack: &Resources<'_>,
 ) -> Option<Pass> {
-    if let Some(request) = c.indirect {
-        if !pack.gpu.indirect {
-            notes.push(format!(
-                "{name}: skipped: this GPU cannot dispatch indirect compute"
-            ));
-            return None;
-        }
-        if !pack.buffers.has(request.buffer) {
-            notes.push(format!(
-                "{name}: skipped: indirect buffer {} has no `bufferObject.{}`",
-                request.buffer, request.buffer
-            ));
-            return None;
-        }
+    if let Some(reason) =
+        indirect::compute_skip_reason(device, &c, pack.gpu.indirect, |id| pack.buffers.has(id))
+    {
+        notes.push(format!("{name}: skipped: {reason}"));
+        return None;
     }
     let index = |name: &str, ty: &str| {
         pack_uniforms::index(name).or_else(|| custom_index(custom, name, ty))
@@ -2434,6 +2570,7 @@ fn build_compute(
         sky_parts: None,
         water_mask: None,
         no_depth_write: None,
+        text_offset: None,
         layout,
         samplers,
         writes: Vec::new(),
@@ -2451,6 +2588,7 @@ fn build_compute(
         ids: false,
         groups: HashMap::new(),
         portal_groups: HashMap::new(),
+        portal_ubo: None,
         buffers: !interface.buffers.is_empty(),
         images,
         compute: Vec::new(),
@@ -2503,6 +2641,30 @@ impl PackPost {
     /// bind groups are kept once made). A missing one reads as the dummy (flat, no specular).
     pub fn set_paged_maps(&mut self, maps: [Option<wgpu::TextureView>; 2]) {
         self.paged_maps = maps;
+    }
+
+    /// The player's Texture Filtering and Max Anisotropy (`Renderer::set_texture_filtering`):
+    /// the block atlas's sampler takes the anisotropy when the filtering is anisotropic (else
+    /// 1), the cached bind groups, which name the old sampler, are made again, and the cached
+    /// shadow map is drawn again (its alpha-tested cutouts read the atlas; #23294). The stitched
+    /// atlas is padded for the anisotropy too: `Renderer` reloads the pack where it had to be
+    /// made for other padding.
+    pub fn set_texture_filtering(
+        &mut self,
+        device: &wgpu::Device,
+        filtering: u32,
+        anisotropy: u16,
+    ) {
+        let anisotropy = if filtering == 2 { anisotropy.max(1) } else { 1 };
+        if anisotropy == self.atlas_anisotropy {
+            return;
+        }
+        self.atlas_anisotropy = anisotropy;
+        self.atlas_sampler = device.create_sampler(&atlas_sampler_descriptor(anisotropy));
+        self.forget_groups();
+        // `run_shadow` skips the pass while its key matches; the map it kept was drawn with the
+        // old sampler. The next shadow pass must draw again; unchanged settings keep the cache.
+        self.shadow_cache = ShadowCache::default();
     }
 
     /// Builds the pipelines of `post` for a screen of `screen` format. An error when the pack
@@ -2714,6 +2876,14 @@ impl PackPost {
                     .filter(|&i| gpu.storable(adapter, formats[i], features))
                     .fold(0, |mask, i| mask | 1 << i)
             }),
+            unblendable: (formats.iter().chain(shadow_formats.iter().flatten()))
+                .copied()
+                .filter(|&f| {
+                    gpu.adapter_formats
+                        && !(adapter.get_texture_format_features(f).flags)
+                            .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)
+                })
+                .collect(),
             rgb,
             packed,
             released: std::cell::Cell::new(("", 0)),
@@ -2723,11 +2893,11 @@ impl PackPost {
                 .fold(0, |m, n| m | 1 << n),
             jobs: defer.then(Default::default),
         };
-        // Flat terrain resolves each quad's source state against the current pack.
+        // Both pulling paths use the same set 3. Only flat draws use the origin table.
         let block_ids = world
             .terrain
             .as_ref()
-            .filter(|g| g.table.is_some())
+            .filter(|_| !world.sprite_rects.is_empty())
             .map(|_| {
                 block_ids(device, queue, world.block_ids, world.sprite_rects).ok_or_else(|| {
                     Refused {
@@ -2980,9 +3150,11 @@ impl PackPost {
         let mut kind = 0;
         let entity_passes = programs.map(|p| {
             // The entity program draws the boats, and their water patches (`Draw::water_mask`);
-            // the beam program the beams' cores, and their glow (`Draw::beam_glow`).
+            // the beam program the beams' cores, and their glow (`Draw::no_depth_write`); the
+            // block program block entities, and banner patterns after them.
             extra_next.set(match kind {
                 super::pack_entities::ENTITY => ExtraPipeline::WaterMask,
+                super::pack_entities::BLOCK => ExtraPipeline::TranslucentPart,
                 super::pack_entities::BEAM => ExtraPipeline::NoDepthWrite,
                 _ => ExtraPipeline::None,
             });
@@ -3533,6 +3705,7 @@ impl PackPost {
             mips_valid: 0,
             down,
             draws,
+            attribute_ids: None,
             block_ids,
             page_groups: HashMap::new(),
             gui_size: world.gui_size,
@@ -3583,6 +3756,7 @@ impl PackPost {
             },
             buffers,
             indices,
+            geometry_indices: GeometryIndicesCache::default(),
             shadow_culling: post.shadow_culling,
             gpu,
             zeros: None,
@@ -3602,6 +3776,7 @@ impl PackPost {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default()),
             dummy_1d: device
@@ -3618,6 +3793,7 @@ impl PackPost {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default()),
             textures,
@@ -3642,13 +3818,8 @@ impl PackPost {
             ),
             repeat: sampler(device, wgpu::FilterMode::Linear, wgpu::AddressMode::Repeat),
             nearest_repeat: sampler(device, wgpu::FilterMode::Nearest, wgpu::AddressMode::Repeat),
-            atlas_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("Shader pack atlas"),
-                address_mode_u: wgpu::AddressMode::Repeat,
-                address_mode_v: wgpu::AddressMode::Repeat,
-                mipmap_filter: wgpu::MipmapFilterMode::Linear,
-                ..Default::default()
-            }),
+            atlas_sampler: device.create_sampler(&atlas_sampler_descriptor(1)),
+            atlas_anisotropy: 1,
             buffer_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("Shader pack buffers"),
                 mag_filter: wgpu::FilterMode::Linear,
@@ -3672,6 +3843,7 @@ impl PackPost {
             },
             shadow_cache: Default::default(),
             shadow_cache_eligible,
+            shadow_lods_hash: 0,
         };
         Ok((built, jobs))
     }
@@ -3796,16 +3968,28 @@ impl PackPost {
         let head: &[u8] = bytemuck::cast_slice(&ours);
         let n = head.len().min(pass.block.len());
         pass.block[..n].copy_from_slice(&head[..n]);
+        // `atlasSize` is the size of the texture bound to `texture`: the pass's own texture when
+        // it overrides the block atlas (the shared HUD atlas for entities, the hand and sky
+        // sprites; a cropped sprite for weather or End portals), else the block atlas.
+        let bound_atlas = pass
+            .atlas
+            .as_ref()
+            .map(|view| [view.texture().width(), view.texture().height()]);
         for (index, ty, offset) in &pass.uniforms {
             let Some((i, v)) = index.and_then(|i| Some((i, self.uniforms.values.get(i)?))) else {
                 continue;
             };
+            let name = pack_uniforms::NAMES.get(i).copied();
+            let atlas;
+            let v = if name == Some("atlasSize") {
+                atlas = self.uniforms.atlas_size(bound_atlas);
+                &atlas
+            } else {
+                v
+            };
             // A built-in of another type keeps its initial value (0); custom uniforms were
             // checked when the pass was built.
-            if pack_uniforms::NAMES
-                .get(i)
-                .is_none_or(|name| v.read_as(name, ty))
-            {
+            if name.is_none_or(|name| v.read_as(name, ty)) {
                 v.write(ty, &mut pass.block, *offset as usize);
             }
         }
@@ -4225,7 +4409,7 @@ impl PackPost {
                 .as_ref()
                 .filter(|_| pass.geometry > 0)
                 .map(|indices| (pass.geometry, indices));
-            draw(&mut rp, list, &page, geometry);
+            draw(&mut rp, list, &page, geometry, &mut self.geometry_indices);
         }
         if !pass.group.shadow() {
             self.mips_valid &= !pass.written;
@@ -4267,12 +4451,13 @@ impl PackPost {
             let mut draws = geometry
                 .draws
                 .iter()
-                .filter(|d| d.pack && d.program == program && !d.water_mask && !d.beam_glow)
+                .filter(|d| d.pack && d.program == program && !d.water_mask && !d.no_depth_write)
                 .peekable();
             // The beams' glow after their cores, without depth writes: what lies behind it
-            // still draws later, and the core keeps its depth (`RenderTypes.beaconBeam`).
+            // still draws later, and the core keeps its depth (`RenderTypes.beaconBeam`). Banner
+            // patterns likewise after the flags (`RenderTypes.bannerPattern`).
             let glows: Vec<_> = (geometry.draws.iter())
-                .filter(|d| d.pack && d.program == program && d.beam_glow)
+                .filter(|d| d.pack && d.program == program && d.no_depth_write)
                 .collect();
             let masks: Vec<_> = (geometry.draws.iter())
                 .filter(|d| d.pack && d.program == program && d.water_mask)
@@ -4304,8 +4489,19 @@ impl PackPost {
                 rp.set_bind_group(1, &geometry.table_group, &[]);
                 rp.set_vertex_buffer(0, geometry.vertices());
                 rp.set_index_buffer(geometry.indices.slice(..), wgpu::IndexFormat::Uint32);
+                let mut on_offset = false;
                 let mut on_portal = false;
                 for d in draws {
+                    if let Some(offset) = &pass.text_offset
+                        && d.text_offset != on_offset
+                    {
+                        rp.set_pipeline(if d.text_offset {
+                            offset.get().expect("compiled block text")
+                        } else {
+                            pass.render()
+                        });
+                        on_offset = d.text_offset;
+                    }
                     if let Some(portal) = &portal_group
                         && d.portal != on_portal
                     {
@@ -4395,14 +4591,25 @@ impl PackPost {
             self.portal_texture = Some((self.portal_rect, view));
             pass.portal_groups.clear();
         }
-        // `bind` caches groups by a key without the atlas: the portal groups are kept in a cache
-        // of their own, swapped in with the texture.
+        // `bind` caches groups by a key without the atlas and uploads uniforms into `pass.ubo`:
+        // portal groups keep a cache and UBO of their own, swapped in with the texture so entity
+        // draws in the same render pass keep the shared atlas's `atlasSize`.
         let view = self.portal_texture.as_ref().map(|p| p.1.clone());
-        let saved = std::mem::replace(&mut pass.atlas, view);
+        let saved_atlas = std::mem::replace(&mut pass.atlas, view);
+        let portal_ubo = pass.portal_ubo.take().unwrap_or_else(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&pass.name),
+                size: pass.ubo.size(),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let saved_ubo = std::mem::replace(&mut pass.ubo, portal_ubo);
         let groups = std::mem::replace(&mut pass.groups, std::mem::take(&mut pass.portal_groups));
         let group = self.bind(device, queue, encoder, pass, size);
         pass.portal_groups = std::mem::replace(&mut pass.groups, groups);
-        pass.atlas = saved;
+        pass.portal_ubo = Some(std::mem::replace(&mut pass.ubo, saved_ubo));
+        pass.atlas = saved_atlas;
         Some(group)
     }
 
@@ -4679,6 +4886,17 @@ impl PackPost {
         self.uniforms.shadow.sun_path_rotation
     }
 
+    /// `depthtex0` as the last frame left it: GL's rows and depth (`pack_primitives`).
+    pub fn depth_texture(&self) -> Option<&wgpu::Texture> {
+        self.targets.as_ref().map(|t| &t.depth_texture)
+    }
+
+    /// Whether `depthtex0` holds the scene's depth. A pack that draws no geometry and reads
+    /// no depth never writes it.
+    pub fn writes_depth(&self) -> bool {
+        self.blit_depth
+    }
+
     /// Whether the pack draws the first-person hand itself.
     pub fn has_hand(&self) -> bool {
         self.hand.is_some()
@@ -4911,6 +5129,11 @@ impl PackPost {
         self.weather_draw = weather;
     }
 
+    /// This frame's far-tile shadow casters (`shadow_lods_hash` on the cache key).
+    pub(super) fn set_shadow_lods_hash(&mut self, hash: u64) {
+        self.shadow_lods_hash = hash;
+    }
+
     /// Regenerates the mip chain of buffer `b`'s side that programs read.
     fn mipmap(&mut self, encoder: &mut wgpu::CommandEncoder, b: usize) {
         let (Some(targets), Some((pipeline, _))) = (&self.targets, self.down.get(&self.formats[b]))
@@ -4956,6 +5179,18 @@ impl PackPost {
         let mut sizes = pass.writes.iter().map(|&(_, b)| targets.sizes[b]);
         let first = sizes.next();
         !pass.group.shadow() && pass.group != Group::Final && sizes.any(|s| Some(s) != first)
+    }
+
+    pub(super) fn with_attribute_ids(mut self, ids: impl FnOnce() -> Vec<i32>) -> Self {
+        if self.block_ids.is_none()
+            && (self.terrain.is_some()
+                || self.terrain_cutout.is_some()
+                || self.water.is_some()
+                || self.has_shadow())
+        {
+            self.attribute_ids = Some(ids());
+        }
+        self
     }
 
     /// Whether the pack draws terrain itself, or has nothing draw it.
@@ -5280,6 +5515,7 @@ impl PackPost {
             ticks: frame.ticks,
             day_time: frame.pack.day_time,
             shadow_uniforms_hash,
+            shadow_lods_hash: self.shadow_lods_hash,
         }
     }
 
@@ -5844,6 +6080,7 @@ mod tests {
             ticks: 4,
             day_time: 5,
             shadow_uniforms_hash: 6,
+            shadow_lods_hash: 7,
         };
 
         assert_ne!(
@@ -5861,6 +6098,40 @@ mod tests {
                 ..key
             }
         );
+        assert_ne!(
+            key,
+            ShadowCacheKey {
+                shadow_lods_hash: 11,
+                ..key
+            }
+        );
+    }
+
+    /// The block atlas's sampler: nearest texels without anisotropic filtering (our probe packs,
+    /// #9307), vanilla's linear anisotropic sampler with it (#23294).
+    #[test]
+    fn atlas_sampler_follows_the_anisotropy() {
+        use super::atlas_sampler_descriptor;
+        let plain = atlas_sampler_descriptor(1);
+        assert_eq!(plain.mag_filter, wgpu::FilterMode::Nearest);
+        assert_eq!(plain.min_filter, wgpu::FilterMode::Nearest);
+        assert_eq!(plain.mipmap_filter, wgpu::MipmapFilterMode::Linear);
+        assert_eq!(plain.anisotropy_clamp, 1);
+        assert_eq!(plain.address_mode_u, wgpu::AddressMode::Repeat);
+        assert_eq!(plain.address_mode_v, wgpu::AddressMode::Repeat);
+        for anisotropy in [2, 4, 8, 16] {
+            let d = atlas_sampler_descriptor(anisotropy);
+            // wgpu refuses anisotropy above 1 unless every filter is linear.
+            assert_eq!(d.mag_filter, wgpu::FilterMode::Linear, "{anisotropy}");
+            assert_eq!(d.min_filter, wgpu::FilterMode::Linear, "{anisotropy}");
+            assert_eq!(
+                d.mipmap_filter,
+                wgpu::MipmapFilterMode::Linear,
+                "{anisotropy}"
+            );
+            assert_eq!(d.anisotropy_clamp, anisotropy, "{anisotropy}");
+            assert_eq!(d.address_mode_u, wgpu::AddressMode::Repeat, "{anisotropy}");
+        }
     }
 
     /// Two textures with a sampler each become two textures sharing one sampler variable.
@@ -6012,6 +6283,7 @@ mod tests {
             gpu: Gpu::of(&adapter, device.features()),
             storable: 0,
             shadow_storable: 0,
+            unblendable: Vec::new(),
             rgb: 0,
             packed: [None; BUFFERS],
             released: std::cell::Cell::new(("", 0)),
@@ -6105,6 +6377,7 @@ mod tests {
             gpu: Gpu::of(&adapter, device.features()),
             storable: 0,
             shadow_storable: 0,
+            unblendable: Vec::new(),
             rgb: 0,
             released: std::cell::Cell::new(("", 0)),
             stand_ins: &stand_ins,
@@ -6185,6 +6458,7 @@ mod tests {
             gpu: Gpu::of(&adapter, device.features()),
             storable: 0,
             shadow_storable: 0,
+            unblendable: Vec::new(),
             rgb: 0,
             packed: [None; BUFFERS],
             released: std::cell::Cell::new(("", 0)),
@@ -6275,8 +6549,7 @@ mod tests {
     #[test]
     fn a_composite_program_blends_onto_its_buffer() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
         // A pass's pipeline layout has six bind group slots.
@@ -6284,7 +6557,7 @@ mod tests {
             required_limits: adapter.limits(),
             ..Default::default()
         };
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&desc)) else {
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(&adapter, &desc) else {
             return;
         };
         let dir = std::env::temp_dir().join(format!("hz-composite-blend-{}", std::process::id()));
@@ -6330,6 +6603,7 @@ mod tests {
             gpu: Gpu::of(&adapter, device.features()),
             storable: 0,
             shadow_storable: 0,
+            unblendable: Vec::new(),
             rgb: 0,
             packed: [None; BUFFERS],
             released: std::cell::Cell::new(("", 0)),
@@ -6367,6 +6641,7 @@ mod tests {
             format: T::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let head = [64.0f32, 1.0, 1.0 / 64.0, 1.0];
@@ -6639,7 +6914,7 @@ mod tests {
             })
         };
         // The beam program's own pipeline writes depth (the core); its `no_depth_write` one
-        // (the glow, `Draw::beam_glow`) does not.
+        // (the glow, `Draw::no_depth_write`) does not.
         let beam_far = make_pipeline("vs_beam_far", true);
         let water_near = make_pipeline("vs_water_near", true);
         let core_near = make_pipeline("vs_core_near", true);
@@ -6662,6 +6937,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let depth = device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
@@ -6676,6 +6952,7 @@ mod tests {
                 format: wgpu::TextureFormat::Depth32Float,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let readback = device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
@@ -6828,6 +7105,9 @@ mod integer_colortex0_tests;
 mod atlas_mip_tests;
 
 #[cfg(test)]
+mod atlas_filter_tests;
+
+#[cfg(test)]
 mod wrong_type_uniform_tests;
 
 #[cfg(test)]
@@ -6851,3 +7131,6 @@ mod material_route_tests;
 
 #[cfg(test)]
 mod no_room_tests;
+
+#[cfg(test)]
+mod atlas_size_tests;

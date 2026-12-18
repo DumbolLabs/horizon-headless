@@ -60,33 +60,53 @@ impl BedRuleTest {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BedRule {
     pub can_sleep: BedRuleTest,
     pub can_set_spawn: BedRuleTest,
     pub destroy_on_use: bool,
     pub destroy_on_leave: bool,
+    /// `BedRule.errorMessage`: the component shown when a bed cannot be
+    /// slept in, and before a bed that destroys on use explodes. Its JSON
+    /// form; absent (vanilla's `DESTROY_ON_USE`) when the rule names none.
+    pub error_message: Option<Value>,
 }
 
 impl BedRule {
-    pub const CAN_SLEEP_WHEN_DARK: Self = Self {
-        can_sleep: BedRuleTest::WhenDark,
-        can_set_spawn: BedRuleTest::Always,
-        destroy_on_use: false,
-        destroy_on_leave: false,
-    };
-    pub const DESTROY_ON_USE: Self = Self {
-        can_sleep: BedRuleTest::Never,
-        can_set_spawn: BedRuleTest::Never,
-        destroy_on_use: true,
-        destroy_on_leave: false,
-    };
-    pub const DESTROY_ON_LEAVE: Self = Self {
-        can_sleep: BedRuleTest::WhenDark,
-        can_set_spawn: BedRuleTest::Never,
-        destroy_on_use: false,
-        destroy_on_leave: true,
-    };
+    /// `BedRule.CAN_SLEEP_WHEN_DARK`.
+    pub fn can_sleep_when_dark() -> Self {
+        Self {
+            can_sleep: BedRuleTest::WhenDark,
+            can_set_spawn: BedRuleTest::Always,
+            destroy_on_use: false,
+            destroy_on_leave: false,
+            error_message: Some(serde_json::json!({
+                "translate": "block.minecraft.bed.no_sleep"
+            })),
+        }
+    }
+    /// `BedRule.DESTROY_ON_USE`: no error message.
+    pub fn destroy_on_use() -> Self {
+        Self {
+            can_sleep: BedRuleTest::Never,
+            can_set_spawn: BedRuleTest::Never,
+            destroy_on_use: true,
+            destroy_on_leave: false,
+            error_message: None,
+        }
+    }
+    /// `BedRule.DESTROY_ON_LEAVE`.
+    pub fn destroy_on_leave() -> Self {
+        Self {
+            can_sleep: BedRuleTest::WhenDark,
+            can_set_spawn: BedRuleTest::Never,
+            destroy_on_use: false,
+            destroy_on_leave: true,
+            error_message: Some(serde_json::json!({
+                "translate": "block.minecraft.bed.no_sleep"
+            })),
+        }
+    }
 
     fn from_json(v: &Value) -> Result<Self, String> {
         let rule = |k: &str| {
@@ -97,9 +117,16 @@ impl BedRule {
             can_set_spawn: rule("can_set_spawn")?,
             destroy_on_use: v["destroy_on_use"].as_bool().unwrap_or(false),
             destroy_on_leave: v["destroy_on_leave"].as_bool().unwrap_or(false),
+            error_message: match &v["error_message"] {
+                Value::Null => None,
+                message => Some(message.clone()),
+            },
         })
     }
 }
+
+/// `DimensionType.MOON_BRIGHTNESS_PER_PHASE`, by `MoonPhase.index()`.
+pub const MOON_BRIGHTNESS_PER_PHASE: [f32; 8] = [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75];
 
 /// A dimension type, with the gameplay attributes `EnvironmentAttributes` defaults fill in.
 #[derive(Clone, Debug)]
@@ -114,6 +141,12 @@ pub struct DimensionFacts {
     pub monster_spawn_light_level: IntProvider,
     pub monster_spawn_block_light_limit: i32,
     pub skybox: Skybox,
+    /// Hide the vanilla sun in an Overworld-style sky fallback.
+    pub hide_sun: bool,
+    /// Hide the vanilla moon in an Overworld-style sky fallback.
+    pub hide_moon: bool,
+    /// Hide the vanilla sunrise or sunset glow in an Overworld-style sky fallback.
+    pub hide_sunrise: bool,
     pub cardinal_light: CardinalLight,
     pub default_clock: Option<String>,
     pub timelines: Vec<String>,
@@ -160,6 +193,9 @@ static VANILLA: LazyLock<[DimensionFacts; 4]> = LazyLock::new(|| {
         monster_spawn_light_level: IntProvider::Uniform { min: 0, max: 7 },
         monster_spawn_block_light_limit: 0,
         skybox: Skybox::Overworld,
+        hide_sun: false,
+        hide_moon: false,
+        hide_sunrise: false,
         cardinal_light: CardinalLight::Default,
         default_clock: Some("minecraft:overworld".to_owned()),
         timelines: [
@@ -181,8 +217,8 @@ static VANILLA: LazyLock<[DimensionFacts; 4]> = LazyLock::new(|| {
         // `ARGB.vector4fFromARGB32(ARGB.white(0.8F))` and 192.33.
         cloud_height: 192.33,
         cloud_color_alpha: 0.8,
-        bed_rule: BedRule::CAN_SLEEP_WHEN_DARK,
-        straw_bed_rule: BedRule::DESTROY_ON_LEAVE,
+        bed_rule: BedRule::can_sleep_when_dark(),
+        straw_bed_rule: BedRule::destroy_on_leave(),
     };
     let overworld_type = overworld("minecraft:overworld", false);
     let caves = overworld("minecraft:overworld_caves", true);
@@ -215,8 +251,8 @@ static VANILLA: LazyLock<[DimensionFacts; 4]> = LazyLock::new(|| {
         sky_light_level: 4.0,
         // No cloud colour: no clouds to stand in, though 192.33 stays the height.
         cloud_color_alpha: 0.0,
-        bed_rule: BedRule::DESTROY_ON_USE,
-        straw_bed_rule: BedRule::DESTROY_ON_USE,
+        bed_rule: BedRule::destroy_on_use(),
+        straw_bed_rule: BedRule::destroy_on_use(),
         ..overworld_type.clone()
     };
     let end = DimensionFacts {
@@ -238,8 +274,8 @@ static VANILLA: LazyLock<[DimensionFacts; 4]> = LazyLock::new(|| {
         timelines: vec!["minecraft:villager_schedule".to_owned()],
         nether_portal_spawns_piglin: false,
         cloud_color_alpha: 0.0,
-        bed_rule: BedRule::DESTROY_ON_USE,
-        straw_bed_rule: BedRule::DESTROY_ON_USE,
+        bed_rule: BedRule::destroy_on_use(),
+        straw_bed_rule: BedRule::destroy_on_use(),
         ..overworld_type.clone()
     };
     [overworld_type, caves, nether, end]
@@ -351,6 +387,36 @@ impl DimensionFacts {
         Ok((height, color[3]))
     }
 
+    /// Reads the mod-facing sky fallback flags, which are carried in Horizon's extension object.
+    fn sky_visibility(
+        json: &Value,
+        defaults: (bool, bool, bool),
+    ) -> Result<(bool, bool, bool), String> {
+        let Some(horizon) = json.get("horizon") else {
+            return Ok(defaults);
+        };
+        let Some(horizon) = horizon.as_object() else {
+            return Err("horizon must be an object".into());
+        };
+        let Some(sky) = horizon.get("sky") else {
+            return Ok(defaults);
+        };
+        let Some(sky) = sky.as_object() else {
+            return Err("horizon.sky must be an object".into());
+        };
+        let flag = |name: &str, default: bool| match sky.get(name) {
+            None => Ok(default),
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| format!("horizon.sky.{name} must be a boolean")),
+        };
+        Ok((
+            flag("hide_sun", defaults.0)?,
+            flag("hide_moon", defaults.1)?,
+            flag("hide_sunrise", defaults.2)?,
+        ))
+    }
+
     /// Reads a dimension type's JSON; `timeline_tag` expands a timeline tag id to its timelines.
     pub fn from_json(
         id: &str,
@@ -387,6 +453,8 @@ impl DimensionFacts {
             Value::Object(o) => o.get("id").and_then(Value::as_str).map(str::to_owned),
             _ => None,
         };
+        let (hide_sun, hide_moon, hide_sunrise) =
+            Self::sky_visibility(json, (false, false, false))?;
         Ok(Self {
             id: id.to_owned(),
             has_fixed_time: flag("has_fixed_time", false),
@@ -413,6 +481,9 @@ impl DimensionFacts {
                 "end" => Skybox::End,
                 other => return Err(format!("unknown skybox {other:?}")),
             },
+            hide_sun,
+            hide_moon,
+            hide_sunrise,
             cardinal_light: match name("cardinal_light").unwrap_or("default") {
                 "default" => CardinalLight::Default,
                 "nether" => CardinalLight::Nether,
@@ -430,8 +501,8 @@ impl DimensionFacts {
             sky_light_level: attribute("sky_light_level").as_f64().unwrap_or(15.0) as f32,
             cloud_height,
             cloud_color_alpha,
-            bed_rule: bed("bed_rule", BedRule::CAN_SLEEP_WHEN_DARK)?,
-            straw_bed_rule: bed("straw_bed_rule", BedRule::DESTROY_ON_LEAVE)?,
+            bed_rule: bed("bed_rule", BedRule::can_sleep_when_dark())?,
+            straw_bed_rule: bed("straw_bed_rule", BedRule::destroy_on_leave())?,
         })
     }
 
@@ -448,6 +519,11 @@ impl DimensionFacts {
         let attributes = &json["attributes"];
         let attribute = |k: &str| &attributes[format!("minecraft:gameplay/{k}")];
         let bool_attr = |k: &str| attribute(k).as_bool();
+        let (hide_sun, hide_moon, hide_sunrise) =
+            Self::sky_visibility(json, (out.hide_sun, out.hide_moon, out.hide_sunrise))?;
+        out.hide_sun = hide_sun;
+        out.hide_moon = hide_moon;
+        out.hide_sunrise = hide_sunrise;
         if let Some(v) = flag("has_fixed_time") {
             out.has_fixed_time = v;
         }
@@ -559,6 +635,22 @@ impl DimensionFacts {
         (f64::from(1.0e-5_f32)..=3.0e7).contains(&scale)
     }
 
+    /// `EnvironmentAttributes.MOON_PHASE`'s index at the overworld clock's `total`
+    /// ticks: the `minecraft:moon` timeline's keyframes (`MoonPhase.startTick`), or
+    /// `FULL_MOON` where the dimension's timelines do not have it, as in the Nether
+    /// and the End, where the attribute keeps its default.
+    pub fn moon_phase(&self, total: i64) -> usize {
+        if !self.has_timeline("minecraft:moon") {
+            return 0;
+        }
+        total.div_euclid(24_000).rem_euclid(8) as usize
+    }
+
+    /// `ServerLevel.getMoonBrightness`.
+    pub fn moon_brightness(&self, total: i64) -> f32 {
+        MOON_BRIGHTNESS_PER_PHASE[self.moon_phase(total)]
+    }
+
     /// `DimensionType.getTeleportationScale`.
     pub fn teleportation_scale(from: &Self, to: &Self) -> f64 {
         from.coordinate_scale / to.coordinate_scale
@@ -647,6 +739,28 @@ mod tests {
     }
 
     #[test]
+    fn only_the_overworld_timelines_carry_a_moon() {
+        let facts = |id: &str| DimensionFacts::vanilla(id).expect(id);
+        // The `minecraft:moon` timeline's keyframes: `MoonPhase.startTick`, every
+        // 24000 ticks of the overworld clock, over a period of eight phases.
+        let overworld = facts("minecraft:overworld");
+        assert_eq!(overworld.moon_phase(0), 0);
+        assert_eq!(overworld.moon_phase(24_000), 1);
+        assert_eq!(overworld.moon_phase(102_000), 4);
+        assert_eq!(overworld.moon_phase(191_999), 7);
+        assert_eq!(overworld.moon_phase(192_000), 0);
+        assert_eq!(overworld.moon_brightness(102_000), 0.0);
+        // `#minecraft:in_nether` and `#minecraft:in_end` hold only
+        // `#minecraft:universal`: `visual/moon_phase` keeps its `FULL_MOON` default.
+        for id in ["minecraft:the_nether", "minecraft:the_end"] {
+            for total in [0, 102_000, 4 * 24_000 + 1] {
+                assert_eq!(facts(id).moon_phase(total), 0, "{id} at {total}");
+                assert_eq!(facts(id).moon_brightness(total), 1.0, "{id} at {total}");
+            }
+        }
+    }
+
+    #[test]
     fn portals_scale_by_the_coordinate_scales() {
         let (over, nether) = (
             DimensionFacts::of_builtin_level(LevelKey::OVERWORLD),
@@ -662,6 +776,39 @@ mod tests {
         assert!(!BedRuleTest::WhenDark.test(false));
         assert!(BedRuleTest::Always.test(false));
         assert!(!BedRuleTest::Never.test(true));
+    }
+
+    /// `BedRule.errorMessage`: a data pack's `destroy_on_use` rule may name
+    /// one (the Nether's built-in names none), and the sleep rules carry
+    /// vanilla's `bed.no_sleep`.
+    #[test]
+    fn a_bed_rule_parses_its_error_message() {
+        let rule = BedRule::from_json(&serde_json::json!({
+            "can_sleep": "never",
+            "can_set_spawn": "never",
+            "destroy_on_use": true,
+            "error_message": {"translate": "test:custom_bed_problem"}
+        }))
+        .unwrap();
+        assert!(rule.destroy_on_use);
+        assert_eq!(
+            rule.error_message,
+            Some(serde_json::json!({"translate": "test:custom_bed_problem"}))
+        );
+        let silent = BedRule::from_json(&serde_json::json!({
+            "can_sleep": "never",
+            "can_set_spawn": "never",
+            "destroy_on_use": true
+        }))
+        .unwrap();
+        assert_eq!(silent.error_message, None);
+        let no_sleep = serde_json::json!({"translate": "block.minecraft.bed.no_sleep"});
+        assert_eq!(
+            BedRule::can_sleep_when_dark().error_message,
+            Some(no_sleep.clone())
+        );
+        assert_eq!(BedRule::destroy_on_leave().error_message, Some(no_sleep));
+        assert_eq!(BedRule::destroy_on_use().error_message, None);
     }
 
     #[test]
@@ -700,6 +847,43 @@ mod level_type_tests {
         // untouched fields stay the Overworld's
         assert_eq!(facts.infiniburn, "#minecraft:infiniburn_overworld");
         assert!(facts.piglins_zombify && facts.can_start_raid && !facts.respawn_anchor_works);
+    }
+
+    /// Horizon's sky fallback flags inherit through partial dimension types and require booleans.
+    #[test]
+    fn horizon_sky_visibility_flags_are_inherited_and_validated() {
+        let json = serde_json::json!({
+            "min_y": -32,
+            "height": 128,
+            "horizon": {
+                "sky": {
+                    "hide_sun": true,
+                    "hide_sunrise": true,
+                }
+            }
+        });
+        let facts =
+            DimensionFacts::patched(DimensionFacts::overworld(), "test:sky", &json).unwrap();
+        assert!(facts.hide_sun && !facts.hide_moon && facts.hide_sunrise);
+        let inherited = DimensionFacts::patched(
+            &facts,
+            "test:sky_child",
+            &serde_json::json!({"min_y": 0, "height": 64}),
+        )
+        .unwrap();
+        assert!(inherited.hide_sun && !inherited.hide_moon && inherited.hide_sunrise);
+        assert!(
+            DimensionFacts::patched(
+                DimensionFacts::overworld(),
+                "test:bad_sky",
+                &serde_json::json!({
+                    "min_y": 0,
+                    "height": 64,
+                    "horizon": {"sky": {"hide_sun": "yes"}}
+                }),
+            )
+            .is_err()
+        );
     }
 
     /// A type that names `timelines` takes them and its clock; one that does not keeps the base's.

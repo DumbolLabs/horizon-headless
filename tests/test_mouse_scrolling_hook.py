@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_world_input_capture import method
+from test_world_input_capture import gui_pointer_source, method
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -30,7 +30,8 @@ mod horizon_client { pub mod mouse { pub use crate::mouse::*; } }
 #[derive(Clone, Copy, PartialEq)] enum Screen { Playing, Other }
 struct Point { x: f64, y: f64 }
 enum MouseScrollDelta { LineDelta(f32, f32), PixelDelta(Point) }
-struct Settings { discrete_scroll: bool, mouse_wheel_sensitivity: f32 }
+struct Extras { macos_shift_hotbar_scroll_fix: bool }
+struct Settings { discrete_scroll: bool, mouse_wheel_sensitivity: f32, extras: Extras }
 struct Player { flying_speed: f32 }
 struct SpectatorGui { active: bool }
 struct Replay { playing: bool }
@@ -39,16 +40,17 @@ impl SpectatorGui { fn is_menu_active(&self) -> bool { self.active } }
 fn glfw_modifiers(bits: u32) -> u32 { bits }
 struct Game { screen: Screen, overlay: bool, sleeping: Option<()>, player: Option<Player>,
     cancel: bool, mouse: mouse::MouseLook, selected: usize,
-    settings: Settings, physical_buttons: HashSet<MouseButton>, cursor: (f32, f32), modifiers: u32,
+    settings: Settings, physical_buttons: HashSet<MouseButton>, cursor: GuiPointer, modifiers: u32,
     spectator: bool, spectator_gui: SpectatorGui, menu_scrolls: Vec<i32>, replay: Replay,
     calls: Vec<([f64; 2], [i32; 2], [bool; 3], [f32; 2], u32)> }
 impl Game {
+    fn has_shift_down(&self) -> bool { (self.modifiers & 1) != 0 }
     fn new() -> Self { Self { screen: Screen::Playing, overlay: false, sleeping: None,
         player: Some(Player { flying_speed: 0.1 }),
         cancel: false, mouse: mouse::MouseLook::default(), selected: 4,
-        settings: Settings { discrete_scroll: false, mouse_wheel_sensitivity: 1.0 },
+        settings: Settings { discrete_scroll: false, mouse_wheel_sensitivity: 1.0, extras: Extras { macos_shift_hotbar_scroll_fix: false } },
         physical_buttons: HashSet::from([MouseButton::Left, MouseButton::Right]),
-        cursor: (10.0, 20.0), modifiers: 5, spectator: false, spectator_gui: SpectatorGui { active: false },
+        cursor: (10.0, 20.0).into(), modifiers: 5, spectator: false, spectator_gui: SpectatorGui { active: false },
         menu_scrolls: vec![], replay: Replay { playing: false }, calls: vec![] } }
     fn screen_over_playing(&self) -> bool { self.overlay }
     fn spectator(&self) -> bool { self.spectator }
@@ -120,6 +122,6 @@ fn gameplay_gates() {
 """.replace("MOUSE_PATH", (ROOT / "crates/horizon-client-input/src/mouse.rs").as_posix()).replace("NORMALIZE", normalize).replace("HOTBAR", hotbar).replace("DISPATCH", dispatch)
         with tempfile.TemporaryDirectory() as folder:
             src, exe = Path(folder) / "scroll.rs", Path(folder) / "scroll.exe"
-            src.write_text(fixture, encoding="utf-8")
+            src.write_text(fixture + gui_pointer_source(), encoding="utf-8")
             subprocess.run(["rustc", "--edition=2024", "--test", str(src), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)

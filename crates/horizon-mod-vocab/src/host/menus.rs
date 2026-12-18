@@ -26,6 +26,30 @@ pub trait MenusServerHost {
         replace: MenuReplace,
     ) -> Result<Option<i32>, StackWriteError>;
     /// Side: server.
+    /// `open_menu` for a hopper's menu (`minecraft:hopper`: five slots in a row, titled
+    /// `title`), which Paper's `InventoryType.HOPPER` opens. `items` are by slot, padded with
+    /// empty ones and cut at five; everything else, the window id, `replace`, the clicks that go
+    /// to `menu_clicked` and the writes through `menu`, is as for `open_menu`.
+    #[access(WorldOnly)]
+    fn open_hopper_menu(
+        &mut self,
+        uuid: u128,
+        title: Text,
+        items: Vec<Option<ItemStack>>,
+        replace: MenuReplace,
+    ) -> Result<Option<i32>, StackWriteError>;
+    /// Side: server.
+    /// `open_menu` for a dispenser's or dropper's menu (`minecraft:generic_3x3`: nine slots in a
+    /// square), which Paper's `InventoryType.DISPENSER` and `DROPPER` open. `items` are by slot,
+    /// padded with empty ones and cut at nine; everything else is as for `open_menu`.
+    #[access(WorldOnly)]
+    fn open_dispenser_menu(
+        &mut self,
+        uuid: u128,
+        title: Text,
+        items: Vec<Option<ItemStack>>,
+        replace: MenuReplace,
+    ) -> Result<Option<i32>, StackWriteError>;
     /// The menu `open_menu` opened that the player has open as window
     /// `window` (the window id `open_menu`, `menu_clicked` and `menu_closed`
     /// give). Its slots are written as `ItemPlace::MenuSlot` in a
@@ -81,8 +105,16 @@ pub trait MenusBackend {
     /// Container id (0 for the player's inventory menu).
     #[access(WorldOnly)]
     fn menu_container_id(&self, menu: MenuRef) -> Option<i32>;
-    /// Side: server.
-    /// Registry menu type; the inventory menu has no MenuType in vanilla.
+    /// Side: both.
+    /// Synchronized state id (`AbstractContainerMenu.getStateId`): on a client, the state of
+    /// the last `ContainerSetContent` or `ContainerSetSlot` the server sent for this menu's
+    /// window (a sync for the inventory menu while another menu is open does not change the
+    /// open menu's value); on a server, the open menu's counter or the inventory menu's for
+    /// window 0. None for a stale, foreign or closed menu handle.
+    #[access(WorldOnly)]
+    fn menu_state_id(&self, menu: MenuRef) -> Option<i32>;
+    /// Side: both.
+    /// Registry menu type; the inventory and mount menus have no MenuType in vanilla.
     /// The outer None means an unavailable menu.
     #[access(WorldOnly)]
     fn menu_kind(&self, menu: MenuRef) -> Option<Option<String>>;
@@ -116,9 +148,10 @@ pub trait MenusBackend {
     /// the client this is a prediction for the open container screen.
     #[access(WorldOnly)]
     fn menu_slot_holds(&self, menu: MenuRef, slot: usize, stack: &ItemStack) -> Option<u32>;
-    /// Side: server.
+    /// Side: both.
     /// Whether menu slot `slot` gives up what it holds (`Slot.mayPickup`): bound armour stays
-    /// on outside creative.
+    /// on outside creative. `None` means unavailable or out of range; on the client this is a
+    /// prediction for the open container screen.
     #[access(WorldOnly)]
     fn menu_slot_gives(&self, menu: MenuRef, slot: usize) -> Option<bool>;
 }
@@ -128,14 +161,32 @@ pub trait MenusBackend {
 #[horizon_mod_api_macros::host_area]
 pub trait MenusClientBackend {
     /// Side: client.
-    /// The open inventory screen's slot boxes in menu slot order
+    /// The open inventory or creative screen's slot boxes in menu slot order
     /// (`AbstractContainerScreen.leftPos`/`topPos` plus each `Slot.x`/`Slot.y`, 16x16). A box
     /// is `[x, y, width, height]` in GUI pixels, with `None` for a hidden slot.
+    /// On the creative screen, answers for `InventoryMenu`'s 46 slots at the selected tab's
+    /// positions (inventory tab: armour `5..=8`, main `9..=35`, hotbar `36..=44`, offhand `45`,
+    /// with crafting `0..=4` as `None`; item and search tabs: hotbar `36..=44` only).
     /// Returns `None` for a stale menu, another screen, or an inventory covered
     /// by the recipe book. The boxes follow the actual layout, including GUI
     /// scale and the recipe book's horizontal offset.
     #[access(WorldOnly)]
     fn menu_slot_boxes(&self, menu: MenuRef) -> Option<Vec<Option<[f32; 4]>>>;
+    /// Side: client.
+    /// The open creative screen's 9x5 catalog cells in row-major order (left to
+    /// right, then top to bottom), as `(box, stack)` pairs.
+    ///
+    /// Each box is `[x, y, width, height]` in GUI pixels (`leftPos + 9 + col*18`,
+    /// `topPos + 18 + row*18`, 16x16), under the same conventions as
+    /// [`MenuRef::slot_boxes`]. Each stack is the entry at `first_row * 9 + cell`
+    /// of the selected tab's scrolled list (components included), or `None` for
+    /// an empty cell or one past the end of the list.
+    ///
+    /// Returns `Some(vec![])` on the creative inventory tab, which shows no
+    /// catalog grid. Returns `None` for a stale or foreign menu, any screen
+    /// other than creative, or when no window is open.
+    #[access(WorldOnly)]
+    fn menu_creative_catalog(&self, menu: MenuRef) -> Option<Vec<([f32; 4], Option<ItemStack>)>>;
     /// Side: client.
     /// Slot roles from the client layout and content menu declaration, in menu order.
     /// The length equals `slot_count`. Unknown roles are `Other`; these describe
@@ -155,6 +206,25 @@ pub trait MenusClientBackend {
     #[access(WorldOnly)]
     fn menu_hovered_slot(&self, menu: MenuRef) -> Option<usize>;
     /// Side: client.
+    /// Registry name of the inventory screen's menu, or `inventory` for the player.
+    /// Excludes creative, mount and station screens and stale handles.
+    #[access(WorldOnly)]
+    fn menu_inventory_type(&self, menu: MenuRef) -> Option<String>;
+    /// Side: client.
+    /// Creative catalog position of the stack, including its components.
+    #[access(WorldOnly)]
+    fn menu_creative_order(&self, menu: MenuRef, stack: &ItemStack) -> Option<usize>;
+    /// Side: client.
+    /// Effective stack limit, including component overrides and stack hooks.
+    #[access(WorldOnly)]
+    fn menu_stack_limit(&self, menu: MenuRef, stack: &ItemStack) -> Option<u32>;
+    /// Side: client.
+    /// How many slots the client's active container quick-craft drag (`inv_drag`) currently
+    /// spans, or `Some(0)` when no quick-craft drag is active. Returns `None` outside a
+    /// live client container menu, on the creative screen, or for a stale menu.
+    #[access(WorldOnly)]
+    fn menu_quick_craft_slot_count(&self, menu: MenuRef) -> Option<usize>;
+    /// Side: client.
     /// The local player's open merchant menu's offers, copied in display order
     /// (`MerchantMenu.getOffers`): the latest `ClientboundMerchantOffersPacket` the server
     /// sent for it (`MerchantMenu.setOffers`), what the merchant screen shows. Includes both
@@ -172,6 +242,21 @@ pub trait MenusClientBackend {
         &self,
         menu: MenuRef,
     ) -> Result<Option<Vec<MerchantOffer>>, LevelReadError>;
+    /// Side: client.
+    /// The selected offer index of the local player's open merchant menu
+    /// (`MerchantContainer`'s selection hint, set when the player picks a
+    /// trade on the merchant screen): an index into the offers
+    /// [`MenuRef::merchant_offers`] returns, in the same display order.
+    /// Reading does not select or take a trade or send a packet.
+    ///
+    /// `Ok(None)` means the menu is stale, foreign, closed, or not a merchant
+    /// menu. A fresh menu starts at 0; later reads return the raw hint even
+    /// when refreshed offers are empty or shrunk, so check the index against
+    /// the offers before using it. Returns
+    /// [`LevelReadError::Unavailable`] when the phase or backend cannot
+    /// supply the read.
+    #[access(WorldOnly)]
+    fn menu_merchant_selected_trade(&self, menu: MenuRef) -> Result<Option<usize>, LevelReadError>;
 }
 /// The handles' client writes of the `menus` area, implemented by the game and reached through [`ClientBackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -194,6 +279,8 @@ pub trait MenusClientBackendMut {
     /// server is told (`ContainerClose`) and the screen goes. Refuses stale
     /// menus, non-client hosts and a menu whose screen is not open, such as
     /// the inventory menu while playing. A server closes a menu with `close_container`.
+    /// True means the container close was committed/sent; the screen transition itself
+    /// can still be kept by a `screen_opening` `Cancel`.
     #[access(WorldOnly)]
     fn menu_close(&mut self, menu: MenuRef) -> bool;
     /// Side: client.
@@ -207,6 +294,29 @@ pub trait MenusClientBackendMut {
     /// opened. True means sent, not that the menu took it.
     #[access(WorldOnly)]
     fn menu_click_button(&mut self, menu: MenuRef, button: i32) -> bool;
+    /// Side: client.
+    /// Predict the landing slots for one item (a complete stack for results) using
+    /// the current menu's quick-move rules. Empty if it cannot all fit.
+    #[access(WorldOnly)]
+    fn menu_quick_move_landing(&mut self, menu: MenuRef, slot: usize) -> Option<Vec<usize>>;
+    /// Side: client.
+    /// Cancel the client's in-progress container quick-craft drag (`inv_drag`) and clear
+    /// pending screen clicks without emitting a container click. Returns `true`
+    /// when a quick-craft drag was active and cancelled; `false` otherwise or for a stale
+    /// or non-client menu.
+    #[access(WorldOnly)]
+    fn menu_cancel_quick_craft(&mut self, menu: MenuRef) -> bool;
+
+    /// Discard the carried (cursor) stack of the local player's open creative
+    /// inventory screen, as clicking its destroy slot does
+    /// (`CreativeModeInventoryScreen.slotClicked`): clears the locally owned
+    /// carried stack and resets drag/click state without telling the server.
+    /// Returns `Some(true)` when a non-empty carried stack was destroyed,
+    /// `Some(false)` when the creative cursor was already empty, and `None`
+    /// for stale, non-client, or non-creative menus (including server-owned
+    /// cursors on survival inventory and container menus).
+    #[access(WorldOnly)]
+    fn menu_destroy_carried(&mut self, menu: MenuRef) -> Option<bool>;
 }
 /// The handles' server writes of the `menus` area, implemented by the game and reached through [`Backend`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -222,4 +332,16 @@ pub trait MenusBackendMut {
     /// inventory menu, which is never closed. A client closes its own screen with `close`.
     #[access(WorldOnly)]
     fn menu_close_container(&mut self, menu: MenuRef) -> bool;
+    /// Side: server.
+    /// Destroy the carried (cursor) stack of a player's open menu, as clicking a trash slot
+    /// does: the stack is deleted, not dropped or returned to the inventory, and the
+    /// client is sent the menu and the empty cursor again. Unlike the creative-only
+    /// `destroy_carried` (a client write to the creative screen's own cursor), this is the
+    /// server's authoritative write and works in survival: the player's own inventory menu and
+    /// the container menus the game can address (those `menu_carried` reads). Returns
+    /// `Some(true)` when a non-empty stack was destroyed, `Some(false)` when the cursor was
+    /// already empty, and `None` for a client, a stale menu, or a player whose menu the game
+    /// cannot address. A client mod asks its server half (a payload it sends) to call it.
+    #[access(WorldOnly)]
+    fn menu_discard_carried(&mut self, menu: MenuRef) -> Option<bool>;
 }

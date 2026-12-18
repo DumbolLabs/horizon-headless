@@ -93,6 +93,102 @@ fn sword_sweep_requires_charge_ground_and_slow_horizontal_movement() {
     assert!(!p.is_sweep_attack(1.0, false, true));
 }
 
+/// A tick of `advance_clock`, `set_health` to the health the player has and the food tick leaves exactly what
+/// the full `FoodData.tick` and `set_health` leave: the same food, saturation, exhaustion, timer, health and
+/// events, tick after tick, for full and hurt players, with natural regeneration on and off, a boosted
+/// maximum and a maximum that just fell.
+#[test]
+#[ignore = "daily"]
+fn the_idle_food_tick_and_the_settled_set_health_match_the_full_ones() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        eprintln!("skipped idle food tick: prepared resources unavailable");
+        return;
+    };
+    let resources = &v.motion;
+    let mut test_level = crate::health::TestLevel::new(0);
+    let level = &mut test_level.level();
+    let mut run = |reference: bool,
+                   (food, saturation, exhaustion, health): (i32, f32, f32, f32),
+                   regen: bool,
+                   boost: u8| {
+        let mut p = PlayerMotion::new(resources, Vec3::ZERO).unwrap();
+        let gear = "minecraft:effect.health_boost";
+        if boost > 0 {
+            p.set_modifier("minecraft:max_health", gear, 4.0, "add_value", true)
+                .unwrap();
+        }
+        p.health.food.food = food;
+        p.health.food.saturation = saturation;
+        p.health.food.exhaustion = exhaustion;
+        p.health.food.timer = 7;
+        p.set_health_full(health, false).unwrap();
+        let rules = crate::health::HealthRules {
+            natural_regeneration: regen,
+            ..Default::default()
+        };
+        let mut log = Vec::new();
+        for tick in 0..120 {
+            if boost == 2 && tick == 40 {
+                // The maximum falls without a clamp: the health above it is cut by the next `set_health`.
+                p.set_modifier_unclamped("minecraft:max_health", gear, 0.0, "add_value", false)
+                    .unwrap();
+            }
+            p.health.advance_clock();
+            let held = p.health.health();
+            if reference {
+                p.set_health_full(held, false).unwrap();
+                p.food_tick_full(
+                    crate::test_resources::server_loop_context(),
+                    level,
+                    &resources.health,
+                    rules,
+                )
+                .unwrap();
+            } else {
+                p.set_health(held, false).unwrap();
+                p.food_tick(
+                    crate::test_resources::server_loop_context(),
+                    level,
+                    &resources.health,
+                    rules,
+                )
+                .unwrap();
+            }
+            let f = &p.health.food;
+            log.push((
+                f.food,
+                f.saturation.to_bits(),
+                f.exhaustion.to_bits(),
+                f.timer,
+                p.health.health().to_bits(),
+                p.events.len(),
+            ));
+        }
+        log
+    };
+    for state in [
+        (20, 5.0, 0.0, 20.0),
+        (20, 0.0, 0.0, 20.0),
+        (20, 5.0, 5.0, 20.0),
+        (20, 5.0, 0.0, 12.5),
+        (18, 0.0, 0.0, 12.5),
+        (17, 5.0, 0.0, 19.0),
+        (12, 0.0, 3.9, 20.0),
+        (0, 0.0, 0.0, 20.0),
+        (3, 0.0, 0.0, 1.0),
+    ] {
+        for regen in [true, false] {
+            for boost in [0, 1, 2] {
+                assert_eq!(
+                    run(false, state, regen, boost),
+                    run(true, state, regen, boost),
+                    "state {state:?} regeneration {regen} boost {boost}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "daily"]
 fn max_health_modifier_changes_clamp_health() {
@@ -221,6 +317,66 @@ fn attribute_bases_survive_a_save_and_reload() {
     assert_eq!(back.health.health(), 40.0);
 }
 
+/// `ServerPlayer.readAdditionalSaveData`: the saved
+/// `spawn_extra_particles_on_fall` comes back on the live body at login, so
+/// an explosion launch saved mid-flight still throws its extra particles;
+/// absent, it reads false, and a later respawn does not restore it again.
+/// `getBooleanOr` tests the byte value: an int 256 reads false, 257 true,
+/// both through `read_player` and through the raw-tag fallback on the body.
+#[test]
+#[ignore = "daily"]
+fn saved_spawn_extra_particles_on_fall_restores_the_live_flag() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        eprintln!("skipped: prepared resources unavailable");
+        return;
+    };
+    let resources = &v.motion;
+    use horizon_core::nbt::Tag;
+    let cases: [(Option<Tag>, bool, &str); 5] = [
+        (Some(Tag::Byte(1)), true, "byte 1"),
+        (Some(Tag::Byte(0)), false, "byte 0"),
+        (Some(Tag::Int(256)), false, "int 256"),
+        (Some(Tag::Int(257)), true, "int 257"),
+        (None, false, "absent"),
+    ];
+    for (saved, expected, label) in &cases {
+        let mut entries = Vec::new();
+        if let Some(b) = saved {
+            entries.push(("spawn_extra_particles_on_fall", b.clone()));
+        }
+        let tag = Tag::compound(entries);
+        let mut level = crate::save::Level::default();
+        level.read_player(&tag);
+        level.player_extra = Some(tag.clone());
+        let mut body = PlayerMotion::new(resources, Vec3::ZERO).unwrap();
+        let mut pending = true;
+        body.load_saved_state_once(&mut pending, &level).unwrap();
+        assert_eq!(
+            body.spawn_extra_particles_on_fall, *expected,
+            "saved={label}"
+        );
+        body.spawn_extra_particles_on_fall = !expected;
+        body.load_saved_state_once(&mut pending, &level).unwrap();
+        assert_eq!(
+            body.spawn_extra_particles_on_fall, !expected,
+            "saved={label}: login only"
+        );
+        // The raw-tag fallback (`player_fall_particles` never spoken): the
+        // same byte-value read straight from the saved compound.
+        let raw = crate::save::Level {
+            player_extra: Some(tag.clone()),
+            ..Default::default()
+        };
+        let mut body = PlayerMotion::new(resources, Vec3::ZERO).unwrap();
+        let mut pending = true;
+        body.load_saved_state_once(&mut pending, &raw).unwrap();
+        assert_eq!(
+            body.spawn_extra_particles_on_fall, *expected,
+            "saved={label}: raw fallback"
+        );
+    }
+}
+
 #[test]
 #[ignore = "daily"]
 fn auto_jump_detects_collidable_entities() {
@@ -256,6 +412,47 @@ fn auto_jump_detects_collidable_entities() {
     .update_auto_jump(0.0, 0.1)
     .unwrap();
     assert_eq!(player.auto_jump_time, 1);
+}
+
+#[test]
+#[ignore = "daily"]
+fn piston_push_does_not_arm_auto_jump_for_passenger() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let entities = [
+        // Floor under the player so a downward piston push keeps on_ground = true.
+        Aabb::new(Vec3::new(9.0, 99.0, 9.0), Vec3::new(11.0, 100.0, 11.0)),
+        // Step obstacle directly ahead (+Z).
+        Aabb::new(Vec3::new(9.5, 100.0, 10.5), Vec3::new(10.5, 100.8, 11.5)),
+    ];
+    let mut run = |is_passenger| {
+        let mut player = PlayerMotion::new(resources, Vec3::new(10.0, 100.0, 10.0)).unwrap();
+        player.auto_jump_enabled = true;
+        player.ground.on_ground = true;
+        player.move_vector = [0.0, 1.0];
+        player.is_passenger = is_passenger;
+        MotionWorld {
+            tag_items: None,
+            block_registries: None,
+            loop_context: crate::test_resources::server_loop_context(),
+            damage_hooks: &crate::health::DamageHooks::NONE,
+            entities: &entities,
+            player: &mut player,
+            scene: &mut scene,
+            assets,
+            collision_binding: binding,
+            resources,
+            health: &resources.health,
+        }
+        .piston_push(Vec3::new(0.0, -0.1, 0.0))
+        .unwrap();
+        player.auto_jump_time
+    };
+    assert_eq!(run(true), 0, "passenger piston push must not arm auto-jump");
+    assert_eq!(run(false), 1, "unmounted piston push arms auto-jump");
 }
 
 #[test]
@@ -435,6 +632,28 @@ fn a_lava_cauldron_burns_the_player_inside_it() {
     assert!(player.health.health() < 20.0, "the lava must hurt");
     assert!(player.fire_ticks > 0, "the lava must ignite");
     assert_eq!(player.ticks_frozen, 0);
+    // Entity.lavaHurt: the landed hit plays GENERIC_BURN once, at
+    // 2.0 + nextFloat() * 0.4.
+    let burns = |p: &PlayerMotion| -> Vec<f32> {
+        p.events
+            .iter()
+            .filter_map(|e| match e {
+                MotionEvent::LavaBurn { pitch } => Some(*pitch),
+                _ => None,
+            })
+            .collect()
+    };
+    let landed = burns(&player);
+    assert_eq!(landed.len(), 1, "one burn sound for the landed hit");
+    assert!((2.0..2.4).contains(&landed[0]), "pitch {}", landed[0]);
+    // The next hit falls inside the hurt cooldown and is refused: no sound.
+    tick(&mut player);
+    assert_eq!(burns(&player).len(), 1);
+    // A player the lava can't hurt hears nothing either.
+    let mut immune = PlayerMotion::new(resources, Vec3::new(20.5, 4.25, 20.5)).unwrap();
+    immune.invulnerable = true;
+    tick(&mut immune);
+    assert!(burns(&immune).is_empty());
     // Beside it, nothing.
     let mut away = PlayerMotion::new(resources, Vec3::new(22.5, 4.0, 20.5)).unwrap();
     tick(&mut away);
@@ -681,6 +900,182 @@ fn a_server_player_sinking_in_powder_snow_takes_no_fall_damage() {
     assert_eq!(sink(&mut scene, 24.5).0.health.health(), 12.0, "bare stone");
 }
 
+/// A server's player ends its two block passes (the early one, then the damage one,
+/// over the same moves) exactly as with a new sweep for each when the damage pass takes the cells the early pass
+/// kept: through a web, powder snow, a cactus, a berry bush, a campfire, magma and plain air, with a fall between
+/// them. The shared pass is really taken (`block_contact::REPLAYED`) and the long way takes none.
+#[test]
+#[ignore = "daily"]
+fn the_damage_pass_taking_the_early_passes_cells_ends_as_two_sweeps_do() {
+    use super::SHARE_OFF;
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let state = |name: &str| assets.registry.default_state(name).unwrap();
+    let stone = state("minecraft:stone");
+    for (x, name) in [
+        (20, "minecraft:cobweb"),
+        (22, "minecraft:powder_snow"),
+        (24, "minecraft:cactus"),
+        (26, "minecraft:sweet_berry_bush"),
+        (28, "minecraft:campfire"),
+        (30, "minecraft:magma_block"),
+    ] {
+        scene.set(x, 2, 20, stone).unwrap();
+        scene.set(x, 3, 20, state(name)).unwrap();
+        scene.set(x, 4, 20, state(name)).unwrap();
+    }
+    scene.set(32, 2, 20, stone).unwrap();
+    let run = |scene: &mut World, x: f64, off: bool| {
+        SHARE_OFF.set(off);
+        let result = {
+            scene.random.set_seed(7);
+            let at = Vec3::new(x, 4.0, 20.5);
+            let mut player = PlayerMotion::new(resources, at).unwrap();
+            player.fall_distance = 10.0;
+            let from = at.add_vector(Vec3::new(0.0, 1.5, 0.0));
+            let delta = at.subtract(from);
+            player
+                .history
+                .add(horizon_world::entity_move::MovementRecord {
+                    from,
+                    to: at,
+                    original: Some(delta),
+                });
+            let mut w = MotionWorld {
+                tag_items: None,
+                block_registries: None,
+                loop_context: crate::test_resources::server_loop_context(),
+                damage_hooks: &crate::health::DamageHooks::NONE,
+                entities: &[],
+                player: &mut player,
+                scene,
+                assets,
+                collision_binding: binding,
+                resources,
+                health: &resources.health,
+            };
+            // The order of the server's tick: the early pass, the landing, the damage pass.
+            w.server_stuck_in_blocks(from).unwrap();
+            let pos = BlockPos::new(x.floor() as i32, 3, 20);
+            let below = w.block(pos);
+            w.check_fall_damage(delta.y, true, below, pos).unwrap();
+            w.server_block_damage(from).unwrap();
+            format!(
+                "hp {} velocity {:?} fall {} frozen {} fire {} moves {} events {:?}",
+                player.health.health(),
+                player.velocity,
+                player.fall_distance,
+                player.ticks_frozen,
+                player.fire_ticks,
+                player.history.records().len(),
+                player.events,
+            )
+        };
+        SHARE_OFF.set(false);
+        result
+    };
+    let mut shared_total = 0;
+    for x in [20.5, 22.5, 24.5, 26.5, 28.5, 30.5, 32.5] {
+        crate::block_contact::REPLAYED.set(0);
+        let long = run(&mut scene, x, true);
+        assert_eq!(
+            crate::block_contact::REPLAYED.get(),
+            0,
+            "x {x}: the long way takes no cells"
+        );
+        let short = run(&mut scene, x, false);
+        shared_total += crate::block_contact::REPLAYED.get();
+        assert_eq!(short, long, "x {x}");
+    }
+    assert!(
+        shared_total > 0,
+        "the damage pass took the early pass's cells"
+    );
+}
+
+/// A server's player that stands still in air has its block sweeps left out once one
+/// found nothing around it, and a block that appears in its box (a cactus) is felt on the very next tick: the player
+/// ends every tick exactly as with the sweeps run, and the sweeps are really left out (`QUIET_SKIPPED`) while only
+/// air is around it.
+#[test]
+#[ignore = "daily"]
+fn a_standing_players_block_sweeps_left_out_end_as_the_swept_ones_do() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let run = |off: bool| {
+        super::QUIET_OFF.set(off);
+        let result = {
+            let mut scene = World::test_scene(assets, render, 1).unwrap();
+            let stone = assets.registry.default_state("minecraft:stone").unwrap();
+            let cactus = assets.registry.default_state("minecraft:cactus").unwrap();
+            scene.set(20, 3, 20, stone).unwrap();
+            let at = Vec3::new(20.5, 4.0, 20.5);
+            let mut player = PlayerMotion::new(resources, at).unwrap();
+            super::QUIET_SKIPPED.set(0);
+            let mut seen = Vec::new();
+            for tick in 0..8_i64 {
+                // From tick 4 a cactus stands in the player's box.
+                if tick == 4 {
+                    scene.set(20, 5, 20, cactus).unwrap();
+                }
+                scene.random.set_seed(7 + tick);
+                let mut w = MotionWorld {
+                    tag_items: None,
+                    block_registries: None,
+                    loop_context: crate::test_resources::server_loop_context(),
+                    damage_hooks: &crate::health::DamageHooks::NONE,
+                    entities: &[],
+                    player: &mut player,
+                    scene: &mut scene,
+                    assets,
+                    collision_binding: binding,
+                    resources,
+                    health: &resources.health,
+                };
+                w.player.health.advance_clock();
+                w.server_stuck_in_blocks(at).unwrap();
+                w.server_block_damage(at).unwrap();
+                seen.push(format!(
+                    "{tick}: hp {} velocity {:?} fall {} frozen {} fire {} events {:?}",
+                    player.health.health(),
+                    player.velocity,
+                    player.fall_distance,
+                    player.ticks_frozen,
+                    player.fire_ticks,
+                    player.events,
+                ));
+                player.events.clear();
+            }
+            (seen, super::QUIET_SKIPPED.get())
+        };
+        super::QUIET_OFF.set(false);
+        result
+    };
+    let (swept, skipped_off) = run(true);
+    let (quiet, skipped) = run(false);
+    assert_eq!(skipped_off, 0, "with the shortcut off every sweep is run");
+    assert!(
+        skipped >= 4,
+        "the sweeps of the standing player are left out: {skipped}"
+    );
+    assert_eq!(quiet, swept);
+    assert!(
+        swept[3].contains("hp 20 "),
+        "nothing hurt it before the cactus: {}",
+        swept[3]
+    );
+    assert!(
+        !swept[4].contains("hp 20 "),
+        "the cactus is felt at once: {}",
+        swept[4]
+    );
+}
+
 #[test]
 #[ignore = "daily"]
 fn standing_in_a_wither_rose_asks_for_its_effect() {
@@ -757,7 +1152,7 @@ fn standing_in_a_wither_rose_asks_for_its_effect() {
     assert_eq!(roses(&away), 0);
 }
 
-/// #8156: a window's own player carried by a boat does not travel, but it still freezes
+/// #8156: a window's own player carried by a boat still freezes
 /// in powder snow and thaws out of it (`LivingEntity.aiStep`), or the frostbite overlay,
 /// which reads `ticks_frozen`, never shows.
 #[test]
@@ -778,7 +1173,7 @@ fn a_passenger_in_powder_snow_freezes_and_thaws() {
     let mut player = PlayerMotion::new(resources, in_snow).unwrap();
     player.client_side = true;
     let tick = |player: &mut PlayerMotion, scene: &mut World| {
-        MotionWorld {
+        let mut motion = MotionWorld {
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -790,9 +1185,9 @@ fn a_passenger_in_powder_snow_freezes_and_thaws() {
             collision_binding: binding,
             resources,
             health: &resources.health,
-        }
-        .passenger_block_effects_tick()
-        .unwrap();
+        };
+        motion.begin_passenger_tick(Default::default()).unwrap();
+        motion.passenger_movement_tick(Default::default()).unwrap();
     };
     // One tick of frost for each tick in powder snow, up to the 140 that freeze fully.
     for expected in 1..=5 {
@@ -1676,6 +2071,64 @@ fn a_spectator_entering_water_makes_no_splash() {
         assert_eq!(w.player.events.is_empty(), spectator);
     }
 }
+/// `Entity.random` supplies a splash, then a swim sound and the amethyst
+/// chime underfoot. The client level still owes the first sound its seed.
+#[test]
+#[ignore = "daily"]
+fn a_splash_and_wet_step_leave_the_level_draw_for_playback() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let mut scene = World::test_scene(&v.assets, &v.render, 2).unwrap();
+    scene.random.set_seed(42);
+    let next_seed = scene.random.clone().next_long();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    player.client_side = true;
+    player.random.set_seed(71);
+    let mut expected = player.random.clone();
+    let loop_context =
+        crate::test_resources::loop_context(horizon_world::native_load_context::LoopSide::Client);
+    let mut w = MotionWorld {
+        tag_items: None,
+        block_registries: None,
+        loop_context: &loop_context,
+        damage_hooks: &crate::health::DamageHooks::NONE,
+        entities: &[],
+        player: &mut player,
+        scene: &mut scene,
+        assets: &v.assets,
+        collision_binding: &v.collision,
+        resources: &v.motion,
+        health: &v.motion.health,
+    };
+    horizon_world::entity_fluid_tick::EntityFluidTickWorld::water_splash(&mut w).unwrap();
+    let splash = 1.0 + (expected.next_float() - expected.next_float()) * 0.4;
+    assert!(matches!(w.player.events[0], MotionEvent::Splash { pitch, .. } if pitch == splash));
+    // Width 0.6: 13 bubbles (x, z, vy) followed by 13 splashes (x, z).
+    for _ in 0..13 * 5 {
+        expected.next_double();
+    }
+    w.player.events.clear();
+    w.player.fluids.was_touching_water = true;
+    w.player.health.tick_count = 20;
+    let amethyst = v
+        .assets
+        .registry
+        .default_state("minecraft:amethyst_block")
+        .unwrap();
+    w.walking_step_sound(BlockPos::new(20, 3, 20), amethyst)
+        .unwrap();
+    let swim = 1.0 + (expected.next_float() - expected.next_float()) * 0.4;
+    let chime = 0.5 + 0.07 * expected.next_float() * 1.2;
+    assert!(matches!(
+        w.player.events.as_slice(),
+        [MotionEvent::Swim { pitch, .. }, MotionEvent::Emission { muffled: true, .. }, MotionEvent::Chime { pitch: last, .. }]
+            if *pitch == swim && *last == chime
+    ));
+    assert_eq!(w.player.random.next_long(), expected.next_long());
+    assert_eq!(w.scene.random.next_long(), next_seed);
+}
+
 /// A client's own fall (multiplayer, a LAN guest, single player on its
 /// server thread) plays its landing but never hurts it: only the server
 /// does (`Entity.hurt` on a client), so a server that cancels fall damage
@@ -1814,6 +2267,46 @@ fn a_server_copy_of_a_riptide_spin_counts_down_and_stands_again() {
     w.player.count_down_server_spin();
     assert_eq!(w.player.auto_spin_attack_ticks, 0);
 }
+
+#[test]
+#[ignore = "daily"]
+fn a_held_pose_survives_update_player_pose() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let mut scene = World::test_scene(assets, render, 2).unwrap();
+    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 10.0, 20.5)).unwrap();
+    let mut w = MotionWorld {
+        tag_items: None,
+        block_registries: None,
+        loop_context: crate::test_resources::server_loop_context(),
+        damage_hooks: &crate::health::DamageHooks::NONE,
+        entities: &[],
+        player: &mut player,
+        scene: &mut scene,
+        assets,
+        collision_binding: binding,
+        resources,
+        health: &resources.health,
+    };
+    w.player
+        .set_held_pose(crate::pose::Pose::Swimming, true)
+        .unwrap();
+    w.update_player_pose().unwrap();
+    assert_eq!(w.player.pose, crate::pose::Pose::Swimming);
+    assert_eq!(w.player.dimensions.height, 0.6);
+    assert_eq!(w.player.dimensions.eye_height, 0.4);
+
+    // Clearing the hold lets the next update_player_pose restore the desired pose.
+    w.player
+        .set_held_pose(crate::pose::Pose::Swimming, false)
+        .unwrap();
+    w.update_player_pose().unwrap();
+    assert_eq!(w.player.pose, crate::pose::Pose::Standing);
+    assert_eq!(w.player.dimensions.height, 1.8);
+    assert_eq!(w.player.dimensions.eye_height, 1.62);
+}
 /// #3684: `/attribute @s minecraft:scale base set 0.1` on the server's
 /// copy of a player. `LivingEntity.tick`'s `refreshDirtyAttributes` runs
 /// `onAttributeUpdated(SCALE)`, which calls `refreshDimensions`: the next
@@ -1863,6 +2356,55 @@ fn a_server_copy_takes_its_new_scale_box_the_next_tick() {
     assert_eq!(w.player.dimensions.width, 0.6 * 0.1);
     assert_eq!(w.player.dimensions.height, 1.8 * 0.1);
     assert_eq!(w.player.dimensions.eye_height, 1.62 * 0.1);
+}
+/// `Player.updatePlayerPose` tests each pose with `getDimensions(pose)`, which is final in
+/// `LivingEntity` (the pose's vanilla box at the scale), so an `entity_size` answer that
+/// would not fit beside a wall does not push a standing player into another pose: he stays
+/// standing, in the answer's box.
+#[test]
+#[ignore = "daily"]
+fn a_size_answer_does_not_decide_whether_a_pose_fits() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let mut scene = World::test_scene(assets, render, 2).unwrap();
+    // A wall whose east face is at x = 20, beside a player standing on the floor (top y = 4)
+    // with his feet at x = 20.5: his vanilla box (0.6 wide) clears it by 0.2.
+    let stone = assets.registry.default_state("minecraft:stone").unwrap();
+    for y in 4..8 {
+        for z in 19..22 {
+            scene.set(19, y, z, stone).unwrap();
+        }
+    }
+    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    // A listener asked for standing at scale 1 answered 1.8 wide, 0.6 high, eyes at 0.3:
+    // that box reaches x = 19.6, into the wall.
+    player.size_answer = Some(crate::pose::SizeAnswer {
+        pose: mod_api::Pose::Standing,
+        vanilla: [0.6, 1.8, 1.62],
+        size: Some([1.8, 0.6, 0.3]),
+    });
+    player.refresh_dimensions().unwrap();
+    let mut w = MotionWorld {
+        tag_items: None,
+        block_registries: None,
+        loop_context: crate::test_resources::server_loop_context(),
+        damage_hooks: &crate::health::DamageHooks::NONE,
+        entities: &[],
+        player: &mut player,
+        scene: &mut scene,
+        assets,
+        collision_binding: binding,
+        resources,
+        health: &resources.health,
+    };
+    for _ in 0..3 {
+        w.update_player_pose().unwrap();
+        assert_eq!(w.player.pose, crate::pose::Pose::Standing);
+        assert_eq!(w.player.dimensions.width, 1.8);
+        assert_eq!(w.player.dimensions.height, 0.6);
+    }
 }
 /// #3308: a swimmer who boards a boat stops swimming
 /// (`Entity.updateSwimming` needs `!isPassenger()`) and `updatePlayerPose`
@@ -2626,6 +3168,14 @@ fn resident_bubble_columns_and_nautilus_preserve_their_air_rules() {
     w.tick_environment_damage().unwrap();
     assert_eq!(w.player.air, 0);
     assert_eq!(w.player.health.health(), 18.0);
+    // A data pack's `#can_breathe_under_water` with `minecraft:player`
+    // (canBreatheUnderwater): the air refills under water and nothing hurts.
+    w.player.breathes_under_water = true;
+    w.player.air = -19;
+    w.fluid_base_tick().unwrap();
+    w.tick_environment_damage().unwrap();
+    assert_eq!(w.player.air, -15);
+    assert_eq!(w.player.health.health(), 18.0);
 }
 
 #[test]
@@ -3163,20 +3713,17 @@ fn a_glider_wears_on_the_twentieth_glide_tick() {
     );
     assert_eq!(w.player.fall_fly_ticks, 20);
 }
-/// #9817: `LivingEntity.travelInAir`: a client (`level.isClientSide()`) whose
-/// chunk below is not loaded skips gravity and falls at 0.1 a tick
-/// (above `getMinY`), before the 0.98 vertical drag.
+/// `ClientLevel.hasChunk` always returns `true`, so `LivingEntity.travelInAir`
+/// applies normal gravity on both client and server over an unloaded chunk.
 #[test]
 #[ignore = "daily"]
-fn a_client_over_an_unloaded_chunk_falls_at_a_tenth() {
+fn a_player_over_an_unloaded_chunk_falls_under_gravity() {
     let Some(v) = crate::test_fixtures::vanilla() else {
         return;
     };
     let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
-    for (client_side, want) in [
-        (true, -0.1 * f64::from(0.98_f32)),
-        (false, -0.0784000015258789),
-    ] {
+    let want = -0.0784000015258789;
+    for client_side in [true, false] {
         let mut scene = World::test_scene(assets, render, 2).unwrap();
         // Far outside the test scene's chunks.
         let at = Vec3::new(10_000.5, 20.0, 10_000.5);
@@ -3672,4 +4219,132 @@ fn dry_air_fluid_base_tick_fast_path_matches_full() {
         health: &resources.health,
     };
     assert!(!w_eye.is_dry_air_fast());
+}
+
+#[test]
+fn native_living_jump_forwards_jump_velocity() {
+    crate::native_client_hooks::test_hooks::install();
+    let context = crate::test_resources::server_loop_context();
+    let expected = [0.2, 0.42, -0.15];
+    fire_living_jump(
+        context,
+        7,
+        "minecraft:player",
+        Vec3::new(expected[0], expected[1], expected[2]),
+    );
+    assert_eq!(
+        crate::native_client_hooks::test_hooks::last_jump_velocity(),
+        Some(expected)
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn move_player_displacement_error_rolls_back_player_and_queued_landing_writes() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let stone = assets.registry.default_state("minecraft:stone").unwrap();
+    scene.set(10, 63, 10, stone).unwrap();
+    let mut player = PlayerMotion::new(resources, Vec3::new(10.5, 65.0, 10.5)).unwrap();
+    player.velocity = Vec3::new(0.0, -0.5, 0.0);
+    player.fall_distance = 4.0;
+    let before = player.clone();
+
+    let _ = crate::block_contact::take_pending();
+    let earlier_pos = BlockPos::new(1, 64, 1);
+    crate::block_contact::landed(
+        stone,
+        earlier_pos,
+        vec![horizon_world::level::LandingWrite::DestroyBlock { drop: true }],
+    );
+
+    let gate = crate::move_gate::armed(
+        crate::test_resources::server_loop_context(),
+        player.entity_id as u32,
+        "minecraft:player",
+        MoverType::SelfMovement,
+        Vec3::new(0.0, -2.0, 0.0),
+    );
+    let mut world = MotionWorld {
+        tag_items: None,
+        block_registries: None,
+        loop_context: crate::test_resources::server_loop_context(),
+        damage_hooks: &crate::health::DamageHooks::NONE,
+        entities: &[],
+        player: &mut player,
+        scene: &mut scene,
+        assets,
+        collision_binding: binding,
+        resources,
+        health: &resources.health,
+    };
+    let err = world.move_player_displacement_with(&gate, |_| {
+        crate::block_contact::landed(
+            stone,
+            BlockPos::new(10, 63, 10),
+            vec![horizon_world::level::LandingWrite::DestroyBlock { drop: false }],
+        );
+        Err("simulated support refresh failure".into())
+    });
+    assert!(err.is_err());
+    assert_eq!(player.position, before.position);
+    assert_eq!(player.velocity, before.velocity);
+    assert_eq!(player.fall_distance, before.fall_distance);
+    assert_eq!(player.ground, before.ground);
+
+    let pending = crate::block_contact::take_pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0],
+        crate::block_contact::Pending::Landed(crate::block_contact::Landed {
+            state: stone,
+            position: earlier_pos,
+            writes: vec![horizon_world::level::LandingWrite::DestroyBlock { drop: true }],
+        })
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn predict_player_displacement_off_platform_clears_ground_and_supporting_block() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let stone = assets.registry.default_state("minecraft:stone").unwrap();
+    let platform = BlockPos::new(10, 63, 10);
+    scene
+        .set(platform.x, platform.y, platform.z, stone)
+        .unwrap();
+    let mut player = PlayerMotion::new(resources, Vec3::new(10.5, 64.0, 10.5)).unwrap();
+    player.client_side = true;
+    player.ground.on_ground = true;
+    player.ground.supporting_block = Some(platform);
+    player.ground.on_ground_no_blocks = false;
+
+    let mut world = MotionWorld {
+        tag_items: None,
+        block_registries: None,
+        loop_context: crate::test_resources::server_loop_context(),
+        damage_hooks: &crate::health::DamageHooks::NONE,
+        entities: &[],
+        player: &mut player,
+        scene: &mut scene,
+        assets,
+        collision_binding: binding,
+        resources,
+        health: &resources.health,
+    };
+    world
+        .predict_player_displacement(Vec3::new(2.0, 0.0, 0.0))
+        .unwrap();
+
+    assert_eq!(player.position, Vec3::new(12.5, 64.0, 10.5));
+    assert!(!player.ground.on_ground);
+    assert_eq!(player.ground.supporting_block, None);
+    assert!(!player.ground.on_ground_no_blocks);
 }

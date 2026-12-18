@@ -33,8 +33,6 @@ pub(super) struct Cosmetics {
     local: bool,
     /// Emotes: those the wheel offers and the one playing (`cosmetics/emotes.rs`).
     emotes: emotes::Emotes,
-    /// The emote wheel (`cosmetics/emote_wheel.rs`).
-    wheel: emote_wheel::Wheel,
 }
 
 /// The emote the player plays, told to the service: the last wish sent (`Some(None)`: stopped),
@@ -442,6 +440,7 @@ pub(super) fn register() -> Result<(), horizon_hooks::TooLate> {
     if enabled() {
         horizon_hooks::register(&HOOKS)?;
         horizon_hooks::pages::register(&settings::SECTION)?;
+        horizon_hooks::screens::register(&emote_wheel::WHEEL)?;
     }
     Ok(())
 }
@@ -540,7 +539,7 @@ impl Seat {
                 Err(_) => o.retry = backoff(o.retry),
             }
         }
-        // One sign-in at a time: Mojang keeps one joined server id per account.
+        // One sign-in at a time: Mojang keeps one joined challenge per account.
         let due = !o.known && o.retry.is_none_or(|(at, _)| Instant::now() >= at);
         if due && o.asking.is_none() && self.mine.sending.is_none() && self.listed.sending.is_none()
         {

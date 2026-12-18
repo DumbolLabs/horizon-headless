@@ -105,6 +105,12 @@ pub struct State {
     pub(super) slots: Vec<Slot>,
     pub(super) containers: [Vec<Option<ItemStack>>; 4],
     pub(super) grid_size: usize,
+    /// The recipe a recipe-book placement just put in the grid, set only for
+    /// the `recompute` that ends it (`finishPlacingRecipe`'s `recipeHint`).
+    pub(super) recipe_hint: Option<String>,
+    /// `ResultContainer.recipeUsed`: the recipe the last `recompute` made
+    /// the result with, which the take awards (`awardUsedRecipes`).
+    pub(super) recipe_used: Option<String>,
     pub(super) container_limits: Vec<Option<u32>>,
     pub carried: Option<ItemStack>,
     pub data: Vec<i32>,
@@ -115,6 +121,9 @@ pub struct State {
     pub drops: Vec<String>,
     /// The dropped stacks themselves, for the caller to throw.
     pub dropped: Vec<ItemStack>,
+    /// Predicted THROW takes left before `LocalPlayer.canDropItems` fails.
+    /// None for a server player or a menu whose drops don't spend the budget.
+    pub throws_left: Option<u32>,
     pub(super) quick_status: i32,
     pub(super) quick_type: i32,
     pub(super) quick_slots: Vec<usize>,

@@ -60,10 +60,19 @@ impl Game<'_> {
         // (the index rebuilds in place only when the rows or a mount
         // changed), and every edge is visited exactly once, through its
         // vehicle's chain — no row scans the list.
-        self.resident_entities.general.riders.refresh(
+        self.resident_entities.general.riders.get_mut().refresh(
             &self.resident_entities.general.rows,
             self.resident_entities.general.mount_writes,
         );
+        self.resident_entities.general.walking = true;
+        // The rows this pass has processed, by place: a rider whose vehicle
+        // is discarded mid-pass gets off at the discard, and one already
+        // processed as a rider must not meet the root walk again and tick
+        // twice; one not yet processed still ticks once, as a root, when
+        // the walk reaches it.
+        let walked = &mut self.resident_entities.general.walked;
+        walked.clear();
+        walked.resize(total, false);
         for index in 0..total {
             let (id, slot, join, mount, at) = {
                 let row = &self.resident_entities.general.rows[index];
@@ -71,8 +80,41 @@ impl Game<'_> {
             };
             // A rider ticks inside its vehicle's tick (`tickNonPassenger`
             // never takes one as a root); a row of this tick's join waits
-            // for the next pass.
-            if mount.is_some() || join >= born {
+            // for the next pass. A row already processed this pass, as a
+            // rider whose vehicle was then discarded, does not tick again
+            // as the root it now is.
+            if self.resident_entities.general.walked[index] {
+                continue;
+            }
+            if let Some(vehicle) = mount
+                && let Some(parent) = self.level_entity(vehicle as i32)
+            {
+                // A vanilla vehicle runs in its own family pass. Visit its
+                // chain once here, not once for every direct child.
+                if !matches!(parent, Target::General(_))
+                    && self
+                        .resident_entities
+                        .general
+                        .riders
+                        .borrow()
+                        .first_rider(vehicle)
+                        == Some(index)
+                    && let Some([x, _, z]) = self.target_position(parent)
+                    && entity_ticking(x.floor() as i32, z.floor() as i32)
+                {
+                    self.tick_general_riders(
+                        vehicle,
+                        born,
+                        catalog,
+                        &subscribed,
+                        epoch,
+                        &mut round,
+                    );
+                }
+                continue;
+            }
+            // A rejected vehicle still exists but never ticks its passengers.
+            if join >= born || mount.is_some_and(|v| self.persist.off_level.contains_key(&v)) {
                 continue;
             }
             // ServerLevel.tick: only entities in entity-ticking chunks tick.
@@ -88,6 +130,7 @@ impl Game<'_> {
             if !general_row_live(self, index, mount) {
                 continue;
             }
+            self.resident_entities.general.walked[index] = true;
             let kind = catalog.key(slot);
             let ticks = !round.listening() || self.native_tick_pre_one(&mut round, id, kind);
             // A row that rides nothing and whose Pre was canceled skips its
@@ -96,13 +139,24 @@ impl Game<'_> {
             // row that no longer ticks hears no Post, as a merged item's
             // does not (the round's own `not_ticked`).
             if ticks {
-                if general_row_live(self, index, mount) {
-                    // `Entity.commonTick`'s setOldPosAndRot: the row's
-                    // previous position is its current one. The rest of the
-                    // common tick (tick counting, invulnerable time) has no
-                    // row field yet.
-                    self.resident_entities.general.rows[index].previous =
-                        self.resident_entities.general.rows[index].position;
+                // Entity.baseTick retries an invalid vehicle only on a live,
+                // uncanceled tick. Discard and the sweep never retry a veto.
+                if general_row_live(self, index, mount)
+                    && mount.is_none_or(|v| self.stop_general_riding(id, v))
+                {
+                    // `Entity.commonTick`'s setOldPosAndRot and tickCount: the row's
+                    // previous position and rotation are its current ones and its
+                    // tick counter advances.
+                    let row = &mut self.resident_entities.general.rows[index];
+                    row.previous = row.position;
+                    row.previous_rotation = row.rotation;
+                    row.age = row.age.wrapping_add(1);
+                    if row.boarding_cooldown > 0 {
+                        row.boarding_cooldown -= 1;
+                    }
+                    if row.base.fire_ticks > 0 {
+                        row.base.fire_ticks -= 1;
+                    }
                     if subscribed.get(slot).copied().unwrap_or(false)
                         && let Some(epoch) = epoch
                     {
@@ -117,8 +171,9 @@ impl Game<'_> {
             }
             // The vehicle's canceled Pre does not stop its passengers: every
             // rider still takes its own ride tick.
-            self.tick_general_riders(index, born, catalog, &subscribed, epoch, &mut round);
+            self.tick_general_riders(id, born, catalog, &subscribed, epoch, &mut round);
         }
+        self.resident_entities.general.walking = false;
         Ok(())
     }
 
@@ -135,7 +190,7 @@ impl Game<'_> {
     /// — a tree joins whole.
     fn tick_general_riders(
         &mut self,
-        vehicle: usize,
+        vehicle: u32,
         born: JoinSeq,
         catalog: &GeneralTypeCatalog,
         subscribed: &[bool],
@@ -144,9 +199,14 @@ impl Game<'_> {
     ) {
         // The vehicle's rider chain, each edge once: the index was resolved
         // before the walk began, so rows joining mid-pass never appear here.
-        let mut child = self.resident_entities.general.riders.first_child[vehicle];
+        let mut child = self
+            .resident_entities
+            .general
+            .riders
+            .borrow()
+            .first_rider(vehicle);
         while let Some(index) = child {
-            child = self.resident_entities.general.riders.next_sibling[index];
+            child = self.resident_entities.general.riders.borrow().next_sibling[index];
             let (id, slot, join, mount) = {
                 let row = &self.resident_entities.general.rows[index];
                 (row.id, row.type_slot, row.join, row.mount)
@@ -154,13 +214,17 @@ impl Game<'_> {
             if join >= born {
                 continue;
             }
-            // `tickPassenger`'s own gate: the rider still rides this
-            // vehicle, and no callback has queued its removal.
-            if mount != Some(self.resident_entities.general.rows[vehicle].id)
-                || !general_row_live(self, index, mount)
-            {
+            // A row already processed this pass does not tick again here,
+            // however its mount was rewritten since.
+            if self.resident_entities.general.walked[index] {
                 continue;
             }
+            // `tickPassenger`'s own gate: the rider still rides this
+            // vehicle, and no callback has queued its removal.
+            if mount != Some(vehicle) || !general_row_live(self, index, mount) {
+                continue;
+            }
+            self.resident_entities.general.walked[index] = true;
             let kind = catalog.key(slot);
             let ticks = !round.listening() || self.native_tick_pre_one(round, id, kind);
             // Liveness is re-checked after the Pre whether it was canceled
@@ -175,8 +239,15 @@ impl Game<'_> {
             }
             // The bookkeeping runs even for a canceled rider: it still
             // follows its vehicle (the ruling).
-            self.resident_entities.general.rows[index].previous =
-                self.resident_entities.general.rows[index].position;
+            {
+                let row = &mut self.resident_entities.general.rows[index];
+                row.previous = row.position;
+                row.previous_rotation = row.rotation;
+                row.age = row.age.wrapping_add(1);
+                if row.base.fire_ticks > 0 {
+                    row.base.fire_ticks -= 1;
+                }
+            }
             if ticks {
                 if subscribed.get(slot).copied().unwrap_or(false)
                     && let Some(epoch) = epoch
@@ -187,18 +258,71 @@ impl Game<'_> {
                     self.native_tick_post_one(round, id, kind);
                 }
             }
-            self.tick_general_riders(index, born, catalog, subscribed, epoch, round);
+            if general_row_live(self, index, mount)
+                && let Some(at) = self.general_riding_position(vehicle, index)
+            {
+                let row = &mut self.resident_entities.general.rows[index];
+                row.position = at;
+                row.velocity = horizon_core::geometry::Vec3::ZERO;
+                row.fall_distance = 0.0;
+            }
+            self.tick_general_riders(id, born, catalog, subscribed, epoch, round);
         }
     }
 
-    /// One row's subscribed behavior, contained: the dispatch runs in a
+    /// `Entity.positionRider`: a general entity has no living rider offset.
+    fn general_riding_position(
+        &self,
+        vehicle: u32,
+        index: usize,
+    ) -> Option<horizon_core::geometry::Vec3> {
+        use horizon_client::mobs::{Species, camel, riders};
+        use horizon_core::geometry::Vec3;
+        let parent = self.level_entity(vehicle as i32)?;
+        if let Target::Cart(_) = parent {
+            let cart = self.cart_object(vehicle)?;
+            return Some(cart.position.add_vector(Vec3::new(
+                0.0,
+                crate::game::minecarts::SEAT,
+                0.0,
+            )));
+        }
+        if !matches!(parent, Target::Boat(_) | Target::Mob(_)) {
+            return None;
+        }
+        let order = self.resident_entities.general.rows[index].vehicle_order;
+        let (seat, count) = self.general_seat(vehicle, order);
+        if let Target::Boat(_) = parent {
+            return Some(
+                self.boat_object(vehicle)?
+                    .seat(seat, count, false, 0.0, false),
+            );
+        }
+        let mob = self.mob_object(vehicle)?;
+        let attachment = if camel::is_camel(mob.species()) {
+            camel::passenger_attachment_at(mob, seat, count, false)
+        } else if mob.species() == Species::HappyGhast {
+            riders::happy_ghast_attachment(seat)
+        } else {
+            riders::passenger_attachment_at(mob, seat)
+        };
+        Some(riders::seat(attachment, 0.0, mob.position, mob.yaw))
+    }
+
+    /// One row's subscribed behavior, or a template mob's
+    /// (`mobs/creatures/template_tick.rs`), contained: the dispatch runs in a
     /// transaction, so a native panic unwinding out of it (caught here, as
     /// the mob tick's is) or a wasm trap inside it (a wasm dispatch fails
     /// without unwinding) rolls back every write the row's parts made —
     /// their counters and listener edits — and nothing leaves the row. The
     /// pass's lift stays balanced either way, and the next row ticks as if
     /// nothing happened; a panicking subscriber is reported, not disabled.
-    fn dispatch_general_tick(&mut self, kind: &str, epoch: mod_api::WorldEpoch, id: u32) {
+    pub(in crate::game) fn dispatch_general_tick(
+        &mut self,
+        kind: &str,
+        epoch: mod_api::WorldEpoch,
+        id: u32,
+    ) {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             mod_api::run_transaction(self, |game, _| {
                 let before = game.wasm_dispatch_failures.get();

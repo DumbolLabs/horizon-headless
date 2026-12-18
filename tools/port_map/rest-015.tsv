@@ -69,11 +69,11 @@ PardonCommand.pardonPlayers	port	crates/horizon-client/src/game/administration/c
 PardonIpCommand.register	inline	crates/horizon-client/src/game/administration/commands/mod.rs::Game::execute_command	"pardon-ip" is dispatched to cmd_ip_bans, next to "ban-ip"
 PardonIpCommand.unban	port	crates/horizon-client/src/game/administration/commands/profiles.rs::Game::cmd_ip_bans	the address leaves the ip ban list with commands.pardonip.success; a target that is not an address gives commands.pardonip.invalid and one that is not banned commands.pardonip.failed
 ParticleCommand.register	port	crates/horizon-command/src/tree_world.rs::particle	particle syntax with viewers, force and normal; execution in cmd_particle
-PerfCommand.register	skip:server		profiler for the dedicated server; not a game behaviour
-PerfCommand.startProfilingDedicatedServer	skip:server		profiler for the dedicated server; not a game behaviour
-PerfCommand.stopProfilingDedicatedServer	skip:server		profiler for the dedicated server; not a game behaviour
-PerfCommand.saveResults	skip:server		profiler for the dedicated server; not a game behaviour
-PerfCommand.whenStopped	skip:server		profiler for the dedicated server; not a game behaviour
+PerfCommand.register	port	crates/horizon-command/src/tree_extra.rs::register_dedicated	perf literal (dedicated servers only, LEVEL_OWNERS) with start and stop
+PerfCommand.startProfilingDedicatedServer	port	crates/horizon-client/src/game/administration/commands/extra.rs::Game::cmd_perf	alreadyRunning while a recording is active; a start waiting for its tick has not begun and the pending start stands; started line to the source; result 0
+PerfCommand.stopProfilingDedicatedServer	port	crates/horizon-client/src/game/administration/commands/extra.rs::Game::cmd_perf	notRunning with no active recording; on success only the kill switch is set (ActiveMetricsRecorder.end), the tick-end finish closes the run; result 0
+PerfCommand.saveResults	port	crates/horizon-client/src/game/administration/commands/extra.rs::Game::save_perf_report	debug/profiling zip named by date, level name and version id through FileUtil.findAvailableName (sanitized, ` (n)` counter), holding system.txt and the run timing; reportSaved names it, reportFailed only when the name cannot be allocated (a zip-write failure is silent, as vanilla's uncaught exception). Gaps: Horizon has no metric samplers, so timing stands in for the recorder file; and its system.txt carries /version's lines, not vanilla's SystemReport (nor the server/ tree the recorder file holds)
+PerfCommand.whenStopped	port	crates/horizon-client/src/game/administration/commands/extra.rs::Game::finish_perf_recording	stopped line (seconds, ticks, ticks per second) to the source that started the recording, before the report line
 PlaceCommand.placeJigsaw	port	crates/horizon-client/src/game/administration/commands/place.rs::Game::cmd_place_generated	place.jigsaw branch: pool check, generation, success message
 PlaceCommand.placeStructure	port	crates/horizon-client/src/game/administration/commands/place.rs::Game::cmd_place_generated	place.structure branch: id check, Structure.generate with the biome -> true predicate, checkLoaded over the start's box, per-chunk placeInChunk, success/failed messages
 PlaceCommand.placeTemplate	port	crates/horizon-client/src/game/administration/commands/place.rs::Game::cmd_place	template placement with rotation, mirror, integrity and strict
@@ -136,20 +136,20 @@ ScoreboardCommand.setRenderType	port	crates/horizon-client/src/scoreboard_cmd.rs
 ScoreboardCommand.removeObjective	port	crates/horizon-client/src/scoreboard_cmd.rs::scoreboard	objectives remove branch
 ScoreboardCommand.addObjective	port	crates/horizon-client/src/scoreboard_cmd.rs::scoreboard	objectives add branch
 SeedCommand.register	port	crates/horizon-command/src/vanilla.rs::registered	seed literal; the seed text is the seed arm of execute_command
-ServerPackCommand.register	missing		minor: no /serverpack literal
-ServerPackCommand.sendToAllConnections	missing		minor: no pack packets are sent to connected clients by any command
-ServerPackCommand.pushPack	missing		minor: no push; ResourcePackPush exists only in horizon-protocol
-ServerPackCommand.popPack	missing		minor: no pop; ResourcePackPop exists only in horizon-protocol
+ServerPackCommand.register	port	crates/horizon-command/src/vanilla.rs::registered_with_features	serverpack literal (dev builds, LEVEL_GAMEMASTERS) with push <url> [<uuid> [<hash>]] and pop <uuid>
+ServerPackCommand.sendToAllConnections	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_serverpack	gap: minor: the packet goes to every player in play over the hub, the acting player's copy queued with their other packets; connections still in the configuration state, the host's own local player and the no-host single-player case get nothing, where vanilla iterates every accepted Connection
+ServerPackCommand.pushPack	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_serverpack	push arm: name-UUID of the url when no uuid is given, empty hash, not required, no prompt; a hash over 40 UTF-16 units fails before anything is sent
+ServerPackCommand.popPack	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_serverpack	pop arm: ResourcePackPop naming the given uuid
 SetBlockCommand.register	port	crates/horizon-command/src/vanilla.rs::registered	setblock literal with destroy, keep, replace and strict
 SetBlockCommand.setBlock	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_setblock	destroy, keep, replace, strict and block entity NBT
 SetPlayerIdleTimeoutCommand.register	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::execute_command	the node (the literal, its permission level and the `minutes` argument from 0) comes from the data generator's commands.json through lan/commands.rs, which lists `setidletimeout` as dedicated-only; this branch is its execute
 SetPlayerIdleTimeoutCommand.setIdleTimeout	port	crates/horizon-gameplay/src/commands/profiles.rs::setidle_timeout	the minutes go to the live sweep and to server.properties; the reply names them, or says the timeout is off, and the result is the minute count
 SetSpawnCommand.setSpawn	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_spawnpoint	forced spawn per target, overworld spawn or respawn anchor by dimension
 SetWorldSpawnCommand.setSpawn	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_setworldspawn	world spawn with angle and the fallback respawn update
-SpawnArmorTrimsCommand.register	missing		minor: no /spawn_armor_trims literal (test command for trim patterns)
-SpawnArmorTrimsCommand.spawnArmorTrim	missing		minor: no armor stands are spawned for trim patterns
-SpawnArmorTrimsCommand.spawnArmorTrims	missing		minor: no armor stands are spawned for trim patterns
-SpawnArmorTrimsCommand.findEquippableItemsWithAssets	missing		minor: no scan of equippable armor items for trims
+SpawnArmorTrimsCommand.register	port	crates/horizon-command/src/vanilla.rs::registered_with_features	spawn_armor_trims literal (dev builds, LEVEL_GAMEMASTERS) with *_lag_my_game and a trim_pattern <pattern>
+SpawnArmorTrimsCommand.spawnArmorTrim	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spawn_armor_trims	one pattern: its material plane of stands around the executing player; an unregistered pattern fails with Invalid pattern before anything spawns
+SpawnArmorTrimsCommand.spawnArmorTrims	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spawn_armor_trims	grid sorted by vanilla's pattern/material orders (unknown entries first), first item's stands named in the material's colour; gap: pattern/material lists and descriptions are read from the resources' data folders, not the server registries, so a world datapack's own trim entries are not spawned
+SpawnArmorTrimsCommand.findEquippableItemsWithAssets	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spawn_armor_trims	items with a humanoid-armor equippable slot and an equipment asset, in item registry order
 SpreadPlayersCommand.spreadPlayers	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spreadplayers	spreads targets around the centre with spread distance, max range and max height
 SpreadPlayersCommand.getNumberOfTeams	inline	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spreadplayers	team count via team_of in respectTeams mode
 SpreadPlayersCommand.spreadPositions	inline	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spreadplayers	collision loop with the 10000-iteration cap, clamp and safe-spot check

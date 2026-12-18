@@ -16,7 +16,7 @@ Cases:
 - gameplay_drop: Q in play throws one and Ctrl+Q the rest; the pad's drop button tapped and held must too.
 - screenshot: key.screenshot bound to the pad takes a screenshot as F2 does.
 
-Needs built fast binaries (`cargo build --profile fast -p horizon-game -p horizon-client-lib --bins`)
+Needs built fast binaries (`cargo build --profile fast -p horizon-game -p horizon-ctl --bins`)
 and prepared resources in .local/horizon-client/26.3. Exit status 0 when every case matches.
 """
 import argparse
@@ -145,6 +145,9 @@ def gameplay_drop(args, device):
         if device == 'keyboard':
             game.ctl('key', 'ctrl', 'down')
             game.ctl('key', 'q', 'tap')
+            # In play a key press waits for its tick (`handleKeybinds`), which reads Control then:
+            # let go before it and Q throws one item, not the stack.
+            game.ctl('wait', 5)
             game.ctl('key', 'ctrl', 'up')
         else:
             # Held past the stack threshold: Ctrl+Q has no button of its own.

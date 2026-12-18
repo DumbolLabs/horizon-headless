@@ -1,8 +1,8 @@
 //! A resource pack's `core/lightmap` shader: the 16x16 lightmap texture the world, the entities
 //! and the items are lit with, drawn on the GPU with the pack's GLSL (`RenderPipelines.LIGHTMAP`,
 //! `Lightmap.render`). A fullbright pack's lightmap fragment shader lights everything, which the
-//! CPU-built vanilla formula can never show. Without a pack shader the lightmap stays the vanilla
-//! formula built on the CPU (`Renderer::update_lightmap`).
+//! CPU-built vanilla formula can never show. Without a pack shader the CPU builds the lightmap
+//! from the resource pack's palettes or the vanilla formula (`Renderer::update_lightmap`).
 
 use crate::core_shader::{CoreProgram, Glue};
 
@@ -293,15 +293,7 @@ mod tests {
             &|name| name == "LightmapInfo",
         )
         .expect("the lightmap shaders translate");
-        let instance = crate::gfx::test_gpu::instance();
-        let Some((device, queue)) =
-            pollster::block_on(instance.request_adapter(&Default::default()))
-                .ok()
-                .and_then(|adapter| {
-                    pollster::block_on(adapter.request_device(&Default::default())).ok()
-                })
-        else {
-            eprintln!("no GPU: skipping");
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
         let lightmap = PackLightmap::new(&device, &program).expect("the lightmap pipeline");
@@ -318,6 +310,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         // The readback rows sit 256 bytes apart: a copy's row stride must be
         // a multiple of 256.

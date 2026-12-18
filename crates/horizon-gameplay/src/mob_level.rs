@@ -1,5 +1,6 @@
 //! What mob code calls on `ServerLevel` and `Level`: the level's data as one
 //! borrow ([`MobParts`]) and its services, which the game implements once.
+use crate::item_areas::ItemAreas;
 use horizon_client::{
     blocks::BlockFacts,
     entities::ItemEntity,
@@ -27,6 +28,11 @@ pub struct MobParts<'a> {
     pub stations: &'a StationData,
     pub facts: &'a BlockFacts,
     pub world: &'a mut World,
+    /// The level's retained dropped-item cells, between ticks: the item
+    /// passes ([`crate::mob_looting`], [`crate::villagers`], [`crate::foxes`])
+    /// rebuild them (after [`ItemAreas::invalidate`]) instead of allocating a
+    /// fresh grid per pass.
+    pub item_areas: &'a mut ItemAreas,
 }
 
 /// The services `Mob` code calls on its level beyond its data.
@@ -45,7 +51,8 @@ pub trait MobLevel {
     fn dimension(&self) -> &'static str;
     /// The UUID of the level's own player, when it has one (a window's world).
     fn host_uuid(&self) -> Option<[i32; 4]>;
-    /// `ServerLevel.getPlayerByUUID`, spectators skipped: the player's feet and eyes.
+    /// `AllayAi.getLikedPlayer`'s player by UUID (survival or creative only):
+    /// the player's feet and eyes.
     fn player_by_uuid(&self, uuid: [i32; 4]) -> Option<(Vec3, [f64; 3])>;
     /// `ServerLevel.getGameRules().get(rule)` for a boolean rule.
     fn rule(&self, name: &str) -> bool;
@@ -61,13 +68,16 @@ pub trait MobLevel {
     /// `new ItemEntity(level, x, y, z, stack)` and `addFreshEntity`: the item's
     /// own random draws its motion, returning its entity id when spawned.
     fn spawn_item_own(&mut self, stack: ItemStack, at: [f64; 3], pickup_delay: u32) -> Option<u32>;
-    /// `new ItemEntity(level, x, y, z, stack, dx, dy, dz)` and `addFreshEntity`.
+    /// `new ItemEntity(level, x, y, z, stack, dx, dy, dz)` and `addFreshEntity`;
+    /// `thrower` is `ItemEntity.setThrower`'s UUID (`BehaviorUtils.throwItem`),
+    /// which saves as the item's `Thrower` NBT.
     fn spawn_item(
         &mut self,
         stack: ItemStack,
         at: [f64; 3],
         velocity: [f64; 3],
         pickup_delay: u32,
+        thrower: Option<[i32; 4]>,
     ) -> Option<u32>;
     /// The dropped item entity `id`, if it is still in the level.
     fn item_entity_mut(&mut self, id: u32) -> Option<&mut ItemEntity>;

@@ -40,15 +40,18 @@ Usage: horizon-server [--dir DIR] <command>
               Put a backup's world in place (the current one is kept in backups/); a running
               server restarts with it. --dimension (like minecraft:the_nether) brings back only
               that dimension and leaves the rest of the world as it is
+  convert [--world PATH] --into native|anvil [--verify] [--keep-staging]
+              Experimental: convert the stopped server's world (or PATH) between Anvil and native
+              chunk storage using the server's configured game binary and resources; keeps backups
   service install|uninstall|print [--system]
               Start the server at boot or login: a systemd unit on Linux (--system: for every user,
               with sudo), a launchd agent on macOS, a task at logon on Windows
   panel       A one-time login link for the web panel ([panel] in server.toml; 127.0.0.1:8130 by
               default)
   update [--check [--json]] [--version TAG] [--timeout SECONDS]
-              Install the newest release (checked against GitHub's SHA-256), back up the world and
-              restart on it; goes back by itself if the game isn't up within the timeout (300 s).
-              --archive FILE --version NAME installs an archive you have
+              Install the newest release in Horizon's signed list, back up the world and restart on
+              it; goes back by itself if the game isn't up within the timeout (300 s).
+              --archive FILE --version NAME installs an archive you have, unverified
   rollback    Back to the release used before the update
   config [--json]
               The settings in server.toml
@@ -96,7 +99,7 @@ Horizon server settings (docs/server.md). The server writes them into server.pro
 | `max_viewed_loaded_chunks_per_level` | `16384` | `horizon-max-viewed-loaded-chunks-per-level` | the same for all players together, per level |
 | `max_viewed_ticking_chunks_per_level` | `3528` | `horizon-max-viewed-ticking-chunks-per-level` | ticking, all players together, per level |
 | `admin_feedback_to_ops` | `true` | `horizon-admin-feedback-to-ops` | operators see each other's commands ([name: ...], vanilla); false: only the log |
-| `accept_older_clients` | `false` | `horizon-accept-older-clients` | true: 26.2 clients join too, their packets translated (docs/hosting.md) |
+| `accept_older_clients` | `false` | `horizon-accept-older-clients` | true: clients of 1.20.5 to 26.2 join and play too, their packets translated (docs/hosting.md) |
 
 ### `[world]`
 
@@ -113,7 +116,7 @@ Horizon server settings (docs/server.md). The server writes them into server.pro
 
 ### `[properties]`
 
-Any other server.properties key, spelled as vanilla spells it, for example: spawn-protection = 16
+Any other server.properties key, spelled as vanilla spells it, for example: spawn-protection = 16 RCON (off unless enabled; a password under 16 characters leaves RCON off with a warning, the server still starts): enable-rcon = true "rcon.port" = 25575 "rcon.password" = "a long random string"
 
 ### `[engine]`
 
@@ -123,7 +126,7 @@ Any other server.properties key, spelled as vanilla spells it, for example: spaw
 | `resources` | `""` |  | the prepared game files; empty: resources/ here, else the usual places |
 | `restart_on_crash` | `true` |  | start the game again when it crashes |
 | `low_memory` | `false` |  | true: no transparent huge pages, ~60 MB less idle for ~1 % more tick time |
-| `parallel_tick` | `false` |  | true: the server tick shares its work among helper threads (docs/hosting.md) |
+| `parallel_tick` | `false` |  | true: the tick shares its work among helper threads; "auto": it decides (docs/hosting.md) |
 
 ### `[backups]`
 
@@ -143,7 +146,7 @@ Any other server.properties key, spelled as vanilla spells it, for example: spaw
 | Key | Default | In `server.properties` | What it does |
 | --- | --- | --- | --- |
 | `bind` | `"127.0.0.1:8130"` |  | the web panel: this computer only, or a tailnet address (100.x); "" turns it off |
-| `allow_public` | `false` |  | true lets bind be any address; never put the panel on the open internet |
+| `allow_public` | `false` |  | legacy, ignored: the panel is plain HTTP, so bind stays loopback/tailnet |
 
 ### `[api]`
 
@@ -151,7 +154,7 @@ Any other server.properties key, spelled as vanilla spells it, for example: spaw
 | --- | --- | --- | --- |
 | `bind` | `""` |  | the control API: "" a free port on 127.0.0.1; or a fixed one, like 127.0.0.1:8131 or a tailnet address |
 | `token` | `""` |  | its token (16 characters or more); "" a new random one at every start |
-| `allow_public` | `false` |  | true lets bind be any address; the token is then all that guards the server |
+| `allow_public` | `false` |  | legacy, ignored: the API is plain HTTP, so bind stays loopback/tailnet |
 
 ### `[transfer]`
 
@@ -186,7 +189,7 @@ HTTP and JSON on 127.0.0.1. A running server writes its address and a random tok
 | `GET` | `/api/v1/status` | nothing | `phase`, `version`, `pid`, `uptime_seconds`, `engine_pid`, `engine_uptime_seconds`, `crashes`, `last_crash`, `sample` (TPS, MSPT, players, RAM, CPU), `update` | How the server does |
 | `GET` | `/api/v1/metrics` | `?since=T` (seconds since 1970) | `{"samples": [...]}`: one a second, the last 10 minutes | The samples taken after T, for graphs |
 | `GET` | `/api/v1/logs` | `?since=N` | `{"next": N, "lines": [...]}` | The log lines after the Nth (the last 2000 are kept) |
-| `GET` | `/api/v1/events` | `?since=N` (or `Last-Event-ID`), `?types=join,leave,kick,chat,chat_filtered,death,log,phase` (all by default) | with `Accept: text/event-stream`, server-sent events as they happen (`id`, `event`: the type, `data`: JSON); otherwise `{"next": N, "events": [...]}` | Log lines, the supervisor's phase, and the game's joins, leaves, kicks, chat, messages the chat filter refused (`chat_filtered`, without their text) and deaths (the last 2000 kept) |
+| `GET` | `/api/v1/events` | `?since=N` (or `Last-Event-ID`), `?types=join,leave,kick,chat,chat_filtered,death,log,phase` (all by default; `chat_filtered` is still accepted but no longer sent: chat filtering is the chat_guard server mod's) | with `Accept: text/event-stream`, server-sent events as they happen (`id`, `event`: the type, `data`: JSON); otherwise `{"next": N, "events": [...]}` | Log lines, the supervisor's phase, and the game's joins, leaves, kicks, chat and deaths (the last 2000 kept) |
 | `POST` | `/api/v1/command` | `{"line": "<one command>"}` | the lines the command logged | Run a console command on the running game |
 | `POST` | `/api/v1/stop` | nothing | `{"ok": true}` | Stop the game and the supervisor |
 | `POST` | `/api/v1/start` | nothing | `{"ok": true}` | Start the game while keeping the supervisor and API running |

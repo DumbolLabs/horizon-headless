@@ -2,7 +2,7 @@ use super::{Aim, Damage, DamageLevel, Mob};
 
 impl Mob {
     /// `damage` of a blow dealt by a projectile (`motion`: its horizontal movement) whose owner
-    /// is `aim`.
+    /// is `aim`. The level's attack carries the projectile's identity.
     pub fn damage_projectile(
         &mut self,
         level: &mut DamageLevel<'_>,

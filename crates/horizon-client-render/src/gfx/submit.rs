@@ -48,7 +48,7 @@ struct Thread {
 
 /// What the submit thread sent back, once it is taken in by [`Queue::wait`].
 struct Landing {
-    done: mpsc::Receiver<wgpu::SubmissionIndex>,
+    done: mpsc::Receiver<Option<wgpu::SubmissionIndex>>,
     landed: Option<wgpu::SubmissionIndex>,
 }
 
@@ -95,11 +95,13 @@ impl Queue {
                 for Sent { job, first, device } in job_rx {
                     let device = device.as_ref();
                     // What goes ahead of the frame is submitted on its own, so the frame running
-                    // out of video memory does not take it along.
-                    let ((), ahead) = out_of_memory(device, || {
-                        if let Some(first) = first {
+                    // out of video memory does not take it along. Skip the error scope when no
+                    // copies were staged ahead of the frame (steady-state frames).
+                    let ahead = first.and_then(|first| {
+                        out_of_memory(device, || {
                             queue.submit([first]);
-                        }
+                        })
+                        .1
                     });
                     let (commands, lost) = out_of_memory(device, || job.encoder.finish());
                     // Given up where finishing it ran out of video memory (#13624), as its
@@ -201,11 +203,16 @@ impl Queue {
         if let Some(l) = landing.as_mut() {
             let started = Instant::now();
             // A thread that died (a wgpu panic on it) panics here, as it would have in place.
-            let submission = l
-                .done
-                .recv()
-                .expect("Horizon renderer: the submit thread stopped");
-            l.landed = Some(submission);
+            // Clear `pending` first, so the `Drop` that follows this panic does not wait
+            // (and panic) a second time.
+            let submission = match l.done.recv() {
+                Ok(submission) => submission,
+                Err(error) => {
+                    self.pending.store(false, Ordering::Release);
+                    panic!("Horizon renderer: the submit thread stopped: {error}");
+                }
+            };
+            l.landed = submission;
             let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.waited.fetch_add(nanos, Ordering::Relaxed);
         }
@@ -264,9 +271,7 @@ mod tests {
     use super::*;
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
+        crate::gfx::test_gpu::optional_device().map(|(_, device, queue)| (device, queue))
     }
 
     fn buffer(device: &wgpu::Device, usage: wgpu::BufferUsages) -> wgpu::Buffer {

@@ -72,15 +72,59 @@ impl Game<'_> {
         {
             return (InteractionResult::Pass, DryUse::default());
         }
-        // BeehiveBlock.useItemOn: shears or a glass bottle on a full hive
-        // (honey level 5) is SUCCESS, so the click ends after UseItemOn and
-        // no UseItem follows (the server does the harvest, see `use_beehive`).
-        if held.is_some_and(|s| matches!(&*s.item, "minecraft:shears" | "minecraft:glass_bottle"))
-            && self
-                .hive_state(hit.pos)
-                .is_some_and(|(honey, _)| honey == Some(5))
-        {
-            return (InteractionResult::Success, DryUse::default());
+        let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
+        let (block_name, vault_active) = self
+            .pack
+            .assets
+            .registry
+            .state(state)
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    s.properties.get("vault_state").map(String::as_str) == Some("active"),
+                )
+            })
+            .unwrap_or_default();
+        let hive_full = self
+            .hive_state(hit.pos)
+            .is_some_and(|(honey, _)| honey == Some(5));
+        // BeehiveBlock.useItemOn bottle branch: it runs on this client too
+        // (`level.playSound(player, BOTTLE_FILL)` and `resetHoneyLevel` are
+        // not server-gated), so predict the fill sound and the emptied hive
+        // through the DryUse consumer. The bottle-to-honey-bottle swap is
+        // the server's packet to confirm, as a cauldron fill's is. Shears
+        // fall through to `client_block_use_answer` below (the shears
+        // branch is server-only in vanilla).
+        if hive_full && held.is_some_and(|s| &*s.item == "minecraft:glass_bottle") {
+            let at = horizon_core::position::BlockPos::new(hit.pos[0], hit.pos[1], hit.pos[2]);
+            let changes = self
+                .with_props(state, &[("honey_level", "0")])
+                .map(|empty| vec![(at, empty)])
+                .unwrap_or_default();
+            let sounds = vec![(at, Arc::from("minecraft:item.bottle.fill"), 1.0, 1.0)];
+            return (InteractionResult::Success, (changes, sounds));
+        }
+        let held_is_block_item = held
+            .and_then(|s| self.items().get(&s.item))
+            .is_some_and(|i| i.block.is_some());
+        let can_modify = held.is_some_and(|s| match &*block_name {
+            "minecraft:pumpkin" => {
+                self.stack_shears(s, super::super::item_abilities::ability::SHEARS_CARVE)
+            }
+            "minecraft:copper_golem_statue" => self.is_axe(&s.item),
+            "minecraft:tnt" => self.stack_fire_starter(s),
+            _ => false,
+        });
+        if let Some(result) = client_block_use_answer(
+            &block_name,
+            vault_active,
+            hive_full,
+            held.map(|s| &*s.item),
+            held_is_block_item,
+            can_modify,
+            || held.is_some_and(|s| self.remote_block_place_can_place(hit, s)),
+        ) {
+            return (result, DryUse::default());
         }
         // ComposterBlock.useItemOn: a compostable item on a composter below
         // level 8 is SUCCESS on the client too (only the server adds the
@@ -89,6 +133,31 @@ impl Game<'_> {
             return (InteractionResult::Success, DryUse::default());
         }
         self.remote_block_template_hand_body(hand, hit, held, false)
+    }
+
+    /// `BlockPlaceContext.canPlace` on this client's level for `stack` clicked
+    /// at `hit`: whether the clicked block or the block on `hit.face` can be
+    /// replaced by `stack`.
+    fn remote_block_place_can_place(&mut self, hit: &super::super::Hit, stack: &ItemStack) -> bool {
+        let ctx = horizon_world::level::PlaceContext {
+            clicked_pos: horizon_core::position::BlockPos::new(hit.pos[0], hit.pos[1], hit.pos[2]),
+            face: horizon_core::geometry::Direction::ALL[face_direction(hit.face) as usize],
+            hit: Vec3::new(hit.point[0], hit.point[1], hit.point[2]),
+            inside: hit.inside,
+            yaw: self.yaw,
+            pitch: self.pitch,
+            sneaking: self.remote_shift_down(),
+            item: stack.item.to_string(),
+            can_use_game_master_blocks: self.can_use_game_master_blocks(),
+        };
+        self.with_level(|b, level, _| {
+            let mut level = DryLevel::new(level);
+            b.block_place_can_place(
+                &mut level,
+                &mut horizon_world::level::Ticks::default(),
+                &ctx,
+            )
+        })
     }
 
     /// `remote_block_template` for one hand.
@@ -156,7 +225,8 @@ impl Game<'_> {
                 )
                 .unwrap_or(InteractionResult::Pass)
             };
-            (result, (level.changed.into_iter().collect(), level.sounds))
+            let sounds = std::mem::take(&mut level.sounds);
+            (result, (level.into_changes(), sounds))
         })
     }
 
@@ -183,6 +253,7 @@ impl Game<'_> {
     /// (`BlockStatePredictionHandler.retainKnownServerState`): a use the
     /// server refused goes back.
     pub(super) fn predict_blocks_body(&mut self, changes: &DryChanges, seq: i32) {
+        let mut written = Vec::with_capacity(changes.len());
         for &(p, state) in changes {
             let pos = [p.x, p.y, p.z];
             let before = self.world.block(p.x, p.y, p.z);
@@ -197,7 +268,12 @@ impl Game<'_> {
                         player_pos: here,
                     });
             }
-            self.set_block(pos, state.0 as i32, true);
+            if let Some((previous, new)) = self.apply_block_write(pos, state.0 as i32) {
+                written.push((pos, previous, new));
+            }
+        }
+        for (pos, previous, new) in written {
+            self.client_block_written(pos, previous, new, true);
         }
     }
 
@@ -233,7 +309,7 @@ impl Game<'_> {
                 &ctx,
             ) {
                 horizon_world::level::PlaceOutcome::Placed { pos, .. } => {
-                    Some((pos, level.changed.into_iter().collect()))
+                    Some((pos, level.into_changes()))
                 }
                 horizon_world::level::PlaceOutcome::Failed => None,
             }
@@ -271,11 +347,23 @@ impl Game<'_> {
             let creative = self.creative;
             return self.with_level(|b, level, ticks| {
                 let mut level = DryLevel::new(level);
-                let picked = b.bucket_pickup(&mut level, ticks, pos, creative).is_some();
+                let picked = b.bucket_pickup(&mut level, ticks, pos, creative);
+                let mut sounds = std::mem::take(&mut level.sounds);
+                // `BucketItem.use`: `player.playSound(getPickupSound)` — the
+                // actor hears this client's copy only (the server leaves the
+                // actor out), powder snow's fill included.
+                if picked == Some("minecraft:powder_snow_bucket") {
+                    sounds.push((
+                        pos,
+                        Arc::from("minecraft:item.bucket.fill_powder_snow"),
+                        1.0,
+                        1.0,
+                    ));
+                }
                 (
-                    picked,
-                    Some(level.changed.into_iter().collect()),
-                    std::mem::take(&mut level.sounds),
+                    picked.is_some(),
+                    Some(level.into_changes()),
+                    sounds,
                 )
             });
         }
@@ -291,7 +379,11 @@ impl Game<'_> {
         let beside = Some(horizon_core::position::BlockPos::new(x, y, z));
         let sneaking = self.remote_shift_down();
         let creative = self.creative;
-        self.with_level(|b, level, ticks| {
+        // A lit campfire at either place the pour can land, before the
+        // water puts it out (`CampfireBlock.placeLiquid`).
+        let douse_target = self.lit_campfire_signal(target);
+        let douse_beside = self.lit_campfire_signal(hit.beside());
+        let (succeeded, changes, sounds, emptied_at) = self.with_level(|b, level, ticks| {
             let mut level = DryLevel::new(level);
             let emptied = b.bucket_empty(
                 &mut level, ticks, pos, beside, content, sound, sneaking, creative,
@@ -303,12 +395,36 @@ impl Game<'_> {
                     use horizon_world::level::LevelAccess as _;
                     b.is_liquid_container(level.block_state(at))
                 }));
+            let sounds = std::mem::take(&mut level.sounds);
             (
                 emptied.is_some(),
-                client_change.then(|| level.changed.into_iter().collect()),
-                std::mem::take(&mut level.sounds),
+                client_change.then(|| level.into_changes()),
+                sounds,
+                emptied,
             )
-        })
+        });
+        // `CampfireBlock.douse` draws its twenty puffs on the pouring
+        // player's own client only, as the shovel's are in
+        // `predict_campfire_douse`; where water evaporates the pour hisses
+        // away instead and puts nothing out.
+        if succeeded
+            && content.is_water()
+            && !self.dimension_type().water_evaporates
+            && let Some(at) = emptied_at
+        {
+            let pos = [at.x, at.y, at.z];
+            let signal = if pos == target {
+                douse_target
+            } else if pos == hit.beside() {
+                douse_beside
+            } else {
+                None
+            };
+            if let Some(signal) = signal {
+                self.campfire_douse_puffs(pos, signal);
+            }
+        }
+        (succeeded, changes, sounds)
     }
 
     /// Whether `held`'s `Item.use` needs a target this client sees none of
@@ -382,11 +498,15 @@ impl Game<'_> {
             return true;
         }
         let bundle = self.items().get(&held.item).is_some_and(|i| i.bundle);
+        let bow = self
+            .items()
+            .get(&held.item)
+            .is_some_and(|i| i.is("minecraft:bow"));
         let start = match &*held.item {
             // BundleItem.use: always starts; the server drops the contents.
             _ if bundle => true,
             // BowItem.use: with an arrow, or in creative.
-            "minecraft:bow" => self.get_projectile(held).is_some() || self.creative,
+            _ if bow => self.get_projectile(held).is_some() || self.creative,
             // CrossbowItem.use: charging when not charged and with ammunition;
             // a charged one shoots on the server.
             "minecraft:crossbow" => {
@@ -426,12 +546,16 @@ impl Game<'_> {
         if start {
             self.start_using_item();
         }
-        start || !matches!(&*held.item, "minecraft:bow" | "minecraft:crossbow")
+        start || !bow && &*held.item != "minecraft:crossbow"
     }
     /// `InstrumentItem.use` on this client: unless the horn is on cooldown,
     /// it is held up, plays its sound at the player and starts its cooldown.
+    /// No wear here: vanilla's `ItemStack.hurtAndBreak` only applies damage on
+    /// the server (`owner.level() instanceof ServerLevel`), so the client's
+    /// durability bar moves when the server's slot update arrives, not at the
+    /// click.
     pub(super) fn remote_use_instrument_body(&mut self, held: &ItemStack) {
-        let Some(instrument) = self.res.items().instrument(held) else {
+        let Some(instrument) = self.items().instrument(held) else {
             return;
         };
         let group = horizon_client::cooldowns::group(held, None);
@@ -452,10 +576,12 @@ impl Game<'_> {
         if self.mod_use(stack) {
             return true;
         }
-        matches!(
-            &*stack.item,
-            "minecraft:bow"
-                | "minecraft:crossbow"
+        self.items()
+            .get(&stack.item)
+            .is_some_and(|i| i.is("minecraft:bow"))
+            || matches!(
+                &*stack.item,
+                "minecraft:crossbow"
                 | "minecraft:trident"
                 | "minecraft:spyglass"
                 | "minecraft:ender_eye"
@@ -532,13 +658,26 @@ impl Game<'_> {
         let stack = self.stack_in(slot).cloned();
         // The use stops when the hand no longer holds the item it began with
         // (ItemStack.isSameItem).
-        let item = stack.as_ref().map(|s| Arc::clone(&s.item));
+        // Start tracking from the stack the use began with (the snapshot
+        // `start_using_item` or the server's start packet left), not from
+        // whatever the slot holds on the first tick: a slot update in
+        // between must stop the original stack's use, checked below too.
+        let started = self.use_start.item.clone();
         if let Some(r) = self.remote.as_mut() {
             if ticks == 0 {
-                r.use_item = item;
-            } else if r.use_item != item {
+                r.use_item = started.or_else(|| stack.clone());
+            }
+            if r.use_item.as_ref().map(|s| &s.item) != stack.as_ref().map(|s| &s.item) {
+                let prev = r.use_item.take();
+                let hand = self.used_hand().unwrap_or(self.hand);
+                let time_left = super::super::item_use::ticks_left(self.use_duration, ticks);
                 self.using = None;
                 self.end_mod_use();
+                if let Some(prev) = prev
+                    && stack.is_some()
+                {
+                    self.stopped_using(&prev, None, hand, time_left);
+                }
                 return;
             }
         }
@@ -547,6 +686,20 @@ impl Game<'_> {
         let in_hand = slot == self.selected || slot == super::super::shield::OFFHAND_SLOT;
         // A mod's item: held until the button lets go, counted for the mod.
         if self.mod_use_tick(slot, ticks, !self.right || !in_hand) {
+            return;
+        }
+        if !in_hand {
+            let prev = self
+                .remote
+                .as_mut()
+                .and_then(|r| r.use_item.take())
+                .or(stack);
+            let hand = self.used_hand().unwrap_or(self.hand);
+            let time_left = super::super::item_use::ticks_left(self.use_duration, ticks);
+            self.using = None;
+            if let Some(prev) = prev {
+                self.stopped_using(&prev, None, hand, time_left);
+            }
             return;
         }
         // updatingUsingItem runs here too: a use a mod's tick ran out stays
@@ -572,7 +725,22 @@ impl Game<'_> {
             if hit.is_none() && in_hand {
                 self.send_action(6);
             }
+            // Losing the target (or running out the 200 ticks) ends the
+            // use here, as the player's own server ends it: notify the
+            // brush's part instead of clearing `using` silently.
+            let ended = hit.is_none() || elapsed >= 200;
+            let hand = self.used_hand().unwrap_or(self.hand);
+            let time_left = super::super::item_use::ticks_left(self.use_duration, ticks);
+            let prev = ended.then(|| {
+                self.remote
+                    .as_mut()
+                    .and_then(|r| r.use_item.take())
+                    .or_else(|| stack.clone())
+            });
             self.using = hit.and(Some((slot, elapsed))).filter(|_| elapsed < 200);
+            if let Some(prev) = prev.flatten() {
+                self.stopped_using(&prev, None, hand, time_left);
+            }
             return;
         }
         // A bundle's 200-tick use ends with the server's entity event 9, not here.
@@ -595,10 +763,26 @@ impl Game<'_> {
         // A goat horn is held up for its instrument's use duration.
         if let Some(duration) = stack
             .as_ref()
-            .and_then(|s| self.res.items().instrument(s))
+            .and_then(|s| self.items().instrument(s))
             .map(|i| i.use_ticks().max(0) as u32)
         {
-            self.using = (in_hand && ticks + 1 < duration).then_some((slot, ticks + 1));
+            if in_hand && ticks + 1 >= duration {
+                // Natural completion, as on the player's own server: the
+                // server's completion handler needs an active use, so
+                // notify here, once, instead of clearing silently.
+                let hand = self.used_hand().unwrap_or(self.hand);
+                let prev = self
+                    .remote
+                    .as_mut()
+                    .and_then(|r| r.use_item.take())
+                    .or_else(|| stack.clone());
+                self.using = None;
+                if let Some(prev) = prev {
+                    self.stopped_using(&prev, None, hand, 0);
+                }
+            } else {
+                self.using = (in_hand && ticks + 1 < duration).then_some((slot, ticks + 1));
+            }
             return;
         }
         let consumable = stack.as_ref().and_then(|s| self.consumable(s));
@@ -642,6 +826,9 @@ impl Game<'_> {
         let Some((slot, _)) = self.using.take() else {
             return;
         };
+        if let Some(r) = self.remote.as_mut() {
+            r.use_item = None;
+        }
         let Some(stack) = self.stack_in(slot).cloned() else {
             return;
         };
@@ -665,5 +852,557 @@ impl Game<'_> {
         }
         // applyAfterUseComponentSideEffects, then LivingEntityUseItemEvent.Finish.
         self.remote_use_item_finished(slot, &stack, &info);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_core::{geometry::Direction, position::BlockPos, random::LegacyRandom};
+    use horizon_world::{
+        fluid::FluidState,
+        level::{LevelAccess, PlacementContext},
+        registry::BlockStateId,
+    };
+
+    #[test]
+    fn dry_level_forwards_mod_placement_and_survival_rules() {
+        const MOD_DEFAULT: BlockStateId = BlockStateId(10);
+        const MOD_ROTATED: BlockStateId = BlockStateId(11);
+        const VANILLA_STONE: BlockStateId = BlockStateId(20);
+        const REFUSED_PLACE: BlockPos = BlockPos::new(1, 65, 1);
+        const REFUSED_SURVIVE: BlockPos = BlockPos::new(3, 65, 1);
+        const ALLOWED: BlockPos = BlockPos::new(5, 65, 1);
+
+        struct MockClientLevel {
+            obstructed: bool,
+        }
+        impl horizon_world::level::BlockEntityNeighbors for MockClientLevel {}
+        impl LevelAccess for MockClientLevel {
+            fn block_state(&self, _: BlockPos) -> BlockStateId {
+                BlockStateId(0)
+            }
+            fn set_raw(&mut self, _: BlockPos, _: BlockStateId) -> Option<BlockStateId> {
+                panic!("dry prediction must not write to the backing level")
+            }
+            fn is_loaded(&self, _: BlockPos) -> bool {
+                true
+            }
+            fn is_client_side(&self) -> bool {
+                true
+            }
+            fn is_unobstructed(&self, _: BlockPos, _: BlockStateId) -> bool {
+                !self.obstructed
+            }
+            fn random(&mut self) -> &mut LegacyRandom {
+                panic!("dry prediction must not draw from the backing level")
+            }
+            fn game_time(&self) -> i64 {
+                0
+            }
+            fn before_state_for_placement(
+                &self,
+                _ticks: &horizon_world::level::Ticks,
+                state: BlockStateId,
+                context: &PlacementContext,
+                _fluid: FluidState,
+                answer: &mut Option<Option<BlockStateId>>,
+            ) {
+                if state != MOD_DEFAULT {
+                    return;
+                }
+                *answer = if context.pos == REFUSED_PLACE {
+                    Some(None)
+                } else {
+                    Some(Some(MOD_ROTATED))
+                };
+            }
+            fn before_can_survive(
+                &self,
+                _ticks: &horizon_world::level::Ticks,
+                pos: BlockPos,
+                state: BlockStateId,
+                survives: &mut Option<bool>,
+            ) {
+                if state != MOD_DEFAULT && state != MOD_ROTATED {
+                    return;
+                }
+                *survives = Some(pos != REFUSED_SURVIVE);
+            }
+        }
+
+        let context_at = |pos: BlockPos| PlacementContext {
+            pos,
+            hit_pos: BlockPos::new(pos.x, pos.y - 1, pos.z),
+            face: Direction::Up,
+            hit: Vec3::new(f64::from(pos.x) + 0.5, f64::from(pos.y), f64::from(pos.z) + 0.5),
+            inside: false,
+            yaw: 0.0,
+            pitch: 0.0,
+            sneaking: false,
+            item: "test:mod_block".into(),
+            replace_clicked: false,
+        };
+
+        let base = MockClientLevel { obstructed: false };
+        let preview = DryLevel::new(&base);
+        let ticks = horizon_world::level::Ticks::default();
+
+        let mut refused_place = None;
+        preview.before_state_for_placement(
+            &ticks,
+            MOD_DEFAULT,
+            &context_at(REFUSED_PLACE),
+            FluidState::EMPTY,
+            &mut refused_place,
+        );
+        assert_eq!(refused_place, Some(None));
+
+        let mut allowed_place = None;
+        preview.before_state_for_placement(
+            &ticks,
+            MOD_DEFAULT,
+            &context_at(ALLOWED),
+            FluidState::EMPTY,
+            &mut allowed_place,
+        );
+        assert_eq!(allowed_place, Some(Some(MOD_ROTATED)));
+
+        let mut vanilla_place = None;
+        preview.before_state_for_placement(
+            &ticks,
+            VANILLA_STONE,
+            &context_at(ALLOWED),
+            FluidState::EMPTY,
+            &mut vanilla_place,
+        );
+        assert_eq!(vanilla_place, None);
+
+        let mut refused_survive = None;
+        preview.before_can_survive(&ticks, REFUSED_SURVIVE, MOD_ROTATED, &mut refused_survive);
+        assert_eq!(refused_survive, Some(false));
+
+        let mut allowed_survive = None;
+        preview.before_can_survive(&ticks, ALLOWED, MOD_ROTATED, &mut allowed_survive);
+        assert_eq!(allowed_survive, Some(true));
+
+        let mut vanilla_survive = None;
+        preview.before_can_survive(&ticks, REFUSED_SURVIVE, VANILLA_STONE, &mut vanilla_survive);
+        assert_eq!(vanilla_survive, None);
+
+        assert!(preview.is_unobstructed(ALLOWED, MOD_ROTATED));
+        let blocked = MockClientLevel { obstructed: true };
+        assert!(!DryLevel::new(&blocked).is_unobstructed(ALLOWED, MOD_ROTATED));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn client_dry_prediction_respects_mod_placement_and_survival_rules() {
+        use crate::game::native_entity_refs::tests::{run_fresh_cases, with_client_game};
+        use mod_api::{BlockPart, CanSurviveEvent, LevelHost, Registrar, StateForPlacementEvent};
+
+        let selector = "game::remote::use_prediction::tests::client_dry_prediction_respects_mod_placement_and_survival_rules";
+        if run_fresh_cases(
+            selector,
+            "HORIZON_MOD_BLOCK_PREDICTION_CHILD",
+            &["prediction"],
+        ) {
+            return;
+        }
+
+        const REFUSED_PLACE: [i32; 3] = [1, 65, 1];
+        const REFUSED_SURVIVE: [i32; 3] = [3, 65, 1];
+        const ALLOWED: [i32; 3] = [5, 65, 1];
+        const VANILLA: [i32; 3] = [7, 65, 1];
+
+        #[derive(Clone)]
+        struct ModRule;
+        #[mod_api::horizon_part]
+        impl BlockPart for ModRule {
+            fn state_for_placement(
+                &self,
+                level: &dyn LevelHost,
+                event: &mut StateForPlacementEvent<'_>,
+            ) -> Option<Option<mod_api::BlockState>> {
+                if [event.context.pos.x, event.context.pos.y, event.context.pos.z] == REFUSED_PLACE
+                {
+                    return Some(None);
+                }
+                let rotated = level.state_with_property(event.state, "axis", "x")?;
+                Some(Some(rotated))
+            }
+            fn can_survive(
+                &self,
+                _: &dyn LevelHost,
+                event: &mut CanSurviveEvent,
+            ) -> Option<bool> {
+                Some([event.pos.x, event.pos.y, event.pos.z] != REFUSED_SURVIVE)
+            }
+        }
+        struct Mod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Mod {
+            fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+                let key = r.block_key("minecraft:oak_log");
+                r.block_part(key, ModRule);
+            }
+        }
+
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new("mod_place_rule", Box::new(Mod))].into();
+        mod_platform::testing::with_mods(mods.clone(), || {
+            crate::game::api_values::install_parts(&mods).unwrap();
+            with_client_game(|game| {
+                let (client, _server) = horizon_protocol::connection::Pipe::pair();
+                game.connect_local(client, "ModBlockPrediction").unwrap();
+                let spawn = play::SpawnInfo {
+                    dimension_type: 0,
+                    dimension: "minecraft:overworld".into(),
+                    seed: 0,
+                    game_type: 1,
+                    previous_game_type: None,
+                    debug: false,
+                    flat: true,
+                    last_death: None,
+                    portal_cooldown: 0,
+                    sea_level: 63,
+                };
+                game.enter_remote_dimension(
+                    &spawn,
+                    false,
+                    horizon_client::level_loading::Reason::Other,
+                );
+                game.remote.as_mut().unwrap().logged_in = true;
+                assert!(!game.native_authoritative());
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let registry = game.pack.assets.registry;
+                let air = game.res.facts().air;
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                let expected_log = registry
+                    .id_by_properties("minecraft:oak_log", &[("axis", "x")])
+                    .unwrap();
+                for x in [REFUSED_PLACE[0], REFUSED_SURVIVE[0], ALLOWED[0], VANILLA[0]] {
+                    game.world.set(x, 64, 1, stone).unwrap();
+                }
+                let hit_above = |target: [i32; 3]| crate::game::Hit {
+                    pos: [target[0], target[1] - 1, target[2]],
+                    face: [0, 1, 0],
+                    inside: false,
+                    point: [
+                        f64::from(target[0]) + 0.5,
+                        f64::from(target[1]),
+                        f64::from(target[2]) + 0.5,
+                    ],
+                };
+
+                let log = ItemStack::new("minecraft:oak_log", 4);
+                assert!(
+                    game.remote_can_place(&hit_above(REFUSED_PLACE), &log)
+                        .is_none(),
+                    "state_for_placement refusal suppresses client prediction"
+                );
+                assert_eq!(game.world.block(REFUSED_PLACE[0], REFUSED_PLACE[1], REFUSED_PLACE[2]), air);
+
+                assert!(
+                    game.remote_can_place(&hit_above(REFUSED_SURVIVE), &log)
+                        .is_none(),
+                    "can_survive refusal suppresses client prediction"
+                );
+                assert_eq!(game.world.block(REFUSED_SURVIVE[0], REFUSED_SURVIVE[1], REFUSED_SURVIVE[2]), air);
+
+                let (pos, changes) = game
+                    .remote_can_place(&hit_above(ALLOWED), &log)
+                    .expect("allowed spot predicts the mod-returned state");
+                assert_eq!([pos.x, pos.y, pos.z], ALLOWED);
+                assert_eq!(
+                    changes,
+                    vec![(BlockPos::new(ALLOWED[0], ALLOWED[1], ALLOWED[2]), expected_log)]
+                );
+                assert_eq!(game.world.block(ALLOWED[0], ALLOWED[1], ALLOWED[2]), air);
+
+                let stone_item = ItemStack::new("minecraft:stone", 4);
+                let (vanilla_pos, vanilla_changes) = game
+                    .remote_can_place(&hit_above(VANILLA), &stone_item)
+                    .expect("vanilla block still predicts as before");
+                assert_eq!([vanilla_pos.x, vanilla_pos.y, vanilla_pos.z], VANILLA);
+                assert_eq!(
+                    vanilla_changes,
+                    vec![(BlockPos::new(VANILLA[0], VANILLA[1], VANILLA[2]), stone)]
+                );
+            });
+        });
+    }
+}
+
+/// Client-side `BlockBehaviour.useItemOn` answers for blocks whose client
+/// branch is decided by block state and held item without running a block-state
+/// edit on the dry level.
+fn client_block_use_answer(
+    block_name: &str,
+    vault_active: bool,
+    hive_full: bool,
+    held_item: Option<&str>,
+    held_is_block_item: bool,
+    can_modify: bool,
+    can_place_beside: impl FnOnce() -> bool,
+) -> Option<InteractionResult> {
+    match block_name {
+        // BeehiveBlock.useItemOn: a glass bottle on a full hive (honey level 5)
+        // is SUCCESS on the client too; the shears branch requires ServerLevel,
+        // so shears falls through on the client.
+        "minecraft:beehive" | "minecraft:bee_nest"
+            if hive_full && held_item == Some("minecraft:glass_bottle") =>
+        {
+            Some(InteractionResult::Success)
+        }
+        // VaultBlock.useItemOn: any non-empty item on an active vault returns
+        // SUCCESS_SERVER, which ends the click on the client without swinging.
+        "minecraft:vault" if vault_active && held_item.is_some() => {
+            Some(InteractionResult::Consume)
+        }
+        // RedStoneOreBlock.useItemOn: PASS only when holding a BlockItem whose
+        // BlockPlaceContext.canPlace() is true, SUCCESS otherwise.
+        "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore" => {
+            if held_is_block_item && can_place_beside() {
+                Some(InteractionResult::Pass)
+            } else {
+                Some(InteractionResult::Success)
+            }
+        }
+        // PumpkinBlock.useItemOn: shears on an uncarved pumpkin returns SUCCESS
+        // on the client too (the server carves it).
+        "minecraft:pumpkin" | "minecraft:tnt" if can_modify => {
+            Some(InteractionResult::Success)
+        }
+        // WeatheringCopperGolemStatueBlock.useItemOn: an axe on an unaffected
+        // (unoxidized, unwaxed) statue removes the statue and returns SUCCESS
+        // on the client too; weathered/waxed statues pass to AxeItem.useOn.
+        "minecraft:copper_golem_statue" if can_modify => Some(InteractionResult::Success),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod client_block_use_tests {
+    use super::client_block_use_answer;
+    use horizon_world::level::InteractionResult;
+
+    #[test]
+    fn beehive_shears_falls_through_while_glass_bottle_succeeds() {
+        for hive in ["minecraft:beehive", "minecraft:bee_nest"] {
+            assert_eq!(
+                client_block_use_answer(
+                    hive,
+                    false,
+                    true,
+                    Some("minecraft:shears"),
+                    false,
+                    false,
+                    || false
+                ),
+                None,
+                "shears on full {hive} must not stop the click on the client"
+            );
+            assert_eq!(
+                client_block_use_answer(
+                    hive,
+                    false,
+                    true,
+                    Some("minecraft:glass_bottle"),
+                    false,
+                    false,
+                    || false
+                ),
+                Some(InteractionResult::Success),
+                "glass bottle on full {hive} must return SUCCESS on the client"
+            );
+            assert_eq!(
+                client_block_use_answer(
+                    hive,
+                    false,
+                    false,
+                    Some("minecraft:glass_bottle"),
+                    false,
+                    false,
+                    || false
+                ),
+                None,
+                "glass bottle on non-full {hive} must fall through"
+            );
+        }
+    }
+
+    #[test]
+    fn active_vault_consumes_non_empty_click_without_client_swing() {
+        let active_with_item = client_block_use_answer(
+            "minecraft:vault",
+            true,
+            false,
+            Some("minecraft:trial_key"),
+            false,
+            false,
+            || false,
+        );
+        assert_eq!(active_with_item, Some(InteractionResult::Consume));
+        assert!(active_with_item.unwrap().consumes_action());
+        assert!(!active_with_item.unwrap().should_swing());
+
+        assert_eq!(
+            client_block_use_answer("minecraft:vault", true, false, None, false, false, || false),
+            None,
+            "empty hand on active vault falls through"
+        );
+        assert_eq!(
+            client_block_use_answer(
+                "minecraft:vault",
+                false,
+                false,
+                Some("minecraft:trial_key"),
+                false,
+                false,
+                || false,
+            ),
+            None,
+            "inactive vault falls through"
+        );
+    }
+
+    #[test]
+    fn redstone_ore_passes_only_for_placeable_block_item() {
+        for ore in ["minecraft:redstone_ore", "minecraft:deepslate_redstone_ore"] {
+            assert_eq!(
+                client_block_use_answer(
+                    ore,
+                    false,
+                    false,
+                    Some("minecraft:stone"),
+                    true,
+                    false,
+                    || true
+                ),
+                Some(InteractionResult::Pass),
+                "placeable BlockItem on {ore} must PASS"
+            );
+            assert_eq!(
+                client_block_use_answer(
+                    ore,
+                    false,
+                    false,
+                    Some("minecraft:stone"),
+                    true,
+                    false,
+                    || false
+                ),
+                Some(InteractionResult::Success),
+                "blocked BlockItem on {ore} must return SUCCESS"
+            );
+            assert_eq!(
+                client_block_use_answer(
+                    ore,
+                    false,
+                    false,
+                    Some("minecraft:apple"),
+                    false,
+                    false,
+                    || true
+                ),
+                Some(InteractionResult::Success),
+                "non-BlockItem on {ore} must return SUCCESS"
+            );
+            assert_eq!(
+                client_block_use_answer(ore, false, false, None, false, false, || true),
+                Some(InteractionResult::Success),
+                "empty hand on {ore} must return SUCCESS"
+            );
+        }
+    }
+
+    #[test]
+    fn pumpkin_succeeds_only_with_shears() {
+        assert_eq!(
+            client_block_use_answer(
+                "minecraft:pumpkin",
+                false,
+                false,
+                Some("minecraft:stick"),
+                false,
+                true,
+                || false
+            ),
+            Some(InteractionResult::Success)
+        );
+        assert_eq!(
+            client_block_use_answer(
+                "minecraft:pumpkin",
+                false,
+                false,
+                Some("minecraft:stick"),
+                false,
+                false,
+                || false
+            ),
+            None
+        );
+        assert_eq!(
+            client_block_use_answer(
+                "minecraft:carved_pumpkin",
+                false,
+                false,
+                Some("minecraft:shears"),
+                false,
+                false,
+                || false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn unaffected_copper_golem_statue_succeeds_with_axe() {
+        assert_eq!(
+            client_block_use_answer(
+                "minecraft:copper_golem_statue",
+                false,
+                false,
+                Some("minecraft:iron_axe"),
+                false,
+                true,
+                || false,
+            ),
+            Some(InteractionResult::Success)
+        );
+        assert_eq!(
+            client_block_use_answer(
+                "minecraft:copper_golem_statue",
+                false,
+                false,
+                Some("minecraft:stick"),
+                false,
+                false,
+                || false,
+            ),
+            None
+        );
+        for other in [
+            "minecraft:exposed_copper_golem_statue",
+            "minecraft:weathered_copper_golem_statue",
+            "minecraft:oxidized_copper_golem_statue",
+            "minecraft:waxed_copper_golem_statue",
+        ] {
+            assert_eq!(
+                client_block_use_answer(
+                    other,
+                    false,
+                    false,
+                    Some("minecraft:iron_axe"),
+                    false,
+                    true,
+                    || false
+                ),
+                None,
+                "axe on {other} must fall through to AxeItem.useOn"
+            );
+        }
     }
 }

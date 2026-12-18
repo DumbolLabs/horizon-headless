@@ -60,25 +60,30 @@ impl Launcher {
                 None => div().child(label).into_any_element(),
             }
         });
-        // The official server's own count, from its status ping: opens the Servers page, where
-        // it is listed.
-        let official = self.official_players.map(|count| {
-            div()
-                .id("official-players")
-                .cursor_pointer()
-                .hover(move |s| s.text_color(ink))
-                .child(format!(
-                    "· {}",
-                    trf(
-                        "{count} on the official SMP",
-                        &[("count", &thousands(count))]
-                    )
-                ))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.go(Page::Servers);
-                    cx.notify();
-                }))
-        });
+        // The official server's own count, from its status ping: suppressed when the top-bar SMP
+        // button already shows it.
+        let official = self
+            .official_smp_address()
+            .is_none()
+            .then_some(self.official_players)
+            .flatten()
+            .map(|count| {
+                div()
+                    .id("official-players")
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(ink))
+                    .child(format!(
+                        "· {}",
+                        trf(
+                            "{count} on the official SMP",
+                            &[("count", &thousands(count))]
+                        )
+                    ))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.go(Page::Servers);
+                        cx.notify();
+                    }))
+            });
         let state = div()
             .flex()
             .items_center()
@@ -149,7 +154,7 @@ impl Launcher {
                             .flex()
                             .child(progress_bar(Some(self.bar), &t)),
                     )
-                    .child(format!("{:.0}%", p * 100.)),
+                    .child(crate::glass_ui::tabular(div()).child(format!("{:.0}%", p * 100.))),
                 // A Stable update never replaces another download: it waits, and says so.
                 None if stable && self.stable_update_waits() => {
                     line.child(tr("Waiting for another download"))
@@ -243,8 +248,7 @@ impl Launcher {
             _ => None,
         };
         if self.preparing {
-            // Play waits for the steps below it; a download can stop (the next one goes on from
-            // there).
+            // Play waits for the steps below it. Cancel also stops the preparer after download.
             let download = download_progress();
             let busy = match download {
                 Some((done, total)) => format!(
@@ -262,14 +266,15 @@ impl Launcher {
                     action("play", Action::Main, &t)
                         .min_w(px(260.))
                         .cursor_default()
-                        .child(label(busy)),
+                        .child(crate::glass_ui::tabular(label(busy))),
                 )
-                .children(download.map(|_| {
+                .children(self.prepare_job.as_ref().map(|_| {
                     action("download-cancel", Action::Quiet, &t)
                         .child(label(tr("Cancel").to_string()))
-                        .on_click(|_, _, _| {
-                            horizon_launcher::mojang::CANCEL.store(true, Ordering::Relaxed)
-                        })
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.cancel_preparation();
+                            cx.notify();
+                        }))
                 }));
         }
         let mut play = if let Some((phase, status)) = other_game {
@@ -307,7 +312,7 @@ impl Launcher {
             } else {
                 self.owner
             },
-            self.preparing || any_game_active,
+            self.preparing || any_game_active || self.pending_build_import.is_some(),
         ) {
             PlayPress::Nothing => play = disabled(play),
             PlayPress::Play => {
@@ -430,6 +435,7 @@ impl Launcher {
         let field = div()
             .id("friend-code")
             .track_focus(&self.friend_focus)
+            .child(crate::pad_nav::field(&self.friend_focus))
             .flex()
             .flex_1()
             .min_w_0()
@@ -519,26 +525,9 @@ impl Launcher {
     pub(super) fn steps(&self, version: &str, left: Option<Duration>) -> Div {
         let t = self.theme;
         let n = t.night;
-        let now = backend::prepare_step();
-        let download = download_progress();
-        let doing = match (download, now) {
-            (Some((done, total)), backend::PrepareStep::Files) => trf(
-                "Downloading Minecraft {version} from Mojang · {done} of {total} files",
-                &[
-                    ("version", version),
-                    ("done", &thousands(done as u64)),
-                    ("total", &thousands(total as u64)),
-                ],
-            ),
-            (Some((done, total)), _) => trf(
-                "Downloading from Mojang · {done} of {total} files",
-                &[
-                    ("done", &thousands(done as u64)),
-                    ("total", &thousands(total as u64)),
-                ],
-            ),
-            (None, _) => self.prepare_log.back().cloned().unwrap_or_default(),
-        };
+        let preparation = Preparation::current();
+        let now = preparation.step;
+        let doing = preparation.label(version, self.prepare_log.back());
         let left = left.map(|d| match d.as_secs().div_ceil(60) {
             0 | 1 => tr("about a minute left").to_string(),
             m => trf("about {n} min left", &[("n", &m.to_string())]),
@@ -580,27 +569,27 @@ impl Launcher {
             .flex_col()
             .gap(px(10.))
             .max_w(px(620.))
-            .child(div().flex().child(progress_bar(
-                download.map(|(done, total)| {
-                    let f = done as f32 / total as f32;
-                    (f, f)
-                }),
-                &t,
-            )))
+            .child(
+                div()
+                    .flex()
+                    .child(progress_bar(preparation.fraction().map(|f| (f, f)), &t)),
+            )
             .child(
                 div()
                     .flex()
                     .justify_between()
                     .gap(px(16.))
                     .child(
-                        shell::text(night::CAPTION, c(n.ink_soft))
+                        crate::glass_ui::tabular(shell::text(night::CAPTION, c(n.ink_soft)))
                             .min_w_0()
                             .truncate()
                             .child(doing),
                     )
-                    .children(
-                        left.map(|l| shell::text(night::CAPTION, c(n.muted)).flex_none().child(l)),
-                    ),
+                    .children(left.map(|l| {
+                        crate::glass_ui::tabular(shell::text(night::CAPTION, c(n.muted)))
+                            .flex_none()
+                            .child(l)
+                    })),
             )
             .child(
                 div()
@@ -619,15 +608,82 @@ impl Launcher {
 
 /// `HORIZON_LAUNCHER_PAGE=getting-ready` opens Home as if Play had been pressed on a version that
 /// downloads from Mojang, a third of the way through: for screenshots, nothing runs.
+/// `HORIZON_LAUNCHER_PAGE=getting-ready-live` (debug builds only) animates the preview progress
+/// continuously for before/after motion captures.
 pub(super) fn getting_ready_preview() -> bool {
     static PREVIEW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PREVIEW
-        .get_or_init(|| std::env::var("HORIZON_LAUNCHER_PAGE").as_deref() == Ok("getting-ready"))
+    *PREVIEW.get_or_init(|| {
+        let page = std::env::var("HORIZON_LAUNCHER_PAGE");
+        page.as_deref() == Ok("getting-ready")
+            || (cfg!(debug_assertions) && page.as_deref() == Ok("mod-step-prepare"))
+    }) || getting_ready_live()
+}
+
+/// `HORIZON_LAUNCHER_PAGE=getting-ready-live` (debug builds only) animates the preview progress.
+pub(super) fn getting_ready_live() -> bool {
+    static LIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(debug_assertions)
+        && *LIVE.get_or_init(|| {
+            std::env::var("HORIZON_LAUNCHER_PAGE").as_deref() == Ok("getting-ready-live")
+        })
+}
+
+/// One sample for both the label and the bar on Home and the native build card.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Preparation {
+    pub step: backend::PrepareStep,
+    pub download: Option<(usize, usize)>,
+}
+
+impl Preparation {
+    pub fn current() -> Self {
+        Self {
+            step: backend::prepare_step(),
+            download: download_progress(),
+        }
+    }
+
+    pub fn label(self, version: &str, last: Option<&String>) -> String {
+        match (self.download, self.step) {
+            (Some((done, total)), backend::PrepareStep::Files) => trf(
+                "Downloading Minecraft {version} from Mojang · {done} of {total} files",
+                &[
+                    ("version", version),
+                    ("done", &thousands(done as u64)),
+                    ("total", &thousands(total as u64)),
+                ],
+            ),
+            (Some((done, total)), _) => trf(
+                "Downloading from Mojang · {done} of {total} files",
+                &[
+                    ("done", &thousands(done as u64)),
+                    ("total", &thousands(total as u64)),
+                ],
+            ),
+            (None, _) => last.cloned().unwrap_or_default(),
+        }
+    }
+
+    pub fn fraction(self) -> Option<f32> {
+        self.download
+            .map(|(done, total)| done as f32 / total as f32)
+    }
 }
 
 /// The download under way, files done of how many.
-fn download_progress() -> Option<(usize, usize)> {
-    horizon_launcher::mojang::progress().or_else(|| getting_ready_preview().then_some((1754, 5160)))
+pub(super) fn download_progress() -> Option<(usize, usize)> {
+    horizon_launcher::mojang::progress().or_else(|| {
+        if getting_ready_live() && !crate::motion::still() {
+            const TOTAL: usize = 5160;
+            const CYCLE_SECS: f32 = 10.0;
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let t =
+                (START.get_or_init(Instant::now).elapsed().as_secs_f32() % CYCLE_SECS) / CYCLE_SECS;
+            Some((((t * TOTAL as f32).round() as usize).min(TOTAL), TOTAL))
+        } else {
+            getting_ready_preview().then_some((1754, 5160))
+        }
+    })
 }
 
 /// The time `total - done` files take at the pace of `done - from` in `spent`: none for the

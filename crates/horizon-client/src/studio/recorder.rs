@@ -124,7 +124,18 @@ pub struct StudioRecorder {
 
 impl StudioRecorder {
     /// Start a new recording session saving to `dest_path`.
-    pub fn start(dest_path: PathBuf, mut metadata: Metadata) -> io::Result<Self> {
+    pub fn start(dest_path: PathBuf, metadata: Metadata) -> io::Result<Self> {
+        Self::start_with_configuration(dest_path, metadata, &[])
+    }
+
+    /// As [`start`](Self::start), keeping the session's configuration-phase packets (its
+    /// registries and tags, see [`super::configuration`]) in the recording, so playback
+    /// reads the play packets' ids against them. An empty list keeps none.
+    pub fn start_with_configuration(
+        dest_path: PathBuf,
+        mut metadata: Metadata,
+        configuration: &[TimestampedPacket],
+    ) -> io::Result<Self> {
         let active = Arc::new(AtomicBool::new(true));
         let packet_count = Arc::new(AtomicU64::new(0));
         let bytes_written = Arc::new(AtomicU64::new(0));
@@ -139,6 +150,9 @@ impl StudioRecorder {
         let (sender, receiver): (SyncSender<RecordCommand>, Receiver<RecordCommand>) =
             sync_channel(RECORD_QUEUE_PACKETS);
         let mut writer = McprWriter::new(dest_path.clone(), metadata)?;
+        if !configuration.is_empty() {
+            writer.set_configuration(configuration)?;
+        }
         // Older recordings a crash left are packaged beside this one, off the caller's thread.
         if let Some(dir) = dest_path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             super::mcpr::recover_crashed_recordings_in_background(dir.to_path_buf());
@@ -233,6 +247,33 @@ impl StudioRecorder {
         }
     }
 
+    /// Record a clientbound packet the client made, at an explicit timestamp, through the same
+    /// privacy filter as the packets the server sent ([`recordable`]): an `AddEntity` gets a
+    /// fresh UUID, and the ones the filter drops are not written.
+    pub fn record_filtered_at(&self, timestamp_ms: u32, packet: &play::Clientbound) {
+        let encoded = packet.encode();
+        let mut reader = Reader::new(&encoded);
+        let Ok(id) = reader.varint() else { return };
+        if let Some((id, payload)) = recordable(packet, id, reader.rest(), self.own_player) {
+            self.record_baseline_at(timestamp_ms, id, &payload);
+        }
+    }
+
+    /// Record a packet of the baseline a recording opens with, at an explicit timestamp. Unlike
+    /// a live packet it waits for room when the writer's queue is full: a snapshot of chunks and
+    /// entities is far more than the queue holds, and capture must not end half way through it.
+    /// Only a writer that has gone ends it.
+    pub fn record_baseline_at(&self, timestamp_ms: u32, id: i32, payload: &[u8]) {
+        if !self.active.load(Ordering::Relaxed) {
+            return;
+        }
+        let pkt = TimestampedPacket::new(timestamp_ms, id, payload.to_vec());
+        if self.sender.send(RecordCommand::Packet(pkt)).is_err() {
+            *self.failure.lock().unwrap() = Some("recorder worker stopped unexpectedly".into());
+            self.active.store(false, Ordering::SeqCst);
+        }
+    }
+
     /// Record a clientbound packet at an explicit timestamp (e.g. 0ms for initial world baseline).
     pub fn record_packet_at(&self, timestamp_ms: u32, id: i32, payload: &[u8]) {
         if !self.active.load(Ordering::Relaxed) {
@@ -308,6 +349,8 @@ impl PacketRecorder for StudioRecorder {
 /// Unknown packets fail closed so a newly added protocol packet cannot bypass
 /// the privacy policy. `AddEntity` retains its entity id and state, but gets a
 /// fresh UUID so the recording cannot link that entity to an account UUID.
+/// `horizon:attachment_sync` is kept for the recording player under [`RECORDER_UUID`];
+/// a sync for another player is dropped, and other custom payloads are not persisted.
 fn recordable<'a>(
     packet: &play::Clientbound,
     packet_id: i32,
@@ -329,6 +372,27 @@ fn recordable<'a>(
         P::PlayerInfoUpdate(update) => {
             let kept = own_entry_update(update, own_player?)?;
             let encoded = kept.encode();
+            let mut reader = Reader::new(&encoded);
+            let id = reader.varint().ok()?;
+            Some((id, Cow::Owned(reader.rest().to_vec())))
+        }
+        P::CustomPayload(custom)
+            if custom.channel == horizon_protocol::attachment_sync::CHANNEL =>
+        {
+            let mut message = horizon_protocol::attachment_sync::decode(&custom.data).ok()?;
+            if let horizon_mod_runtime::attachments::Holder::Player(uuid) = message.holder {
+                if Some(uuid) != own_player {
+                    return None;
+                }
+                message.holder = horizon_mod_runtime::attachments::Holder::Player(RECORDER_UUID);
+            }
+            let data = horizon_protocol::attachment_sync::encode(&message).ok()?;
+            let encoded =
+                P::CustomPayload(horizon_protocol::packets::configuration::CustomPayload {
+                    channel: custom.channel.clone(),
+                    data,
+                })
+                .encode();
             let mut reader = Reader::new(&encoded);
             let id = reader.varint().ok()?;
             Some((id, Cow::Owned(reader.rest().to_vec())))
@@ -436,7 +500,7 @@ mod tests {
             P::DisguisedChat(play::DisguisedChat {
                 message: Tag::String("private message".into()),
                 chat_type: ChatTypeBound {
-                    chat_type: 0,
+                    chat_type: horizon_protocol::packets::play::ChatTypeHolder::Registry(0),
                     name: Tag::String("PlayerName".into()),
                     target: None,
                 },
@@ -457,7 +521,7 @@ mod tests {
                 unsigned_content: None,
                 filter: (0, vec![]),
                 chat_type: ChatTypeBound {
-                    chat_type: 0,
+                    chat_type: horizon_protocol::packets::play::ChatTypeHolder::Registry(0),
                     name: Tag::String("PlayerName".into()),
                     target: None,
                 },
@@ -516,7 +580,7 @@ mod tests {
             P::TrackedWaypoint(TrackedWaypoint {
                 operation: play::waypoint_operation::TRACK,
                 id: WaypointId::Uuid(7),
-                style: "minecraft:default".into(),
+                style: horizon_core::identifier::Identifier::parse("minecraft:default").unwrap(),
                 color: None,
                 target: WaypointTarget::Empty,
             }),
@@ -537,6 +601,63 @@ mod tests {
                 packet.name()
             );
         }
+    }
+
+    #[test]
+    fn studio_recording_keeps_attachment_sync_without_other_player_identities() {
+        use horizon_mod_runtime::attachments::{AttachmentSync, Holder};
+        use horizon_protocol::attachment_sync::{CHANNEL, Message, decode, encode};
+
+        let change = AttachmentSync {
+            namespace: "mana".into(),
+            name: "pool".into(),
+            value: Some([("value".into(), Tag::Int(12))].into()),
+        };
+        let packet_for = |holder| {
+            let message = Message {
+                holder,
+                replace: true,
+                changes: vec![change.clone()],
+            };
+            play::Clientbound::CustomPayload(cfg::CustomPayload {
+                channel: CHANNEL.into(),
+                data: encode(&message).unwrap(),
+            })
+        };
+
+        let level = packet_for(Holder::Level);
+        let (id, payload) = recordable(&level, level.id(), b"unused", None).unwrap();
+        let play::Clientbound::CustomPayload(recorded) =
+            play::Clientbound::decode(id, &payload).unwrap()
+        else {
+            panic!("recorded attachment sync changed type")
+        };
+        assert_eq!(recorded.channel, CHANNEL);
+        let message = decode(&recorded.data).unwrap();
+        assert_eq!(message.holder, Holder::Level);
+        assert_eq!(message.changes, vec![change.clone()]);
+
+        let own = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+        let own_packet = packet_for(Holder::Player(own));
+        let (id, payload) = recordable(&own_packet, own_packet.id(), b"unused", Some(own)).unwrap();
+        let play::Clientbound::CustomPayload(recorded) =
+            play::Clientbound::decode(id, &payload).unwrap()
+        else {
+            panic!("recorded own attachment sync changed type")
+        };
+        let message = decode(&recorded.data).unwrap();
+        assert_eq!(message.holder, Holder::Player(RECORDER_UUID));
+        assert_eq!(message.changes, vec![change.clone()]);
+        assert!(
+            !recorded
+                .data
+                .windows(16)
+                .any(|window| window == own.to_be_bytes().as_slice())
+        );
+
+        let other = packet_for(Holder::Player(own.wrapping_add(1)));
+        assert!(recordable(&other, other.id(), b"unused", Some(own)).is_none());
+        assert!(recordable(&own_packet, own_packet.id(), b"unused", None).is_none());
     }
 
     /// A signed `textures` property as a server sends it: it names the account (`profileId`,
@@ -643,6 +764,70 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_packet_is_written_at_zero_through_the_privacy_filter() {
+        let dir = std::env::temp_dir().join(format!(
+            "studio_snapshot_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snapshot_test.mcpr");
+        let recorder = StudioRecorder::start(path.clone(), Metadata::default()).unwrap();
+        let uuid = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+        let entity = play::AddEntity {
+            id: 18,
+            uuid,
+            kind: 42,
+            position: [1.0, 64.0, -2.0],
+            velocity: [0.0; 3],
+            pitch: 1,
+            yaw: 2,
+            head_yaw: 3,
+            data: 4,
+        };
+        let data = play::SetEntityData {
+            id: 18,
+            values: vec![(0, 0, horizon_protocol::entity_data::Value::Byte(1))],
+        };
+        recorder.record_filtered_at(0, &play::Clientbound::AddEntity(entity.clone()));
+        recorder.record_filtered_at(0, &play::Clientbound::SetEntityData(data.clone()));
+        // A dropped packet is not written.
+        recorder.record_filtered_at(
+            0,
+            &play::Clientbound::PlayerInfoRemove(play::PlayerInfoRemove { uuids: vec![uuid] }),
+        );
+        recorder.stop().unwrap();
+
+        let mut reader = super::super::mcpr::McprReader::open(&path).unwrap();
+        assert_eq!(reader.total_packets(), 2);
+        let mut recorded = Vec::new();
+        while let Some(packet) = reader.next_packet().unwrap() {
+            assert_eq!(packet.timestamp_ms, 0);
+            recorded.push(play::Clientbound::decode(packet.id, &packet.payload).unwrap());
+        }
+        let [
+            play::Clientbound::AddEntity(added),
+            play::Clientbound::SetEntityData(kept),
+        ] = &recorded[..]
+        else {
+            panic!("unexpected snapshot packets: {recorded:?}")
+        };
+        assert_ne!(added.uuid, uuid);
+        assert_eq!(
+            play::AddEntity {
+                uuid: 0,
+                ..added.clone()
+            },
+            play::AddEntity { uuid: 0, ..entity }
+        );
+        assert_eq!(kept, &data);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn queue_failure_stops_both_packet_entry_points() {
         for timestamped in [false, true] {
             for disconnected in [false, true] {
@@ -686,6 +871,39 @@ mod tests {
                 assert_eq!(recorder.status().packet_count, 0);
             }
         }
+    }
+
+    #[test]
+    fn a_baseline_waits_for_the_writer_instead_of_ending_capture() {
+        let (sender, receiver) = sync_channel(1);
+        let recorder = StudioRecorder {
+            active: Arc::new(AtomicBool::new(true)),
+            packet_count: Arc::new(AtomicU64::new(0)),
+            bytes_written: Arc::new(AtomicU64::new(0)),
+            sender,
+            failure: Arc::new(std::sync::Mutex::new(None)),
+            worker: None,
+            start_time: Instant::now(),
+            dest_path: PathBuf::from("unused.mcpr"),
+            own_player: None,
+        };
+        let writer = std::thread::spawn(move || {
+            let mut packets = 0;
+            while let Ok(RecordCommand::Packet(_)) = receiver.recv() {
+                packets += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            packets
+        });
+        for i in 0..50u8 {
+            recorder.record_baseline_at(0, 1, &[i]);
+        }
+        let status = recorder.status();
+        assert!(status.active);
+        assert_eq!(status.error, None);
+        // Dropping sends the writer its Stop.
+        drop(recorder);
+        assert_eq!(writer.join().unwrap(), 50);
     }
 
     #[test]

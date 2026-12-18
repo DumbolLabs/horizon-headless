@@ -59,6 +59,7 @@ pub(super) fn rust_ty(types: &Types<'_>, ty: &Ty, ret: bool) -> String {
             let m = if *mutable { "mut " } else { "" };
             format!("&{lifetime}{m}dyn {}", trait_path(name))
         }
+        Ty::StrPairVisitor => "&mut dyn FnMut(&str, &str)".into(),
     }
 }
 
@@ -236,6 +237,7 @@ pub(super) fn guest(
             "Host" => "fn backend(&self) -> Option<crate::BackendRef<'_>> { Some(crate::BackendRef::of(self)) }\nfn capability_providers(&self) -> &'static dyn crate::CapabilityProviders { &Guest }\n",
             "ServerHost" => "fn backend_mut(&mut self) -> Option<crate::BackendMutRef<'_>> { Some(crate::BackendMutRef::of(self)) }\n",
             "ClientHost" => "fn client_backend_mut(&mut self) -> Option<crate::ClientBackendMutRef<'_>> { Some(crate::ClientBackendMutRef::of(self)) }\n",
+            "LevelHost" => "fn block_states(&self) -> crate::BlockStates<'_> { crate::BlockStates::of(self) }\n",
             _ => "",
         });
         for (id, m) in all
@@ -248,6 +250,13 @@ pub(super) fn guest(
             } else {
                 ""
             };
+            // A denied call is gated out of the trait on wasm: only a native guest build has it.
+            if super::WASM_DENIED
+                .iter()
+                .any(|(o, n, _)| *o == m.owner && *n == m.name)
+            {
+                out.push_str("#[cfg(not(target_arch = \"wasm32\"))]\n");
+            }
             let name = super::names::import_name(types, m, false);
             writeln!(out, "{}", import_body(types, m, id, &name, prefix)).unwrap();
         }
@@ -458,12 +467,24 @@ fn uncached_import_body(
     }
     let mut put = String::new();
     let mut back = Vec::new();
+    let mut visitor_param = None;
     for (i, (_, ty)) in m.params.iter().enumerate() {
         if mutable_scalar(ty) {
             back.push((i, held(types, ty).unwrap()));
         }
         match ty {
             Ty::Dyn(..) => {}
+            Ty::StrPairVisitor => {
+                if visitor_param.is_some()
+                    || !matches!(&m.ret, Ty::Result(ok, _) if **ok == Ty::Unit)
+                {
+                    return format!(
+                        "{sig} {{ {guest}::unsupported(\"{}::{}\") }}",
+                        m.owner, m.name
+                    );
+                }
+                visitor_param = Some(i);
+            }
             Ty::Handler(..) => put.push_str(&format!("w.put_owned(p{i});")),
             ty if has_frame(ty) || (matches!(ty, Ty::Ref(_, true)) && !mutable_scalar(ty)) => {
                 return format!(
@@ -519,7 +540,15 @@ fn uncached_import_body(
     } else {
         prefix.to_string()
     };
-    let take = if !back.is_empty() {
+    let take = if let Some(vi) = visitor_param {
+        let Ty::Result(_, err) = &m.ret else {
+            unreachable!("visitor_param requires Result<(), E>");
+        };
+        let err_ty = held_in(types, err, true).unwrap();
+        format!(
+            "let answer: Result<Vec<(String, String)>, {err_ty}> = r.take().expect(\"the host answered with a value of the wrong type\"); answer.map(|pairs| {{ for (k, v) in &pairs {{ p{vi}(k, v); }} }})"
+        )
+    } else if !back.is_empty() {
         let shape = back
             .iter()
             .map(|(_, t)| t.as_str())
@@ -565,7 +594,7 @@ fn held_in(types: &Types<'_>, ty: &Ty, statics: bool) -> Option<String> {
                     .join(",")
             )
         }
-        Ty::Dyn(..) => return None,
+        Ty::Dyn(..) | Ty::StrPairVisitor => return None,
         Ty::Handler(..) => rust_ty(types, ty, false),
         Ty::Tuple(items) => format!(
             "({},)",
@@ -757,6 +786,23 @@ pub(super) fn writeback_fields(
             }
             continue;
         }
+        if let Ty::Option(t) = &f.ty
+            && let Ty::Named(d) = &**t
+            && let Some(view) = &types.defs[*d].view
+        {
+            if mutable && view.mutable {
+                own.push(Writeback {
+                    local,
+                    path: format!("{name}.{}", f.rust),
+                    owned: format!("Option<{}>", rust_ty(types, &view.snapshot, false)),
+                    reference: false,
+                    optional: true,
+                    view: true,
+                    append: false,
+                });
+            }
+            continue;
+        }
         if let Ty::Named(d) = inner
             && types.defs[*d].lifetimes != 0
         {
@@ -905,6 +951,22 @@ fn borrowed_prepared(
             let _ = send;
             continue;
         }
+        // Optional view fields (`Option<ModBlockEntityView<'_>>`) decode into a local `Option<Pointee>`.
+        if let Ty::Option(t) = &f.ty
+            && let Ty::Named(d) = &**t
+            && let Some(view) = &types.defs[*d].view
+        {
+            let pointee = rust_ty(types, &view.pointee, false);
+            writeln!(
+                read,
+                "let mut {local}_held: Option<{pointee}> = input.take()?; let {local} = {local}_held.as_{}().map({}::new);",
+                if view.mutable { "mut" } else { "ref" },
+                types.defs[*d].rust,
+            )
+            .unwrap();
+            build.push(format!("{}: {local}", f.rust));
+            continue;
+        }
         // Optional references to borrowed records need a local record before borrowing it.
         if let Ty::Option(t) = &f.ty
             && let Ty::Ref(inner, false) = &**t
@@ -930,14 +992,16 @@ fn borrowed_prepared(
     for leaf in writeback_fields(types, def, name, mutable)? {
         if leaf.append {
             write!(back, "out.put({name}.__wire_changes());").unwrap();
-        } else if leaf.optional {
-            write!(back, "out.put_opt({}.as_deref());", leaf.path).unwrap();
         } else if leaf.view {
-            if d.rust.ends_with("BlockEntityTickEvent") {
+            if leaf.optional {
+                write!(back, "out.put_opt({}.as_ref());", leaf.path).unwrap();
+            } else if d.rust.ends_with("BlockEntityTickEvent") {
                 write!(back, "if *{name}.reply == crate::BlockEntityTickReply::Changed {{ {}.__wire_put_snapshot(out); }}", leaf.path).unwrap();
             } else {
                 write!(back, "{}.__wire_put_snapshot(out);", leaf.path).unwrap();
             }
+        } else if leaf.optional {
+            write!(back, "out.put_opt({}.as_deref());", leaf.path).unwrap();
         } else {
             write!(
                 back,
@@ -1068,6 +1132,9 @@ pub(super) fn dispatch(
         let mut back = String::new();
         for (i, (_, ty)) in m.params.iter().enumerate() {
             match ty {
+                Ty::Dyn(_, true) if args.iter().any(|arg| arg == "&mut host") => {
+                    args.push("&mut Guest".to_string());
+                }
                 Ty::Dyn(_, true) => args.push("&mut host".to_string()),
                 Ty::Dyn(..) => args.push("&host".to_string()),
                 Ty::Named(d) if types.defs[*d].lifetimes != 0 => {

@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from tools.ci import nightly_set as ns
+from tests.environment import patched_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = "2026-10-28T12:00:00+00:00"
@@ -48,7 +49,7 @@ class CommandTests(unittest.TestCase):
         answers = []
         env = {"GITHUB_REPOSITORY": "horizon-rust/horizon", "ISSUE": "1", "AUTHOR": author,
                "AUTHOR_ID": str(IDS.get(author.lower(), 9999)), "BODY": body, "COMMENT_URL": "", "GH_TOKEN": "token"}
-        with mock.patch.dict(os.environ, env), \
+        with patched_environment(env), \
                 mock.patch.object(ns, "load_state", return_value=({"prs": [], "blocked": []}, "", None)), \
                 mock.patch.object(ns, "lookup", return_value=lookup()), \
                 mock.patch.object(ns, "answer", lambda repo, issue, text: answers.append(text)):
@@ -218,7 +219,7 @@ class RefusalTests(unittest.TestCase):
     def test_what_codeowners_guards_is_refused(self):
         for path in (".github/workflows/x.yml", "tools/ci/nightly.py", "crates/horizon-release-sign/src/lib.rs",
                      "crates/horizon-server/src/update.rs", "launcher/src/backend.rs", "launcher/links.json",
-                     "launcher/src/signed.rs", "tools/release_train.py"):
+                     "launcher/src/dist.rs", "tools/release_train.py"):
             self.assertTrue(ns.guarded(path, PATTERNS), path)
         for path in ("crates/horizon-client/src/game.rs", "launcher/src/main.rs", "tools/ci.py", "docs/x.md",
                      "crates/horizon-server/src/main.rs"):

@@ -10,6 +10,12 @@ use mod_api::__private::game::*;
 use mod_api::{EquipmentSlot, ItemPlace, LivingRef, Transaction};
 
 impl Game<'_> {
+    /// Native writes to a player's menu or inventory need the ledger's mod-write marker so the
+    /// player's custody change is attributed to the mod operation.
+    fn mark_provenance_item_place_write(&mut self, uuid: u128) {
+        self.after_commit(After::ProvenanceModWrite(uuid));
+    }
+
     /// The player a place belongs to, if a player's: a cursor's only while its menu is open.
     fn place_player(&self, place: &ItemPlace) -> Option<u128> {
         match place {
@@ -82,6 +88,9 @@ impl Game<'_> {
     /// All player place mutations use the command/host slot writer (and its journal).
     fn write_player_place(&mut self, place: &ItemPlace, stack: Option<ItemStack>) {
         use super::commands::items::Slot;
+        if let Some(player) = self.place_player(place) {
+            self.after_commit(After::ProvenanceModWrite(player));
+        }
         let slot = match place {
             ItemPlace::PlayerSlot {
                 slot: slot @ 0..=35,
@@ -151,6 +160,30 @@ impl Game<'_> {
     pub(super) fn entity_type_in_tag(&self, entity_type: &str, tag: &str) -> bool {
         let tag = horizon_client::command::args::normalize(tag);
         self.res.mob_data().entity_has(&tag, entity_type)
+    }
+    /// `DefaultAttributes.getSupplier(type).getValue(attribute)`: the entity type's default
+    /// value of `attribute`, clamped to the attribute's range, before any saved values or
+    /// modifiers. `None` for an unknown type, a type without a supplier, an attribute the
+    /// type lacks, an unknown attribute, or an invalid identifier.
+    pub(super) fn entity_type_default_attribute(
+        &self,
+        entity_type: &str,
+        attribute: &str,
+    ) -> Option<f64> {
+        self.motion.attributes.type_default(entity_type, attribute)
+    }
+    /// `EntityType.getDimensions()`: the type's registered width, height, and eye height from
+    /// `entity-types.json`, before any live-entity modifiers.
+    pub(super) fn entity_type_dimensions(
+        &self,
+        entity_type: &str,
+    ) -> Option<mod_api::EntityTypeDimensions> {
+        let id = horizon_client::command::args::normalized(entity_type);
+        let [width, height, eye_height] =
+            super::entity_type_rows::entity_type_rows(&self.options.resources).dimensions(&id)?;
+        Some(mod_api::EntityTypeDimensions::new(
+            width, height, eye_height,
+        ))
     }
     /// The stack at a player's or an item entity's place; none for an empty one, a player who
     /// isn't here or is dead, an item entity not in the level in place, any other place
@@ -222,7 +255,11 @@ impl Game<'_> {
             if let Some(held) = self.native_menu_storage(*menu, *slot) {
                 fill(held, &mut rest);
             }
-            return stack.count - rest.count;
+            let moved = stack.count - rest.count;
+            if moved > 0 {
+                self.mark_provenance_item_place_write(menu.fields().player.uuid());
+            }
+            return moved;
         }
         if let ItemPlace::ItemEntity { id } = place {
             let Some(e) = self.dropped.iter().find(|e| e.id == *id) else {
@@ -234,7 +271,8 @@ impl Game<'_> {
             if let Some(held) = held.filter(|_| rest.count < stack.count) {
                 self.journal_set_item_entity(*id, held);
             }
-            if rest.count > 0 {
+            let spawned = rest.count > 0;
+            if spawned {
                 self.after_commit(After::Spawn(at, rest));
             }
             return stack.count;
@@ -247,7 +285,7 @@ impl Game<'_> {
                 return 0;
             }
             self.journal_entity(*entity);
-            return self
+            let moved = self
                 .edit_entity_slots(*entity, |slots, _| {
                     fill(&mut slots[*slot], &mut rest);
                     for (i, held) in slots.iter_mut().enumerate() {
@@ -258,6 +296,7 @@ impl Game<'_> {
                     stack.count - rest.count
                 })
                 .unwrap_or(0);
+            return moved;
         }
         if let ItemPlace::Equipment { entity, slot } = place {
             // One slot only: what doesn't fit stays out (the handler's
@@ -352,6 +391,7 @@ impl Game<'_> {
             if let Some(held) = self.native_menu_storage(*menu, *slot) {
                 *held = held.as_ref().map(|h| left(h, took)).filter(|h| h.count > 0);
             }
+            self.mark_provenance_item_place_write(menu.fields().player.uuid());
             return took;
         }
         if let ItemPlace::ItemEntity { id } = place {
@@ -375,13 +415,14 @@ impl Game<'_> {
                 return 0;
             }
             self.journal_entity(*entity);
-            return self
+            let moved = self
                 .edit_entity_slots(*entity, |slots, _| {
                     let kept = slots[*slot].as_ref().map(|held| left(held, took));
                     slots[*slot] = kept.filter(|kept| kept.count > 0);
                     took
                 })
                 .unwrap_or(0);
+            return moved;
         }
         if let ItemPlace::Equipment { entity, slot } = place {
             let Some(held) = self.equipment_stack(*entity, *slot) else {
@@ -461,7 +502,8 @@ impl Game<'_> {
             };
             let living = LivingRef::new(mod_api::EntityRef::new(epoch, *entity));
             self.journal_equipment(*entity);
-            return self.edit_living_equipment_in_place(living, *slot, resource);
+            let edited = self.edit_living_equipment_in_place(living, *slot, resource);
+            return edited;
         }
         if matches!(
             place,
@@ -493,6 +535,9 @@ impl Game<'_> {
                     edited = true;
                 }
             });
+            if edited {
+                self.mark_provenance_item_place_write(player);
+            }
             return edited;
         }
         false
@@ -750,7 +795,12 @@ pub(super) mod tests {
     fn editing_worn_equipment_updates_in_place_without_reequipping() {
         use mod_api::{EquipmentSlot, HostTransaction, ItemPlace, Tag};
         with_game(|game| {
-            let kind = game.res.mob_types().get("minecraft:zombie").unwrap().clone();
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
             let mut mob = horizon_client::mobs::Mob::new(
                 9010,
                 kind,
@@ -1413,6 +1463,7 @@ pub(super) mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:generic_9x3",
+                None,
                 title,
                 (0, 64, 0),
                 Slots::Block((0, 64, 0)),
@@ -1502,6 +1553,7 @@ pub(super) mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:generic_9x3",
+                None,
                 title,
                 (0, 64, 0),
                 Slots::Block((0, 64, 0)),
@@ -1667,6 +1719,7 @@ pub(super) mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:furnace",
+                None,
                 horizon_core::nbt::Tag::String("furnace".into()),
                 (0, 64, 0),
                 Slots::Block((0, 64, 0)),
@@ -2259,8 +2312,10 @@ pub(super) mod tests {
         impl Hooks for TrashCan {
             fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
                 let lodestone = r.block_key("minecraft:lodestone");
-                r.block_capability(&mod_api::ITEMS, &lodestone, |_, _, _, entity| {
-                    entity.is_none().then(|| Box::new(Voids) as _)
+                r.block_capability(&mod_api::ITEMS, &lodestone, |_, _, _, _, entity, offer| {
+                    if entity.is_none() {
+                        offer.offer(|_, _| Box::new(Voids));
+                    }
                 });
             }
         }
@@ -2789,6 +2844,29 @@ pub(super) mod tests {
             assert_eq!(held[0], Some(ItemStack::new("minecraft:bucket", 15)));
             let water = Some(ItemStack::new("minecraft:water_bucket", 1));
             assert!(held.contains(&water));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn entity_type_dimensions_read_the_registered_size_without_spawning() {
+        use mod_api::{EntityTypeDimensions, prelude::ItemsHost};
+        with_game(|game| {
+            assert!(game.mobs.is_empty());
+            let zombie = EntityTypeDimensions::new(0.6, 1.95, 1.74);
+            assert_eq!(
+                game.entity_type_dimensions("minecraft:zombie"),
+                Some(zombie)
+            );
+            assert_eq!(game.entity_type_dimensions("zombie"), Some(zombie));
+            let host: &dyn ItemsHost = game;
+            assert_eq!(
+                host.entity_type_dimensions("minecraft:cow"),
+                Some(EntityTypeDimensions::new(0.9, 1.4, 1.3))
+            );
+            assert_eq!(host.entity_type_dimensions("minecraft:no_such_mob"), None);
+            assert_eq!(host.entity_type_dimensions("nope:ghost"), None);
+            assert!(game.mobs.is_empty());
         });
     }
 }

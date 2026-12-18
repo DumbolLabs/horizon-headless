@@ -156,6 +156,11 @@ pub fn has_mod_api_dependency(cargo: &toml::Table) -> bool {
         .is_some_and(|deps| has_dependency(deps, MOD_API_PACKAGE))
 }
 
+/// Whether the native mod declares the `horizon-internals` crate in any dependency table.
+pub fn has_internals_dependency(cargo: &toml::Table) -> bool {
+    dependency_tables(cargo).any(|(_, deps)| has_dependency(deps, INTERNALS_PACKAGE))
+}
+
 /// The game-code dependency that ties a native mod to its pinned build, when declared.
 pub fn changes_game(
     manifest: &crate::Manifest,
@@ -174,6 +179,8 @@ pub fn changes_game(
             r#loop,
             world_control: _,
             level_reset: _,
+            http: _,
+            microphone: _,
         } = native;
         for (empty, table) in [
             (mixin.is_empty(), "[[native.mixin]]"),
@@ -187,10 +194,7 @@ pub fn changes_game(
             }
         }
     }
-    let facade = cargo
-        .into_iter()
-        .flat_map(dependency_tables)
-        .any(|(_, deps)| has_dependency(deps, INTERNALS_PACKAGE));
+    let facade = cargo.is_some_and(has_internals_dependency);
     (!manifest.internals.is_empty() || facade).then_some("internals")
 }
 
@@ -273,9 +277,14 @@ pub struct Bundle {
 
 impl Bundle {
     pub fn read(path: &Path) -> Result<Self, String> {
+        Self::read_with(path, crate::manifest::Rules::Current)
+    }
+
+    /// [`Self::read`] under `rules`.
+    pub fn read_with(path: &Path, rules: crate::manifest::Rules) -> Result<Self, String> {
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
         let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-        let package = crate::Package::read_zip(&mut zip)?;
+        let package = crate::Package::read_zip_with(&mut zip, rules)?;
         if !package.is_native() {
             return Err("not a native package".into());
         }
@@ -311,6 +320,7 @@ impl Bundle {
             version: Some(self.manifest.version.clone()),
             api: format!("native-1/{}/{}", native.horizon, native.mixins),
             game: Some(native.game.clone()),
+            jars: self.manifest.jar.clone(),
             ..Facts::default()
         }
     }

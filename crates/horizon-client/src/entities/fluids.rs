@@ -99,6 +99,25 @@ pub fn update_entity_fluids(
     fluids: &FluidResources,
     context: &LoopContext,
 ) -> (f64, f64, bool) {
+    update_entity_fluids_with_budget(
+        bounds, position, eye_y, velocity, world, fluids, context, 4096,
+    )
+}
+/// [`update_entity_fluids`] with a caller-sized scan budget: an entity whose
+/// box spans more cells than the default budget (an area effect cloud at the
+/// maximum radius 32 spans 65x65 cells in one layer, more when its 0.5-high
+/// box straddles a Y boundary) needs room for every cell visit plus the
+/// chunk and section checks, or the scan gives up and reports no fluid.
+pub fn update_entity_fluids_with_budget(
+    bounds: Aabb,
+    position: Vec3,
+    eye_y: f64,
+    velocity: &mut Vec3,
+    world: &World,
+    fluids: &FluidResources,
+    context: &LoopContext,
+    budget: usize,
+) -> (f64, f64, bool) {
     let mut interaction = EntityFluidInteraction::new([WATER, LAVA]);
     let mut scene = EntityFluidWorld {
         bounds,
@@ -109,7 +128,7 @@ pub fn update_entity_fluids(
         fluids,
         context,
     };
-    if interaction.update(&mut scene, false, 4096).is_err() {
+    if interaction.update(&mut scene, false, budget).is_err() {
         return (0.0, 0.0, false);
     }
     let water_height = interaction.fluid_height(&scene, WATER);
@@ -129,11 +148,41 @@ pub fn update_entity_fluids(
     );
     (water_height, lava_height, eye_in_water)
 }
+/// [`update_entity_fluids`] for water alone (`updateInWaterStateAndDoWaterCurrentPushing`):
+/// the water height, and the water's current added to `velocity`. The shared scan still
+/// reads every fluid's state and height, but only water's current is asked for (and so only
+/// water reaches the `fluid_flow` hook) or pushes.
+pub fn update_entity_water(
+    bounds: Aabb,
+    position: Vec3,
+    eye_y: f64,
+    velocity: &mut Vec3,
+    world: &World,
+    fluids: &FluidResources,
+    context: &LoopContext,
+) -> f64 {
+    let mut interaction = EntityFluidInteraction::new([WATER]);
+    let mut scene = EntityFluidWorld {
+        bounds,
+        position,
+        eye_y,
+        velocity,
+        world,
+        fluids,
+        context,
+    };
+    if interaction.update(&mut scene, false, 4096).is_err() {
+        return 0.0;
+    }
+    let water_height = interaction.fluid_height(&scene, WATER);
+    let _ = interaction.apply_current(&mut scene, WATER, 0.014);
+    water_height
+}
 impl ItemEntity {
     /// `Entity.getEyeY` of an item (eye height 0.2125), where
     /// `updateFluidHeightAndDoFluidPushing` reads the fluid.
     pub fn fluid_eye_y(&self) -> f64 {
-        self.position.y + f64::from(0.2125f32)
+        self.position.y + Self::EYE_HEIGHT
     }
     /// The fluid push as the game runs it, for the unit tests.
     #[cfg(test)]
@@ -154,7 +203,7 @@ impl ExperienceOrb {
     /// orb's box and pushes its velocity by any water or lava current; water
     /// resets its fall, and `Entity.baseTick` halves it in lava (`isInLava`
     /// is false on the orb's first tick, `Entity.firstTick`). Answers
-    /// `isEyeInFluid(FluidTags.WATER)` for the eye the scan reads, `0.425`
+    /// `isEyeInFluid(FluidTags.WATER)` for the effective eye, normally `0.425`
     /// above the orb's feet, `isInWater`, and `isInLava` (before
     /// `Entity.firstTick` is taken into account).
     pub fn update_fluids(
@@ -166,7 +215,7 @@ impl ExperienceOrb {
         let (water, lava, eye) = update_entity_fluids(
             self.bounds(),
             self.position,
-            self.position.y + f64::from(0.425f32),
+            self.position.y + self.eye_height(),
             &mut self.velocity,
             world,
             fluids,
@@ -429,11 +478,13 @@ mod tests {
             ),
             rotation: [0.0, 0.0],
             join: Default::default(),
+            section_order: 0,
             no_gravity: false,
             id: 1,
             health: 5,
             fire_ticks: 0,
             stack: crate::items::ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: "minecraft:sugar_cane".into(),
                 count: 1,
                 damage: 0,
@@ -445,6 +496,7 @@ mod tests {
             previous: at,
             velocity: Vec3::ZERO,
             on_ground: false,
+            support: Default::default(),
             vertical_collision: false,
             horizontal_collision: false,
             age: 0,
@@ -454,6 +506,7 @@ mod tests {
             needs_sync: false,
             stuck: Vec3::ZERO,
             was_touching_water: false,
+            size_answer: None,
         };
         let mut still = item.clone();
         assert!(still.tick(
@@ -552,12 +605,14 @@ mod tests {
             value: 1,
             age: 0,
             on_ground: false,
+            support: Default::default(),
             count: 1,
             ticks: 0,
             health: 5,
             air: 300,
             following: None,
             fire_ticks: 0,
+            size_answer: None,
         };
         let mut still = orb.clone();
         assert!(still.tick(
@@ -656,12 +711,14 @@ mod tests {
             value: 1,
             age: 0,
             on_ground: false,
+            support: Default::default(),
             count: 1,
             ticks: 0,
             health: 5,
             air: 300,
             following: None,
             fire_ticks: 0,
+            size_answer: None,
         };
         assert!(orb.tick(
             &world,

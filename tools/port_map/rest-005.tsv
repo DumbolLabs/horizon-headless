@@ -1,13 +1,13 @@
-RemotePlayer.shouldRenderAtSqrDistance	port	crates/horizon-client/src/game/interface/entity_culling/mod.rs::entity_view_scale	every entity's draw distance is scaled by the view scale and the limit, remote players included
+RemotePlayer.shouldRenderAtSqrDistance	inline	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::mob_geometry_inner	the distance test: box mean edge times 10 for a player mob, times 64 and the view scale, against the squared camera distance — RemotePlayer's override inline in the geometry loop, where Entity's default_range (entity_occlusion.rs) lacks the ten times
 RemotePlayer.aiStep	inline	crates/horizon-client/src/game/network/remote/tick_entities.rs::Game::tick_remote_entities_body	gap: minor: the head yaws over its lerp steps; the smoothed delta movement and the push step are not ported
 RemotePlayer.lerpMotion	missing		unsure: no lerp of received remote-player motion found in game/network/remote/mod.rs
 Hotbar.storeFrom	port	crates/horizon-client/src/game/items/creative_hotbar.rs::Game::hotbar_load_or_save	save copies the nine slots into the hotbar.nbt row
 Hotbar.isEmpty	inline	crates/horizon-client/src/game/items/creative_hotbar.rs::Game::refresh_saved_hotbars	the empty creative hotbar row carries the inventory.hotbarInfo hint
 ClientMetricsSamplersProvider.registerStaticSamplers	skip:debug		F3 metrics samplers
 ClientMetricsSamplersProvider.samplers	skip:debug		F3 metrics samplers
-QuickPlay.connect	port	crates/horizon-client/src/game/launch_options.rs::Options::read	gap: minor: no Realms variant and no latest-world fallback
+QuickPlay.connect	inline	crates/horizon-client/src/game/runtime/launch_options.rs::Options::read	quick play dispatch at start: an existing singleplayer world becomes the world to open (Options::read), a multiplayer address becomes the pending server the startup menu connects (quick_play_server); gap: minor: no realms variant and no latest-world fallback for a blank singleplayer id
 QuickPlay.getLatestSingleplayerWorld	missing		minor: a quick play with no world id does not pick the newest world
-QuickPlay.joinMultiplayerWorld	port	crates/horizon-client/src/game/launch_options.rs::Options::read	gap: minor: the server is not added to the server list
+QuickPlay.joinMultiplayerWorld	port	crates/horizon-client/src/game/interface/startup_menu.rs::quick_play_server	an address the server list lacks is remembered first (remember_direct_join, as ServerList.add+save), then connect_quick_play_body connects with the quick play mark — the not-added gap in the old row is closed
 QuickPlay.joinRealmsWorld	skip:service		Realms
 QuickPlayLog.log	skip:other		writes the launcher's quick play session file; Horizon keeps none
 FullTextSearchTree.searchIdentifier	port	crates/horizon-client/src/recipe_book.rs::Book::collection_matches	recipe-book namespace:path search; the creative search is Creative::search_results
@@ -44,23 +44,23 @@ ChannelAccess.executeOnChannels	skip:other		sound executor thread; the mixer is 
 ChannelAccess.ChannelHandle.execute	port	crates/horizon-client-render/src/audio.rs::MixerBackend::with	runs the action on the channel when it exists
 ChunkedSampleByteBuf.accept	skip:java		16-bit PCM buffer; Horizon mixes f32 samples
 ChunkedSampleByteBuf.get	skip:java		16-bit PCM buffer; Horizon mixes f32 samples
-FloatSampleSource.read	inline	crates/horizon-client-render/src/audio.rs::decode	decoded buffer; decode reads the whole file
-FloatSampleSource.readAll	inline	crates/horizon-client-render/src/audio.rs::decode	decoded buffer; decode reads the whole file
-JOrbisAudioStream.<init>	port	crates/horizon-client-render/src/audio.rs::decode	Ogg decoded by symphonia, not JOrbis
-JOrbisAudioStream.readToBuffer	inline	crates/horizon-client-render/src/audio.rs::decode	Ogg reading folded into decode
-JOrbisAudioStream.readPage	inline	crates/horizon-client-render/src/audio.rs::decode	Ogg reading folded into decode
-JOrbisAudioStream.readIdentificationPacket	inline	crates/horizon-client-render/src/audio.rs::decode	Ogg reading folded into decode
-JOrbisAudioStream.readPacket	inline	crates/horizon-client-render/src/audio.rs::decode	Ogg reading folded into decode
-JOrbisAudioStream.getSamplesToWrite	inline	crates/horizon-client-render/src/audio.rs::decode	Ogg reading folded into decode
-JOrbisAudioStream.readChunk	inline	crates/horizon-client-render/src/audio.rs::decode	Ogg reading folded into decode
-JOrbisAudioStream.copyAnyChannels	inline	crates/horizon-client-render/src/audio.rs::decode	Ogg reading folded into decode
-JOrbisAudioStream.copyMono	inline	crates/horizon-client-render/src/audio.rs::decode	Ogg reading folded into decode
-JOrbisAudioStream.copyStereo	inline	crates/horizon-client-render/src/audio.rs::decode	Ogg reading folded into decode
+FloatSampleSource.read	inline	crates/horizon-client-render/src/audio/decode.rs::decode	decoded buffer; decode reads the whole file
+FloatSampleSource.readAll	inline	crates/horizon-client-render/src/audio/decode.rs::decode	decoded buffer; decode reads the whole file
+JOrbisAudioStream.<init>	port	crates/horizon-client-render/src/audio/decode.rs::decode	Ogg decoded by symphonia, not JOrbis
+JOrbisAudioStream.readToBuffer	inline	crates/horizon-client-render/src/audio/decode.rs::decode	Ogg reading folded into decode
+JOrbisAudioStream.readPage	inline	crates/horizon-client-render/src/audio/decode.rs::decode	Ogg reading folded into decode
+JOrbisAudioStream.readIdentificationPacket	inline	crates/horizon-client-render/src/audio/decode.rs::decode	Ogg reading folded into decode
+JOrbisAudioStream.readPacket	inline	crates/horizon-client-render/src/audio/decode.rs::decode	Ogg reading folded into decode
+JOrbisAudioStream.getSamplesToWrite	inline	crates/horizon-client-render/src/audio/decode.rs::decode	Ogg reading folded into decode
+JOrbisAudioStream.readChunk	inline	crates/horizon-client-render/src/audio/decode.rs::decode	Ogg reading folded into decode
+JOrbisAudioStream.copyAnyChannels	inline	crates/horizon-client-render/src/audio/decode.rs::decode	Ogg reading folded into decode
+JOrbisAudioStream.copyMono	inline	crates/horizon-client-render/src/audio/decode.rs::decode	Ogg reading folded into decode
+JOrbisAudioStream.copyStereo	inline	crates/horizon-client-render/src/audio/decode.rs::decode	Ogg reading folded into decode
 LoopingAudioStream.read	port	crates/horizon-client-render/src/audio.rs::attach	gap: minor: the looping flag is set on the channel; the buffer loops, no stream is reopened
 MusicManager.canReplace	inline	crates/horizon-client/src/music.rs::MusicManager::tick	replace only when the new track differs from the playing one
 MusicManager.getCurrentMusicTranslationKey	port	crates/horizon-client/src/music.rs::MusicManager::current	gap: minor: returns the sound id; the short translation key is not built
-SoundBufferLibrary.getCompleteBuffer	port	crates/horizon-client-render/src/audio.rs::decode	cached in SoundCache
-SoundBufferLibrary.getStream	inline	crates/horizon-client-render/src/audio.rs::decode	gap: minor: the whole file is decoded; no stream
+SoundBufferLibrary.getCompleteBuffer	port	crates/horizon-client-render/src/audio/decode.rs::decode	cached in SoundCache
+SoundBufferLibrary.getStream	inline	crates/horizon-client-render/src/audio/decode.rs::decode	gap: minor: the whole file is decoded; no stream
 SoundBufferLibrary.clear	inline	crates/horizon-client-render/src/audio.rs::Audio::reload	the cache is emptied on reload
 SoundBufferLibrary.preload	skip:java		sounds decode on demand
 SoundBufferLibrary.enumerate	port	crates/horizon-client-render/src/audio.rs::Audio::census	sound buffer census for debug output

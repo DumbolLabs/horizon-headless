@@ -5,7 +5,10 @@ use super::Game;
 use horizon_client::sound_engine::InstanceId;
 use horizon_core::identifier::Identifier;
 use mod_api::__private::game::*;
-use mod_api::{SoundPlay, SoundRef, SoundSource, SoundState};
+use mod_api::{
+    AudioRefusal, AudioStreamRef, SoundPlay, SoundRef, SoundSource, SoundState, StreamPlacement,
+    StreamSpec,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,6 +22,7 @@ pub(in crate::game) const MAX_PCM_SAMPLES: usize = 48_000 * 60 * 10;
 enum Change {
     Stop,
     Fade { volume: f32, ticks: u32 },
+    Pitch { pitch: f32 },
     Position([f64; 3]),
 }
 impl Change {
@@ -27,6 +31,7 @@ impl Change {
         match self {
             Change::Stop => true,
             Change::Fade { volume, ticks } => ticks == 0 && volume <= 0.0,
+            Change::Pitch { .. } => false,
             Change::Position(_) => false,
         }
     }
@@ -59,6 +64,8 @@ pub(super) struct ModSounds {
     /// Pauses and stops of whole sources (`SoundSource` indices) asked for since the last
     /// audio update, in order. A level change keeps them: a pause outlasts it.
     sources: RefCell<Vec<(usize, SourceChange)>>,
+    /// Per-source pause bitmask requested by client mods via `sound_source_pause`.
+    paused_sources: Cell<u32>,
 }
 impl Default for ModSounds {
     fn default() -> Self {
@@ -69,6 +76,7 @@ impl Default for ModSounds {
             changes: RefCell::default(),
             started: HashMap::new(),
             sources: RefCell::default(),
+            paused_sources: Cell::new(0),
         }
     }
 }
@@ -158,6 +166,7 @@ impl Game<'_> {
                 Change::Fade { volume, ticks } => {
                     self.audio.fade_mod_sound(instance, volume, ticks)
                 }
+                Change::Pitch { pitch } => self.audio.pitch_mod_sound(instance, pitch),
                 Change::Position(at) => self.audio.move_mod_sound(instance, at),
             }
             if change.stops() {
@@ -223,6 +232,16 @@ impl Game<'_> {
         }
         self.change_mod_sound(sound, Change::Fade { volume, ticks })
     }
+    /// For a client mod: from the next audio update its sound plays at `pitch` (as `SoundPlay`'s,
+    /// held to 0.5 to 2), the mixer gliding there, so a pitch set each tick (an engine's revs)
+    /// slides between the ticks. A later pitch replaces this one. False, changing nothing, for a
+    /// pitch that isn't a number above 0, a sound that is already over, and on a server.
+    pub(super) fn sound_set_pitch(&self, sound: SoundRef, pitch: f32) -> bool {
+        if !pitch.is_finite() || pitch <= 0.0 {
+            return false;
+        }
+        self.change_mod_sound(sound, Change::Pitch { pitch })
+    }
     /// For a client mod: from the next audio update, its sound plays at `position`, as a sound
     /// following its entity moves (a relative sound's is an offset from the listener). False,
     /// changing nothing, for a position that isn't finite, a sound that is already over, and on
@@ -259,6 +278,15 @@ impl Game<'_> {
     pub(super) fn sound_source_pause(&self, source: SoundSource, paused: bool) -> bool {
         self.change_sound_source(source, SourceChange::Pause(paused))
     }
+    /// For a client mod: whether `source` is currently paused via `sound_source_pause`.
+    /// `false` on a server.
+    pub(in crate::game) fn sound_source_paused(&self, source: SoundSource) -> bool {
+        if !self.native_window() {
+            return false;
+        }
+        let bit = 1u32.checked_shl(source.index() as u32).unwrap_or(0);
+        self.mod_sounds.paused_sources.get() & bit != 0
+    }
     /// For a client mod: at the next audio update, every sound of `source` playing stops, a
     /// paused one too, as a stop-sound packet naming only the source stops them
     /// (`SoundEngine.stop(null, source)`). A sound still waiting out a delay isn't playing yet
@@ -267,11 +295,52 @@ impl Game<'_> {
     pub(super) fn sound_source_stop(&self, source: SoundSource) -> bool {
         self.change_sound_source(source, SourceChange::Stop)
     }
+    /// For a client mod: scales `source`'s live volume (`0.0..=1.0`, clamped; `NaN` ignored)
+    /// without changing the player's volume sliders or overwriting vanilla category fades.
+    /// `SoundSource::Master` scales every source. No-op on a server.
+    pub(in crate::game) fn set_sound_source_scale(&mut self, source: SoundSource, scale: f32) {
+        if !self.native_window() {
+            return;
+        }
+        self.audio.set_source_scale(source.index(), scale);
+    }
+    /// For a client mod: effective volume scale for `source` (`SoundSource::Master` included).
+    /// `1.0` when unscaled or on a server.
+    pub(in crate::game) fn sound_source_scale(&self, source: SoundSource) -> f32 {
+        if !self.native_window() {
+            return 1.0;
+        }
+        self.audio.source_scale(source.index())
+    }
+    /// For a client mod: pauses every playing sound (`paused` true), music and UI included,
+    /// or resumes them (`false`), applied at the next audio tick (`tick_sound_engine`).
+    /// No-op on a server.
+    pub(in crate::game) fn set_sounds_paused(&mut self, paused: bool) {
+        if !self.native_window() {
+            return;
+        }
+        self.mod_sounds_paused = paused;
+    }
+    /// For a client mod: whether global audio is currently paused via `set_sounds_paused`.
+    /// `false` on a server.
+    pub(in crate::game) fn sounds_paused(&self) -> bool {
+        if !self.native_window() {
+            return false;
+        }
+        self.mod_sounds_paused
+    }
     fn change_sound_source(&self, source: SoundSource, change: SourceChange) -> bool {
         if !self.native_window() {
             return false;
         }
         let source = source.index();
+        if let SourceChange::Pause(paused) = change {
+            let bit = 1u32.checked_shl(source as u32).unwrap_or(0);
+            let mask = self.mod_sounds.paused_sources.get();
+            self.mod_sounds
+                .paused_sources
+                .set(if paused { mask | bit } else { mask & !bit });
+        }
         self.mod_sounds.sources.borrow_mut().push((source, change));
         true
     }
@@ -297,6 +366,59 @@ impl Game<'_> {
             return Vec::new();
         }
         horizon_client::audio::output_devices()
+    }
+    /// Update the audio listener and resolve entity-following mod audio streams for this frame.
+    pub(super) fn update_audio_listener(&mut self, pos: [f64; 3], yaw: f32, pitch: f32) {
+        self.audio.set_listener(pos, yaw, pitch);
+        self.audio
+            .resolve_mod_audio_entities(|entity| self.entity_position(entity));
+    }
+    /// Stop all vanilla sounds and unplace positional mod audio streams when closing a world.
+    pub(super) fn stop_audio_for_close(&mut self) {
+        self.music.stop_playing(None, &mut self.audio);
+        self.audio.stop_all();
+        self.audio.unplace_mod_audio_streams();
+    }
+    /// For a client mod: opens a continuous PCM audio stream played through the game's mixer.
+    pub(super) fn open_audio_stream(
+        &self,
+        spec: &StreamSpec,
+    ) -> Result<AudioStreamRef, AudioRefusal> {
+        if !self.native_window() {
+            return Err(AudioRefusal::Unavailable);
+        }
+        let Some(owner) = mod_api::content::crash::current_native_mod() else {
+            return Err(AudioRefusal::Unavailable);
+        };
+        let initial_entity_pos = match spec.placement {
+            StreamPlacement::Entity { entity, .. } => self.entity_position(entity),
+            _ => None,
+        };
+        self.audio
+            .open_mod_audio_stream(owner, spec, initial_entity_pos)
+    }
+    /// For a client mod: microphone permission state. No platform capture backend
+    /// yet, so this reads Denied, matching the request result, and capture
+    /// refuses until the Android RECORD_AUDIO flow and desktop device capture land.
+    pub(super) fn microphone_permission(&self) -> mod_api::MicrophonePermission {
+        mod_api::MicrophonePermission::Denied
+    }
+    /// For a client mod: request microphone permission. Refused as Denied until
+    /// the platform permission flow lands; never prompts silently.
+    pub(super) fn request_microphone_permission(&self) -> mod_api::MicrophonePermission {
+        mod_api::MicrophonePermission::Denied
+    }
+    /// For a client mod: open microphone capture. Refuses until a capture
+    /// backend exists; the API surface and refusal are the contract mods build on.
+    pub(super) fn open_microphone_capture(
+        &self,
+        spec: &mod_api::CaptureSpec,
+    ) -> Result<mod_api::MicrophoneRef, mod_api::CaptureRefusal> {
+        spec.validate()
+            .map_err(mod_api::CaptureRefusal::InvalidSpec)?;
+        Err(mod_api::CaptureRefusal::PermissionDenied(
+            mod_api::MicrophonePermission::Denied,
+        ))
     }
     /// For a client mod: the output device the options ask for (`Options.soundDevice`), empty
     /// for the system's default. The sound plays on the default when that one can't be opened.
@@ -337,8 +459,20 @@ mod tests {
             );
             assert!(!stopped.stop(host), "already over");
             assert!(!stopped.fade(host, 0.5, 10), "already over");
+            assert!(!stopped.set_pitch(host, 1.25), "already over");
+            assert!(
+                !stopped.set_position(host, [1.0, 64.0, 2.0]),
+                "already over"
+            );
             assert!(!faded.fade(host, f32::NAN, 10));
             assert!(!faded.fade(host, -1.0, 10));
+            assert!(!faded.set_pitch(host, f32::NAN));
+            assert!(!faded.set_pitch(host, 0.0));
+            assert!(!faded.set_pitch(host, -0.5));
+            assert!(faded.set_pitch(host, 1.5));
+            assert!(!faded.set_position(host, [f64::NAN, 0.0, 0.0]));
+            assert!(!faded.set_position(host, [30_000_001.0, 0.0, 0.0]));
+            assert!(faded.set_position(host, [4.0, 64.0, -2.0]));
             assert!(faded.fade(host, 0.0, 20));
             assert_eq!(
                 faded.state(host),
@@ -455,7 +589,10 @@ mod tests {
         use horizon_client::sound_engine::MUSIC;
         use mod_api::SoundSource;
         super::super::native_entity_refs::tests::with_client_game(|game| {
+            assert!(!game.sound_source_paused(SoundSource::Music));
             assert!(game.sound_source_pause(SoundSource::Music, true));
+            assert!(game.sound_source_paused(SoundSource::Music));
+            assert!(!game.sound_source_paused(SoundSource::Records));
             assert!(!game.audio.engine.source_paused(MUSIC), "at the update");
             game.tick_sound_engine();
             assert!(game.audio.engine.source_paused(MUSIC));
@@ -466,6 +603,7 @@ mod tests {
                 "a new level keeps it"
             );
             assert!(game.sound_source_pause(SoundSource::Music, false));
+            assert!(!game.sound_source_paused(SoundSource::Music));
             game.tick_sound_engine();
             assert!(!game.audio.engine.source_paused(MUSIC));
 
@@ -478,7 +616,119 @@ mod tests {
             game.options.execution_role =
                 super::super::execution_role::ExecutionRole::DedicatedServer;
             assert!(!game.sound_source_pause(SoundSource::Music, true));
+            assert!(!game.sound_source_paused(SoundSource::Music));
             assert!(!game.sound_source_stop(SoundSource::Music));
+        });
+    }
+
+    #[test]
+    fn play_local_sound_validates_sound_effects() {
+        use crate::game::native_hooks::local_sound_ok;
+        use mod_api::{SoundEffects, SoundPlay, SoundSource};
+        let at = || SoundPlay::at("ironfall:boom", SoundSource::Hostile, [0.5, 64.0, 0.5]);
+        assert!(local_sound_ok(
+            &at().with_effects(SoundEffects {
+                lowpass: 800.0,
+                highpass: 100.0,
+                room: 0.4,
+                ..SoundEffects::NONE
+            }),
+            0
+        ));
+        for bad in [
+            SoundEffects {
+                gain: -0.1,
+                ..SoundEffects::NONE
+            },
+            SoundEffects {
+                direct: 1.5,
+                ..SoundEffects::NONE
+            },
+            SoundEffects {
+                lowpass: 19.0,
+                ..SoundEffects::NONE
+            },
+            SoundEffects {
+                highpass: f32::NAN,
+                ..SoundEffects::NONE
+            },
+            SoundEffects {
+                room: f32::INFINITY,
+                ..SoundEffects::NONE
+            },
+            SoundEffects {
+                reverb_lowpass: f32::NEG_INFINITY,
+                ..SoundEffects::NONE
+            },
+        ] {
+            assert!(!local_sound_ok(&at().with_effects(bad), 0));
+        }
+    }
+
+    /// Client mods can scale a sound source's live volume without touching the player's
+    /// slider settings, and pause/resume all audio composing cleanly with game pause and
+    /// per-source pauses.
+    #[test]
+    #[ignore = "daily"]
+    fn a_client_mod_scales_sound_sources_and_pauses_all_audio() {
+        use horizon_client::sound_engine::MUSIC;
+        use mod_api::SoundSource;
+        super::super::native_entity_refs::tests::with_client_game(|game| {
+            let music_slider_before = game.audio.engine.source_volumes[MUSIC];
+            assert_eq!(game.sound_source_scale(SoundSource::Music), 1.0);
+
+            game.set_sound_source_scale(SoundSource::Music, 0.5);
+            assert_eq!(game.sound_source_scale(SoundSource::Music), 0.5);
+            assert_eq!(
+                game.audio.engine.source_volumes[MUSIC], music_slider_before,
+                "player slider stays untouched"
+            );
+
+            game.set_sound_source_scale(SoundSource::Master, 0.5);
+            assert_eq!(game.sound_source_scale(SoundSource::Master), 0.5);
+            assert_eq!(game.sound_source_scale(SoundSource::Music), 0.25);
+
+            game.set_sound_source_scale(SoundSource::Master, 1.0);
+            game.set_sound_source_scale(SoundSource::Music, 1.0);
+            assert_eq!(game.sound_source_scale(SoundSource::Music), 1.0);
+            assert_eq!(game.audio.engine.source_volumes[MUSIC], music_slider_before);
+
+            // Pause all audio applies on the next tick and composes with game & per-source pause.
+            assert!(!game.sounds_paused());
+            game.set_sounds_paused(true);
+            assert!(game.sounds_paused());
+            assert!(!game.audio.engine.all_paused(), "applies on next tick");
+            game.tick_sound_engine();
+            assert!(game.audio.engine.all_paused());
+
+            // Game pause and resume never end a mod's pause-all.
+            game.pause = true;
+            game.tick_sound_engine();
+            assert!(game.audio.engine.game_paused());
+            assert!(game.audio.engine.all_paused());
+            game.set_screen(super::super::Screen::Playing);
+            game.pause = false;
+            game.tick_sound_engine();
+            assert!(!game.audio.engine.game_paused());
+            assert!(game.audio.engine.all_paused());
+
+            // Mod resuming while the game is paused leaves the game paused.
+            game.pause = true;
+            game.tick_sound_engine();
+            game.set_sounds_paused(false);
+            assert!(!game.sounds_paused());
+            game.tick_sound_engine();
+            assert!(!game.audio.engine.all_paused());
+            assert!(game.audio.engine.game_paused());
+
+            // Dedicated server ignores scaling and pause-all.
+            game.options.execution_role =
+                super::super::execution_role::ExecutionRole::DedicatedServer;
+            game.set_sound_source_scale(SoundSource::Music, 0.25);
+            assert_eq!(game.sound_source_scale(SoundSource::Music), 1.0);
+            game.set_sounds_paused(true);
+            assert!(!game.sounds_paused());
+            assert!(!game.mod_sounds_paused);
         });
     }
 }

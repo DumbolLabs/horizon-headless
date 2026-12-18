@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use naga::ShaderStage;
-use naga::front::glsl::{Frontend, Options};
+use naga::front::glsl::Options;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 mod glsl_fixups;
@@ -100,6 +100,30 @@ pub fn translate_core_with(
     translate_core_mapped(vertex, fragment, defines, include, glue, provided, None)
 }
 
+/// One GLSL core shader stage and its resource directory for relative `#include`s.
+pub(crate) struct CoreStage<'a> {
+    pub src: &'a str,
+    pub dir: &'a str,
+}
+
+/// Which stage of a core-shader pair failed translation.
+#[derive(Debug)]
+pub(crate) enum CoreStageError {
+    Vertex(String),
+    Fragment(String),
+    Link(String),
+}
+
+impl CoreStageError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Vertex(e) => format!("vertex shader: {e}"),
+            Self::Fragment(e) => format!("fragment shader: {e}"),
+            Self::Link(e) => e,
+        }
+    }
+}
+
 pub(crate) fn translate_core_mapped(
     vertex: &str,
     fragment: &str,
@@ -110,37 +134,65 @@ pub(crate) fn translate_core_mapped(
     fragment_glue: Option<&FragmentGlue<'_>>,
 ) -> Result<CoreProgram, String> {
     const CORE: &str = "minecraft:shaders/core/";
-    let vertex_text = glsl_fixups::fixups(&strip_comments(&expand(vertex, CORE, include)?));
-    let fragment_text = glsl_fixups::fixups(&strip_comments(&expand(fragment, CORE, include)?));
-    let mut names = Names::default();
-    let vertex_code = rewrite(&vertex_text, ShaderStage::Vertex, glue, &mut names, None)
-        .map_err(|e| format!("vertex shader: {e}"))?;
-    let fragment_code = rewrite(
-        &fragment_text,
-        ShaderStage::Fragment,
+    translate_core_in_dirs(
+        CoreStage {
+            src: vertex,
+            dir: CORE,
+        },
+        CoreStage {
+            src: fragment,
+            dir: CORE,
+        },
+        defines,
+        include,
         glue,
-        &mut names,
+        (provided, &[]),
         fragment_glue,
     )
-    .map_err(|e| format!("fragment shader: {e}"))?;
-    let vertex = compile(ShaderStage::Vertex, &vertex_code, defines, &names, provided)
-        .map_err(|e| format!("vertex shader: {e}"))?;
-    let fragment = compile(
-        ShaderStage::Fragment,
-        &fragment_code,
-        defines,
-        &names,
-        provided,
-    )
-    .map_err(|e| format!("fragment shader: {e}"))?;
+    .map_err(CoreStageError::into_message)
+}
+
+pub(crate) fn translate_core_in_dirs(
+    vertex: CoreStage<'_>,
+    fragment: CoreStage<'_>,
+    defines: &[&str],
+    include: &dyn Fn(&str) -> Option<String>,
+    glue: &Glue,
+    (provided, reserved): (&dyn Fn(&str) -> bool, &[&str]),
+    fragment_glue: Option<&FragmentGlue<'_>>,
+) -> Result<CoreProgram, CoreStageError> {
+    let mut names = Names::default();
+    // Reserve fixed host bindings before scanning even inactive preprocessor branches.
+    for name in reserved {
+        names.other_binding(name);
+    }
+    let mut stage = |input: CoreStage<'_>, kind, fragment_glue: Option<&FragmentGlue<'_>>| {
+        let mut map = SourceMap::default();
+        let expanded = expand_mapped(input.src, input.dir, include, Some(&mut map))?;
+        let (text, fixup_lines) =
+            glsl_fixups::fixups_mapped(&strip_null_directives(&strip_comments(&expanded)));
+        map.fixup_lines = fixup_lines;
+        let code = rewrite(&text, kind, glue, &mut names, fragment_glue, &mut map)?;
+        compile(kind, &code, &map, defines, &names, provided)
+    };
+    let vertex = stage(vertex, ShaderStage::Vertex, None).map_err(CoreStageError::Vertex)?;
+    let fragment =
+        stage(fragment, ShaderStage::Fragment, fragment_glue).map_err(CoreStageError::Fragment)?;
+    // A classic-only program can compile under every define yet leave the second
+    // coefficient target unwritten. It isn't a usable improved-transparency set.
+    if defines.contains(&"OIT_TRANSMITTANCE") && !locations(&fragment, false).contains(&1) {
+        return Err(CoreStageError::Link(
+            "missing second transmittance output".into(),
+        ));
+    }
     let given = locations(&vertex, false);
     if let Some(missing) = locations(&fragment, true)
         .into_iter()
         .find(|l| !given.contains(l))
     {
-        return Err(format!(
+        return Err(CoreStageError::Link(format!(
             "the fragment shader reads location {missing}, which the vertex shader doesn't write"
-        ));
+        )));
     }
     Ok(CoreProgram {
         vertex,
@@ -162,6 +214,59 @@ pub(crate) fn expand(
     dir: &str,
     include: &dyn Fn(&str) -> Option<String>,
 ) -> Result<String, String> {
+    expand_mapped(text, dir, include, None)
+}
+
+/// Record only discontinuities, not a path or a line number per shader line.
+#[derive(Default)]
+struct SourceMap {
+    files: Vec<String>,
+    // First expanded line, file (zero is the stage), first original line.
+    spans: Vec<(usize, usize, usize)>,
+    // For each 0-based line of the post-fixup text, its 1-based expanded line.
+    fixup_lines: Vec<usize>,
+    // First rewritten line, post-fixup line that produced it.
+    rewrites: Vec<(usize, usize)>,
+    expanded: usize,
+}
+
+impl SourceMap {
+    fn location(&self, raw: usize) -> String {
+        let i = self.rewrites.partition_point(|&(start, _)| start <= raw);
+        let fixup_line = match self.rewrites[..i].last() {
+            Some(&(start, original)) => original + raw - start,
+            None => raw,
+        };
+        let line = self
+            .fixup_lines
+            .get(fixup_line.saturating_sub(1))
+            .copied()
+            .unwrap_or(fixup_line);
+        let i = self.spans.partition_point(|&(start, _, _)| start <= line);
+        let Some(&(start, file, original)) = self.spans[..i].last() else {
+            return format!("line {line}");
+        };
+        let line = original + line - start;
+        if file == 0 {
+            return format!("line {line}");
+        }
+        let id = &self.files[file - 1];
+        let path = id.replace(':', "/");
+        format!("assets/{path}: line {line}")
+    }
+}
+
+fn expand_mapped(
+    text: &str,
+    dir: &str,
+    include: &dyn Fn(&str) -> Option<String>,
+    map: Option<&mut SourceMap>,
+) -> Result<String, String> {
+    struct Output<'a> {
+        text: String,
+        map: Option<&'a mut SourceMap>,
+        file: usize,
+    }
     fn walk(
         text: &str,
         dir: &str,
@@ -169,12 +274,12 @@ pub(crate) fn expand(
         seen: &mut HashSet<String>,
         pastes: &mut u32,
         depth: u32,
-        out: &mut String,
+        output: &mut Output<'_>,
     ) -> Result<(), String> {
         if depth > 16 {
             return Err("includes nest more than 16 deep".into());
         }
-        for line in text.lines() {
+        for (number, line) in text.lines().enumerate() {
             let directive = line.trim_start().strip_prefix('#').map(str::trim_start);
             let target = directive.and_then(|d| {
                 d.strip_prefix("include")
@@ -190,18 +295,31 @@ pub(crate) fn expand(
                     }
                     let file = include(&id).ok_or_else(|| format!("{id} not found"))?;
                     let parent = &id[..id.rfind('/').map_or(id.len(), |i| i + 1)];
-                    walk(&file, parent, include, seen, pastes, depth + 1, out)?;
+                    let caller = output.file;
+                    if let Some(map) = &mut output.map {
+                        map.files.push(id.clone());
+                        output.file = map.files.len();
+                    }
+                    walk(&file, parent, include, seen, pastes, depth + 1, output)?;
+                    output.file = caller;
                 }
-                out.push('\n');
-            } else if directive
+            } else if !directive
                 .is_some_and(|d| d.starts_with("version") || d.starts_with("extension"))
             {
-                out.push('\n');
-            } else {
-                out.push_str(line);
-                out.push('\n');
+                output.text.push_str(line);
             }
-            if out.len() > MAX_EXPANDED {
+            output.text.push('\n');
+            if let Some(map) = &mut output.map {
+                map.expanded += 1;
+                if map
+                    .spans
+                    .last()
+                    .is_none_or(|&(_, file, _)| file != output.file)
+                {
+                    map.spans.push((map.expanded, output.file, number + 1));
+                }
+            }
+            if output.text.len() > MAX_EXPANDED {
                 return Err(format!(
                     "includes grow the shader past {MAX_EXPANDED} bytes"
                 ));
@@ -209,9 +327,13 @@ pub(crate) fn expand(
         }
         Ok(())
     }
-    let mut out = String::new();
+    let mut out = Output {
+        text: String::new(),
+        map,
+        file: 0,
+    };
     walk(text, dir, include, &mut HashSet::new(), &mut 0, 0, &mut out)?;
-    Ok(out)
+    Ok(out.text)
 }
 
 /// `<ns:path>` under `shaders/include` (`minecraft` when there's no namespace), or `"path"` from
@@ -234,6 +356,22 @@ fn include_id(target: &str, dir: &str) -> Option<String> {
         }
     }
     Some(format!("{ns}:{}", parts.join("/")))
+}
+
+/// Replace bare `#` null-directive lines (GLSL §3.3) with empty lines, preserving line numbers.
+fn strip_null_directives(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive('\n') {
+        let (line, nl) = match chunk.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (chunk, ""),
+        };
+        if line.trim() != "#" {
+            out.push_str(line);
+        }
+        out.push_str(nl);
+    }
+    out
 }
 
 /// Comments as spaces, line breaks kept.
@@ -401,13 +539,15 @@ impl Names {
     }
 }
 
-/// One stage written again for naga (see the module's notes).
+/// One stage written again for naga (see the module's notes), with the number of prelude lines
+/// inserted before the shader's own code so error lines can be mapped back.
 fn rewrite(
     text: &str,
     stage: ShaderStage,
     glue: &Glue,
     names: &mut Names,
     fragment_glue: Option<&FragmentGlue<'_>>,
+    map: &mut SourceMap,
 ) -> Result<String, String> {
     let vertex = stage == ShaderStage::Vertex;
     let mut out = String::from("#version 450 core\n");
@@ -424,6 +564,8 @@ fn rewrite(
     }
     // Where the pack's own code starts: the glue above it is left as it is.
     let pack_start = out.len();
+    let mut generated = out.matches('\n').count() + 1;
+    map.rewrites.push((generated, 1));
     let mut outputs: Vec<&str> = Vec::new();
     let mut color_output = false;
     let explicit: Vec<u32> = if vertex {
@@ -436,7 +578,8 @@ fn rewrite(
     } else {
         Vec::new()
     };
-    for source_line in text.lines() {
+    for (number, source_line) in text.lines().enumerate() {
+        let start = out.len();
         for line in declaration_lines(source_line) {
             if let Some(name) = block_name(line) {
                 let binding = BLOCKS
@@ -584,6 +727,14 @@ fn rewrite(
                 }
             }
         }
+        let count = out[start..].matches('\n').count();
+        if count != 1 {
+            for extra in 1..count {
+                map.rewrites.push((generated + extra, number + 1));
+            }
+            map.rewrites.push((generated + count, number + 2));
+        }
+        generated += count;
     }
     if !vertex {
         if let Some(glue) = fragment_glue {
@@ -645,10 +796,12 @@ fn rename_main(text: &str) -> String {
     out
 }
 
-/// Parses and validates one stage; errors name the line of the rewritten code.
+/// Parses and validates one stage; errors name the line relative to the shader's own code
+/// (past `prelude_lines`).
 fn compile(
     stage: ShaderStage,
     code: &str,
+    map: &SourceMap,
     defines: &[&str],
     names: &Names,
     provided: &dyn Fn(&str) -> bool,
@@ -658,30 +811,9 @@ fn compile(
         let (name, value) = define.split_once(' ').unwrap_or((define, ""));
         options.defines.insert(name.to_owned(), value.to_owned());
     }
-    let module = Frontend::default().parse(&options, code).map_err(|e| {
-        e.errors
-            .iter()
-            .map(|e| {
-                let start = e.meta.to_range().map_or(0, |r| r.start);
-                let line = code[..start.min(code.len())].matches('\n').count() + 1;
-                let source = code.lines().nth(line - 1).unwrap_or("").trim();
-                format!("line {line} ({source}): {}", e.kind)
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
-    })?;
-    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
-        .validate(&module)
-        .map_err(|e| {
-            let inner = e.into_inner();
-            let mut message = inner.to_string();
-            let mut source = std::error::Error::source(&inner);
-            while let Some(s) = source {
-                write!(message, ": {s}").unwrap();
-                source = s.source();
-            }
-            message
-        })?;
+    // Both recurse per level of the shader's nesting: on the stack sized for it.
+    let (module, info) =
+        horizon_shaders::on_glsl_stack(|| parse_and_validate(&options, code, map))??;
     let entry = info.get_entry_point(0);
     for (handle, global) in module.global_variables.iter() {
         let Some(binding) = global.binding.as_ref().map(|b| b.binding) else {
@@ -698,6 +830,46 @@ fn compile(
         }
     }
     Ok(module)
+}
+
+fn parse_and_validate(
+    options: &Options,
+    code: &str,
+    map: &SourceMap,
+) -> Result<(naga::Module, naga::valid::ModuleInfo), String> {
+    let module = horizon_shaders::parse_glsl(options, code).map_err(|e| {
+        const MAX_ERRORS: usize = 5;
+        let total = e.errors.len();
+        let mut msg = e
+            .errors
+            .iter()
+            .take(MAX_ERRORS)
+            .map(|e| {
+                let start = e.meta.to_range().map_or(0, |r| r.start);
+                let raw_line = code[..start.min(code.len())].matches('\n').count() + 1;
+                let source = code.lines().nth(raw_line - 1).unwrap_or("").trim();
+                format!("{} ({source}): {}", map.location(raw_line), e.kind)
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        if total > MAX_ERRORS {
+            let _ = write!(msg, "; ... (+{} more)", total - MAX_ERRORS);
+        }
+        msg
+    })?;
+    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .map_err(|e| {
+            let inner = e.into_inner();
+            let mut message = inner.to_string();
+            let mut source = std::error::Error::source(&inner);
+            while let Some(s) = source {
+                write!(message, ": {s}").unwrap();
+                source = s.source();
+            }
+            message
+        })?;
+    Ok((module, info))
 }
 
 /// The locations the entry point reads (`inputs`) or writes.
@@ -1091,5 +1263,42 @@ mod tests {
             include_id("\"../include/fog.glsl\"", "minecraft:shaders/core/").as_deref(),
             Some("minecraft:shaders/include/fog.glsl")
         );
+    }
+
+    #[test]
+    fn bare_hash_null_directive_lines_are_stripped_preserving_lines() {
+        let src = "#version 330\n#\n   #  \nvoid main() {\n#\n}\n";
+        assert_eq!(
+            strip_null_directives(src),
+            "#version 330\n\n\nvoid main() {\n\n}\n"
+        );
+        let fsh = "#version 330\n#\nout vec4 fragColor;\nvoid main() {\n    #\n    fragColor = vec4(1.0);\n}\n";
+        let vsh =
+            "#version 330\nin vec3 Position;\nvoid main() { gl_Position = vec4(Position, 1.0); }\n";
+        let glue = Glue {
+            inputs: &[("Position", "vec3")],
+            prelude: "layout(location = 0) in vec3 hz_position;",
+            setup: "Position = hz_position;",
+            finish: "",
+            vertex_id: "int(gl_VertexIndex)",
+        };
+        translate_core(vsh, fsh, &[], &include, &glue).unwrap();
+    }
+
+    #[test]
+    fn compile_truncates_errors_beyond_five() {
+        let bad_lines = "#unknown\n".repeat(10);
+        let code = format!("#version 330 core\nvoid main() {{\n{bad_lines}}}\n");
+        let err = compile(
+            ShaderStage::Fragment,
+            &code,
+            &SourceMap::default(),
+            &[],
+            &Names::default(),
+            &|_| true,
+        )
+        .unwrap_err();
+        assert!(err.contains("; ... (+"), "{err}");
+        assert_eq!(err.matches("line ").count(), 5, "{err}");
     }
 }

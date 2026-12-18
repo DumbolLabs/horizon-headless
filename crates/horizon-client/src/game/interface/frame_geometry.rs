@@ -8,7 +8,7 @@ impl Game<'_> {
     /// The cracks to draw and their stage sprites: our own mining and the other players'
     /// (`renderBlockDestroyAnimation`: within 32 blocks of the camera, the furthest progress on
     /// each block).
-    pub(super) fn cracks(&self, camera: glam::DVec3) -> Vec<([i32; 3], CrackSprite)> {
+    pub(in crate::game) fn cracks(&self, camera: glam::DVec3) -> Vec<([i32; 3], CrackSprite)> {
         if self.mining.is_none() && self.destroying.is_empty() {
             return Vec::new();
         }
@@ -27,11 +27,11 @@ impl Game<'_> {
         {
             add(m.pos, u32::from(stage));
         }
-        let now = self.world.game_time;
-        for (pos, stage, at) in self.destroying.values() {
-            if now.saturating_sub(*at) <= 400 {
-                add(*pos, u32::from(*stage));
-            }
+        // Every crack in the map is drawn: `ClientLevel.removeBlockBreakingProgress`'s
+        // every-20-ticks sweep is the only expiry, so a crack past 400 ticks
+        // stays drawn until the sweep drops it. No age filter here.
+        for (pos, stage, _at) in self.destroying.values() {
+            add(*pos, u32::from(*stage));
         }
         stages
             .into_iter()
@@ -126,17 +126,35 @@ impl Game<'_> {
             (sky.star_brightness > 0.0).then(|| (frame(sky.star_angle), sky.star_brightness));
         (out, stars)
     }
-    /// The atlas entry and model width that the first-person arms use, including
-    /// the fallback when the player's skin has not reached the atlas.
-    fn first_person_arm_skin(&self) -> Option<(&str, &horizon_client::hud::Rect, bool)> {
+    /// The texture, UV region, optional standalone dynamic handle, and model width that the
+    /// first-person arms use, including the fallback when the player's skin has not reached the
+    /// atlas.
+    fn first_person_arm_skin(&self) -> Option<(&str, horizon_client::hud::Rect, Option<u32>, bool)> {
         let model = self.player_model.as_ref();
         let slim = model.is_some_and(|m| m.slim);
+        if let Some(skin) = model.and_then(|m| m.skin.as_deref())
+            && let Some((handle, [w, h])) = self.dynamic_textures.lookup(skin)
+        {
+            return Some((
+                skin,
+                horizon_client::hud::Rect {
+                    u0: 0.0,
+                    v0: 0.0,
+                    u1: 1.0,
+                    v1: 1.0,
+                    w,
+                    h,
+                },
+                Some(handle),
+                slim,
+            ));
+        }
         let sprites = &self.gui.atlas.sprites;
         let (sprite, rect) = model
             .and_then(|m| m.skin.as_deref())
             .and_then(|skin| sprites.get_key_value(skin))
             .or_else(|| sprites.get_key_value("entity/player/wide/steve"))?;
-        Some((sprite.as_str(), rect, slim))
+        Some((sprite.as_str(), *rect, None, slim))
     }
 
     pub(in crate::game) fn local_player_arm_skin(&self) -> Option<(&str, bool)> {
@@ -144,7 +162,7 @@ impl Game<'_> {
             return None;
         }
         self.first_person_arm_skin()
-            .map(|(sprite, _, slim)| (sprite, slim))
+            .map(|(sprite, _, _, slim)| (sprite, slim))
     }
 
     /// `renderPlayerHand` (`AvatarRenderer.renderHand`): the player's own
@@ -184,7 +202,7 @@ impl Game<'_> {
                 return;
             }
         }
-        let Some((_, r, slim)) = self.first_person_arm_skin() else {
+        let Some((_, r, dynamic_handle, slim)) = self.first_person_arm_skin() else {
             return;
         };
         let Some(arm) = self.res.player_arm(slim, left).as_ref() else {
@@ -198,8 +216,31 @@ impl Game<'_> {
             pose[5] = if p.name == arm.name { z_rot } else { 0.0 };
             pose
         };
+        let arm_start = out.len();
         horizon_client::mobs::render_model(arm, m, &pose, [r.u0, r.v0, r.u1, r.v1], light, 0, out);
+        if let Some(handle) = dynamic_handle {
+            let glint_uv = horizon_client::gfx::encode_dynamic_texture_handle(handle);
+            for v in &mut out[arm_start..] {
+                v.layer = (v.layer & !0xffff) | horizon_client::gfx::DYNAMIC_OPAQUE_OVERLAY;
+                v.glint_uv = glint_uv;
+            }
+        }
     }
+    /// The hand's vertices from `start` on are item `name` (an arm or a mod's drawing with
+    /// `None`) for the `[entity]` stage, up to the next mark: its `[[entity_materials]]` id, or 0.
+    pub(in crate::game) fn mark_hand_material(&self, start: usize, name: Option<&str>) {
+        let Some(r) = self.renderer.as_ref().filter(|r| r.draws_entity_stage()) else {
+            return;
+        };
+        let id = name.map_or(0, |name| {
+            r.native_entity_material(name, horizon_client::gfx::native_entity::EntityKind::Item)
+        });
+        self.native_shaders
+            .hand_materials
+            .borrow_mut()
+            .push((start as u32, id));
+    }
+
     /// FirstPersonHandsAndItemsRenderer: the right arm or the held items of
     /// both hands in view space, converted to camera-relative world space,
     /// and where the arm and each item start, with the `currentRenderedItemId`
@@ -207,6 +248,7 @@ impl Game<'_> {
     pub(super) fn hand_geometry(&mut self, alpha: f64) -> (Vec<Vertex>, Vec<(u32, i32)>) {
         let mut out = Vec::new();
         let mut runs = Vec::new();
+        self.native_shaders.hand_materials.borrow_mut().clear();
         // F1 hides both; a native HUD mode may keep the hands visible. The
         // replay player's hands remain visible in first person; freecam has
         // no player-view hand.
@@ -280,7 +322,7 @@ impl Game<'_> {
                 self.pack
                     .item_renderer
                     .models
-                    .swap_animation_scale(&horizon_client::item_render::stack_view(stack))
+                    .swap_animation_scale(&horizon_client::item_render::stack_view_shared(stack))
             });
             let attack = attacks[i];
             let inverse_height =
@@ -341,6 +383,7 @@ impl Game<'_> {
                 let m = to_world
                     * horizon_client::first_person::player_arm_pose(left, inverse_height, attack);
                 runs.push((out.len() as u32, 0));
+                self.mark_hand_material(out.len(), None);
                 self.first_person_arm(left, m, packed, a, &mut out);
                 continue;
             };
@@ -352,12 +395,14 @@ impl Game<'_> {
                 // the map, unless the player is invisible.
                 if !self.own_invisible() {
                     runs.push((out.len() as u32, 0));
+                    self.mark_hand_material(out.len(), None);
                     for (arm, pose) in map_arm_poses(hold, left, self.pitch, inverse_height, attack)
                     {
                         self.first_person_arm(arm, to_world * pose, packed, a, &mut out);
                     }
                 }
                 runs.push((out.len() as u32, item_id));
+                self.mark_hand_material(out.len(), Some(&stack.item));
                 match hold {
                     MapHold::TwoHanded => self.two_handed_map_geometry(
                         to_world,
@@ -482,6 +527,7 @@ impl Game<'_> {
                 m = to_world * legacy;
             }
             runs.push((out.len() as u32, item_id));
+            self.mark_hand_material(out.len(), Some(&stack.item));
             let light = self.world.light(
                 eye[0].floor() as i32,
                 eye[1].floor() as i32,
@@ -501,6 +547,36 @@ impl Game<'_> {
             vertex.layer &= !horizon_client::gfx::OIT_ENTITY;
         }
         (out, runs)
+    }
+    /// The frame's rain and snow columns: none where the level can't have weather; otherwise
+    /// `render_weather` is asked first (even with Horizon's Weather option off), and a cancel or the
+    /// option skips them.
+    pub(in crate::game) fn frame_weather(
+        &mut self,
+        camera: glam::DVec3,
+        alpha: f64,
+    ) -> Vec<horizon_client::weather::Vertex> {
+        if !self.can_have_weather() {
+            return Vec::new();
+        }
+        let mut canceled = false;
+        if mod_api::__private::listened(mod_api::HookId::RenderWeather) {
+            let (rain, _) = self.view_weather(alpha as f32);
+            let dimension = self.remote.as_ref().and_then(|r| r.heard_level.clone());
+            let dimension = dimension.as_deref().unwrap_or_else(|| self.dim.id());
+            let dimension = dimension.to_owned();
+            self.native_render_weather(
+                &dimension,
+                camera.to_array(),
+                alpha as f32,
+                rain,
+                &mut canceled,
+            );
+        }
+        if canceled || !self.settings.horizon.weather {
+            return Vec::new();
+        }
+        horizon_client::spans::time("weather", || self.weather_geometry(camera, alpha))
     }
     /// WeatherEffectRenderer: rain and snow columns within the weather radius.
     pub(super) fn weather_geometry(
@@ -591,6 +667,95 @@ impl Game<'_> {
         // Vanilla draws every rain column before the snow ones.
         rain.extend(snow_vertices);
         rain
+    }
+
+    /// Burning/blazing mob flame overlays: submitted regardless of render pre-hook cancellation
+    /// (`EntityRenderDispatcher` submits flames outside `RenderLivingEvent.Pre`).
+    pub(in crate::game) fn mob_flame_geometry(
+        &self,
+        camera: glam::DVec3,
+        alpha: f64,
+        fire_yaw: f32,
+        fire_view: Option<&horizon_client::gfx::JoinedFrusta>,
+        out: &mut Vec<Vertex>,
+    ) {
+        for m in &self.mobs {
+            // Blaze.isOnFire: a charged blaze burns.
+            let blazing = m.species() == horizon_client::mobs::Species::Blaze && m.extra.flag;
+            if (m.is_on_fire() || blazing) && !m.removed {
+                let at = m.previous.lerp(m.position, alpha);
+                if !fire_view.is_none_or(|view| {
+                    horizon_client::fire_render::in_view(
+                        view,
+                        camera,
+                        [at.x, at.y, at.z],
+                        m.width(),
+                        m.height(),
+                    )
+                }) {
+                    continue;
+                }
+                self.mark_entity(out.len(), &m.kind.id);
+                horizon_client::fire_render::flames(
+                    [at.x, at.y, at.z],
+                    m.width(),
+                    m.height(),
+                    camera,
+                    fire_yaw,
+                    &self.gui.atlas.sprites,
+                    self.world.light(
+                        at.x.floor() as i32,
+                        at.y.floor() as i32,
+                        at.z.floor() as i32,
+                    ),
+                    out,
+                );
+            }
+        }
+    }
+
+    /// Local player's third-person flame overlay: submitted regardless of render pre-hook
+    /// cancellation, while still excluding spectators.
+    pub(in crate::game) fn own_player_flame_geometry(
+        &self,
+        camera: glam::DVec3,
+        fire_yaw: f32,
+        fire_view: Option<&horizon_client::gfx::JoinedFrusta>,
+        out: &mut Vec<Vertex>,
+    ) {
+        if self.own_body_in_view()
+            && let Some(p) = &self.player
+            && p.fire_ticks > 0
+            && !p.spectator
+        {
+            let feet = self
+                .previous_position
+                .lerp(p.position, self.clock.camera_fraction());
+            if fire_view.is_none_or(|view| {
+                horizon_client::fire_render::in_view(
+                    view,
+                    camera,
+                    [feet.x, feet.y, feet.z],
+                    p.dimensions.width,
+                    p.dimensions.height,
+                )
+            }) {
+                horizon_client::fire_render::flames(
+                    [feet.x, feet.y, feet.z],
+                    p.dimensions.width,
+                    p.dimensions.height,
+                    camera,
+                    fire_yaw,
+                    &self.gui.atlas.sprites,
+                    self.world.light(
+                        feet.x.floor() as i32,
+                        feet.y.floor() as i32,
+                        feet.z.floor() as i32,
+                    ),
+                    out,
+                );
+            }
+        }
     }
 }
 

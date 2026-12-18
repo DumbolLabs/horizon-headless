@@ -2,7 +2,7 @@
 //! requests the trusted reviewers picked, published as the `nightly` pre-release a few times a day.
 //! Every launcher installs it as its update (`backend::horizon_update`), as its own version
 //! `nightly-<date>-<commit>`, beside the player's worlds, which it never touches. Its checksums must
-//! be signed for the nightly channel (`signed::build_digest`).
+//! be the ones Horizon's releases list pins (`backend::install`).
 //!
 //! Before that it was opt-in and played in its own "Nightly" instance (`instances/nightly/`):
 //! that instance, and its worlds, stay, and keep following the Nightly.
@@ -400,6 +400,7 @@ mod tests {
             asset: asset.then(|| ("horizon.tar.gz".into(), 1)),
             prerelease: false,
             nightly: nightly.then(|| "nightly".into()),
+            minecraft: None,
         }
     }
 
@@ -587,6 +588,7 @@ mod tests {
             asset: Some(("https://example/horizon.zip".into(), 1)),
             prerelease: true,
             nightly: None,
+            minecraft: None,
         }
     }
 

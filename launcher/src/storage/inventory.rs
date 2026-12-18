@@ -54,12 +54,12 @@ impl Category {
     ];
 }
 
-struct Root {
+pub(super) struct Root {
     path: PathBuf,
-    directory: Option<Arc<Dir>>,
+    pub(super) directory: Option<Arc<Dir>>,
 }
 impl Root {
-    fn open(root: &Path) -> Result<Self, Error> {
+    pub(super) fn open(root: &Path) -> Result<Self, Error> {
         let directory = match Dir::open_ambient_dir(root, cap_std::ambient_authority()) {
             Ok(directory) => Some(Arc::new(directory)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -103,6 +103,9 @@ struct Entry {
     links: Links,
     /// The instance folder this unit is in: its delete holds that instance against launches.
     instance: Option<PathBuf>,
+    /// The moved Cargo home (#16702), which every build folder of the account shares: a clear
+    /// claims its lock first, and leaves it while a build of another build folder holds it.
+    moved_cargo_home: bool,
 }
 
 impl Entry {
@@ -127,6 +130,7 @@ impl Entry {
             path,
             links: Links::Refused,
             instance: None,
+            moved_cargo_home: false,
         })
     }
 
@@ -306,6 +310,13 @@ impl Entry {
             );
         }
         access.check(crate::cache_cleanup::Proof::Lease)?;
+        // This build folder's lease doesn't cover a build of another one, which may be using the
+        // moved Cargo home: Busy (kept) while one holds it.
+        let _claim = if self.moved_cargo_home {
+            Some(crate::rust_toolchain::claim_moved_cargo_home(&self.path)?)
+        } else {
+            None
+        };
         let mut parent = root.try_clone()?;
         for part in self.relative.parent().unwrap_or(Path::new("")).components() {
             parent = parent.open_dir_nofollow(part.as_os_str())?;
@@ -314,7 +325,7 @@ impl Entry {
     }
 }
 
-fn usage_stamp(name: &Path) -> bool {
+pub(super) fn usage_stamp(name: &Path) -> bool {
     let name = name.as_os_str().to_string_lossy();
     name == ".last-used" || (name.starts_with('.') && name.ends_with(".last-used"))
 }
@@ -365,8 +376,25 @@ fn leftovers(entries: &[Entry], extra: &[PathBuf]) -> Result<Vec<Entry>, Error> 
     Ok(found)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ENTRIES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn entries_calls() -> usize {
+    ENTRIES_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn reset_entries_calls() {
+    ENTRIES_CALLS.with(|calls| calls.set(0));
+}
+
 impl Storage {
     fn entries(&self) -> Result<Vec<Entry>, Error> {
+        #[cfg(test)]
+        ENTRIES_CALLS.with(|calls| calls.set(calls.get() + 1));
         let mut entries = Vec::new();
         let build_root = Root::open(&self.root)?;
         for cache in BUILD_CACHES {
@@ -400,6 +428,20 @@ impl Storage {
                     cache.relative(),
                     cache.category(),
                 )?;
+            }
+        }
+        // A build folder on FAT32 or exFAT keeps its Cargo home outside it, in this account's
+        // local app data (#16702). It is listed with the build folder's own, also once the data
+        // is back on a drive that takes Cargo's file times, so the row can still clear it.
+        if let Some(home) = &self.moved_cargo {
+            if let (Some(folder), Some(name)) = (home.parent(), home.file_name()) {
+                if checked(home, true)?.is_some() {
+                    let local = Root::configured(folder)?;
+                    let mut entry =
+                        Entry::fixed(&local, Path::new(name), BuildCache::Cargo.category())?;
+                    entry.moved_cargo_home = true;
+                    entries.push(entry);
+                }
             }
         }
         let build_files = Category::BuildFiles;
@@ -478,6 +520,8 @@ impl Storage {
                     if child.file_type()?.is_dir()
                         && !child.path().join(".installed").is_file()
                         && !child.file_name().to_string_lossy().starts_with(".trash-")
+                        // The installs' locks, not a build (`backend::version_lock`).
+                        && child.file_name() != ".locks"
                     {
                         entries.push(Entry::fixed(
                             &data,
@@ -527,41 +571,6 @@ impl Storage {
         let found = leftovers(&entries, &extra)?;
         entries.extend(found);
         Ok(entries)
-    }
-
-    pub(super) fn stamp_build(&self) -> Result<(), Error> {
-        for entry in self.entries()? {
-            if !entry.path.starts_with(&self.root) || !entry.path.is_dir() {
-                continue;
-            }
-            let relative = entry.path.strip_prefix(&self.root).unwrap();
-            if !(relative == Path::new("cargo")
-                || relative == Path::new("tmp")
-                || (relative.starts_with("rust")
-                    && entry.path.file_name().is_some_and(|name| {
-                        name.to_string_lossy()
-                            .starts_with(crate::rust_toolchain::VERSION)
-                    })))
-            {
-                continue;
-            }
-            let Some(root) = &entry.directory else {
-                continue;
-            };
-            let mut directory = root.try_clone()?;
-            for part in entry.relative.components() {
-                directory = directory.open_dir_nofollow(part.as_os_str())?;
-            }
-            use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-            let mut options = cap_std::fs::OpenOptions::new();
-            options
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .follow(FollowSymlinks::No);
-            directory.open_with(".last-used", &options)?;
-        }
-        Ok(())
     }
 
     pub(super) fn evict_inventory(&self, now: std::time::SystemTime) -> Result<Report, Error> {
@@ -1170,6 +1179,50 @@ mod eviction_tests {
         assert!(atlas.exists());
     }
 
+    /// The installs' lock files are no game build to clear; a version left without its
+    /// completion mark is.
+    #[test]
+    fn the_version_locks_are_not_a_spare_build() {
+        // The version folders are the process's: run in a launcher home of its own.
+        if std::env::var_os("HORIZON_TEST_VERSION_LOCKS").is_none() {
+            let root = tempfile::tempdir().unwrap();
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--include-ignored",
+                    "--exact",
+                    "storage::inventory::eviction_tests::the_version_locks_are_not_a_spare_build",
+                ])
+                .env("HORIZON_TEST_VERSION_LOCKS", "1")
+                .env("HORIZON_LAUNCHER_HOME", root.path().join("launcher"))
+                .env("HORIZON_HOME", root.path().join("game"))
+                .env(
+                    "HORIZON_LAUNCHER_LOCATION_FILE",
+                    root.path().join("location.json")
+                )
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        let tag = "v2026.12.01";
+        let _lock = backend::version_lock(tag, false).unwrap();
+        fs::create_dir_all(backend::version_dir(tag)).unwrap();
+        let versions = backend::version_dir(tag)
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        let listed: Vec<_> = Storage::open()
+            .unwrap()
+            .entries()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        assert!(listed.contains(&versions.join(tag)), "{listed:?}");
+        assert!(!listed.contains(&versions.join(".locks")), "{listed:?}");
+    }
+
     /// #18166: a leftover beside a game's cache may hold the links the game made in that cache. It
     /// takes that cache's rule, so the report counts it instead of refusing it, and never follows
     /// the link. A leftover beside the launcher's own caches stays strict.
@@ -1311,6 +1364,93 @@ mod eviction_tests {
             .filter(|path| path.starts_with(&target))
             .collect();
         assert_eq!(walked, [target.join("release")]);
+    }
+
+    /// #16702: the Cargo home a build folder on FAT32 or exFAT keeps in local app data is in the
+    /// Rust compiler row, counted and cleared with the build folder's own; also once the data is
+    /// back on a drive that takes Cargo's file times, as this test's build folder is.
+    #[test]
+    fn the_moved_cargo_home_is_counted_and_cleared_with_the_rust_compiler() {
+        let home = crate::storage::tests::Home::new();
+        let local = crate::storage::tests::Home::new();
+        let own = home.seed("cargo/registry/cache/own.crate");
+        let moved = local.seed("horizon-launcher/cargo/registry/cache/itoa-0.4.8.crate");
+        let mut storage = Storage::at(&home.0).unwrap();
+        let cargo = local.0.join("horizon-launcher").join("cargo");
+        storage.moved_cargo = Some(cargo.clone());
+        let entries = storage.entries().unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.path == cargo && entry.category == Category::RustCompiler),
+            "listed"
+        );
+        let report = storage.apply(entries, None, false).unwrap();
+        let rust = report
+            .rows
+            .iter()
+            .find(|row| row.category == Category::RustCompiler)
+            .unwrap();
+        assert!(rust.bytes >= 2 * 8192, "both homes counted: {}", rust.bytes);
+        storage
+            .apply(
+                storage.entries().unwrap(),
+                Some(Category::RustCompiler),
+                false,
+            )
+            .unwrap();
+        assert!(!moved.exists(), "the moved home is cleared");
+        assert!(!own.exists(), "and the build folder's own");
+        storage.moved_cargo = Some(local.0.join("nothing-here").join("cargo"));
+        assert!(
+            !storage
+                .entries()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.path.starts_with(&local.0)),
+            "a home that isn't there isn't listed"
+        );
+    }
+
+    /// #16702: the moved Cargo home is every build folder's, and this build folder's lease
+    /// doesn't cover a build of another one. While such a build holds the home, as its lease does
+    /// (`native_mods::lease`), the Rust compiler row's clear keeps it and says why; once the build
+    /// has let go, the clear takes it. Eviction clears through the same `Entry::clear`.
+    #[test]
+    fn a_build_of_another_build_folder_keeps_the_moved_cargo_home_from_this_ones_clear() {
+        let home = crate::storage::tests::Home::new();
+        let local = crate::storage::tests::Home::new();
+        let other = crate::storage::tests::Home::new();
+        let moved = local.seed("horizon-launcher/cargo/registry/cache/itoa-0.4.8.crate");
+        let cargo = local.0.join("horizon-launcher").join("cargo");
+        let mut storage = Storage::at(&home.0).unwrap();
+        storage.moved_cargo = Some(cargo.clone());
+        let build = Cache::acquire(&other.0).unwrap().holding(Some(
+            crate::rust_toolchain::hold_moved_cargo_home(&cargo).unwrap(),
+        ));
+        let clear = |storage: &Storage| {
+            storage
+                .apply_retaining(
+                    storage.entries().unwrap(),
+                    Some(Category::RustCompiler),
+                    false,
+                    true,
+                )
+                .unwrap()
+        };
+        let report = clear(&storage);
+        assert!(moved.exists(), "kept while the other build holds it");
+        let kept: Vec<&str> = report
+            .rows
+            .iter()
+            .filter(|row| row.category == Category::RustCompiler)
+            .flat_map(|row| &row.kept)
+            .map(|kept| kept.reason.as_str())
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        drop(build);
+        clear(&storage);
+        assert!(!moved.exists(), "cleared once it let go");
     }
 
     /// #19481: a `.trash-*` listed under two rows and cleared through one leaves neither row

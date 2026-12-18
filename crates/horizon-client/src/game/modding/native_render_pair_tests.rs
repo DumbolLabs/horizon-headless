@@ -1,7 +1,8 @@
 //! The render hook pair around a living entity (arismoko/horizon#3681): `render_living_pre` and
 //! `render_living_post`, wrapped for a player by `render_player_pre` and `render_player_post`. A
-//! canceled pre hook skips the entity's model, its layers, its post hooks and the frame's later
-//! passes; a culled entity is asked neither; the hooks run in the draw queue's order.
+//! canceled pre hook skips the entity's model, its layers, its post hooks, its name tag and its
+//! leash while keeping flames and entity shadows; a culled entity is asked neither; the hooks run
+//! in the draw queue's order.
 use super::Game;
 use horizon_client::{mesher::Vertex, mobs::Mob};
 use mod_api::{
@@ -104,7 +105,7 @@ fn markers(out: &[Vertex]) -> usize {
 fn mob_frame(game: &mut Game<'_>) -> Vec<Vertex> {
     game.prepare_entity_culling(glam::DVec3::ZERO);
     let mut out = Vec::new();
-    game.mob_geometry(CAMERA, 1.0, &mut out);
+    game.joined_geometry(CAMERA, 1.0, None, &mut out, &mut Vec::new());
     out
 }
 
@@ -167,7 +168,7 @@ fn a_canceled_living_pre_skips_the_model_and_the_post_hook() {
             canceled.len()
         );
         assert_eq!(markers(&canceled), 4);
-        // The frame's later passes (name tag, shadow, flames, leash) leave it out.
+        // The frame's name tag and leash passes leave it out, while flames and shadow remain.
         assert!(game.render_canceled(91));
         assert_eq!(game.drawn_mobs().count(), 0);
     });
@@ -214,10 +215,12 @@ fn own_player_frame(game: &mut Game<'_>, spectator: bool) -> Vec<Vertex> {
     let mut player = horizon_client::motion::PlayerMotion::new(game.motion, at).unwrap();
     player.entity_id = 4321;
     game.player = Some(player);
+    game.resident_entities.local_player.renew();
     if let Some(remote) = game.remote.as_mut() {
         remote.entity_id = 4321;
     }
     game.camera_type = horizon_client::camera::CameraType::ThirdPersonBack;
+    game.view.detached = true;
     game.tick_player_model();
     game.player_model.as_mut().unwrap().extra.spectator = spectator;
     game.prepare_entity_culling(glam::DVec3::ZERO);
@@ -272,6 +275,7 @@ fn first_person_listener_admits_offsets_and_filters_the_local_world_model() {
                 out
             };
             game.camera_type = CameraType::FirstPerson;
+            game.view.detached = false;
             assert!(
                 draw(game).is_empty(),
                 "a listener that doesn't opt in draws nothing"
@@ -300,6 +304,7 @@ fn first_person_listener_admits_offsets_and_filters_the_local_world_model() {
             }
 
             game.camera_type = CameraType::ThirdPersonBack;
+            game.view.detached = true;
             let third_after = draw(game);
             assert!(
                 third_person
@@ -365,7 +370,17 @@ fn a_spectator_draws_no_layers_but_gets_its_post_hooks() {
         mannequin.extra.spectator = true;
         game.mobs.push(mannequin);
         mob_frame(game);
-        assert_eq!(events(&heard), ["living_pre 94", "living_post 94"]);
+        assert_eq!(
+            events(&heard),
+            [
+                "player_pre true",
+                "living_pre 4321",
+                "living_post 4321",
+                "player_post true",
+                "living_pre 94",
+                "living_post 94"
+            ]
+        );
     });
 }
 
@@ -483,5 +498,122 @@ fn living_pre_and_player_post_gating_matches_per_hook_mask() {
             assert_eq!(events(&heard), ["living_pre 4321", "player_post true"]);
             assert!(game.own_render_canceled());
         });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_canceled_burning_mob_keeps_flames_and_shadow_while_hiding_model_tag_and_leash() {
+    let heard: Arc<Mutex<Heard>> = Arc::default();
+    with_pair(&heard, |game| {
+        let mut burning = mob(game, "minecraft:zombie", 91, 0.0);
+        burning.ignite_for_ticks(40);
+        burning.custom_name = Some("Sparky".into());
+        burning.name_visible = true;
+        burning.extra.leash = Some(horizon_client::mobs::leash::Holder::Mob(92));
+        let holder = mob(game, "minecraft:cow", 92, 2.0);
+        game.mobs.push(burning);
+        game.mobs.push(holder);
+
+        let mut flames = Vec::new();
+        let mut leashes = Vec::new();
+        let mut tags = Vec::new();
+        let mut see_through = Vec::new();
+
+        // Baseline: uncanceled burning zombie produces model, flames, shadow, tag, and leash.
+        let baseline_model = mob_frame(game);
+        assert!(baseline_model.len() > 8);
+        game.mob_flame_geometry(CAMERA, 1.0, 0.0, None, &mut flames);
+        assert!(!flames.is_empty(), "uncanceled burning mob draws flames");
+        assert_eq!(
+            game.entity_shadow_casters(1.0).len(),
+            2,
+            "both mobs cast shadows"
+        );
+        game.name_tag_geometry(CAMERA, 1.0, &mut tags, &mut see_through);
+        assert!(
+            tags.len() + see_through.len() > 0,
+            "uncanceled mob draws tag"
+        );
+        game.leash_geometry(CAMERA, 1.0, &mut leashes);
+        assert!(!leashes.is_empty(), "uncanceled leashed mob draws leash");
+
+        // Cancel only the burning zombie (91); cow (92) stays uncanceled.
+        heard.lock().unwrap().cancel_living.push(91);
+        let canceled_model = mob_frame(game);
+        assert!(
+            canceled_model.len() < baseline_model.len(),
+            "zombie model skipped"
+        );
+        assert!(game.render_canceled(91));
+        assert_eq!(
+            game.drawn_mobs().map(|m| m.id).collect::<Vec<_>>(),
+            vec![92],
+            "drawn_mobs excludes the canceled mob"
+        );
+
+        flames.clear();
+        game.mob_flame_geometry(CAMERA, 1.0, 0.0, None, &mut flames);
+        assert!(
+            !flames.is_empty(),
+            "canceled burning mob still submits flame geometry"
+        );
+
+        let casters = game.entity_shadow_casters(1.0);
+        let zombie_pos = glam::DVec3::new(0.5, 64.0, 0.5);
+        assert!(
+            casters
+                .iter()
+                .any(|(pos, radius, _)| *pos == zombie_pos && *radius > 0.0),
+            "canceled mob still casts a shadow: {casters:?}"
+        );
+
+        tags.clear();
+        see_through.clear();
+        game.name_tag_geometry(CAMERA, 1.0, &mut tags, &mut see_through);
+        assert_eq!(
+            tags.len() + see_through.len(),
+            0,
+            "canceled mob still suppresses its name tag"
+        );
+
+        leashes.clear();
+        game.leash_geometry(CAMERA, 1.0, &mut leashes);
+        assert!(
+            leashes.is_empty(),
+            "canceled mob still suppresses its leash"
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_canceled_local_player_keeps_flames_unless_spectator() {
+    let heard: Arc<Mutex<Heard>> = Arc::default();
+    with_pair(&heard, |game| {
+        heard.lock().unwrap().cancel_player.push(true);
+        own_player_frame(game, false);
+        assert!(game.own_render_canceled());
+        if let Some(p) = game.player.as_mut() {
+            p.fire_ticks = 40;
+            p.spectator = false;
+            game.previous_position = p.position;
+        }
+        let mut flames = Vec::new();
+        game.own_player_flame_geometry(CAMERA, 0.0, None, &mut flames);
+        assert!(
+            !flames.is_empty(),
+            "canceled local player still submits flames in third person"
+        );
+
+        if let Some(p) = game.player.as_mut() {
+            p.spectator = true;
+        }
+        flames.clear();
+        game.own_player_flame_geometry(CAMERA, 0.0, None, &mut flames);
+        assert!(
+            flames.is_empty(),
+            "spectator local player still suppresses flames"
+        );
     });
 }

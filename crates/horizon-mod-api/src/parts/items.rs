@@ -709,6 +709,8 @@ pub mod tests {
     #[cfg(test)]
     mod_api::impl_backend_areas!(Shelf, except(block_entities, items, levels));
     #[cfg(test)]
+    impl mod_api::prelude::LevelsClientBackend for Shelf {}
+    #[cfg(test)]
     impl mod_api::prelude::ItemsBackendMut for Shelf {
         fn container_insert(
             &mut self,
@@ -1787,8 +1789,11 @@ pub mod tests {
         (&mut r as &mut dyn Registrar).place_provider("test:charms", Arc::new(Charms));
         (&mut r as &mut dyn Registrar).place_provider("charms", Arc::new(Charms));
         let invalid = r.block_entity_type_key("minecraft:");
-        (&mut r as &mut dyn Registrar)
-            .block_entity_capability(&ITEMS, &invalid, |_, at| Some(Box::new(Pipe(at))));
+        (&mut r as &mut dyn Registrar).block_entity_capability(
+            &ITEMS,
+            &invalid,
+            |_, _, _, offer| offer.offer(|_, at| Box::new(Pipe(at))),
+        );
         assert_eq!(r.refused.len(), 3, "{:?}", r.refused);
         assert!(
             r.refused[0]
@@ -1949,7 +1954,7 @@ impl ItemsRegistrar for PartRegistrar {
             {
                 let handler =
                     mod_vocab::__private::parts_installation::item_provider_handler(&provider);
-                (provider, handler)
+                (provider, handler, None)
             },
         );
     }
@@ -2029,6 +2034,7 @@ pub(crate) const TOOLTIP_DETAILS: &[&str] = &[
     "minecraft:bees",
     "minecraft:container",
     "minecraft:banner_patterns",
+    "minecraft:pot_decorations",
     "minecraft:written_book_content",
     "minecraft:charged_projectiles",
     "minecraft:fireworks",
@@ -2038,9 +2044,14 @@ pub(crate) const TOOLTIP_DETAILS: &[&str] = &[
     "minecraft:stored_enchantments",
     "minecraft:enchantments",
     "minecraft:dyed_color",
+    "minecraft:profile",
     "minecraft:lore",
+    "minecraft:sulfur_cube_content",
     "minecraft:attribute_modifiers",
+    "minecraft:intangible_projectile",
     "minecraft:unbreakable",
+    "minecraft:sign_text_front",
+    "minecraft:sign_text_back",
     "minecraft:ominous_bottle_amplifier",
     "minecraft:suspicious_stew_effects",
     "minecraft:block_state",

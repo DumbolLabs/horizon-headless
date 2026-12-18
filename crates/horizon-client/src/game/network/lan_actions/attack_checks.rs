@@ -1,7 +1,7 @@
 //! `ServerGamePacketListenerImpl.handleAttack`'s checks between the target's lookup and
 //! `Player.attack`: the world border, the attack range, and the targets no player may attack.
 use super::*;
-use horizon_protocol::{packets::configuration::UpdateTags, text::translatable};
+use horizon_protocol::text::translatable;
 
 impl Game<'_> {
     /// Whether a guest's attack on entity `id` ends before `Player.attack` (handleAttack).
@@ -34,8 +34,11 @@ impl Game<'_> {
                         ) {
                             return None;
                         }
-                        let sync = host.hub.lan.shared.sync();
-                        !arrow_attackable(&sync.tags, sync.id("minecraft:entity_type", &kind))
+                        // `AbstractArrow.isAttackable` over the sent
+                        // `#minecraft:redirectable_projectile`, through the
+                        // shared helper; tag data the host never sent (or a
+                        // type its registry does not know) never kicks.
+                        self.guest_arrow_refused(&kind)
                     }
                     _ => false,
                 };
@@ -65,36 +68,43 @@ impl Game<'_> {
         true
     }
 
+    /// `Entity.isAttackable` as `Player.cannotAttack` checks it: items, experience orbs, falling
+    /// blocks, firework rockets, eyes of ender, and arrows/tridents outside
+    /// `#minecraft:redirectable_projectile` are not attackable.
+    pub(in crate::game) fn entity_is_attackable(
+        &self,
+        target: crate::game::commands::Target,
+    ) -> bool {
+        use crate::game::commands::Target;
+        match target {
+            Target::Item(_) | Target::Orb(_) | Target::Falling(_) | Target::Rocket(_) => false,
+            Target::Projectile(_) | Target::Trident(_) | Target::Other(_) => {
+                let kind = self.target_type(target);
+                if kind == "minecraft:eye_of_ender" {
+                    return false;
+                }
+                if matches!(
+                    kind.as_str(),
+                    "minecraft:arrow" | "minecraft:spectral_arrow" | "minecraft:trident"
+                ) {
+                    return self.is_redirectable_type(&kind);
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
     /// The main-hand stack has `minecraft:piercing_weapon` (a spear's).
-    fn holds_piercing_weapon(&self) -> bool {
+    pub(in crate::game) fn holds_piercing_weapon(&self) -> bool {
         self.held().is_some_and(|stack| {
             self.pack
                 .item_renderer
                 .models
-                .components_view(&horizon_client::item_render::stack_view(stack))
+                .components_view(&horizon_client::item_render::stack_view_shared(stack))
                 .contains_key("minecraft:piercing_weapon")
         })
     }
-}
-
-/// `AbstractArrow.isAttackable`: the arrow's type (`type_id`) is in
-/// `#minecraft:redirectable_projectile`, as the server sent its tags to the players, a world's
-/// data packs included. A type or a tag missing from the data counts as attackable, so no
-/// player is kicked over data the server does not have.
-fn arrow_attackable(tags: &UpdateTags, type_id: Option<i32>) -> bool {
-    let Some(type_id) = type_id else {
-        return true;
-    };
-    let tag = tags
-        .registries
-        .iter()
-        .find(|r| r.registry == "minecraft:entity_type")
-        .and_then(|r| {
-            r.tags
-                .iter()
-                .find(|t| t.name == "minecraft:redirectable_projectile")
-        });
-    tag.is_none_or(|t| t.ids.contains(&type_id))
 }
 
 #[cfg(test)]
@@ -123,14 +133,18 @@ mod tests {
 
     /// `AbstractArrow.isAttackable` reads the tag the players were sent: a data pack that
     /// puts arrows in `#minecraft:redirectable_projectile` makes them attackable, and a
-    /// vanilla client then picks and attacks them, which must not kick.
+    /// vanilla client then picks and attacks them, which must not kick. Only
+    /// `Some(false)` — the tag was sent and the type is not in it — kicks; an
+    /// unknown type or an unsent tag answers `None`.
     #[test]
     fn an_arrow_is_attackable_only_in_the_sent_redirectable_tag() {
-        assert!(!arrow_attackable(&tags(&[30, 40]), Some(5)));
-        assert!(arrow_attackable(&tags(&[5, 30, 40]), Some(5)));
-        assert!(arrow_attackable(&tags(&[30]), None), "an unknown type");
-        assert!(
-            arrow_attackable(&UpdateTags { registries: vec![] }, Some(5)),
+        use crate::game::deflect::redirectable_in_sent;
+        assert_eq!(redirectable_in_sent(&tags(&[30, 40]), Some(5)), Some(false));
+        assert_eq!(redirectable_in_sent(&tags(&[5, 30, 40]), Some(5)), Some(true));
+        assert_eq!(redirectable_in_sent(&tags(&[30]), None), None, "an unknown type");
+        assert_eq!(
+            redirectable_in_sent(&UpdateTags { registries: vec![] }, Some(5)),
+            None,
             "no entity type tags"
         );
     }
@@ -147,7 +161,8 @@ mod tests {
     /// handleAttack disconnects a player who attacks a dropped item, an experience orb,
     /// themselves, an arrow or a thrown trident (`invalid_entity_attacked`); a pig is
     /// attacked as before, and an item out of reach, or attacked with a spear in hand,
-    /// ends the attack without a kick.
+    /// ends the attack without a kick — and with a spear in hand a raw Attack packet
+    /// on the pig lands nothing either.
     #[test]
     #[ignore = "daily"]
     fn attacking_an_item_an_orb_oneself_or_an_arrow_kicks_the_player() {
@@ -301,6 +316,7 @@ mod tests {
         attack(&mut game, 2, pig);
         assert_eq!(disconnects(&rx), vec![], "a pig is a target");
         assert!(hp(&game) < full, "the pig is not hurt: {full} health left");
+        let hurt = hp(&game);
         attack(&mut game, 2, far_item);
         assert_eq!(disconnects(&rx), vec![], "an item out of reach");
         game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
@@ -309,6 +325,19 @@ mod tests {
         });
         attack(&mut game, 2, item);
         assert_eq!(disconnects(&rx), vec![], "a spear in hand");
+        // handleAttack ends before Player.attack for a piercing main hand:
+        // a raw Attack packet on the pig lands nothing (a spear jabs only
+        // through the Stab player action). Recharge the swing the first
+        // hit spent first, so a blow that did land would hurt the pig —
+        // without the skip this assertion fails.
+        game.as_guest(2, |g| g.attack_ticks = 100).unwrap();
+        attack(&mut game, 2, pig);
+        assert_eq!(disconnects(&rx), vec![], "a spear against the pig");
+        assert_eq!(
+            hp(&game),
+            hurt,
+            "the pig is not hurt further through a piercing hand"
+        );
         game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
             guest.inventory[0] = None;
         });

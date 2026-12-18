@@ -1697,6 +1697,7 @@ mod hub_tests {
         g.abilities.update_for_mode(g.game_mode);
         g.selected = 3;
         g.inventory[0] = Some(ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: std::sync::Arc::from("minecraft:stone"),
             count: 5,
             damage: 0,
@@ -2815,6 +2816,7 @@ mod hub_tests {
     fn an_imported_inventory_replaces_the_one_the_target_loaded_for_the_player() {
         use crate::items::ItemStack;
         let stack = |name: &str, count: u32| ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: std::sync::Arc::from(name),
             count,
             damage: 0,
@@ -2873,6 +2875,7 @@ mod hub_tests {
         let (record, mut hub, _seen, _mine) = held_in_a_second_hub();
         hub.guests.update(1, |g| {
             g.inventory[5] = Some(ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: std::sync::Arc::from("minecraft:dirt"),
                 count: 3,
                 damage: 0,
@@ -2959,15 +2962,19 @@ mod hub_tests {
                 food_exhaustion: 1.5,
                 food_tick_timer: 33,
                 ticks_frozen: 60,
+                tick_count: 0,
                 invulnerable: false,
                 invulnerable_time: 0,
                 impulse: Default::default(),
+                spawn_extra_particles_on_fall: false,
             });
             let mut extra = Tag::Compound(Default::default());
             if let Tag::Compound(map) = &mut extra {
                 map.insert("HorizonTest".into(), Tag::Int(7));
             }
             g.saved = Some(extra);
+            g.waypoint_icon.style =
+                horizon_core::identifier::Identifier::parse("example:flag").unwrap();
         });
         super::export_record(&mut source, i, true, Default::default()).unwrap()
     }
@@ -2998,6 +3005,7 @@ mod hub_tests {
             (2.5, [0.25, 0.0, -0.125])
         );
         let tag = crate::lan::playerdata::player_tag(g);
+        assert_eq!(g.waypoint_icon.style.to_string(), "example:flag");
         assert_eq!(number(tag.get("HorizonTest")), Some(7));
         assert_eq!(number(tag.get("Air")), Some(40));
         assert_eq!(number(tag.get("Fire")), Some(100));
@@ -3018,9 +3026,11 @@ mod hub_tests {
             food_exhaustion: 0.0,
             food_tick_timer: 0,
             ticks_frozen: 0,
+            tick_count: 0,
             invulnerable: false,
             invulnerable_time: 0,
             impulse: Default::default(),
+            spawn_extra_particles_on_fall: false,
         };
         {
             let value = Some(mine);
@@ -3028,10 +3038,18 @@ mod hub_tests {
         }
         {
             let value = Some([1, 2, 3, 4]);
-            hub.guests.update(1, |g| g.saved_vehicle = value);
+            hub.guests.update(1, |g| {
+                g.saved_vehicle = value;
+                g.waypoint_icon.style =
+                    horizon_core::identifier::Identifier::parse("example:mine").unwrap();
+            });
         }
         let request = serde_json::json!({ "record": record, "parts": ["health"], "place": false });
         import_player(&mut hub, UUID_N, &request).unwrap();
+        assert_eq!(
+            hub.guests[1].waypoint_icon.style.to_string(),
+            "example:mine"
+        );
         let body = hub.guests[1].loaded_body.unwrap();
         assert_eq!(
             (body.air, body.fire_ticks, body.ticks_frozen),
@@ -3067,9 +3085,11 @@ mod hub_tests {
                     food_exhaustion: 41.0,
                     food_tick_timer: 0,
                     ticks_frozen: 0,
+                    tick_count: 0,
                     invulnerable: false,
                     invulnerable_time: 0,
                     impulse: Default::default(),
+                    spawn_extra_particles_on_fall: false,
                 });
             }),
         ];

@@ -1,4 +1,5 @@
 import contextlib
+import difflib
 import io
 from hashlib import sha256
 import json
@@ -27,7 +28,8 @@ class Snapshots:
         folder.mkdir(parents=True, exist_ok=True)
         for name, text in (files or {}).items():
             (folder / name).parent.mkdir(parents=True, exist_ok=True)
-            (folder / name).write_text(text)
+            # Match the Rust generator's bytes on every host.
+            (folder / name).write_text(text, encoding="utf-8", newline="\n")
 
     def run(self, base_files=None, head_files=None, **kwargs):
         self.write(self.base, base_files)
@@ -288,6 +290,25 @@ class CompareTests(unittest.TestCase):
                                         allow_added=True)
         self.assertEqual(status, 0, text)
 
+    def test_shared_item_override_keeps_the_global_wire_contract(self):
+        body = ('let mut p = crate::__wire_record_52(value);\n'
+                ' let answer = receiver.stack(&mut p); out.put_owned(answer); }\n')
+        original = '12 => { let receiver = super::hooks(); ' + body
+        part = '27 => { let receiver = crate::wire::guest::handler::<dyn crate :: ItemPart>(input.take()?)?; ' + body
+        fallback = '_ => return Err(crate::wire::WireError::Tag(id)) }\n'
+
+        def compare(before, after, allow=True):
+            wire = "wire_guest_generated.rs"
+            return self.run_compare({wire: before + fallback}, {wire: after + fallback}, allow_added=allow)[0]
+
+        self.assertEqual(compare(original, original + part), 0)
+        self.assertEqual(compare(original, original + part, False), 1)
+        self.assertEqual(compare(original, original + part.replace("27 =>", "12 =>")), 1)
+        self.assertEqual(compare(original, original + part.replace("_52", "_53")), 1)
+        self.assertEqual(compare(original, original + part.replace("ItemPart", "BlockPart")), 1)
+        self.assertEqual(compare(original, (original + part).replace("&mut p", "&mut other")), 1)
+        self.assertEqual(compare(original + part, original + part.replace("27 =>", "28 =>")), 1)
+
     def test_scoped_part_hook_addition_preserves_existing_guest_dispatch(self):
         old_hook = {"name": "existing", "neoforge": "existing event"}
         new_hook = {"name": "can_place_item", "scope": "block_entity", "neoforge": "none"}
@@ -308,6 +329,13 @@ class CompareTests(unittest.TestCase):
             with self.subTest(allow_added=allowed):
                 status, text = self.run_compare(base, head, allow_added=allowed)
                 self.assertEqual(status, 0 if allowed else 1, text)
+        # Modifying an existing scoped-part arm must still be flagged even when allow_added=True.
+        part_base = {"catalog.json": json.dumps({"hooks": [new_hook]}), "hook-notes.md": NOTES,
+                     "wire_guest_generated.rs": new_name + "\n" + new_arm + fallback}
+        part_modified = {**part_base, "wire_guest_generated.rs":
+                         part_base["wire_guest_generated.rs"].replace("(&mut p)", "(&mut other)")}
+        status, _ = self.run_compare(part_base, part_modified, allow_added=True)
+        self.assertEqual(status, 1)
         # An added hook explains new note sections, not an edit to an existing hook's or the general notes.
         for notes in (NOTES.replace("Old.", "Edited.") + "\n## Added\n", NOTES.replace("General.", "Edited.")
                       + "\n## Added\n", "# Hook notes\n\n## Added\n"):
@@ -451,6 +479,143 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(self.compare_hook_addition((859, 861, 864, 865), self.OWNED_ARM,
                                                     lambda text: source + text), 1)
 
+    @staticmethod
+    def handler_view(name):
+        return (f'if value.is::<std::sync::Arc<dyn crate :: {name}>>() {{ let value=*value.downcast::<std::sync::Arc<'
+                f'dyn crate :: {name}>>().map_err(|_|crate::wire::WireError::Invalid("wrong handler"))?; return Ok('
+                f'crate::wire::guest::add_handler(vec![crate::wire::guest::view::<dyn crate :: {name}>(value.clone())]'
+                f')); }}\n')
+
+    @staticmethod
+    def handler_arm(name, method="process"):
+        return (f'877632237 => {{ let receiver = crate::wire::guest::handler::<dyn crate :: {name}>(input.take()?)?; '
+                f'let p0: u32 = input.take()?;\nlet p1: Vec<u8> = input.take()?;\n let answer = receiver.{method}(p0, '
+                '&p1); out.put_owned(answer);  }\n')
+
+    @staticmethod
+    def handler_load(name, container):
+        return (f'if view == std::any::TypeId::of::<{container}<dyn crate :: {name}>>() '
+                f'{{ return Ok(Box::new({container}::new(crate::wire::guest::Held(id)))); }}\n')
+
+    @staticmethod
+    def held_handler_impl(name):
+        return (f'impl crate :: {name} for crate::wire::guest::Held {{\n'
+                'fn process(&self) -> u32 { let mut w = crate::wire::guest::begin(); '
+                f'let r = host_import!("held-{name}::process#ab", 8u32, w); r.take().expect("wrong type") }}'
+                f'fn stop(&self) {{ host_import!("held-{name}::stop#cd", 9u32, w); }}}}\n')
+
+    def compare_handler_addition(self, head_view, head_arm, call=True):
+        """The gate's status for a head that adds dragon_fight_won with `head_view` and `head_arm` beside it, and with
+        a new host area's call that takes the handler when `call`; the base already has an `Existing` handler."""
+        fallback = "_ => return Err"
+        area = ('impl crate::SkinProcessors for Guest {\n'
+                'fn register(&mut self, p0: std::sync::Arc<dyn crate :: SkinProcessor>) { let r = host_import!('
+                '"SkinProcessors::register#ab", 5u32, w); }\n}\n') if call else ""
+
+        def edit(text):
+            text = area + self.handler_view("Existing") + head_view + text
+            return text.replace(fallback, head_arm + fallback, 1)
+
+        old_hook = {"name": "dimension_transition_screen_draw", "neoforge": "none"}
+        new_hook = {"name": "dragon_fight_won", "neoforge": "none"}
+        base = {"catalog.json": json.dumps({"hooks": [old_hook]}), "wire_guest_generated.rs":
+                self.handler_view("Existing") + self.guest_dispatch((857, 858, 862, 861))}
+        records = (859, 861, 865, 864) if call else (857, 859, 863, 862)
+        head = {"catalog.json": json.dumps({"hooks": [old_hook, new_hook]}),
+                "wire_guest_generated.rs": edit(self.guest_dispatch(records, self.OWNED_ARM, added_name=True))}
+        return self.run_compare(base, head, allow_added=True)
+
+    def test_an_added_handler_trait_with_its_held_impl_passes(self):
+        old_hook = {"name": "dimension_transition_screen_draw", "neoforge": "none"}
+        new_hook = {"name": "dragon_fight_won", "neoforge": "none"}
+        area = ('impl crate::SkinProcessors for Guest {\n'
+                'fn register(&mut self, p0: std::sync::Arc<dyn crate :: SkinProcessor>) { let r = host_import!('
+                '"SkinProcessors::register#ab", 5u32, w); }\n}\n')
+        base = {
+            "catalog.json": json.dumps({"hooks": [old_hook]}),
+            "wire_guest_generated.rs": (
+                self.handler_view("Existing") + self.handler_load("Existing", "Box")
+                + self.handler_load("Existing", "std::sync::Arc")
+                + self.held_handler_impl("Existing")
+                + self.guest_dispatch((857, 858, 862, 861))
+            ),
+        }
+        head = {
+            "catalog.json": json.dumps({"hooks": [old_hook, new_hook]}),
+            "wire_guest_generated.rs": (
+                area + self.handler_view("Existing") + self.handler_load("Existing", "Box")
+                + self.handler_load("Existing", "std::sync::Arc")
+                + self.held_handler_impl("Existing")
+                + self.handler_view("SkinProcessor") + self.handler_load("SkinProcessor", "Box")
+                + self.handler_load("SkinProcessor", "std::sync::Arc")
+                + self.held_handler_impl("SkinProcessor")
+                + self.guest_dispatch(
+                    (859, 861, 865, 864), self.handler_arm("SkinProcessor"), added_name=True
+                )
+            ),
+        }
+        status, text = self.run_compare(base, head, allow_added=True)
+        self.assertEqual(status, 0, text)
+        head["wire_guest_generated.rs"] = head["wire_guest_generated.rs"].replace(
+            "held-Existing::stop#cd", "held-Existing::stop#ef")
+        self.assertEqual(self.run_compare(base, head, allow_added=True)[0], 1)
+
+    def test_an_added_handler_trait_with_the_call_that_takes_it_passes(self):
+        # register_skin_processors: SkinProcessors::register takes an `Arc<dyn SkinProcessor>`, which brings the
+        # trait's view line and its method's dispatch arm.
+        status, text = self.compare_handler_addition(self.handler_view("SkinProcessor"),
+                                                     self.handler_arm("SkinProcessor"))
+        self.assertEqual(status, 0, text)
+        self.assertIn("Handler traits added with them (accepted): SkinProcessor", text)
+
+    def test_a_handler_trait_without_an_added_call_or_an_existing_handler_changed_fails(self):
+        cases = {
+            "no added call hands it over": (self.handler_view("SkinProcessor"), self.handler_arm("SkinProcessor"),
+                                            False),
+            "a method added to an existing handler": ("", self.handler_arm("Existing"), True),
+            "an added handler's arm without its view line": ("", self.handler_arm("SkinProcessor"), True),
+            "a handler no added call takes beside the one it does": (
+                self.handler_view("SkinProcessor") + self.handler_view("OtherProcessor"),
+                self.handler_arm("SkinProcessor") + self.handler_arm("OtherProcessor").replace("877632237", "877632238"),
+                True),
+        }
+        for case, (view, arm, call) in cases.items():
+            with self.subTest(case):
+                self.assertEqual(self.compare_handler_addition(view, arm, call)[0], 1)
+
+    def test_a_new_held_method_needs_its_own_import_and_dispatch_without_changing_old_calls(self):
+        def wire(methods):
+            forwarders, arms = [], []
+            for name, number, slot in methods:
+                forwarders.append(f'fn {name}(&self) {{ w.put(&self.0); let r = host_import!('
+                                  f'"held-Slots<Item>::{name}#1234567890abcdef", {slot}u32, w); }}')
+                arms.append(f'{number} => {{ let receiver = crate::wire::guest::handler::<dyn crate :: Slots '
+                            f'< crate :: Item >>(input.take()?)?; let answer = receiver.{name}(); '
+                            'out.put_owned(answer);  }\n')
+            return ('impl crate :: Slots < crate :: Item > for crate::wire::guest::Held {\n'
+                    + ''.join(forwarders) + '}\npub fn hook(id: u32, input: Reader) {\nmatch id {\n'
+                    + ''.join(arms) + '_ => return Err(Invalid)\n}}\n')
+
+        base = wire([("read", 65279561, 0)])
+        head = wire([("owner", 1048406784, 0), ("read", 65279561, 1)])
+        old = {"wire_guest_generated.rs": base}
+
+        def compare(text):
+            return self.run_compare(old, {"wire_guest_generated.rs": text}, allow_added=True)[0]
+
+        self.assertEqual(compare(head), 0)
+        for label, changed in {
+            "old signature": head.replace("read#1234", "read#abcd"),
+            "old dispatch": head.replace("receiver.read()", "receiver.write()"),
+            "reused id": head.replace("1048406784", "65279561"),
+            "other receiver": head.replace("dyn crate :: Slots", "dyn crate :: Other", 1),
+            "other method": head.replace("receiver.owner()", "receiver.read()"),
+            "missing import": head.replace("held-Slots<Item>::owner", "Other::owner"),
+            "missing dispatch": head.replace("1048406784", "860704099"),
+        }.items():
+            with self.subTest(label=label):
+                self.assertEqual(compare(changed), 1)
+
     def test_a_changed_existing_arm_beside_an_added_hook_fails(self):
         cases = {
             "an existing arm's text": ((857, 859, 863, 862), lambda text: text.replace("out.put(&p1.visible);", "")),
@@ -463,6 +628,47 @@ class CompareTests(unittest.TestCase):
             for arm in (self.OWNED_ARM, self.BORROWED_ARM):
                 with self.subTest(name, borrowed=arm is self.BORROWED_ARM):
                     self.assertEqual(self.compare_hook_addition(records, arm, edit), 1)
+
+    def compare_bumped_hook(self, edit, with_note=True, note_id="hook:dimension_transition_screen_draw"):
+        """The gate's status for the base's dispatch against one whose first arm changed and whose later
+        records moved up by one, as a version bump's arm would."""
+        snaps = Snapshots(self)
+        base_root = Path(snaps.tmp.name, "base-root")
+        head_root = Path(snaps.tmp.name, "head-root")
+        (base_root / "crates/horizon-mod-vocab/changes").mkdir(parents=True)
+        head_changes = head_root / "crates/horizon-mod-vocab/changes"
+        head_changes.mkdir(parents=True)
+        if with_note:
+            (head_changes / "bumped-hook.toml").write_text(
+                f'ids = ["{note_id}"]\nwhy = "x"\nmigrate = "y"\n', encoding="utf-8")
+        hooks = [{"name": name, "neoforge": "none"} for name in (
+            "dimension_transition_screen_draw", "effect_particle_modification", "enchantment_level_set")]
+        catalog = json.dumps({"hooks": hooks})
+        base = {"catalog.json": catalog,
+                "wire_guest_generated.rs": self.guest_dispatch((857, 858, 862, 861))}
+        head = {"catalog.json": catalog,
+                "wire_guest_generated.rs": edit(self.guest_dispatch((857, 859, 863, 862)))}
+        return snaps.run(base, head, listed={}, allow_added=True, base_root=base_root, head_root=head_root)
+
+    def test_a_version_bumped_hook_named_by_a_new_note_may_change_its_arm(self):
+        for note_id in ("hook:dimension_transition_screen_draw", "method:Hooks::dimension_transition_screen_draw"):
+            with self.subTest(note_id=note_id):
+                status, text = self.compare_bumped_hook(
+                    lambda dispatch: dispatch.replace("let p1_0: f32", "let p1_0: mod_api::BlockPos"),
+                    note_id=note_id)
+                self.assertEqual(status, 0, text)
+                self.assertIn("version-bumped with a change note (accepted): dimension_transition_screen_draw", text)
+
+    def test_a_version_bump_beside_a_changed_other_arm_fails(self):
+        status, _ = self.compare_bumped_hook(
+            lambda dispatch: dispatch.replace("let p1_0: f32", "let p1_0: mod_api::BlockPos")
+            .replace("out.put(&p1.visible);", ""))
+        self.assertEqual(status, 1)
+
+    def test_a_changed_arm_without_a_new_note_fails(self):
+        status, _ = self.compare_bumped_hook(
+            lambda dispatch: dispatch.replace("let p1_0: f32", "let p1_0: mod_api::BlockPos"), with_note=False)
+        self.assertEqual(status, 1)
 
     @staticmethod
     def forwarders(calls, records=(40, 41)):
@@ -525,6 +731,116 @@ class CompareTests(unittest.TestCase):
                 status, text = self.run_compare(base, {"hook-notes.md": NOTES, **files}, allow_added=True)
                 self.assertEqual(status, 1, text)
 
+    def test_a_new_parts_module_registration_passes_with_its_new_source_file(self):
+        existing = '#[path = "<repository>/crates/horizon-mod-api/src/parts/existing.rs"] mod existing;\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            base_root, head_root = Path(tmp, "base"), Path(tmp, "head")
+            source = head_root / "crates/horizon-mod-api/src/parts/features.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("pub mod features {}\n")
+            (base_root / "crates/horizon-mod-api/src/parts/existing.rs").parent.mkdir(parents=True)
+            (base_root / "crates/horizon-mod-api/src/parts/existing.rs").write_text("pub mod existing {}\n")
+            for scope in ("pub", "pub(crate)"):
+                line = ('#[path = "<repository>/crates/horizon-mod-api/src/parts/features.rs"] mod features;\n'
+                        f'#[allow(unused_imports)] {scope} use features::*;\n')
+                for allow_added, expected in ((True, 0), (False, 1)):
+                    status, text = self.run_compare(
+                        {"parts_registration_modules.rs": existing},
+                        {"parts_registration_modules.rs": existing + line},
+                        base_root=base_root, head_root=head_root, allow_added=allow_added)
+                    self.assertEqual(status, expected, text)
+            # The generator's real form for a module with a public test
+            # module: it re-exports the module's fixtures, not the module.
+            for scope in ("pub", "pub(crate)"):
+                line = ('#[path = "<repository>/crates/horizon-mod-api/src/parts/features.rs"] mod features;\n'
+                        f'#[allow(unused_imports)] {scope} use super::features::tests::*;\n')
+                for allow_added, expected in ((True, 0), (False, 1)):
+                    status, text = self.run_compare(
+                        {"parts_registration_modules.rs": existing},
+                        {"parts_registration_modules.rs": existing + line},
+                        base_root=base_root, head_root=head_root, allow_added=allow_added)
+                    self.assertEqual(status, expected, text)
+
+    def test_parts_registration_context_and_unrelated_edits_are_checked(self):
+        existing = '#[path = "<repository>/crates/horizon-mod-api/src/parts/existing.rs"] mod existing;\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            base_root, head_root = Path(tmp, "base"), Path(tmp, "head")
+            source = head_root / "crates/horizon-mod-api/src/parts/features.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("pub mod features {}\n")
+            for content in (
+                existing + '#[path = "<repository>/crates/horizon-mod-api/src/parts/other.rs"] mod other;\n',
+                existing + '#[allow(unused_imports)] pub use other::*;\n',
+            ):
+                status, _ = self.run_compare(
+                    {"parts_registration_modules.rs": existing},
+                    {"parts_registration_modules.rs": content},
+                    base_root=base_root, head_root=head_root, allow_added=True)
+                self.assertEqual(status, 1)
+
+    def test_parts_source_newness_uses_the_base_revision(self):
+        existing = '#[path = "<repository>/crates/horizon-mod-api/src/parts/existing.rs"] mod existing;\n'
+        added = ('#[path = "<repository>/crates/horizon-mod-api/src/parts/features.rs"] mod features;\n'
+                 '#[allow(unused_imports)] pub use features::*;\n')
+        diff = list(difflib.unified_diff(
+            existing.splitlines(), (existing + added).splitlines(), n=1, lineterm=""))
+        with tempfile.TemporaryDirectory() as tmp:
+            base_root, head_root = Path(tmp, "base"), Path(tmp, "head")
+            source = head_root / "crates/horizon-mod-api/src/parts/features.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("pub mod features {}\n")
+            (base_root / "crates/horizon-mod-api/src/parts").mkdir(parents=True)
+            (base_root / "crates/horizon-mod-api/src/parts/features.rs").write_text("reused snapshot\n")
+            with mock.patch.object(gate, "git", return_value="") as git_call:
+                self.assertEqual(
+                    gate.added_parts_modules(base_root, head_root, diff, "base-revision"), set())
+            git_call.assert_called_once_with(
+                "cat-file", "-e", "base-revision:crates/horizon-mod-api/src/parts/features.rs")
+
+            with mock.patch.object(gate, "git", side_effect=RuntimeError("missing in base revision")):
+                self.assertEqual(
+                    gate.added_parts_modules(base_root, head_root, diff, "base-revision"), {"features"})
+
+    def test_a_removed_parts_module_registration_still_fails(self):
+        line = '#[path = "<repository>/crates/horizon-mod-api/src/parts/features.rs"] mod features;\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            base_root, head_root = Path(tmp, "base"), Path(tmp, "head")
+            for root in (base_root, head_root):
+                source = root / "crates/horizon-mod-api/src/parts/features.rs"
+                source.parent.mkdir(parents=True)
+                source.write_text("pub mod features {}\n")
+            status, text = self.run_compare(
+                {"parts_registration_modules.rs": line},
+                {"parts_registration_modules.rs": ""},
+                base_root=base_root, head_root=head_root, allow_added=True)
+        self.assertEqual(status, 1)
+        self.assertIn("with no added catalog hook", text)
+
+    def test_a_changed_parts_module_registration_still_fails(self):
+        old = '#[path = "<repository>/crates/horizon-mod-api/src/parts/features.rs"] mod features;\n'
+        new = '#[path = "<repository>/crates/horizon-mod-api/src/parts/other.rs"] mod other;\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            base_root, head_root = Path(tmp, "base"), Path(tmp, "head")
+            for root, name in ((base_root, "features"), (head_root, "other")):
+                source = root / f"crates/horizon-mod-api/src/parts/{name}.rs"
+                source.parent.mkdir(parents=True)
+                source.write_text(f"pub mod {name} {{}}\n")
+            status, text = self.run_compare(
+                {"parts_registration_modules.rs": old}, {"parts_registration_modules.rs": new},
+                base_root=base_root, head_root=head_root, allow_added=True)
+        self.assertEqual(status, 1)
+        self.assertIn("with no added catalog hook", text)
+
+    def test_a_parts_module_registration_without_a_new_source_file_still_fails(self):
+        line = '#[path = "<repository>/crates/horizon-mod-api/src/parts/features.rs"] mod features;\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            base_root, head_root = Path(tmp, "base"), Path(tmp, "head")
+            status, text = self.run_compare(
+                {"parts_registration_modules.rs": ""}, {"parts_registration_modules.rs": line},
+                base_root=base_root, head_root=head_root, allow_added=True)
+        self.assertEqual(status, 1)
+        self.assertIn("with no added catalog hook", text)
+
     def test_reviewed_note_revision_does_not_exempt_other_changes(self):
         root = Snapshots(self)
         admitted = Path(root.tmp.name, gate.NOTE_UPDATES)
@@ -542,7 +858,10 @@ class CompareTests(unittest.TestCase):
             ("renamed section", revised.replace("## Existing", "## Other"), addition, 1),
             ("unrelated section", revised + "\n## Other\n\nNew.\n", addition, 1),
             ("edited retained dispatch", revised, addition.replace("receiver.existing", "receiver.other"), 1),
-            ("no API addition", revised, base_wire, 1),
+            # A listed exact revision explains its own prose-only change (a hook version bump
+            # rewrites its bullet with no new hook or call), and nothing else.
+            ("no API addition", revised, base_wire, 0),
+            ("unrelated wire edit", revised, base_wire.replace("receiver.existing", "receiver.other"), 1),
         ]:
             with self.subTest(name):
                 status, text = root.run(
@@ -551,6 +870,20 @@ class CompareTests(unittest.TestCase):
                     head_root=Path(root.tmp.name), allow_added=True,
                 )
                 self.assertEqual(status, allowed, text)
+
+    def test_a_guest_view_constructor_cannot_mask_changed_forwarders(self):
+        wire = self.forwarders(self.BASE_CALLS)
+        view = "fn states(&self) -> crate::States<'_> { crate::States::of(self) }\n"
+        added = wire.replace("\n}\n", "\n" + view + "}\n", 1)
+        for before, after, expected in [
+            (wire, added, 0),
+            (wire, added.replace("States::of(self)", "States::empty()"), 1),
+            (added, added.replace("States", "Other"), 1),
+        ]:
+            with self.subTest(after=after):
+                status, text = self.run_compare({"wire_guest_generated.rs": before},
+                                                {"wire_guest_generated.rs": after}, allow_added=True)
+                self.assertEqual(status, expected, text)
 
     def test_an_added_native_only_unsupported_stub_passes_with_the_flag(self):
         stub = ('#[cfg(not(target_arch = "wasm32"))]\n'
@@ -757,13 +1090,15 @@ class SnapshotStoreTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in self.store.iterdir()), ["c2", "c3"])
 
     def test_a_pull_request_never_stores(self):
-        self.assertFalse(gate.may_store({"SAVE_BUILD_DISK": "true", "GITHUB_EVENT_NAME": "pull_request"}))
+        pull_request_env = {"SAVE_BUILD_DISK": "true", "GITHUB_EVENT_NAME": "pull_request"}
+        self.assertFalse(gate.may_store(pull_request_env))
         self.assertFalse(gate.may_store({"SAVE_BUILD_DISK": "false", "GITHUB_EVENT_NAME": "workflow_dispatch"}))
         self.assertFalse(gate.may_store({}))
         self.assertTrue(gate.may_store({"SAVE_BUILD_DISK": "true", "GITHUB_EVENT_NAME": "push"}))
         self.assertTrue(gate.may_store({"SAVE_BUILD_DISK": "true", "GITHUB_EVENT_NAME": "merge_group"}))
         built = mock.Mock(side_effect=AssertionError("built"))
-        with mock.patch.dict(os.environ, {"SAVE_BUILD_DISK": "true", "GITHUB_EVENT_NAME": "pull_request"}), \
+        # Restoring the real environment loses inherited empty variables on Windows.
+        with mock.patch.object(gate, "os", mock.Mock(wraps=os, environ=pull_request_env)), \
                 mock.patch.object(gate, "cargo", built), contextlib.redirect_stdout(io.StringIO()):
             status = gate.main(["--store-snapshot", str(self.store)])
         self.assertEqual(status, 2)

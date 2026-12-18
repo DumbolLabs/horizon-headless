@@ -1,8 +1,6 @@
 //! Real wasm capability providers within and across dependency groups.
 // Generated fixtures exercise every shape; TODO(arismoko/horizon#2273): make the generator emit clippy-clean code.
 #![allow(clippy::all, unused_comparisons, unreachable_patterns, dead_code)]
-#[path = "support/no_hooks.rs"]
-mod no_hooks;
 use mod_api::__private::game::{BackendRefOf, Fields};
 use mod_api::{
     Backend, BackendRef, BlockEntityRef, BlockEntityTypeKey, BoolGameRuleKey, Host, LevelRef,
@@ -33,6 +31,7 @@ impl mod_api::prelude::BlockEntitiesBackend for World {
 }
 impl Backend for World {}
 mod_api::impl_backend_areas!(World, except(block_entities, levels));
+impl mod_api::prelude::LevelsClientBackend for World {}
 impl mod_api::prelude::EntitiesHost for World {
     fn level(&self, dimension: &str) -> Option<LevelRef> {
         (dimension == "minecraft:overworld").then(overworld)

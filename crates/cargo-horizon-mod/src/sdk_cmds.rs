@@ -2,15 +2,15 @@
 //! folder, `hooks <text>`, `sdk diff <a> <b>`, `fits` and the report `update` prints before it
 //! repins. Each reads the pinned build's `surface.json` from `.horizon/sdk/`, or another build's
 //! small files through [`crate::sdk_fetch::fetch_build`]; none links the generator's catalog.
-use crate::sdk_fetch::{PinnedSdk, ensure_sdk, fetch_build};
+use crate::sdk_fetch::{PinnedSdk, ensure_sdk, fetch_build, prepared_sdk};
 use crate::uses_table::{self, Scanned, surface_of};
 use horizon_mod_package::{
     Manifest, Package,
-    manifest::{MANIFEST, MAX_MANIFEST, MAX_USES},
+    manifest::{MANIFEST, MAX_USES},
     sdk::{self, ChangeNote, Index},
 };
 use mod_surface::child::ChildEntry;
-use mod_surface::uses::{Change, Fit, USES_FILE, UsesTable, fits as fit};
+use mod_surface::uses::{Change, Fit, USES_FILE, UsesTable, fits_with_game};
 use mod_surface::{Surface, leaf};
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -142,25 +142,55 @@ fn first_line(doc: &str) -> &str {
         .unwrap_or("")
 }
 
+const HOOKS_SPEC: crate::cli::Spec = crate::cli::Spec {
+    command: "hooks",
+    usage: "cargo horizon-mod hooks <text> [--all]",
+    flags: &[crate::cli::Flag::bool("--all")],
+    positionals: crate::cli::Positionals::at_least(1),
+    passthrough: false,
+};
+
+const SDK_DIFF_SPEC: crate::cli::Spec = crate::cli::Spec {
+    command: "sdk diff",
+    usage: "cargo horizon-mod sdk diff <build> <build>",
+    flags: &[],
+    positionals: crate::cli::Positionals::exact(2),
+    passthrough: false,
+};
+
+const FITS_SPEC: crate::cli::Spec = crate::cli::Spec {
+    command: "fits",
+    usage: "cargo horizon-mod fits [<file.hmod>] [--build <name>]…",
+    flags: &[crate::cli::Flag::multi("--build")],
+    positionals: crate::cli::Positionals::at_most(1),
+    passthrough: false,
+};
+
 /// `hooks <text> [--all]`: the pinned build's hooks (with `--all`, every record) whose id, doc
 /// or counterparts hold every word, offline.
 pub(crate) fn hooks(args: &[String]) -> Result<(), String> {
-    let all = args.iter().any(|a| a == "--all");
-    let text = args
-        .iter()
-        .filter(|a| !a.starts_with("--"))
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut out = std::io::stdout().lock();
+    hooks_in(Path::new("."), args, prepared_sdk, &mut out)
+}
+
+fn hooks_in(
+    project: &Path,
+    args: &[String],
+    load_sdk: impl FnOnce(&Path) -> Result<PinnedSdk, String>,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let parsed = HOOKS_SPEC.parse(args)?;
+    let all = parsed.has("--all");
+    let text = parsed.positionals().join(" ");
     if text.trim().is_empty() {
-        return Err("cargo horizon-mod hooks <text> [--all]".into());
+        return Err(HOOKS_SPEC.usage.into());
     }
-    let sdk = ensure_sdk(Path::new("."))?;
+    let sdk = load_sdk(project)?;
     let surface = surface_of(&sdk)?;
-    let found = search(&surface, &text, !all);
+    let found = search(surface, &text, !all);
     if found.is_empty() {
         let what = if all { "item" } else { "hook" };
-        println!("No {what} of {} matches `{text}`.", sdk.name);
+        writeln!(out, "No {what} of {} matches `{text}`.", sdk.name).map_err(|e| e.to_string())?;
         return Ok(());
     }
     for record in &found {
@@ -169,10 +199,10 @@ pub(crate) fn hooks(args: &[String]) -> Result<(), String> {
         } else {
             format!("  ({})", record.counterparts.join(", "))
         };
-        println!("{}{names}", record.id);
+        writeln!(out, "{}{names}", record.id).map_err(|e| e.to_string())?;
         let line = first_line(record.doc);
         if !line.is_empty() {
-            println!("    {line}");
+            writeln!(out, "    {line}").map_err(|e| e.to_string())?;
         }
     }
     Ok(())
@@ -181,13 +211,18 @@ pub(crate) fn hooks(args: &[String]) -> Result<(), String> {
 /// `sdk diff <a> <b>`: what changed in the surface from build `a` to build `b` (Nightly names
 /// or shas). Only each build's small files are read, so a pruned build still answers.
 pub(crate) fn sdk(args: &[String]) -> Result<(), String> {
-    let usage = "cargo horizon-mod sdk diff <build> <build>";
-    let [command, a, b] = args else {
-        return Err(usage.into());
+    let Some((command, rest)) = args.split_first() else {
+        return Err(SDK_DIFF_SPEC.usage.into());
     };
     if command != "diff" {
-        return Err(usage.into());
+        return Err(format!(
+            "unknown subcommand `{command}` for `cargo horizon-mod sdk` (expected `diff`)"
+        ));
     }
+    let parsed = SDK_DIFF_SPEC.parse(rest)?;
+    let [a, b] = parsed.positionals() else {
+        unreachable!("exact(2) positionals");
+    };
     let project = Path::new(".");
     let old = fetch_build(project, a)?;
     let new = fetch_build(project, b)?;
@@ -195,7 +230,7 @@ pub(crate) fn sdk(args: &[String]) -> Result<(), String> {
     println!("{} to {}", old.name, new.name);
     print!(
         "{}",
-        diff_text(&surface_of(&old)?, &surface_of(&new)?, &new.name, &notes)
+        diff_text(surface_of(&old)?, surface_of(&new)?, &new.name, &notes)
     );
     Ok(())
 }
@@ -217,11 +252,6 @@ fn diff_text(old: &Surface, new: &Surface, new_name: &str, notes: &[ChangeNote])
     diff.to_text()
 }
 
-/// The mod's display name, from its manifest text.
-fn display_name(manifest: &str) -> Result<String, String> {
-    Ok(Manifest::parse(manifest)?.name)
-}
-
 /// What `fits` judges: the package's or the folder's table, or why the question does not apply.
 enum Subject {
     Table {
@@ -235,12 +265,8 @@ enum Subject {
 /// The table of the `.hmod` at `path`.
 fn package_subject(path: &Path) -> Result<Subject, String> {
     let package = Package::read(path)?;
-    let manifest = Package::entry(path, MANIFEST, MAX_MANIFEST)?
-        .ok_or_else(|| format!("{}: no {MANIFEST}", path.display()))?;
-    let manifest = String::from_utf8(manifest).map_err(|e| format!("{MANIFEST}: {e}"))?;
-    let name = display_name(&manifest)?;
-    let table: toml::Table = toml::from_str(&manifest).map_err(|e| format!("{MANIFEST}: {e}"))?;
-    if let Some(why) = mod_source::mod_uses::exact(&table) {
+    let name = package.manifest.name.clone();
+    if let Some(why) = package.manifest.exact_build_reason() {
         return Ok(Subject::NotApplicable(exact_text(&name, &why)));
     }
     if package.manifest.native.is_none() && package.manifest.wasm.is_none() {
@@ -257,19 +283,16 @@ fn package_subject(path: &Path) -> Result<Subject, String> {
 
 /// The table of the mod folder at `root`, scanned against its pinned build.
 fn folder_subject(entry: ChildEntry, root: &Path) -> Result<Subject, String> {
-    let manifest =
-        std::fs::read_to_string(root.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?;
-    let parsed = Manifest::parse(&manifest)?;
-    let name = parsed.name;
+    let parsed = Manifest::read_file(&root.join(MANIFEST))?;
+    let name = parsed.name.clone();
     if parsed.native.is_none() && parsed.wasm.is_none() {
         return Ok(Subject::NotApplicable(content_text(&name)));
     }
-    let table: toml::Table = toml::from_str(&manifest).map_err(|e| format!("{MANIFEST}: {e}"))?;
-    if let Some(why) = mod_source::mod_uses::exact(&table) {
+    if let Some(why) = parsed.exact_build_reason() {
         return Ok(Subject::NotApplicable(exact_text(&name, &why)));
     }
     let sdk = ensure_sdk(root)?;
-    match uses_table::scan(entry, root, &surface_of(&sdk)?)? {
+    match uses_table::scan_for_sdk(entry, root, &sdk)? {
         Scanned::Uses(uses) => Ok(Subject::Table {
             name,
             table: uses.table(sdk.build),
@@ -315,12 +338,9 @@ enum Answer {
 }
 
 fn fits_lines(entry: ChildEntry, args: &[String]) -> Result<Answer, String> {
-    let package = args.first().filter(|a| !a.starts_with("--")).map(Path::new);
-    let mut builds: Vec<&str> = args
-        .windows(2)
-        .filter(|pair| pair[0] == "--build")
-        .map(|pair| pair[1].as_str())
-        .collect();
+    let parsed = FITS_SPEC.parse(args)?;
+    let package = parsed.positionals().first().copied().map(Path::new);
+    let mut builds: Vec<&str> = parsed.values("--build").to_vec();
     if builds.is_empty() {
         builds.push("nightly");
     }
@@ -341,7 +361,12 @@ fn fits_lines(entry: ChildEntry, args: &[String]) -> Result<Answer, String> {
             println!("{}  made for", target.name);
             continue;
         }
-        match fit(&table.entries, &surface_of(&target)?) {
+        let game = uses_table::game_fingerprints_for(
+            project,
+            &target.build,
+            table.entries.iter().map(|e| e.id.as_str()),
+        )?;
+        match fits_with_game(&table.entries, surface_of(&target)?, &game) {
             Fit::Fits => println!("{}  fits", target.name),
             Fit::DoesNotFit(misfits) => {
                 all = false;
@@ -395,42 +420,51 @@ pub(crate) fn closest<'s>(old: &Surface, new: &'s Surface, id: &str) -> Option<R
 
 /// What moving the pin from the build the mod is pinned to to `to` (the current Nightly when
 /// `None`) breaks in this mod, item by item with the lines that use it; printed before `update`
-/// repins. A mod made for exactly one build is only named.
+/// repins: the build reported. A mod made for exactly one build is only named.
 pub(crate) fn update_report(
     entry: ChildEntry,
     root: &Path,
     to: Option<&str>,
-) -> Result<(), String> {
-    let manifest =
-        std::fs::read_to_string(root.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?;
-    let name = display_name(&manifest)?;
+) -> Result<Option<String>, String> {
+    let parsed = Manifest::read_file(&root.join(MANIFEST))?;
+    let name = parsed.name.clone();
     let exact_line = || {
         println!("{name} is made for exactly one build; its declarations are checked as it moves.")
     };
     // Known from the manifest: such a mod has no table to compare, so nothing is fetched for it.
-    let table: toml::Table = toml::from_str(&manifest).map_err(|e| format!("{MANIFEST}: {e}"))?;
-    if mod_source::mod_uses::exact(&table).is_some() {
+    if parsed.exact_build_reason().is_some() {
         exact_line();
-        return Ok(());
+        return Ok(None);
     }
     let old = ensure_sdk(root)?;
     let old_surface = surface_of(&old)?;
-    let uses = match uses_table::scan(entry, root, &old_surface)? {
+    let uses = match uses_table::scan_for_sdk(entry, root, &old)? {
         Scanned::Uses(uses) => uses,
         Scanned::Exact(_) => {
             exact_line();
-            return Ok(());
+            return Ok(None);
         }
         Scanned::Unread(why) => return Err(why),
     };
     let new = fetch_build(root, to.unwrap_or("nightly"))?;
     let new_surface = surface_of(&new)?;
+    let game =
+        uses_table::game_fingerprints_for(root, &new.build, uses.entries().map(|e| e.id.as_str()))?;
     let notes = migrate_notes(&build_notes(&new)?);
     print!(
         "{}",
-        report(&name, &old, &new, &uses, &old_surface, &new_surface, &notes)
+        report(
+            &name,
+            &old,
+            &new,
+            &uses,
+            old_surface,
+            new_surface,
+            &notes,
+            &game
+        )
     );
-    Ok(())
+    Ok(Some(new.build))
 }
 
 /// The change notes `sdk`'s `sdk.json` carries (`surface.notes`): those of the changes since the
@@ -465,9 +499,10 @@ fn report(
     old_surface: &Surface,
     new_surface: &Surface,
     notes: &std::collections::BTreeMap<String, String>,
+    game: &std::collections::BTreeMap<String, String>,
 ) -> String {
     let total = uses.items.len();
-    let misfits = match fit(uses.entries(), new_surface) {
+    let misfits = match fits_with_game(uses.entries(), new_surface, game) {
         Fit::Fits => vec![],
         Fit::DoesNotFit(misfits) => misfits,
     };
@@ -493,6 +528,7 @@ fn report(
             text.push_str(&format!("      {}\n", uses_table::place(&used.origin)));
         }
         if misfit.change == Change::Removed
+            && !mod_surface::uses::is_game_code_id(id)
             && let Some(record) = closest(old_surface, new_surface, id)
         {
             let names = if record.counterparts.is_empty() {
@@ -512,10 +548,25 @@ fn report(
 /// `check [--uses]` in a mod folder: `cargo check` for the host and for wasm32, the package
 /// rules, then what the mod uses of its pinned build (with `--uses`, each item and the line that
 /// brought it in).
-pub(crate) fn check_mod(entry: ChildEntry, args: &[String]) -> Result<(), String> {
+pub(crate) fn check_mod(entry: ChildEntry, show_uses: bool) -> Result<(), String> {
     let root = Path::new(".");
     let package = Package::read(root)?;
-    let cargo_toml = package.directory_files(root)?.remove("Cargo.toml");
+    let mut files = package.directory_files(root)?;
+    // Printed now, before the reference errors, the SDK fetch and `cargo check`
+    // below can return early: the warning is already computed, so it is never lost.
+    for warning in crate::check::renamed_folder_warnings(files.keys().map(String::as_str)) {
+        eprintln!("warning: {warning}");
+    }
+    let cargo_toml = files.remove("Cargo.toml");
+    let content = horizon_mod_package::Content::read(root, &package.manifest)?;
+    let report = horizon_mod_package::content::references::check(&content, &package.manifest)?;
+    let warnings = report.format_warnings();
+    if !warnings.is_empty() {
+        eprintln!("{warnings}");
+    }
+    if report.has_errors() {
+        return Err(report.format_errors());
+    }
     let code = package.manifest.native.is_some() || package.manifest.wasm.is_some();
     if !code {
         println!("{}: the package rules hold.", package.manifest.name);
@@ -523,7 +574,6 @@ pub(crate) fn check_mod(entry: ChildEntry, args: &[String]) -> Result<(), String
     }
     // The mod's `horizon-mod-api` is a path into `.horizon/sdk/`: fetch it before Cargo looks.
     let sdk = ensure_sdk(root)?;
-    let surface = surface_of(&sdk)?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     for target in [None, Some("wasm32-unknown-unknown")] {
         let mut command = Command::new(&cargo);
@@ -537,13 +587,13 @@ pub(crate) fn check_mod(entry: ChildEntry, args: &[String]) -> Result<(), String
             return Err(format!("cargo check for {on} failed"));
         }
     }
-    let uses = match uses_table::scan(entry, root, &surface)? {
+    let uses = match uses_table::scan_for_sdk(entry, root, &sdk)? {
         Scanned::Uses(uses) => {
             print!(
                 "{}",
                 uses_table::summary(&package.manifest.name, &uses, &sdk)
             );
-            if args.iter().any(|a| a == "--uses") {
+            if show_uses {
                 print!("{}", uses_table::list(&uses));
             }
             if package.manifest.native.is_some() && crate::sdk_fetch::game_tree(root)?.is_none() {
@@ -713,5 +763,49 @@ mod tests {
             closest(&old, &new, "hook:block_broken").map(|r| r.id),
             Some("hook:block_break")
         );
+    }
+
+    #[test]
+    fn hooks_reads_prepared_sdk_offline_and_refuses_missing_sdk_without_writing() {
+        let project = tempfile::tempdir().unwrap();
+        let surface_json = serde_json::to_vec(&surface(vec![hook(
+            "hook:living_damage_post",
+            "After a hit lands.",
+            &["LivingDamageEvent.Post"],
+        )]))
+        .unwrap();
+        let trust =
+            crate::sdk_fetch::tests::prepare_project_with_surface(project.path(), &surface_json);
+        let mut out = Vec::new();
+        hooks_in(
+            project.path(),
+            &["damage".into()],
+            |p| crate::sdk_fetch::prepared_sdk_with(&trust, p),
+            &mut out,
+        )
+        .unwrap();
+        let printed = String::from_utf8(out).unwrap();
+        assert!(printed.contains("hook:living_damage_post"), "{printed}");
+        assert!(printed.contains("After a hit lands."), "{printed}");
+
+        // Without a prepared SDK, hooks fails naming the preparation step without creating .horizon/sdk.
+        let missing = tempfile::tempdir().unwrap();
+        std::fs::write(
+            missing.path().join(MANIFEST),
+            "id = 'm'\nname = 'M'\nversion = '0.1.0'\napi = '0.2'\ncapabilities = ['registries']\n\
+             [native]\ngame = '26.3'\nhorizon = '0123456789abcdef0123456789abcdef01234567'\n\
+             mixins = '0123456789abcdef0123456789abcdef01234567'\n",
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let err = hooks_in(
+            missing.path(),
+            &["damage".into()],
+            |p| crate::sdk_fetch::prepared_sdk_with(&trust, p),
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(err.contains("cargo horizon-mod check"), "{err}");
+        assert!(!missing.path().join(".horizon").exists());
     }
 }

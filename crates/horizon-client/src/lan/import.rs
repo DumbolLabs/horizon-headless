@@ -376,12 +376,13 @@ struct Kept {
     body: Option<SavedBody>,
     other: Option<(
         Option<Tag>,
+        super::waypoints::Icon,
         Option<(String, [i32; 3])>,
         bool,
         Vec<String>,
         horizon_mod_runtime::attachments::Attachments,
     )>,
-    dimension: String,
+    dimension: horizon_core::LevelName,
 }
 
 impl Kept {
@@ -433,13 +434,14 @@ impl Kept {
             other: (!all).then(|| {
                 (
                     g.saved.clone(),
+                    g.waypoint_icon.clone(),
                     g.last_death.clone(),
                     g.seen_credits,
                     g.post_effects.clone(),
                     horizon_mod_runtime::attachments::Attachments::clone(&g.attachments),
                 )
             }),
-            dimension: g.dimension.clone(),
+            dimension: g.dimension,
         }
     }
 
@@ -493,6 +495,7 @@ impl Kept {
                     imported.fall_distance = mine.fall_distance;
                     imported.velocity = mine.velocity;
                     imported.impulse = mine.impulse;
+                    imported.spawn_extra_particles_on_fall = mine.spawn_extra_particles_on_fall;
                 }
                 if !has("health") {
                     imported.fire_ticks = mine.fire_ticks;
@@ -505,7 +508,8 @@ impl Kept {
             (Some(mine), None) => g.loaded_body = Some(mine),
             (None, _) => {}
         }
-        if let Some((saved, death, credits, post, attachments)) = self.other {
+        if let Some((saved, icon, death, credits, post, attachments)) = self.other {
+            g.waypoint_icon = icon;
             (g.saved, g.last_death, g.seen_credits, g.post_effects) = (saved, death, credits, post);
             g.attachments.replace_contents(attachments);
         }
@@ -580,6 +584,11 @@ pub fn import_player(
                 hub.guests[i].dimension
             ));
         }
+    }
+    // Without a position the record's dimension is discarded (`Kept` puts the held one back
+    // below), so it must not reach `apply`, which would intern its name for the process's life.
+    if !request.parts.contains(&"position") {
+        level.dimension.clear();
     }
     let kept = Kept::of(&hub.guests[i], &request.parts);
     // `apply` fills the slots a record holds and leaves the others as they are, which is right

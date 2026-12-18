@@ -12,19 +12,31 @@ pub mod connection;
 pub mod crypto;
 pub mod custom_book;
 pub mod entity_data;
+pub mod fixture;
 pub mod frame;
+pub mod general_entity;
 pub mod hash_ops;
 pub mod ids;
 pub mod item;
+pub mod map_custom_data;
 pub mod menu_extra;
 pub mod mod_list;
 pub mod packets;
 pub mod passage_sync;
 pub mod payload_negotiation;
+pub mod places;
+pub mod player_displacement;
 pub mod quiet;
 pub mod registry;
 mod resolver;
 pub use resolver::server_redirect;
+
+/// Resolves a Minecraft server host to socket addresses, including named or numeric IPv6 scopes.
+/// Status pings use this without performing an SRV lookup.
+pub fn resolve_server_addresses(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>> {
+    resolver::resolve_addresses(host, port)
+}
+
 pub mod rsa;
 pub mod secure_chat;
 pub mod server_status;
@@ -53,13 +65,18 @@ pub enum Direction {
     Serverbound,
 }
 
-/// A malformed or unsupported packet.
+/// A malformed or unsupported packet, or a failed connection. The second field
+/// classifies the failures callers act on; a unit variant costs no size, which
+/// matters here: `Error` rides in every recursive decode frame, and growing it
+/// overflowed `deeply_nested_bundles_still_decode`'s network stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error(pub String, Option<SizeRefusal>);
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SizeRefusal {
     Payload(packets::custom_payload::PayloadTooLarge),
     Frame(frame::FrameTooLarge),
+    /// The server's host name has no addresses (`ServerNameResolver.resolveAddress` empty).
+    UnknownHost,
 }
 impl Error {
     const TIMED_OUT: &str = "Timed out";
@@ -115,6 +132,33 @@ impl Error {
     }
     pub fn is_end_of_stream(&self) -> bool {
         self.0 == Self::END_OF_STREAM
+    }
+    /// A packet body's NBT that could not be read, named by its packet as vanilla's
+    /// `IdDispatchCodec.decode` names it ("Failed to decode packet '...'"), so the disconnect
+    /// says which packet carried it. Other decode errors keep their text.
+    pub fn in_packet(self, ids: &str, variant: &str) -> Self {
+        if !self.0.starts_with(buf::NBT_ERROR) {
+            return self;
+        }
+        let packet = buf::packet_label(ids, variant);
+        Self(
+            format!("Failed to decode packet '{packet}': {}", self.0),
+            self.1,
+        )
+    }
+    /// A host name that resolved to no address: vanilla's empty
+    /// `ServerNameResolver.resolveAddress`, which a join shows as
+    /// `disconnect.unknownHost` and the server list as `cannot_connect` (via
+    /// `ServerStatusPinger.onPingFailed`). `detail` is the resolver's message, for logs.
+    pub fn unknown_host(host: &str, detail: Option<&dyn std::fmt::Display>) -> Self {
+        let text = match detail {
+            Some(detail) => format!("Unknown host {host}: {detail}"),
+            None => format!("Unknown host {host}"),
+        };
+        Self(text, Some(SizeRefusal::UnknownHost))
+    }
+    pub fn is_unknown_host(&self) -> bool {
+        matches!(self.1, Some(SizeRefusal::UnknownHost))
     }
 }
 impl std::fmt::Display for Error {

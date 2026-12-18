@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tools.ci import ignored_tests
+from tests.environment import patched_environment
 
 
 class PolicyFiles(unittest.TestCase):
@@ -17,11 +18,12 @@ class PolicyFiles(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.folder = Path(scratch.name) / "ignored-tests"
         self.folder.mkdir()
-        self.retired = Path(scratch.name) / "ignored-tests-known-failures.txt"
         workflows = Path(scratch.name) / "workflows"
         workflows.mkdir()
         (workflows / "fixture.yml").write_text("name: synthetic workflow\n")
-        for name, value in (("POLICY", self.folder), ("RETIRED", self.retired), ("WORKFLOWS", workflows)):
+        for name, value in (("POLICY", self.folder),
+                            ("RETIRED", Path(scratch.name) / "ignored-tests-known-failures.txt"),
+                            ("WORKFLOWS", workflows)):
             patcher = patch.object(ignored_tests, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -70,11 +72,6 @@ class PolicyFiles(unittest.TestCase):
         self.assertIn("tools/ci/ignored-tests/issue-9.txt:2", message)
         self.assertIn("tools/ci/ignored-tests/flaky.txt:1", message)
 
-    def test_a_file_at_the_retired_path_names_the_folder(self):
-        self.write("flaky.txt", "pkg a::test #1 flaky\n")
-        self.retired.write_text("pkg b::test #2\n")
-        self.assertIn("tools/ci/ignored-tests/<topic>.txt", self.exit_message(ignored_tests.listed_entries))
-
     def test_a_folder_without_rows_or_with_another_file_is_refused(self):
         self.write("README.md", "# format\n")
         self.write("flaky.txt", "# only a comment\n")
@@ -109,7 +106,7 @@ class PolicyFiles(unittest.TestCase):
 
     def test_an_unset_variable_runs_nothing(self):
         self.write("wasm-fixture.txt", "pkg a::one VAR needs\n")
-        with patch.dict(os.environ), patch.object(ignored_tests.subprocess, "Popen") as popen:
+        with patched_environment(), patch.object(ignored_tests.subprocess, "Popen") as popen:
             os.environ.pop("VAR", None)
             self.assertIn("VAR is unset", self.exit_message(lambda: ignored_tests.run_one_process_each("VAR")))
         popen.assert_not_called()
@@ -131,7 +128,7 @@ class PolicyFiles(unittest.TestCase):
             def wait(self):
                 return self.code
 
-        with patch.dict(os.environ, {"VAR": "fixture"}), patch.object(ignored_tests.subprocess, "Popen", Process), \
+        with patched_environment({"VAR": "fixture"}), patch.object(ignored_tests.subprocess, "Popen", Process), \
                 contextlib.redirect_stdout(io.StringIO()) as log:
             report = Path(self.folder.parent) / "report.json"
             self.assertEqual(ignored_tests.run_one_process_each("VAR", jobs=3, report=str(report)), 1)

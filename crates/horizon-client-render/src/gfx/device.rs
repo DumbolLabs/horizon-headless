@@ -229,7 +229,7 @@ pub(crate) fn surface_format(
     ]
     .into_iter()
     .find(|f| formats.contains(f))
-    .or_else(|| formats.iter().copied().find(|f| !f.is_srgb()))
+    .or_else(|| formats.iter().copied().find(|f| !f.has_srgb_suffix()))
     .unwrap_or(default)
 }
 /// Whether a format with the adapter's `format` features takes every usage and flag the
@@ -335,16 +335,27 @@ async fn open_device_search(
     needs: surface_setup::DeviceNeeds,
     active_api: &std::sync::Mutex<GraphicsApi>,
 ) -> Result<Opened> {
+    let effective_api = api.with_env();
     let tries = device_search(
-        api.with_env(),
+        effective_api,
         std::env::consts::OS,
         // The machine's: the x64 build emulated on a Windows ARM64 PC has its GPU too (#7513).
         horizon_system::machine_arch(),
         wgpu_backend,
     );
+    // WGPU_BACKEND chooses the backend itself, so its choice is explicit for the guard.
+    let policy_api = if wgpu_backend {
+        GraphicsApi::Vulkan
+    } else {
+        effective_api
+    };
     let mut first = None;
     for (order, allow_cpu) in tries {
-        match open_device_with(&window, offscreen, &order, needs, allow_cpu, active_api).await {
+        match open_device_with(
+            &window, offscreen, &order, needs, allow_cpu, active_api, policy_api,
+        )
+        .await
+        {
             Ok(opened) => {
                 if let Some(first) = &first {
                     log::warn!(
@@ -460,6 +471,7 @@ async fn open_device_with(
     needs: surface_setup::DeviceNeeds,
     allow_cpu: bool,
     active_api: &std::sync::Mutex<GraphicsApi>,
+    policy_api: GraphicsApi,
 ) -> Result<Opened> {
     let mut failures = Vec::new();
     for (attempt, backends) in order.iter().copied().enumerate() {
@@ -475,7 +487,7 @@ async fn open_device_with(
             // whose driver hung (#16769).
             startup_step(format_args!("asking {name} for a graphics device"));
         }
-        match open_with_retry(backends, window, offscreen, needs, allow_cpu).await {
+        match open_with_retry(backends, window, offscreen, needs, allow_cpu, policy_api).await {
             Ok(opened) => return Ok(opened),
             Err(e) => failures.push(e),
         }
@@ -500,15 +512,24 @@ async fn open_with_retry(
     offscreen: bool,
     needs: surface_setup::DeviceNeeds,
     allow_cpu: bool,
+    policy_api: GraphicsApi,
 ) -> std::result::Result<Opened, String> {
-    match open_backend(backends, window, offscreen, false, needs, allow_cpu).await {
+    match open_backend(
+        backends, window, offscreen, false, needs, allow_cpu, policy_api,
+    )
+    .await
+    {
         Err(NoDevice::NoAdapter(hidden)) => {
             log::warn!(
                 "Horizon renderer: {} has no conformant adapter ({hidden}); asking again for the \
                  ones wgpu hides as non-conformant",
                 backends_name(backends)
             );
-            match open_backend(backends, window, offscreen, true, needs, allow_cpu).await {
+            match open_backend(
+                backends, window, offscreen, true, needs, allow_cpu, policy_api,
+            )
+            .await
+            {
                 Ok(opened) => {
                     let info = opened.adapter.get_info();
                     if is_broken_haswell_vulkan(&info) {
@@ -549,9 +570,41 @@ pub(crate) fn is_broken_haswell_vulkan(info: &wgpu::AdapterInfo) -> bool {
                 | 0x0d00..=0x0d2f // Haswell CRW (Crystal Well)
         ) || ["HSW", "Haswell"].iter().any(|tag| info.name.contains(tag)))
 }
+/// The NVIDIA driver branch below which Vulkan on Windows crashes in `nvoglv64.dll`
+/// shortly after the first frame on some cards (#18073, GeForce 920M on 425.31).
+const OLD_NVIDIA_VULKAN_MAJOR: u32 = 430;
+/// The driver branch (major version) in a Windows NVIDIA `driver_info` such as `425.31`.
+fn nvidia_driver_major(driver_info: &str) -> Option<u32> {
+    let version = driver_info.trim();
+    let version = version
+        .strip_prefix("NVIDIA")
+        .map(str::trim_start)
+        .unwrap_or(version);
+    let major = version.split('.').next()?;
+    (!major.is_empty() && major.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| major.parse().ok())
+        .flatten()
+}
+/// Whether `Auto` must skip this Vulkan adapter: on Windows, NVIDIA drivers older than
+/// branch 430 crash inside the driver after their first frame (#18073), which the game
+/// cannot catch. Another backend (DirectX 12) runs on the same driver; an explicit Vulkan
+/// choice is respected.
+pub(crate) fn skip_vulkan_for_old_nvidia(
+    api: GraphicsApi,
+    os: &str,
+    info: &wgpu::AdapterInfo,
+) -> bool {
+    api == GraphicsApi::Auto
+        && os == "windows"
+        && info.backend == wgpu::Backend::Vulkan
+        && info.vendor == 0x10de
+        && nvidia_driver_major(&info.driver_info)
+            .is_some_and(|major| major < OLD_NVIDIA_VULKAN_MAJOR)
+}
 /// Opens a device on `backends` alone: its surface, adapter and device, or what
 /// stopped it. `allow_nonconformant` is `open_with_retry`'s second try; a
-/// software adapter is taken only when `allow_cpu`.
+/// software adapter is taken only when `allow_cpu`. `policy_api` is `Auto` (or the
+/// explicit API with `WGPU_BACKEND` disabled) for the old NVIDIA Vulkan guard.
 async fn open_backend(
     backends: wgpu::Backends,
     window: &Arc<Window>,
@@ -559,22 +612,55 @@ async fn open_backend(
     allow_nonconformant: bool,
     needs: surface_setup::DeviceNeeds,
     allow_cpu: bool,
+    policy_api: GraphicsApi,
 ) -> std::result::Result<Opened, NoDevice> {
     let name = backends_name(backends);
+    let vulkan_req = (cfg!(not(target_os = "macos"))
+        && backends.with_env().contains(wgpu::Backends::VULKAN))
+    .then(crate::render_slots::vulkan_device::collect_once);
     let open = |dx12_compiler| {
-        wgpu::Instance::new(instance_descriptor(
-            backends,
-            Some(window),
-            allow_nonconformant,
-            dx12_compiler,
-        ))
+        let desc = instance_descriptor(backends, Some(window), allow_nonconformant, dx12_compiler);
+        if let Some(req) = vulkan_req
+            && !req.instance_extensions().is_empty()
+            && let Some(instance) = horizon_hdr::vulkan_interop::create_vulkan_instance(
+                &desc,
+                req.instance_extensions(),
+            )
+        {
+            return instance;
+        }
+        wgpu::Instance::new(desc)
     };
     let instance = open(wgpu::Dx12Compiler::Fxc);
-    let (surface, adapter) = match surface_and_adapter(&instance, window, offscreen).await {
+    let (surface, adapter) = match surface_and_adapter(
+        &instance,
+        window,
+        offscreen,
+        vulkan_req.and_then(|req| req.adapter_picker()),
+    )
+    .await
+    {
         Ok(found) => found,
         Err(NoDevice::Failed(e)) => return Err(NoDevice::Failed(format!("{name} surface: {e}"))),
         Err(NoDevice::NoAdapter(e)) => return Err(NoDevice::NoAdapter(format!("{name}: {e}"))),
     };
+    // NVIDIA's Windows Vulkan driver before branch 430 crashes inside nvoglv64.dll
+    // shortly after the first frame on some cards (#18073); skip it under Auto so
+    // DirectX 12 runs on the same driver instead of the game dying uncatchably.
+    let adapter_info = adapter.get_info();
+    if skip_vulkan_for_old_nvidia(policy_api, std::env::consts::OS, &adapter_info) {
+        log::warn!(
+            "Horizon renderer: skipping {} on Vulkan: NVIDIA driver {} is older than 430 and \
+             crashes in the driver; trying the next backend",
+            adapter_info.name,
+            adapter_info.driver_info.trim()
+        );
+        return Err(NoDevice::Failed(format!(
+            "Vulkan on {} with NVIDIA driver {} is too old and crashes in the driver; falling back",
+            adapter_info.name,
+            adapter_info.driver_info.trim()
+        )));
+    }
     // NoAdapter, so `open_with_retry` asks again: with the non-conformant
     // adapters shown, wgpu ranks a real GPU (hasvk on Ivy Bridge or Haswell)
     // above a software one. The second try's error is final either way.
@@ -644,15 +730,22 @@ async fn open_backend(
         let others = instance.enumerate_adapters(wgpu::Backends::all()).await;
         let choices: Vec<_> = others
             .iter()
-            .map(|other| AdapterChoice {
-                kind: other.get_info().device_type,
-                presents: surface
-                    .as_ref()
-                    .is_some_and(|s| !s.get_capabilities(other).formats.is_empty()),
-                tried: tried.contains(&other.get_info()),
+            .map(|other| {
+                let info = other.get_info();
+                AdapterChoice {
+                    kind: info.device_type,
+                    presents: surface
+                        .as_ref()
+                        .is_none_or(|s| !s.get_capabilities(other).formats.is_empty()),
+                    tried: tried.contains(&info)
+                        || skip_vulkan_for_old_nvidia(policy_api, std::env::consts::OS, &info),
+                }
             })
             .collect();
-        let Some(next) = pick_adapter(&choices, allow_cpu) else {
+        let next = (tried.len() < others.len())
+            .then(|| pick_adapter(&choices, allow_cpu))
+            .flatten();
+        let Some(next) = next else {
             log::warn!(
                 "Horizon renderer: skipping {} on {name}: {what} ({why}), and no other {name} \
                  adapter can stand in",
@@ -671,16 +764,13 @@ async fn open_backend(
         );
     }
 }
-/// Whether `open_backend` tries another adapter of the backend after `failure`; otherwise the
-/// failure ends the backend. One that can't present to the window gives way (#13493). One whose
-/// device failed to open gives way only on the search's last, software-allowed try:
-/// `request_adapter` hands back the same GPU there, and DirectX 12 tries no other backend
-/// (`device_search`), so without this WARP never stands in for a GPU whose DirectX 12 device
-/// fails to open (#18291).
-fn gives_way(failure: &AdapterFailure, allow_cpu: bool) -> bool {
+/// Whether `open_backend` tries another untried adapter of the backend after `failure`.
+/// One that can't present gives way (#13493), and one whose device failed to open also gives
+/// way so a working integrated GPU (or WARP when `allow_cpu` is true, #18291) can stand in
+/// without looping (`tried` tracks failed adapters).
+fn gives_way(failure: &AdapterFailure, _allow_cpu: bool) -> bool {
     match failure {
-        AdapterFailure::CannotPresent(_) => true,
-        AdapterFailure::Failed(_) => allow_cpu,
+        AdapterFailure::CannotPresent(_) | AdapterFailure::Failed(_) => true,
     }
 }
 /// A surface for `window` (none `offscreen`) and the adapter `open_backend`
@@ -690,6 +780,7 @@ async fn surface_and_adapter(
     instance: &wgpu::Instance,
     window: &Arc<Window>,
     offscreen: bool,
+    adapter_picker: Option<crate::render_slots::vulkan_device::PickAdapterFn>,
 ) -> std::result::Result<(Option<wgpu::Surface<'static>>, wgpu::Adapter), NoDevice> {
     let surface = if offscreen {
         None
@@ -700,6 +791,24 @@ async fn surface_and_adapter(
                 .map_err(|e| NoDevice::Failed(e.to_string()))?,
         )
     };
+    if let Some(picker) = adapter_picker
+        && let Some(raw_inst) = horizon_hdr::vulkan_interop::instance_raw_handle(instance)
+        && let Some(target_phys) = picker(raw_inst)
+    {
+        let adapters = instance.enumerate_adapters(wgpu::Backends::VULKAN).await;
+        if let Some(picked) = adapters.into_iter().find(|candidate| {
+            horizon_hdr::vulkan_interop::adapter_physical_device(candidate) == Some(target_phys)
+                && surface
+                    .as_ref()
+                    .is_none_or(|s| !s.get_capabilities(candidate).formats.is_empty())
+        }) {
+            return Ok((surface, picked));
+        }
+        log::warn!(
+            "Horizon Vulkan interop: adapter picker returned VkPhysicalDevice {target_phys:#x}, \
+             which matched no compatible Vulkan adapter; falling back to default selection"
+        );
+    }
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -733,7 +842,7 @@ async fn open_dxc(
         return None;
     };
     let instance = open(dx12_compiler::dxc(&dll));
-    let why = match surface_and_adapter(&instance, window, offscreen).await {
+    let why = match surface_and_adapter(&instance, window, offscreen, None).await {
         Ok((surface, adapter)) if dx12_compiler::same_adapter(fxc, &adapter.get_info()) => {
             log::info!(
                 "Horizon renderer: DirectX 12 compiles shaders with DXC ({}) on this {:?}",
@@ -763,18 +872,182 @@ const NO_GPU_DRIVER: &str = "No Metal graphics device found";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon needs the Vulkan loader \
      (libvulkan.so.1) and a Vulkan driver for your GPU (Mesa's, or NVIDIA's), or OpenGL through EGL";
+
+/// Privacy-safe JSON diagnostic report for `--gpu-diag`: enumerates wgpu adapters,
+/// downlevel capabilities, limits, and host CPU/RAM without user paths or hostnames.
+pub fn gpu_diag_json() -> String {
+    let machine = horizon_system::Machine::detect();
+    let ram = horizon_system::ram_bytes();
+    let workers = horizon_threads::worker_count();
+    let instance = wgpu::Instance::new(instance_descriptor(
+        wgpu::Backends::all(),
+        None,
+        true,
+        wgpu::Dx12Compiler::Fxc,
+    ));
+    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let adapter_entries: Vec<serde_json::Value> = adapters
+        .iter()
+        .map(|adapter| {
+            let info = adapter.get_info();
+            let limits = adapter.limits();
+            let downlevel = adapter.get_downlevel_capabilities();
+            let features = adapter.features();
+            serde_json::json!({
+                "name": info.name,
+                "vendor": info.vendor,
+                "device": info.device,
+                "device_type": format!("{:?}", info.device_type),
+                "backend": format!("{:?}", info.backend),
+                "driver": info.driver,
+                "driver_info": info.driver_info,
+                "supports_timestamps": features.contains(wgpu::Features::TIMESTAMP_QUERY),
+                "downlevel_flags": format!("{:?}", downlevel.flags),
+                "limits": {
+                    "max_texture_dimension_2d": limits.max_texture_dimension_2d,
+                    "max_texture_array_layers": limits.max_texture_array_layers,
+                    "max_storage_buffers_per_shader_stage": limits.max_storage_buffers_per_shader_stage,
+                    "max_storage_textures_per_shader_stage": limits.max_storage_textures_per_shader_stage,
+                    "max_compute_invocations_per_workgroup": limits.max_compute_invocations_per_workgroup,
+                    "max_buffer_size": limits.max_buffer_size,
+                    "max_storage_buffer_binding_size": limits.max_storage_buffer_binding_size,
+                }
+            })
+        })
+        .collect();
+
+    let report = serde_json::json!({
+        "system": {
+            "os": machine.os,
+            "arch": machine.arch,
+            "cpu_threads": machine.threads,
+            "cpu_cores": machine.cores,
+            "workers": workers,
+            "ram_bytes": ram,
+        },
+        "adapters": adapter_entries,
+    });
+    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AdapterFailure, gives_way};
-    /// #18291: on DirectX 12's software-allowed last try a GPU whose device fails to open gives way
-    /// to another adapter (WARP); on the GPU tries it ends the backend as before. One that can't
-    /// present always gives way (#13493).
+    use super::{
+        AdapterChoice, AdapterFailure, gives_way, gpu_diag_json, pick_adapter,
+        skip_vulkan_for_old_nvidia,
+    };
+    /// On a hybrid system, a GPU whose device fails to open (or can't present) gives way to an
+    /// untried hardware adapter (iGPU) on the same backend, or to WARP when `allow_cpu` is true.
+    /// Already-tried adapters are skipped so the search cannot loop.
     #[test]
-    fn a_device_that_fails_to_open_gives_way_only_on_the_software_try() {
-        let failed = || AdapterFailure::Failed("E_INVALIDARG".into());
-        assert!(gives_way(&failed(), true));
-        assert!(!gives_way(&failed(), false));
+    fn failed_or_non_presenting_adapter_gives_way_without_retrying_itself() {
+        let failed = AdapterFailure::Failed("E_INVALIDARG".into());
+        assert!(gives_way(&failed, true));
+        assert!(gives_way(&failed, false));
         let cannot_present = AdapterFailure::CannotPresent("no formats".into());
         assert!(gives_way(&cannot_present, false));
+
+        // Discrete GPU failed (`tried = true`), integrated GPU untried -> picks iGPU.
+        let choices = [
+            AdapterChoice {
+                kind: wgpu::DeviceType::DiscreteGpu,
+                presents: true,
+                tried: true,
+            },
+            AdapterChoice {
+                kind: wgpu::DeviceType::IntegratedGpu,
+                presents: true,
+                tried: false,
+            },
+        ];
+        assert_eq!(pick_adapter(&choices, false), Some(1));
+
+        // Only tried dGPU and a CPU adapter when `allow_cpu = false` -> returns None.
+        let no_other_hw = [
+            AdapterChoice {
+                kind: wgpu::DeviceType::DiscreteGpu,
+                presents: true,
+                tried: true,
+            },
+            AdapterChoice {
+                kind: wgpu::DeviceType::Cpu,
+                presents: true,
+                tried: false,
+            },
+        ];
+        assert_eq!(pick_adapter(&no_other_hw, false), None);
+        assert_eq!(pick_adapter(&no_other_hw, true), Some(1));
+    }
+
+    #[test]
+    fn auto_skips_vulkan_on_old_windows_nvidia_drivers() {
+        use crate::graphics::GraphicsApi;
+        let info = |vendor, backend, driver_info: &str| wgpu::AdapterInfo {
+            name: "GeForce 920M".into(),
+            vendor,
+            device: 0x134b,
+            device_type: wgpu::DeviceType::DiscreteGpu,
+            device_pci_bus_id: String::new(),
+            driver: "NVIDIA".into(),
+            driver_info: driver_info.into(),
+            backend,
+            subgroup_min_size: 0,
+            subgroup_max_size: 0,
+            transient_saves_memory: None,
+            limit_bucket: None,
+        };
+        let vk = |driver_info: &str| info(0x10de, wgpu::Backend::Vulkan, driver_info);
+        // #18073: 425.31 crashes in nvoglv64.dll after the first frame; Auto moves on to DX12.
+        assert!(skip_vulkan_for_old_nvidia(
+            GraphicsApi::Auto,
+            "windows",
+            &vk("425.31")
+        ));
+        assert!(skip_vulkan_for_old_nvidia(
+            GraphicsApi::Auto,
+            "windows",
+            &vk("398.36")
+        ));
+        // An explicit Vulkan choice, other drivers and other systems keep Vulkan.
+        assert!(!skip_vulkan_for_old_nvidia(
+            GraphicsApi::Vulkan,
+            "windows",
+            &vk("425.31")
+        ));
+        assert!(!skip_vulkan_for_old_nvidia(
+            GraphicsApi::Auto,
+            "linux",
+            &vk("425.31")
+        ));
+        for driver_info in ["430.00", "457.51", "566.14", "", "unknown"] {
+            assert!(
+                !skip_vulkan_for_old_nvidia(GraphicsApi::Auto, "windows", &vk(driver_info)),
+                "{driver_info}"
+            );
+        }
+        assert!(skip_vulkan_for_old_nvidia(
+            GraphicsApi::Auto,
+            "windows",
+            &vk("NVIDIA 425.31")
+        ));
+        // Only NVIDIA's Vulkan adapter.
+        assert!(!skip_vulkan_for_old_nvidia(
+            GraphicsApi::Auto,
+            "windows",
+            &info(0x8086, wgpu::Backend::Vulkan, "425.31")
+        ));
+        assert!(!skip_vulkan_for_old_nvidia(
+            GraphicsApi::Auto,
+            "windows",
+            &info(0x10de, wgpu::Backend::Dx12, "425.31")
+        ));
+    }
+
+    #[test]
+    fn gpu_diag_json_is_valid_and_contains_system_and_adapters() {
+        let json = gpu_diag_json();
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid diag JSON");
+        assert!(parsed.get("system").is_some());
+        assert!(parsed["adapters"].is_array());
     }
 }

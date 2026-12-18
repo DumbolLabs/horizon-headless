@@ -45,7 +45,7 @@ fn content_recipe_is_indexed() {
 #[test]
 fn content_recipe_unlocks_and_appears_in_book() {
     let root = content_recipe_root("unlock", CONTENT_RECIPE);
-    let items = crate::items::Items::for_tests(HashMap::new());
+    let items = crate::crafting::tests::registry(&["flint", "stick"]);
     let recipes = Recipes::load(
         &root,
         &items,
@@ -79,7 +79,7 @@ fn content_recipe_unlocks_and_appears_in_book() {
 fn content_recipe_condition_gates_crafting_and_index() {
     let recipe = r#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:flint"],"result":{"id":"minecraft:stick"},"neoforge:conditions":[{"type":"neoforge:not","value":{"type":"neoforge:true"}}]}"#;
     let root = content_recipe_root("condition", recipe);
-    let items = crate::items::Items::for_tests(HashMap::new());
+    let items = crate::crafting::tests::registry(&["flint", "stick"]);
     let recipes = Recipes::load(
         &root,
         &items,
@@ -106,7 +106,7 @@ fn overlay_replaces_content_recipe_in_crafting_and_index() {
     let replacement = br#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:flint"],"result":{"id":"minecraft:torch"}}"#;
     let files = [("recipe/example:test".to_owned(), vec![replacement.to_vec()])];
     let overlay = PackOverlay::new(&files);
-    let items = crate::items::Items::for_tests(HashMap::new());
+    let items = crate::crafting::tests::registry(&["flint", "stick", "torch"]);
     let recipes = Recipes::load(
         &root,
         &items,
@@ -577,6 +577,8 @@ fn tab_after(packet: &RecipeBookAdd, category: Category) -> Vec<String> {
             item: &item_name,
             category: &category_name,
             tag: &tags,
+            dye: None,
+            stack: None,
         },
     );
     let mut client = ClientBook::default();
@@ -622,6 +624,8 @@ fn names<'a>(tags: &'a dyn Fn(&str) -> Vec<String>) -> PacketNames<'a> {
         item: &item_name,
         category: &category_name,
         tag: tags,
+        dye: None,
+        stack: None,
     }
 }
 #[test]
@@ -864,6 +868,8 @@ fn an_entry_of_a_category_this_client_lacks_changes_nothing() {
             item: &item_name,
             category: &no_category,
             tag: &tags,
+            dye: None,
+            stack: None,
         },
     );
     assert_eq!(book.entries.len(), 3);
@@ -1060,4 +1066,551 @@ fn custom_server_crafting_recipe_is_shown_and_searchable() {
     assert!(!book.collection_matches(&[custom_index], "rod", &lines));
     assert!(book.collection_matches(&[custom_index], "minecraft:blaze", &lines));
     assert!(!book.collection_matches(&[custom_index], "iron", &lines));
+}
+
+/// A server's stonecutter choices (#21322): every choice stays, in the
+/// server's order, with its input named and its result resolved; one whose
+/// result this client has no name for keeps its place as air.
+#[test]
+fn a_servers_stonecutter_choices_keep_their_order_and_results() {
+    use horizon_protocol::item::Stack;
+    let tags = |tag: &str| match tag {
+        "minecraft:explosives" => vec!["minecraft:tnt".to_owned()],
+        _ => Vec::new(),
+    };
+    let choices = [
+        (
+            HolderSet::Items(vec![3]),
+            SlotDisplay::ItemStack(Stack::new(2, 4)),
+        ),
+        (HolderSet::Items(vec![0]), SlotDisplay::Item(99)),
+        (
+            HolderSet::Tag("minecraft:explosives".into()),
+            SlotDisplay::Item(1),
+        ),
+    ];
+    let stack = |sent: &horizon_protocol::item::Stack| {
+        item_name(sent.item).map(|n| ItemStack::new(&n, sent.count as u32))
+    };
+    let table = names(&tags).stonecutting(&choices, true, &stack);
+    let shown: Vec<_> = table
+        .iter()
+        .map(|r| {
+            (
+                r.input.order.clone(),
+                r.result.item.to_string(),
+                r.result.count,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                vec!["minecraft:diamond".to_owned()],
+                "minecraft:stick".into(),
+                4
+            ),
+            (vec!["minecraft:tnt".to_owned()], "minecraft:air".into(), 0),
+            (
+                vec!["minecraft:tnt".to_owned()],
+                "minecraft:piston".into(),
+                1
+            ),
+        ]
+    );
+}
+
+/// An older Horizon server names a data pack's `#explosives` by its bare
+/// path: the client reads it as `minecraft:explosives`, as an id (#21322).
+#[test]
+fn a_bare_stonecutter_tag_name_is_minecrafts() {
+    let tags = |tag: &str| match tag {
+        "minecraft:explosives" => vec!["minecraft:tnt".to_owned()],
+        _ => Vec::new(),
+    };
+    let choices = [(HolderSet::Tag("explosives".into()), SlotDisplay::Item(1))];
+    let table = names(&tags).stonecutting(&choices, true, &|_| None);
+    assert_eq!(table[0].input.order, ["minecraft:tnt"]);
+}
+
+/// A result sent as a whole stack keeps its components for the grid's icon
+/// (#21322): the connection decodes it, not just its item and count.
+#[test]
+fn a_stonecutter_result_stack_keeps_what_the_connection_decodes() {
+    use horizon_protocol::item::Stack;
+    let tags = |_: &str| Vec::new();
+    let choices = [(
+        HolderSet::Items(vec![3]),
+        SlotDisplay::ItemStack(Stack::new(2, 1)),
+    )];
+    let decoded = |sent: &Stack| {
+        let mut stack = ItemStack::new(&item_name(sent.item)?, sent.count as u32);
+        stack.damage = 5;
+        Some(stack)
+    };
+    let table = names(&tags).stonecutting(&choices, true, &decoded);
+    assert_eq!(
+        (&*table[0].result.item, table[0].result.damage),
+        ("minecraft:stick", 5)
+    );
+}
+
+/// A result stack the connection cannot decode still shows its item and
+/// count, not air (#21322).
+#[test]
+fn an_undecodable_stonecutter_result_shows_its_item() {
+    use horizon_protocol::item::Stack;
+    let tags = |_: &str| Vec::new();
+    let choices = [(
+        HolderSet::Items(vec![3]),
+        SlotDisplay::ItemStack(Stack::new(2, 3)),
+    )];
+    let table = names(&tags).stonecutting(&choices, true, &|_| None);
+    assert_eq!(
+        (&*table[0].result.item, table[0].result.count),
+        ("minecraft:stick", 3)
+    );
+}
+
+/// #21435: a remote session's known recipes are the server-confirmed
+/// displays: confirmed entries know their recipe (qualified or bare),
+/// unconfirmed and unknown ones do not.
+#[test]
+fn a_remote_book_knows_only_its_confirmed_recipes() {
+    use crate::menu::KnownRecipes;
+    let entry = |id: &str, display_id: i32| Entry {
+        id: id.to_string(),
+        display_id,
+        category: Category::CraftingMisc,
+        group: None,
+        display: Display::Shapeless(vec![]),
+        result: ItemStack::new("minecraft:stick", 4),
+        variants: Vec::new(),
+        stacks: Vec::new(),
+    };
+    let mut book = Book {
+        entries: vec![entry("minecraft:stick", 0), entry("minecraft:torch", 1)],
+        confirmed: [0].into_iter().collect(),
+        ..Default::default()
+    };
+    assert!(book.knows("minecraft:stick"));
+    assert!(book.knows("stick"), "bare names qualify as in Settings");
+    assert!(!book.knows("minecraft:torch"), "unconfirmed display");
+    assert!(!book.knows("minecraft:apple"), "unknown recipe");
+    book.unconfirm(0);
+    assert!(!book.knows("minecraft:stick"), "unconfirmed by the server");
+}
+
+#[test]
+fn dyed_slot_display_colours_preview_from_effective_dye_component() {
+    use horizon_protocol::item::Stack;
+    let item = |id: i32| match id {
+        0 => Some("minecraft:leather_helmet".to_owned()),
+        1 => Some("test:crimson_pigment".to_owned()),
+        2 => Some("minecraft:stick".to_owned()),
+        3 => Some("minecraft:red_dye".to_owned()),
+        _ => None,
+    };
+    let dye = |id: &str| match id {
+        "test:crimson_pigment" | "minecraft:red_dye" => Some("red"),
+        _ => None,
+    };
+    // Stack 10: stick patched with minecraft:dye = "blue";
+    // Stack 11: red_dye with !minecraft:dye removal patch.
+    let stack = |sent: &Stack| match sent.item {
+        10 => {
+            let mut s = ItemStack::new("minecraft:stick", 1);
+            s.data_mut()
+                .set_other("minecraft:dye", Some(Tag::String("blue".into())));
+            Some(s)
+        }
+        11 => {
+            let mut s = ItemStack::new("minecraft:red_dye", 1);
+            s.data_mut()
+                .set_other("!minecraft:dye", Some(Tag::Compound(Default::default())));
+            Some(s)
+        }
+        _ => None,
+    };
+    let tags = |_: &str| Vec::new();
+    let packet_names = PacketNames {
+        item: &item,
+        category: &category_name,
+        tag: &tags,
+        dye: Some(&dye),
+        stack: Some(&stack),
+    };
+    let dye_display = SlotDisplay::Composite(vec![
+        SlotDisplay::Item(1),                      // unusually named dye -> red
+        SlotDisplay::ItemStack(Stack::new(10, 1)), // patched dye -> blue
+        SlotDisplay::ItemStack(Stack::new(11, 1)), // removed dye -> white
+        SlotDisplay::Item(2),                      // no dye component -> white
+    ]);
+    let entry = RecipeBookEntry {
+        id: 42,
+        display: RecipeDisplay::Shapeless {
+            ingredients: vec![SlotDisplay::Item(0), dye_display.clone()],
+            result: SlotDisplay::Dyed {
+                dye: Box::new(dye_display),
+                target: Box::new(SlotDisplay::Item(0)),
+            },
+            station: SlotDisplay::Item(0),
+        },
+        group: 0,
+        category: 1,
+        requirements: None,
+        flags: 0,
+    };
+    let FromPacket::Shown(shown, _) = entry_from_packet(&entry, &packet_names) else {
+        panic!("expected dyed entry to be shown");
+    };
+    let colors: Vec<Option<i32>> = shown
+        .results()
+        .iter()
+        .map(|s| s.data().and_then(|d| d.dyed_color))
+        .collect();
+    assert_eq!(
+        colors,
+        vec![
+            Some(0xB02E26), // red (from default component on unusually named item)
+            Some(0x3C44AA), // blue (from minecraft:dye patch)
+            Some(0xF9FFFE), // white (!minecraft:dye removal patch)
+            Some(0xF9FFFE), // white (absent minecraft:dye component)
+        ]
+    );
+}
+
+#[test]
+fn special_dye_book_display_reads_effective_dye_component() {
+    use crate::crafting::{Special, Template};
+    use crate::items::ItemInfo;
+
+    let mut items = Items::empty();
+    let infos = std::sync::Arc::make_mut(&mut items.items);
+    infos.insert(
+        "test:crimson_pigment".into(),
+        ItemInfo {
+            dye: Some("red".into()),
+            ..ItemInfo::default()
+        },
+    );
+    infos.insert(
+        "minecraft:red_dye".into(),
+        ItemInfo {
+            dye: Some("red".into()),
+            ..ItemInfo::default()
+        },
+    );
+
+    let mut patched_blue = ItemStack::new("minecraft:stick", 1);
+    patched_blue
+        .data_mut()
+        .set_other("minecraft:dye", Some(Tag::String("blue".into())));
+    let mut removed_dye = ItemStack::new("minecraft:red_dye", 1);
+    removed_dye
+        .data_mut()
+        .set_other("!minecraft:dye", Some(Tag::Compound(Default::default())));
+
+    let mut dye_ingredient = Ingredient::of(vec![
+        "test:crimson_pigment".into(),
+        "minecraft:stick".into(),
+        "minecraft:red_dye".into(),
+        "minecraft:feather".into(),
+    ]);
+    dye_ingredient.shown = Some(vec![
+        ItemStack::new("test:crimson_pigment", 1),
+        patched_blue,
+        removed_dye,
+        ItemStack::new("minecraft:feather", 1),
+    ]);
+
+    let special = Special::Dye {
+        target: Ingredient::of(vec!["minecraft:leather_helmet".into()]),
+        dye: dye_ingredient,
+        result: Template {
+            item: Some("minecraft:leather_helmet".into()),
+            count: 1,
+            damage: 0,
+            extra: None,
+            components: None,
+        },
+    };
+    let displays = special.book_displays(&items);
+    assert_eq!(displays.len(), 1);
+    let colors: Vec<Option<i32>> = displays[0]
+        .variants
+        .iter()
+        .map(|s| s.data().and_then(|d| d.dyed_color))
+        .collect();
+    assert_eq!(
+        colors,
+        vec![
+            Some(0xB02E26), // red (unusually named dye item)
+            Some(0x3C44AA), // blue (minecraft:dye patch)
+            Some(0xF9FFFE), // white (!minecraft:dye removal patch)
+            Some(0xF9FFFE), // white (no minecraft:dye component)
+        ]
+    );
+}
+
+#[test]
+fn the_pad_recipe_view_reads_a_book_by_stable_key() {
+    use crate::menu::place::Stacked;
+    let ingredient = Ingredient::of(vec!["minecraft:stick".to_owned()]);
+    let entry = |display: i32| Entry {
+        id: "minecraft:torch".into(),
+        display_id: display,
+        category: Category::CraftingMisc,
+        group: None,
+        display: Display::Shapeless(vec![ingredient.clone()]),
+        result: ItemStack::new("minecraft:torch", 1),
+        variants: Vec::new(),
+        stacks: Vec::new(),
+    };
+    let mut book = Book {
+        entries: vec![entry(3), entry(4)],
+        ..Book::default()
+    };
+    book.placements.insert(
+        "minecraft:torch".into(),
+        Placement::of(vec![Some(ingredient)], None),
+    );
+    let key = RecipeBookView::new(Some(&book)).key(1).unwrap();
+    assert_eq!(
+        key,
+        RecipeKey {
+            id: "minecraft:torch".into(),
+            display: 4
+        }
+    );
+    assert_eq!(RecipeBookView::new(Some(&book)).index_of(&key), Some(1));
+    // A book rebuilt without the recipe has no place for the key.
+    assert_eq!(RecipeBookView::new(None).index_of(&key), None);
+    // What the entry makes comes from the book; a missing entry makes nothing.
+    let view = RecipeBookView::new(Some(&book));
+    assert_eq!(
+        view.results(1).to_vec(),
+        vec![ItemStack::new("minecraft:torch", 1)]
+    );
+    assert!(view.results(9).is_empty());
+    // Craftable counts the stock; without stock there is no answer.
+    assert_eq!(view.craftable(0), None);
+    let mut stock = Stacked::default();
+    assert_eq!(view.with_stock(stock.clone()).craftable(0), Some(false));
+    stock.account(&std::sync::Arc::from("minecraft:stick"), 1);
+    assert_eq!(
+        RecipeBookView::new(Some(&book))
+            .with_stock(stock)
+            .craftable(0),
+        Some(true)
+    );
+}
+
+/// A server recipe result sent as `SlotDisplay::ItemStack` with custom
+/// components (custom name, lore, custom model data) keeps its components in
+/// the recipe-book preview, in the ghost result slot, and in recipe-book search
+/// — even when it overrides an existing vanilla recipe at the same display id
+/// and ingredients (#21971). Plain component-free results still match
+/// `same_recipe` (even with cached `wire` bytes).
+#[test]
+fn server_recipe_result_preserves_components_in_preview_ghost_and_search() {
+    use horizon_core::nbt::Tag;
+    use horizon_protocol::item::Stack;
+
+    let mut book = local_book();
+    let tags = |_: &str| Vec::new();
+    let base_names = names(&tags);
+
+    // Build a custom-component result stack for display_id 12 (which matches
+    // the local vanilla `minecraft:stick` shapeless gunpowder recipe in `local_book()`).
+    let mut custom_result = ItemStack::new("minecraft:stick", 1);
+    custom_result.data_mut().custom_name = Some(Tag::String("Buttons Hub".into()));
+    custom_result.data_mut().set_other(
+        "minecraft:lore",
+        Some(Tag::List(vec![Tag::String(
+            "Opens the control panel".into(),
+        )])),
+    );
+    custom_result.data_mut().set_other(
+        "minecraft:item_model",
+        Some(Tag::String("demo:buttons_hub".into())),
+    );
+
+    let mut packet = packet_entry(12, 2, 3);
+    if let RecipeDisplay::Shapeless { result, .. } = &mut packet.display {
+        *result = SlotDisplay::ItemStack(Stack::new(2, 1));
+    }
+
+    let decode_custom = |_sent: &Stack| Some(custom_result.clone());
+    book.use_server_entries(
+        &[packet.clone()],
+        &PacketNames {
+            item: base_names.item,
+            category: base_names.category,
+            tag: base_names.tag,
+            dye: base_names.dye,
+            stack: Some(&decode_custom),
+        },
+    );
+
+    // The server entry replaced the plain local entry rather than being dropped by `same_recipe`.
+    let entry_index = book.entry_of_display(12).expect("display 12 exists");
+    let entry = &book.entries[entry_index];
+    assert_eq!(entry.result.custom_name().as_deref(), Some("Buttons Hub"));
+    assert_eq!(
+        entry
+            .result
+            .data()
+            .and_then(|d| d.other("minecraft:item_model")),
+        Some(&Tag::String("demo:buttons_hub".into()))
+    );
+
+    // Ghost result slot preserves all decoded components.
+    let items = Items::empty();
+    let ghost = book.ghost(entry, BookType::Crafting, 3, true, &items);
+    let result_slot = ghost
+        .iter()
+        .find(|slot| slot.target == GhostTarget::Result)
+        .expect("ghost result slot");
+    assert_eq!(result_slot.items, vec![custom_result.clone()]);
+
+    // Recipe-book search matches the custom name and lore via `item_tooltip::lines`.
+    let enchantments = crate::enchant::Enchantments::default();
+    let tooltip = |stack: &ItemStack| {
+        crate::item_tooltip::lines(
+            stack,
+            None,
+            &crate::item_tooltip::NoAttributeListener,
+            &enchantments,
+            &|k| Some(k.to_owned()),
+            &|_| None,
+        )
+    };
+    assert!(book.collection_matches(&[entry_index], "buttons hub", &tooltip));
+    assert!(book.collection_matches(&[entry_index], "control panel", &tooltip));
+    assert!(!book.collection_matches(&[entry_index], "unrelated", &tooltip));
+
+    // A plain component-free stack (even with cached empty wire metadata) still
+    // matches `same_recipe` and keeps the local entry confirmed.
+    let mut plain_book = local_book();
+    let mut plain_with_wire = ItemStack::new("minecraft:stick", 1);
+    let snapshot = plain_with_wire.clone();
+    plain_with_wire.data_mut().wire =
+        crate::item_data::Wire::new(snapshot, std::sync::Arc::from([]));
+    let decode_plain = |_sent: &Stack| Some(plain_with_wire.clone());
+    plain_book.use_server_entries(
+        &[packet],
+        &PacketNames {
+            item: base_names.item,
+            category: base_names.category,
+            tag: base_names.tag,
+            dye: base_names.dye,
+            stack: Some(&decode_plain),
+        },
+    );
+    assert_eq!(plain_book.confirmed_ids("minecraft:stick").as_ref(), &[12]);
+}
+
+/// `SlotDisplay::WithAnyPotion` expands into the potion-bearing result stacks
+/// matching local `Imbue` (tipped-arrow) recipes, so a matching server entry
+/// keeps the local entry (including its lingering-potion ingredient stacks) and
+/// confirms its server display id.
+#[test]
+fn server_with_any_potion_display_matches_local_imbue_variants() {
+    use horizon_protocol::item::Stack;
+
+    let potions: Vec<ItemStack> = crate::brewing::POTIONS
+        .iter()
+        .map(|p| {
+            ItemStack::new("minecraft:tipped_arrow", 8).with_potion(&format!("minecraft:{}", p.id))
+        })
+        .collect();
+    let lingering: Vec<ItemStack> = crate::brewing::POTIONS
+        .iter()
+        .map(|p| {
+            ItemStack::new("minecraft:lingering_potion", 1)
+                .with_potion(&format!("minecraft:{}", p.id))
+        })
+        .collect();
+    let cells: Vec<Option<Ingredient>> = (0..9)
+        .map(|i| {
+            Some(ing(&[if i == 4 {
+                "minecraft:lingering_potion"
+            } else {
+                "minecraft:arrow"
+            }]))
+        })
+        .collect();
+    let mut book = Book {
+        entries: vec![Entry {
+            id: "minecraft:tipped_arrow".into(),
+            display_id: 40,
+            category: Category::CraftingEquipment,
+            group: None,
+            display: Display::Shaped {
+                width: 3,
+                height: 3,
+                cells,
+            },
+            result: potions[0].clone(),
+            variants: potions.clone(),
+            stacks: vec![(4, lingering.clone())],
+        }],
+        ..Book::default()
+    };
+
+    let packet = RecipeBookEntry {
+        id: 40,
+        display: RecipeDisplay::Shaped {
+            width: 3,
+            height: 3,
+            ingredients: (0..9)
+                .map(|i| {
+                    if i == 4 {
+                        SlotDisplay::WithAnyPotion(Box::new(SlotDisplay::Item(2)))
+                    } else {
+                        SlotDisplay::Item(1)
+                    }
+                })
+                .collect(),
+            result: SlotDisplay::WithAnyPotion(Box::new(SlotDisplay::ItemStack(Stack::new(3, 8)))),
+            station: SlotDisplay::Item(0),
+        },
+        group: 0,
+        category: 1,
+        requirements: None,
+        flags: 0,
+    };
+    let item = |id: i32| {
+        match id {
+            1 => Some("minecraft:arrow"),
+            2 => Some("minecraft:lingering_potion"),
+            3 => Some("minecraft:tipped_arrow"),
+            _ => None,
+        }
+        .map(str::to_owned)
+    };
+    let category = |id: i32| (id == 1).then(|| "minecraft:crafting_equipment".to_owned());
+    let tag = |_: &str| Vec::new();
+    let decode =
+        |sent: &Stack| item(sent.item).map(|name| ItemStack::new(&name, sent.count.max(1) as u32));
+
+    book.use_server_entries(
+        &[packet],
+        &PacketNames {
+            item: &item,
+            category: &category,
+            tag: &tag,
+            dye: None,
+            stack: Some(&decode),
+        },
+    );
+
+    assert_eq!(book.confirmed_ids("minecraft:tipped_arrow").as_ref(), &[40]);
+    let entry = book
+        .entry("minecraft:tipped_arrow")
+        .expect("local entry kept");
+    assert_eq!(entry.variants, potions);
+    assert_eq!(entry.stacks, vec![(4, lingering)]);
 }

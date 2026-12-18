@@ -50,14 +50,23 @@ impl Game<'_> {
         self.entity_outline(id, kind, vanilla)
     }
 
+    /// `Minecraft.shouldEntityAppearGlowing`'s second case: a spectator holding Highlight
+    /// Players (`keySpectatorOutlines`, unbound by default) sees every player glow.
+    pub(super) fn spectator_highlights(&self, kind: &str) -> bool {
+        kind == "minecraft:player"
+            && self.player.is_some()
+            && self.spectator()
+            && self.mapped_key_down("key.spectatorOutlines")
+    }
+
     /// `Minecraft.shouldEntityAppearGlowing` of a mob or another player, with its outline
     /// colour (`getTeamColor`; another player's team goes by name).
     pub(super) fn mob_outline(&self, m: &Mob) -> Option<u32> {
-        let vanilla = m.is_currently_glowing().then(|| {
+        let glows = m.is_currently_glowing() || self.spectator_highlights(&m.kind.id);
+        let vanilla = glows.then(|| {
             let team = if &*m.kind.id == "minecraft:player" {
-                let names = self.remote_player_names();
-                let name = names.into_iter().find(|(id, _)| *id == m.id);
-                name.and_then(|(_, name)| self.score.board.players_team(&name))
+                self.remote_player_name(m.id)
+                    .and_then(|name| self.score.board.players_team(name))
             } else {
                 self.mob_team_of(m)
             };
@@ -70,12 +79,15 @@ impl Game<'_> {
     /// alpha kept (`OutlineBufferSource`'s team-coloured copy of each draw).
     pub(super) fn mark_outline(&self, vertices: &[Vertex], rgb: u32) {
         let color = horizon_client::mobs::render::abgr(rgb);
-        self.glowing_vertices
-            .borrow_mut()
-            .extend(vertices.iter().map(|v| Vertex {
-                color,
-                normal: [0; 4],
-                ..*v
-            }));
+        self.glowing_vertices.borrow_mut().extend(
+            vertices
+                .iter()
+                .filter(|v| v.layer & 0xffff != horizon_client::mobs::render::ARMOR_GLINT_ONLY)
+                .map(|v| Vertex {
+                    color,
+                    normal: [0; 4],
+                    ..*v
+                }),
+        );
     }
 }

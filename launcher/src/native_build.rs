@@ -1,6 +1,19 @@
 use super::*;
 use horizon_launcher::native_mods::prepare_first::{self, Next, Snapshot, Waiting};
 
+pub(super) struct Pending {
+    waiting: Waiting,
+    // Resolved once when we start waiting, never from disk on the redraw path.
+    version: Option<String>,
+    shown: Option<(home::Preparation, u64)>,
+}
+
+impl Pending {
+    pub fn step(&self) -> Option<backend::PrepareStep> {
+        self.shown.map(|(sample, _)| sample.step)
+    }
+}
+
 impl Launcher {
     /// Records why a build failed. A mod's own compile failure reads as plain words with a way
     /// on; the compiler's text stays in the build log. `enabled` are the mods that were built.
@@ -23,14 +36,54 @@ impl Launcher {
     /// of the Horizon the instance plays; with `back_up`, the player chose to back up the worlds
     /// saved with mods the build switches off, then build without those mods.
     pub(super) fn build_native_on(&mut self, base: Option<String>, back_up: bool) {
+        let instance = instances::selected();
+        self.build_native_for(instance, base, back_up);
+    }
+
+    /// [`Self::build_native_on`] for `instance` itself, whichever is selected now: the build
+    /// tools' Install resumes the build that failed for it, even if the player selected
+    /// another instance meanwhile. The request is kept (`native_failed_request`), with the
+    /// base it resolves to, so that resume builds what failed.
+    pub(super) fn build_native_for(
+        &mut self,
+        instance: instances::Instance,
+        base: Option<String>,
+        back_up: bool,
+    ) {
         if self.native_step.is_some() {
             return;
         }
-        // Every way to a build asks first while native mods aren't allowed (permission taken
-        // back in Storage, say, with a card still open): the question, never a refusal.
-        // The card stays under the question: Cancel goes back to it.
-        if self.settings.native_mods_allowed_at.is_none() {
-            self.request_native_build_consent();
+        // A build starting now owns the card: an Install still running for an earlier
+        // failure must not clear or replace this build's end when it finishes.
+        self.native_tools_install = None;
+        self.native_failed_request = Some((instance.id.clone(), base.clone(), back_up));
+        // A mod that cannot be read has no digest to consent to: asking would loop (allow
+        // records nothing for it, the next ask names it again). Report it for repair, as a
+        // build that reached staging always did, and ask about the rest next time.
+        let unreadable = native_status::unreadable_enabled(&instance.home);
+        if !unreadable.is_empty() {
+            let error = trf(
+                "These native mods can't be read, so they can't be allowed: {mods}. \
+                 Remove or reinstall them, then build again.",
+                &[("mods", &unreadable.join(", "))],
+            )
+            .to_string();
+            self.native_log_preflight(&error);
+            self.native_error = Some(error);
+            return;
+        }
+        // Consent binds to each native mod as it now stands: a mod never consented to (a
+        // new one, say one a modpack turned on, or one whose files changed since) asks by
+        // name first, even when native mods were allowed before. The card stays under the
+        // question: Cancel goes back to it and turns just those mods off.
+        let unconsented = native_status::unconsented_enabled(&self.settings, &instance.home);
+        if !unconsented.is_empty() {
+            let mods = native_status::enabled_names(&instance.home)
+                .into_iter()
+                .filter(|(id, _)| unconsented.contains(id))
+                .map(|(id, manifest_name)| self.native_mod_named(&id, Some(&manifest_name)))
+                .collect();
+            self.pending_consent = Some(PendingConsent::Build(mods, instance.home.clone()));
             self.native_consent_build = Some((base, back_up));
             return;
         }
@@ -42,7 +95,6 @@ impl Launcher {
         // This attempt's own log, starting empty: an open panel shows it rather than the last
         // attempt's (`native_log_page`).
         self.native_log_reset();
-        let instance = instances::selected();
         self.native_for = Some(instance.id.clone());
         let plays = self.version_of(&instance).cloned();
         let base = base.or_else(|| native_mods::base_for(plays.as_deref(), &self.installed, false));
@@ -52,7 +104,10 @@ impl Launcher {
             self.native_error = Some(error);
             return;
         };
-        if let Err(e) = native_mods_to_build(&instance.home) {
+        // The base this build resolved to, kept with its instance: a plain build resumed
+        // after installing the tools builds that base, not the one played when it resumes.
+        self.native_failed_request = Some((instance.id.clone(), Some(base.clone()), back_up));
+        if let Err(e) = native_mods::installed_mods(&instance.home).and_then(native_mods_to_build) {
             self.native_log_preflight(&e);
             self.native_error = Some(e);
             return;
@@ -70,8 +125,9 @@ impl Launcher {
     /// A build waiting for a preparation looks again: one just ended (the version it prepared
     /// and its error as the window shows it), or an install did.
     pub(super) fn native_look_again(&mut self, ended: Option<&str>, error: Option<&str>) {
-        if let Some(waiting) = self.native_prepare_first.take() {
-            self.native_go(waiting, ended, error);
+        if let Some(pending) = self.native_prepare_first.take() {
+            self.native_progress = None;
+            self.native_go(pending.waiting, ended, error);
         }
     }
 
@@ -133,15 +189,48 @@ impl Launcher {
         back_up: bool,
     ) -> Snapshot {
         let plays = self.version_of(instance).cloned();
-        let consent = self.settings.native_mods_allowed_at.is_some();
+        let consent = native_status::unconsented_enabled(&self.settings, &instance.home).is_empty();
         Snapshot::of(instance, plays, base, back_up, consent)
     }
 
-    /// The build card shows Prepare's first words while the build waits for it.
-    fn wait_for_prepare(&mut self, waiting: Waiting) {
-        self.native_prepare_first = Some(waiting);
-        self.native_step = Some(tr("Getting ready…").into());
-        self.native_progress = None;
+    /// An install or a different preparation can also hold up this build. Only follow the
+    /// preparation of its own base. Every install/prepare exit re-evaluates this wait.
+    pub(super) fn wait_for_prepare(&mut self, waiting: Waiting) {
+        let version = self
+            .prepare_job
+            .as_ref()
+            .filter(|job| self.preparing && backend::prepared_in(&job.tag) == waiting.needs)
+            .map(|_| backend::game_version(&waiting.needs));
+        self.native_prepare_first = Some(Pending {
+            waiting,
+            version,
+            shown: None,
+        });
+        if !self.refresh_native_prepare() {
+            self.native_step = Some(tr("Getting ready…").into());
+            self.native_progress = None;
+        }
+    }
+
+    /// Download counts change independently of log messages. Sample them on the window's
+    /// normal message tick and only rebuild the text when something moved.
+    pub(super) fn refresh_native_prepare(&mut self) -> bool {
+        let Some(pending) = &mut self.native_prepare_first else {
+            return false;
+        };
+        let Some(version) = &pending.version else {
+            return false;
+        };
+        let sample = home::Preparation::current();
+        let key = (sample, self.log_revision);
+        if pending.shown == Some(key) {
+            return false;
+        }
+        pending.shown = Some(key);
+        let (label, progress) = waiting_status(sample, version, self.prepare_log.back());
+        self.native_step = Some(label);
+        self.native_progress = Some(progress);
+        true
     }
 
     /// Starts building `instance`'s native mods on `base`, on a thread; `Msg::Native` ends it.
@@ -175,13 +264,17 @@ impl Launcher {
                 |deliver| {
                     native_mods::build_then(
                         &base,
-                        || native_mods_to_build(&instance.home),
+                        || {
+                            native_mods::stage_for_build(&instance.home)
+                                .and_then(native_mods_to_build)
+                        },
                         true,
                         &instance,
                         None,
                         native_mods::Asked {
                             caller: native_mods::Caller::Window,
                             back_up,
+                            diagnostics: native_mods::Diagnostics::default(),
                         },
                         |step| {
                             let _ = tx.send(Msg::NativeProgress(step.shown(), step.progress()));
@@ -199,7 +292,23 @@ impl Launcher {
                     let _ = done.send(Msg::Native(result));
                 },
             );
+            horizon_launcher::storage::eviction::request_cleanup();
         });
+    }
+
+    /// Drop the pending request before an install or the preparation's Exit
+    /// can notice that the files are ready and start the cancelled build.
+    pub(super) fn cancel_dependent_build(&mut self, base: &str) {
+        if self
+            .native_prepare_first
+            .take_if(|pending| pending.waiting.depends_on(base))
+            .is_some()
+        {
+            self.play_after_build = None;
+            self.native_step = None;
+            self.native_progress = None;
+            self.native_done = Some(tr(native_mods::CANCELLED).into());
+        }
     }
 
     /// The build card's Stop: the build under way, or one waiting for a preparation. A
@@ -208,9 +317,10 @@ impl Launcher {
     pub(super) fn stop_native_build(&mut self) {
         self.play_after_build = None;
         match self.native_prepare_first.take() {
-            Some(waiting) => {
-                if waiting.started {
-                    horizon_launcher::mojang::CANCEL.store(true, Ordering::Relaxed);
+            Some(pending) => {
+                self.native_progress = None;
+                if pending.waiting.started {
+                    self.cancel_preparation();
                 }
                 self.native_step = None;
                 self.native_done = Some(tr(native_mods::CANCELLED).into());
@@ -227,9 +337,25 @@ impl Launcher {
     }
 }
 
-/// The native mods folder of the instance at `home`, refused when its mods can't be read.
-fn native_mods_to_build(home: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let folder = native_mods::installed_mods(home)?;
+fn waiting_status(
+    preparation: home::Preparation,
+    version: &str,
+    last: Option<&String>,
+) -> (String, native_mods::Progress) {
+    let label = preparation.label(version, last.filter(|line| !line.trim().is_empty()));
+    let progress = native_mods::Progress {
+        stage: native_mods::Stage::Prepare,
+        fraction: preparation.fraction(),
+    };
+    if label.is_empty() {
+        (tr("Getting ready…").into(), progress)
+    } else {
+        (label, progress)
+    }
+}
+
+/// Refuse the staged folder when its mods can't be read.
+fn native_mods_to_build(folder: std::path::PathBuf) -> Result<std::path::PathBuf, String> {
     native_mods::bundles(&folder)?;
     Ok(folder)
 }
@@ -251,6 +377,40 @@ fn failure_message(error: String, built: &[String]) -> (String, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_build_follows_files_then_returns_to_the_preparation_log() {
+        use backend::PrepareStep;
+        let mut sample = home::Preparation {
+            step: PrepareStep::Files,
+            download: None,
+        };
+        assert_eq!(waiting_status(sample, "26.3", None).0, tr("Getting ready…"));
+        let checking = "Checking Minecraft".to_string();
+        assert_eq!(waiting_status(sample, "26.3", Some(&checking)).0, checking);
+
+        sample.download = Some((250, 1000));
+        let (label, progress) = waiting_status(sample, "26.3", Some(&checking));
+        assert_eq!(
+            label,
+            "Downloading Minecraft 26.3 from Mojang · 250 of 1,000 files"
+        );
+        assert_eq!(progress.stage, native_mods::Stage::Prepare);
+        assert_eq!(progress.fraction, Some(0.25));
+
+        sample.step = PrepareStep::Java;
+        sample.download = Some((4, 5));
+        let (label, progress) = waiting_status(sample, "26.3", Some(&checking));
+        assert_eq!(label, "Downloading from Mojang · 4 of 5 files");
+        assert_eq!(build_mode::percent(Some(progress)), 12);
+
+        sample.step = PrepareStep::Sounds;
+        sample.download = None;
+        let sounds = "Copying sounds".to_string();
+        let (label, progress) = waiting_status(sample, "26.3", Some(&sounds));
+        assert_eq!(label, sounds);
+        assert_eq!(progress.fraction, None);
+    }
 
     #[test]
     fn a_failure_after_switching_instances_is_read_against_the_mods_built() {

@@ -7,7 +7,7 @@ Every SDK is the release `sdk-<build id>` of this repository, at
 
 The compiled slices exist once per [host](06-hosts.md); a file named `…-server.tar.xz` is the dedicated server's.
 Everything else exists once per build. `.tar.xz` files are tar archives compressed with xz; `surface.json` is the
-file itself.
+file itself, as is `calls.json`, the wasm boundary used while comparing SDK builds during publication.
 
 A Nightly carries a copy of its build's `sdk.json` in its own signed sums. The launcher learns which build a game is
 from the copy in that game's release, and keeps the answer, so it is known offline afterwards.
@@ -67,6 +67,9 @@ it came from, and refuse it by name at the first step that fails:
 3. Every other file has the size and SHA-256 `sdk.json` gives, checked before it is decoded. An archive unpacks into
    a temporary folder, renamed into place only when every entry unpacked, and is refused past an unpacked size
    limit or for any entry that is not a plain file or folder inside it.
+
+A new download also needs a current releases list. Under a superseded one, today's release keys still check an SDK
+kept from before, but authorise no new one.
 
 An SDK newer than the launcher reads (its schema, package format or Rust) asks for a launcher update; one made with
 an older Rust than the launcher compiles with asks for a newer game build.

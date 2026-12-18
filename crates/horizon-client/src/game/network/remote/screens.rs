@@ -5,11 +5,20 @@ use super::*;
 impl Game<'_> {
     /// The type of the menu a server opened (`MenuType`'s id).
     pub(super) fn remote_menu_type_body(&self) -> Option<&str> {
-        Some(self.remote.as_ref()?.menu.as_ref()?.1.as_str())
+        if let Some(menu) = self.remote.as_ref().and_then(|r| r.menu.as_ref()) {
+            return Some(menu.1.as_str());
+        }
+        // A shown mod screen whose menu the server closed reads the
+        // detached menu's type; gameplay's live menu stays cleared.
+        self.detached_menu().map(|detached| detached.menu.as_str())
     }
     /// The title the server gave the menu it opened.
     pub(super) fn remote_menu_title_body(&self) -> Option<horizon_client::text::Text> {
-        self.remote.as_ref()?.menu_title.clone()
+        if let Some(title) = self.remote.as_ref().and_then(|r| r.menu_title.clone()) {
+            return Some(title);
+        }
+        self.detached_menu()
+            .and_then(|detached| detached.title.clone())
     }
     /// A language change reaches the server-sent components too: their titles
     /// are resolved when the packet arrives, with the session's language.
@@ -141,7 +150,13 @@ impl Game<'_> {
         });
         let atlas = &self.gui.atlas;
         let status = horizon_client::text::Text::untrusted(r.status.as_str());
-        horizon_client::level_loading::draw_connecting(batch, atlas, &status, self.cursor, cancel);
+        horizon_client::level_loading::draw_connecting(
+            batch,
+            atlas,
+            &status,
+            self.cursor.pixel(),
+            cancel,
+        );
         true
     }
     /// Connected or connecting with no player yet: `ConnectScreen`, then
@@ -187,7 +202,7 @@ impl Game<'_> {
         // CommonComponents.GUI_DISCONNECT
         let label = horizon_client::text::Text::translate("menu.disconnect", &[]);
         let active = self.ticks.saturating_sub(since) >= 600;
-        let hover = horizon_client::ui::hovered(self.cursor, bx, by, 150.0, 20.0);
+        let hover = horizon_client::ui::hovered(self.cursor.pixel(), bx, by, 150.0, 20.0);
         horizon_client::ui::button(batch, atlas, bx, by, 150.0, 20.0, &label, active, hover);
     }
     /// `ConnectScreen`'s Cancel: a server's (single player's server isn't
@@ -201,11 +216,12 @@ impl Game<'_> {
     /// (`connect.aborted`) and goes back. Escape does nothing there
     /// (`shouldCloseOnEsc` is false).
     pub(super) fn connect_screen_click_body(&mut self) -> Result<()> {
+        let cursor = self.cursor.input();
         // ServerReconfigScreen's Disconnect, once it is active.
         if let Some(since) = self.remote.as_ref().and_then(|r| r.reconfiguring) {
             let (_, (x, y)) = self.reconfigure_layout(self.gui_size());
             if self.ticks.saturating_sub(since) >= 600
-                && horizon_client::ui::hovered(self.cursor, x, y, 150.0, 20.0)
+                && horizon_client::ui::hovered(cursor, x, y, 150.0, 20.0)
             {
                 self.audio.play_button_click();
                 self.leave_server(None)?;
@@ -215,7 +231,7 @@ impl Game<'_> {
         let Some((x, y)) = self.connect_cancel(self.gui_size()) else {
             return Ok(());
         };
-        if horizon_client::ui::hovered(self.cursor, x, y, 200.0, 20.0) {
+        if horizon_client::ui::hovered(cursor, x, y, 200.0, 20.0) {
             self.audio.play_button_click();
             self.leave_server(None)?;
         }
@@ -226,7 +242,11 @@ impl Game<'_> {
         let Some(r) = &self.remote else { return };
         let atlas = &self.gui.atlas;
         let w = batch.width;
+        // DeathScreen draws the styled cause component; the TitleConfirmScreen
+        // replaces the death screen and keeps only its background
+        // (`DeathScreen.handleExitToTitleScreen`).
         if self.screen == Screen::Dead
+            && self.ui.death_confirm.is_none()
             && let Some(message) = &r.death_message
         {
             // DeathScreen draws the styled cause component.
@@ -279,6 +299,7 @@ impl Game<'_> {
         let Some(r) = self.remote.as_mut() else {
             return;
         };
+        self.sky_darken_memo.set(None);
         let delta = self.world.game_time - r.clock_game_time;
         r.clock_game_time = self.world.game_time;
         for clock in r.clocks.values_mut() {

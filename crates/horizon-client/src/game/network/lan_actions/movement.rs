@@ -86,10 +86,13 @@ impl Game<'_> {
         let Some(creative) = self.lan.as_mut().and_then(|host| {
             host.hub
                 .update_guest(conn, |g| {
+                    // A landing's window runs out by the tick, gliding again or not.
+                    g.glide_landing = g.glide_landing.saturating_sub(1);
                     if !g.fall_flying {
                         if let Some(m) = g.motion.as_mut() {
                             m.fall_fly_ticks = 0;
                         }
+                        g.glide_support = false;
                         return None;
                     }
                     let creative = g.creative();
@@ -124,7 +127,7 @@ impl Game<'_> {
                 return;
             }
             if (next / 10) % 2 == 0 && !creative {
-                game.wear_glider(1);
+                game.wear_glider(1, next);
             }
             let ctx = game.player_context(None);
             game.post_game_event("minecraft:elytra_glide", at, ctx);

@@ -5,9 +5,35 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct JavaString(pub Vec<u16>);
 
+/// `value`'s UTF-16 units appended to `units`: an ASCII byte is its own unit, so the ids, keys
+/// and names nearly every string is skip the char decoder entirely.
+fn push_units(units: &mut Vec<u16>, value: &str) {
+    if value.is_ascii() {
+        units.extend(value.bytes().map(u16::from));
+    } else {
+        units.extend(value.encode_utf16());
+    }
+}
+
+/// Whether `units` is [`key`](str)'s UTF-16: for an ASCII key, compared byte by byte against the
+/// units instead of encoding the key first.
+fn units_are(units: &[u16], key: &str) -> bool {
+    if key.is_ascii() {
+        units.len() == key.len()
+            && units
+                .iter()
+                .zip(key.bytes())
+                .all(|(&unit, byte)| unit == u16::from(byte))
+    } else {
+        units.iter().copied().eq(key.encode_utf16())
+    }
+}
+
 impl From<&str> for JavaString {
     fn from(value: &str) -> Self {
-        Self(value.encode_utf16().collect())
+        let mut units = Vec::with_capacity(value.len());
+        push_units(&mut units, value);
+        Self(units)
     }
 }
 /// `key` in UTF-16 in a buffer kept per thread, to search a compound
@@ -18,7 +44,7 @@ fn with_key<R>(key: &str, f: impl FnOnce(&JavaString) -> R) -> R {
     }
     KEY.with_borrow_mut(|units| {
         units.0.clear();
-        units.0.extend(key.encode_utf16());
+        push_units(&mut units.0, key);
         f(units)
     })
 }
@@ -29,6 +55,18 @@ impl JavaString {
     }
     pub fn to_string_lossy(&self) -> String {
         String::from_utf16_lossy(&self.0)
+    }
+}
+impl Tag {
+    /// `String.hashCode` of a string tag (its UTF-16 units); 0 for any other.
+    pub fn string_hash(&self) -> i32 {
+        match self {
+            Self::String(s) => {
+                s.0.iter()
+                    .fold(0i32, |h, &c| h.wrapping_mul(31).wrapping_add(i32::from(c)))
+            }
+            _ => 0,
+        }
     }
 }
 
@@ -90,6 +128,26 @@ impl Tag {
     }
 }
 
+/// The field `key` of a compound, without the temporary key a `BTreeMap` lookup would make.
+pub fn compound_field<'a>(compound: &'a Compound, key: &str) -> Option<&'a Tag> {
+    with_key(key, |key| compound.get(key))
+}
+
+/// The string-valued entries of a compound field, lossily decoded: a
+/// missing or non-compound field reads as no entries, and a non-string
+/// value is skipped (an invalid value for its property).
+pub fn string_properties(compound: &Compound, key: &str) -> Vec<(String, String)> {
+    let Some(Tag::Compound(map)) = compound_field(compound, key) else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(k, v)| match v {
+            Tag::String(v) => Some((k.to_string_lossy(), v.to_string_lossy())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Clone opaque NBT with an explicit work list, without recursive cloning.
 /// The returned tree retains ordinary Tag ownership and drop behavior.
 pub fn clone_tag(root: &Tag) -> Tag {
@@ -102,7 +160,9 @@ pub fn clone_tag(root: &Tag) -> Tag {
     enum Work<'a> {
         Enter(&'a Tag),
         List(usize),
-        Compound(Vec<JavaString>),
+        // The source compound, kept so its keys can be cloned in order at
+        // the end instead of in a temporary key vector per compound.
+        Compound(&'a Compound),
     }
     let mut work = vec![Work::Enter(root)];
     let mut done = Vec::new();
@@ -113,7 +173,7 @@ pub fn clone_tag(root: &Tag) -> Tag {
                 work.extend(values.iter().rev().map(Work::Enter));
             }
             Work::Enter(Tag::Compound(values)) => {
-                work.push(Work::Compound(values.keys().cloned().collect()));
+                work.push(Work::Compound(values));
                 work.extend(values.values().rev().map(Work::Enter));
             }
             Work::Enter(
@@ -133,9 +193,13 @@ pub fn clone_tag(root: &Tag) -> Tag {
                 let values = done.split_off(done.len() - len);
                 done.push(Tag::List(values));
             }
-            Work::Compound(keys) => {
-                let values = done.split_off(done.len() - keys.len());
-                done.push(Tag::Compound(keys.into_iter().zip(values).collect()));
+            Work::Compound(source) => {
+                // Drain the finished values straight into the map built over
+                // the source's keys (the same order they were entered in):
+                // no temporary values vector per compound.
+                let start = done.len() - source.len();
+                let map: Compound = source.keys().cloned().zip(done.drain(start..)).collect();
+                done.push(Tag::Compound(map));
             }
         }
     }
@@ -234,11 +298,16 @@ pub struct NamedTag {
     pub tag: Tag,
 }
 
-/// The most tags a saved file or a structure template may hold. An element can take one byte
-/// of the file (an empty compound in a list) and deflate to a thousandth of that, while its
-/// [`Tag`] takes 32 bytes: without a cap, a 1 MiB chunk asked for 32 GiB and the process
-/// aborted. A file with this many tags is over 100 MiB of NBT, past anything a world holds.
-pub const MAX_SAVED_NODES: usize = 1 << 25;
+/// The most tags a saved file may hold: 4M nodes, four times the default cap that chunks
+/// with a few thousand full containers already pass, and a tree of at most roughly 128 MiB
+/// of [`Tag`]s. An element can take one byte of the file (an empty compound in a list) and
+/// deflate to a thousandth of that, while its [`Tag`] takes 32 bytes: at the old 2^25 cap a
+/// crafted chunk asked for about a gigabyte and the process aborted.
+pub const MAX_SAVED_NODES: usize = 1 << 22;
+/// The most tags a structure template may hold. Big mod templates (YUNG's monument start,
+/// 115x64x126 blocks) legitimately hold millions of tags, past [`MAX_SAVED_NODES`]; they are
+/// installed mod files, read by the streaming template reader, not world chunks.
+pub const MAX_TEMPLATE_NODES: usize = 1 << 25;
 /// Most list slots reserved before the elements are read.
 const LIST_PREALLOCATION: usize = 1 << 12;
 
@@ -258,11 +327,28 @@ impl Default for Limits {
     }
 }
 impl Limits {
-    /// Vanilla's bounded network NBT policy, including the minimum per-tag heap charge.
+    /// Vanilla's bounded network NBT policy (`NbtAccounter.defaultQuota()`), read with
+    /// [`read_network_accounted`] under [`NETWORK_NBT_QUOTA`]. That quota is vanilla's bound;
+    /// neither cap here refuses a tag within it. A tag takes at most 1.5 input bytes per
+    /// accounted byte (a modified UTF-8 char takes up to three and is charged two; every other
+    /// input byte is charged at least one), and every tag is charged at least 8 bytes.
     pub const fn network() -> Self {
         Self {
-            max_bytes: 2_097_152,
-            max_nodes: 2_097_152 / 8,
+            max_bytes: NETWORK_NBT_QUOTA as usize / 2 * 3,
+            max_nodes: NETWORK_NBT_QUOTA as usize / 8,
+            max_depth: 512,
+        }
+    }
+
+    /// Vanilla's trusted network NBT policy (`NbtAccounter.unlimitedHeap()`:
+    /// quota `Long.MAX_VALUE`, depth 512): no heap, byte or node cap, so a
+    /// field is bounded only by the bytes actually received (the connection's
+    /// frame limits) and the reader's retained-heap charge. Depth stays 512,
+    /// exactly as vanilla keeps it for unlimited accounter.
+    pub const fn network_trusted() -> Self {
+        Self {
+            max_bytes: usize::MAX,
+            max_nodes: usize::MAX,
             max_depth: 512,
         }
     }
@@ -283,11 +369,30 @@ impl Limits {
     /// Chunks, entities, POI and the world's `.dat` files: vanilla reads and
     /// writes them with `NbtAccounter.unlimitedHeap()` (`NbtIo.read`), so a
     /// chunk past the default node cap (a few thousand full containers) still
-    /// loads. Past the byte cap, [`MAX_SAVED_NODES`] bounds what the tree takes in memory.
+    /// loads. The byte cap is the launcher's level.dat cap (32 MiB): real
+    /// `.dat` files are kilobytes, a full-height chunk's sections are well
+    /// under a megabyte decoded, and even an entity- or block-entity-dense
+    /// chunk (tens of thousands of entries at tens of tags each) stays far
+    /// inside both caps. Past them, [`MAX_SAVED_NODES`] bounds what the tree
+    /// takes in memory, so a crafted chunk that expands ~1000:1 is refused
+    /// after a bounded allocation instead of exhausting the process.
     pub fn saved() -> Self {
         Self {
-            max_bytes: 1 << 30,
+            max_bytes: 32 << 20,
             max_nodes: MAX_SAVED_NODES,
+            max_depth: 512,
+        }
+    }
+
+    /// Chunk records an eager world upgrade reads and writes again: vanilla's `RegionFileStorage` reads
+    /// them with `NbtAccounter.unlimitedHeap()`, and a world can hold a chunk well past [`Limits::saved`]'s
+    /// 32 MiB (seen: 147 MB unpacked, an oversized `c.X.Z.mcc` record) that opens in vanilla. These are the
+    /// server's own world files, not network or mod input: 1 GiB of decoded bytes and 2^27 tags bound what
+    /// a damaged or crafted record takes in memory.
+    pub fn chunks() -> Self {
+        Self {
+            max_bytes: 1 << 30,
+            max_nodes: 1 << 27,
             max_depth: 512,
         }
     }
@@ -296,13 +401,25 @@ impl Limits {
     /// `NbtAccounter.unlimitedHeap()` (TemplateSource.readStructure), and
     /// mods ship templates past the default node cap (YUNG's Better Ocean
     /// Monuments' start piece, 115x64x126 blocks, holds millions of tags).
-    /// [`MAX_SAVED_NODES`] is far past those and bounds the memory of the tree.
+    /// [`MAX_TEMPLATE_NODES`] is far past those and bounds the memory of the tree.
     pub fn templates() -> Self {
         Self {
             max_bytes: 1 << 28,
-            max_nodes: MAX_SAVED_NODES,
+            max_nodes: MAX_TEMPLATE_NODES,
             max_depth: 512,
         }
+    }
+
+    /// The largest stored (still compressed) size a file can have whose
+    /// decoded form fits [`Limits::max_bytes`]: gzip expands incompressible
+    /// data by one stored-block header (5 bytes) per 65535 bytes plus its
+    /// 18-byte header and trailer, so a writer that caps the decoded bytes
+    /// can legitimately store a few KiB past the decoded cap. Readers that
+    /// bound the file read itself use this, keeping the read bounded while
+    /// never refusing a file the matching writer produced; the decoded cap
+    /// still applies to the inflated bytes.
+    pub fn max_stored_bytes(&self) -> usize {
+        self.max_bytes + self.max_bytes.div_ceil(65535) * 5 + 1024
     }
 }
 
@@ -431,17 +548,22 @@ impl<'a> Reader<'a, '_> {
         if matches!(id, 9 | 10) && depth >= self.limits.max_depth {
             return Err(self.error("depth limit exceeded"));
         }
-        self.charge(match id {
-            0 => 8,
-            1 => 9,
-            2 => 10,
-            3 | 5 => 12,
-            4 | 6 => 16,
-            7 | 11 | 12 => 24,
-            8 | 9 => 36,
-            10 => 48,
-            _ => 0,
-        })?;
+        // `charge` is a no-op without a heap quota (every disk reader), so
+        // skip the per-tag size match there instead of computing it only to
+        // discard it; with a quota the charge, and its error, are unchanged.
+        if self.heap.is_some() {
+            self.charge(match id {
+                0 => 8,
+                1 => 9,
+                2 => 10,
+                3 | 5 => 12,
+                4 | 6 => 16,
+                7 | 11 | 12 => 24,
+                8 | 9 => 36,
+                10 => 48,
+                _ => 0,
+            })?;
+        }
         Ok(())
     }
     fn list_header(&mut self) -> Result<(u8, usize), Error> {
@@ -491,21 +613,26 @@ impl<'a> Reader<'a, '_> {
                 Tag::String(value)
             }
 
+            // `count` has already shown the whole array fits the input and the byte
+            // limit, so one bulk take replaces a bounds-checked take per element; the
+            // heap charge stays before any element is read, as before.
             11 => {
                 let len = self.count(4)?;
                 self.charge(4 * len as u64)?;
+                let bytes = self.take(len * 4)?;
                 let mut values = Vec::with_capacity(len);
-                for _ in 0..len {
-                    values.push(i32::from_be_bytes(self.number()?));
+                for chunk in bytes.as_chunks::<4>().0 {
+                    values.push(i32::from_be_bytes(*chunk));
                 }
                 Tag::IntArray(values)
             }
             12 => {
                 let len = self.count(8)?;
                 self.charge(8 * len as u64)?;
+                let bytes = self.take(len * 8)?;
                 let mut values = Vec::with_capacity(len);
-                for _ in 0..len {
-                    values.push(i64::from_be_bytes(self.number()?));
+                for chunk in bytes.as_chunks::<8>().0 {
+                    values.push(i64::from_be_bytes(*chunk));
                 }
                 Tag::LongArray(values)
             }
@@ -679,7 +806,7 @@ impl<'a> Reader<'a, '_> {
     fn streams(&self, name: &JavaString) -> bool {
         self.stream
             .as_ref()
-            .is_some_and(|(key, _)| name.0.iter().copied().eq(key.encode_utf16()))
+            .is_some_and(|(key, _)| units_are(&name.0, key))
     }
     /// A list's payload handed to the visitor element by element; the tree
     /// keeps it empty. Elements the visitor leaves are read and dropped.
@@ -756,7 +883,7 @@ impl ListElements<'_, '_, '_> {
 }
 
 fn is_key(name: &JavaString, key: &str) -> bool {
-    name.0.iter().copied().eq(key.encode_utf16())
+    units_are(&name.0, key)
 }
 
 /// `DataInput.readUTF`'s decoding, accepting its overlong sequences; `None`
@@ -888,12 +1015,32 @@ pub fn read_named_streaming(
 
 /// Read a network root (type and payload, without the file name field).
 pub fn read_network(bytes: &[u8], limits: Limits) -> Result<(Tag, usize), Error> {
+    read_network_heap(bytes, limits, None)
+}
+
+/// [`read_network`] under an `NbtAccounter` heap quota of `quota` accounted bytes (vanilla's
+/// `NbtAccounter.accountBytes` charges, not encoded bytes): `FriendlyByteBuf.readNbt` with
+/// `new NbtAccounter(quota, ..)`. A tag charged past it is refused.
+pub fn read_network_accounted(
+    bytes: &[u8],
+    limits: Limits,
+    quota: u64,
+) -> Result<(Tag, usize), Error> {
+    read_network_heap(bytes, limits, Some((0, quota)))
+}
+
+/// `NbtIo.readAnyTag`, charging `heap` as its `NbtAccounter` does when it is set.
+fn read_network_heap(
+    bytes: &[u8],
+    limits: Limits,
+    heap: Option<(u64, u64)>,
+) -> Result<(Tag, usize), Error> {
     let mut reader = Reader {
         bytes,
         offset: 0,
         limits,
         nodes: 0,
-        heap: None,
+        heap,
         stream: None,
         bounded: None,
         strict: false,
@@ -959,6 +1106,36 @@ impl Writer<'_> {
         self.put(&len.to_be_bytes())
     }
     fn string(&mut self, string: &JavaString) -> Result<(), Error> {
+        // Single-pass ASCII fast path: most strings are one byte per unit, so reserve the
+        // length prefix, convert in 64-byte chunks straight into the output, then backpatch
+        // the prefix. This skips the separate length pre-sum and the per-unit iterator
+        // extend. A non-ASCII unit, a length that cannot fit the prefix, or bytes that
+        // cannot fit the remaining limit fall back to the general path below with the
+        // output truncated to before the prefix, so lengths, limits and error offsets
+        // stay exactly as the general path reports them.
+        let units = &string.0;
+        if let Ok(len) = u16::try_from(units.len())
+            && units.len() + 2 <= self.max_len - self.bytes.len()
+        {
+            let prefix = self.bytes.len();
+            self.bytes.extend_from_slice(&[0, 0]);
+            let mut buf = [0u8; 64];
+            for chunk in units.chunks(buf.len()) {
+                for (slot, &c) in buf.iter_mut().zip(chunk.iter()) {
+                    if c == 0 || c > 127 {
+                        self.bytes.truncate(prefix);
+                        return self.string_general(string);
+                    }
+                    *slot = c as u8;
+                }
+                self.bytes.extend_from_slice(&buf[..chunk.len()]);
+            }
+            self.bytes[prefix..prefix + 2].copy_from_slice(&len.to_be_bytes());
+            return Ok(());
+        }
+        self.string_general(string)
+    }
+    fn string_general(&mut self, string: &JavaString) -> Result<(), Error> {
         let len: usize = string
             .0
             .iter()
@@ -1119,6 +1296,80 @@ pub fn write_network_into(tag: &Tag, limits: Limits, out: &mut Vec<u8>) -> Resul
     write_into(None, tag, limits, out)
 }
 
+/// A string's lower-bound encoded size (length prefix plus one byte per unit, capped):
+/// every UTF-16 unit takes at least one modified-UTF-8 byte.
+fn string_size_estimate(string: &JavaString) -> usize {
+    2 + string.0.len().min(65535)
+}
+
+fn size_take(budget: &mut usize, n: usize) -> usize {
+    let n = n.min(*budget);
+    *budget -= n;
+    n
+}
+
+/// A lower bound on `tag`'s encoded payload size, saturating at `budget`: exact except
+/// strings (see [`string_size_estimate`]), so reserving it makes the common ASCII write
+/// allocate the output buffer once instead of doubling to it. Descending stops at the
+/// depth the writer refuses anyway, and once the budget is spent, so a tag the writer
+/// will reject neither walks nor reserves in full.
+fn size_estimate(tag: &Tag, depth: usize, max_depth: usize, budget: &mut usize) -> usize {
+    match tag {
+        Tag::End => 0,
+        Tag::Byte(_) => size_take(budget, 1),
+        Tag::Short(_) => size_take(budget, 2),
+        Tag::Int(_) | Tag::Float(_) => size_take(budget, 4),
+        Tag::Long(_) | Tag::Double(_) => size_take(budget, 8),
+        Tag::ByteArray(v) => size_take(budget, 4).saturating_add(size_take(budget, v.len())),
+        Tag::String(v) => size_take(budget, string_size_estimate(v)),
+        Tag::IntArray(v) => {
+            size_take(budget, 4).saturating_add(size_take(budget, v.len().saturating_mul(4)))
+        }
+        Tag::LongArray(v) => {
+            size_take(budget, 4).saturating_add(size_take(budget, v.len().saturating_mul(8)))
+        }
+        Tag::List(values) => {
+            let mut size = size_take(budget, 5);
+            if depth <= max_depth {
+                let first = values.first().map_or(0, Tag::id);
+                let id = if values.iter().any(|v| v.id() != first) {
+                    10
+                } else {
+                    first
+                };
+                for value in values {
+                    if *budget == 0 {
+                        break;
+                    }
+                    let wrapper = matches!(value, Tag::Compound(c) if c.len() == 1 && c.contains_key(&JavaString::default()));
+                    size += if id == 10 && (value.id() != 10 || wrapper) {
+                        // The synthetic compound layer the writer emits.
+                        size_take(budget, 3)
+                            + size_estimate(value, depth + 2, max_depth, budget)
+                            + size_take(budget, 1)
+                    } else {
+                        size_estimate(value, depth + 1, max_depth, budget)
+                    };
+                }
+            }
+            size
+        }
+        Tag::Compound(values) => {
+            let mut size = size_take(budget, 1);
+            if depth <= max_depth {
+                for (name, value) in values {
+                    if *budget == 0 {
+                        break;
+                    }
+                    size += size_take(budget, 1 + string_size_estimate(name));
+                    size += size_estimate(value, depth + 1, max_depth, budget);
+                }
+            }
+            size
+        }
+    }
+}
+
 fn write_into(
     name: Option<&JavaString>,
     tag: &Tag,
@@ -1126,6 +1377,20 @@ fn write_into(
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
     let start = out.len();
+    // Reserve the encoded size up front (bounded by the byte limit) so a fresh or
+    // freshly-grown buffer reaches its final capacity in one allocation instead of
+    // doubling to it; on error below the length is truncated as before.
+    let mut budget = limits.max_bytes;
+    let mut estimate = size_take(&mut budget, 1);
+    if tag.id() != 0
+        && let Some(name) = name
+    {
+        estimate += size_take(&mut budget, string_size_estimate(name));
+    }
+    estimate += size_estimate(tag, 0, limits.max_depth, &mut budget);
+    if estimate > 0 {
+        out.reserve(estimate);
+    }
     let result = Writer {
         bytes: out,
         start,
@@ -1158,7 +1423,8 @@ pub fn validate_component_value(value: &Tag) -> Result<(), String> {
         },
     )
     .map_err(|error| format!("NBT: {error}"))?;
-    read_network(&bytes, network).map_err(|error| format!("NBT: {error}"))?;
+    read_network_accounted(&bytes, network, NETWORK_NBT_QUOTA)
+        .map_err(|error| format!("NBT: {error}"))?;
     let limits = Limits {
         max_bytes: network.max_bytes + 2,
         ..Limits::default()
@@ -1192,6 +1458,10 @@ pub fn compare_nbt(expected: &Tag, actual: Option<&Tag>) -> bool {
         _ => expected == actual,
     }
 }
+
+#[path = "nbt_diag.rs"]
+mod diag;
+pub use diag::{largest_parts, path_at};
 
 #[path = "nbt_snbt.rs"]
 mod snbt;
@@ -1258,23 +1528,15 @@ impl Tag {
     /// bytes. Container nesting is limited to 512. End represents vanilla null.
     /// Malformed input, quota exhaustion and excessive depth return an Error.
     pub fn from_network_bytes(bytes: &[u8], quota: Option<u64>) -> Result<(Self, usize), Error> {
-        let mut reader = Reader {
+        read_network_accounted(
             bytes,
-            offset: 0,
-            limits: Limits {
+            Limits {
                 max_bytes: usize::MAX,
                 max_nodes: usize::MAX,
                 max_depth: 512,
             },
-            nodes: 0,
-            heap: Some((0, quota.unwrap_or(NETWORK_NBT_QUOTA))),
-            stream: None,
-            bounded: None,
-            strict: false,
-            entering: 0,
-            rejected: 0,
-        };
-        read_network_with_reader(&mut reader)
+            quota.unwrap_or(NETWORK_NBT_QUOTA),
+        )
     }
 }
 
@@ -1540,11 +1802,21 @@ mod tests {
             bytes.resize(bytes.len() + count + 1, 0);
             bytes
         };
-        for limits in [Limits::saved(), Limits::templates()] {
-            let error = read_named(&bytes(MAX_SAVED_NODES), limits).unwrap_err();
-            assert_eq!(error.reason, "node limit exceeded");
-        }
+        let error = read_named(&bytes(MAX_SAVED_NODES), Limits::saved()).unwrap_err();
+        assert_eq!(error.reason, "node limit exceeded");
+        let error = read_named(&bytes(MAX_TEMPLATE_NODES), Limits::templates()).unwrap_err();
+        assert_eq!(error.reason, "node limit exceeded");
+        // Chunks past the default node cap still load, on both saved caps.
         assert!(read_named(&bytes(1_000_001), Limits::saved()).is_ok());
+        assert!(read_named(&bytes(MAX_SAVED_NODES + 1), Limits::templates()).is_ok());
+        // A saved payload past the byte cap is refused even with few nodes.
+        let big = Tag::ByteArray(vec![0; Limits::saved().max_bytes + 1]);
+        let root = NamedTag {
+            name: JavaString::default(),
+            tag: Tag::compound([("data", big)]),
+        };
+        let error = write_named(&root, Limits::saved()).unwrap_err();
+        assert_eq!(error.reason, "byte limit exceeded");
     }
     #[test]
     fn depth_boundary_and_every_truncated_prefix() {
@@ -2023,5 +2295,66 @@ mod tests {
             (plain, 0),
             "only the root's `p` is bounded"
         );
+    }
+}
+
+#[cfg(test)]
+mod ascii_string_tests {
+    use super::*;
+
+    /// A non-ASCII id, a modified-UTF NUL and an astral character survive `JavaString` and a
+    /// compound key lookup: the ASCII widening is a shortcut for ASCII, not a replacement.
+    #[test]
+    fn non_ascii_nul_and_astral_strings_round_trip_through_keys() {
+        for id in [
+            "caf\u{e9}",
+            "minecraft:\u{1F600}",
+            "\u{4e16}\u{754c}",
+            "a\u{0}b",
+            "",
+        ] {
+            let string = JavaString::from(id);
+            assert_eq!(string.to_string().unwrap(), id);
+
+            // A compound keyed by the id answers to it, and to nothing else.
+            let mut tag = Tag::compound([(string.clone(), Tag::Int(7))]);
+            assert_eq!(tag.get(id), Some(&Tag::Int(7)), "{id}");
+            assert_eq!(tag.get_mut(id), Some(&mut Tag::Int(7)), "{id}");
+            assert_eq!(tag.get("minecraft:stone"), None);
+        }
+        // The NUL a modified-UTF stream writes as two bytes is one unit, as Java reads it.
+        assert_eq!(modified_utf8(&[0xc0, 0x80]), Some(JavaString(vec![0])));
+        // An unpaired surrogate is kept as the unit it is.
+        let lone = JavaString(vec![0xd800]);
+        assert!(lone.to_string().is_err());
+        assert_eq!(lone.to_string_lossy(), "\u{fffd}");
+    }
+}
+
+#[cfg(test)]
+mod modified_utf8_ascii_tests {
+    use super::*;
+
+    /// The ASCII widening and the modified-UTF decoder agree with Java's `readUTF` on the shapes
+    /// that are not plain ASCII: a two-byte NUL, a two-byte Latin-1 unit and a three-byte pair.
+    #[test]
+    fn non_ascii_modified_utf8_text_decodes_as_java_reads_it() {
+        // NUL is written as two bytes, and is one unit.
+        assert_eq!(modified_utf8(&[0xc0, 0x80]), Some(JavaString(vec![0])));
+        // 'é' (U+00E9) as UTF-8 and as Java's modified UTF-8 are the same two bytes.
+        assert_eq!(modified_utf8(&[0xc3, 0xa9]), Some(JavaString(vec![0xe9])));
+        // U+1F600 is a surrogate pair, each unit written as three bytes.
+        assert_eq!(
+            modified_utf8(&[0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80]),
+            Some(JavaString(vec![0xd83d, 0xde00]))
+        );
+        // Mixed ASCII and wide units keep their order.
+        assert_eq!(
+            modified_utf8(&[b'a', 0xc3, 0xa9, 0xc0, 0x80]),
+            Some(JavaString(vec![0x61, 0xe9, 0]))
+        );
+        // A truncated sequence is not modified UTF-8, as `readUTF` refuses it.
+        assert_eq!(modified_utf8(&[0xc3]), None);
+        assert_eq!(modified_utf8(&[0xed, 0xa0]), None);
     }
 }

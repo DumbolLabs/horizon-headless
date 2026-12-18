@@ -249,17 +249,163 @@ pub(crate) fn unprovided(method: &'static str, operation: &'static str, access: 
     unimplemented!("{}", method)
 }
 
+// no wire: process-local refusal returned when a native mod calls a host operation out of phase.
+/// Returned when a native mod calls a host operation that is unavailable during the current load
+/// phase.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PhaseRefusal {
+    /// The offending native mod's `[mod] id`, or `"unknown"` outside a native mod call scope.
+    pub r#mod: String,
+    /// The host operation that was refused.
+    pub operation: String,
+    /// The load phase active when the call was attempted.
+    pub phase: ModPhase,
+}
+
+impl std::fmt::Display for PhaseRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "mod '{}' called '{}' during {:?} phase",
+            self.r#mod, self.operation, self.phase
+        )
+    }
+}
+
+impl std::error::Error for PhaseRefusal {}
+
+#[derive(Default)]
+struct PhaseRefusalState {
+    depth: usize,
+    latched: Option<PhaseRefusal>,
+}
+
+/// Private unwind payload used by [`refuse_access`] so [`contain_phase_refusals`] can distinguish
+/// a phase-refusal unwind from an unrelated mod panic (even if a refusal was already latched).
+struct PhaseRefusalUnwind;
+
+thread_local! {
+    static PHASE_REFUSAL: std::cell::RefCell<PhaseRefusalState> =
+        const { std::cell::RefCell::new(PhaseRefusalState { depth: 0, latched: None }) };
+}
+
+struct PhaseContainmentGuard {
+    outer_latched: Option<PhaseRefusal>,
+}
+
+impl PhaseContainmentGuard {
+    fn enter() -> Self {
+        let outer_latched = PHASE_REFUSAL
+            .try_with(|state| {
+                let mut state = state.borrow_mut();
+                state.depth += 1;
+                state.latched.take()
+            })
+            .unwrap_or(None);
+        Self { outer_latched }
+    }
+
+    fn take_latched(&self) -> Option<PhaseRefusal> {
+        PHASE_REFUSAL
+            .try_with(|state| state.borrow_mut().latched.take())
+            .ok()
+            .flatten()
+    }
+}
+
+impl Drop for PhaseContainmentGuard {
+    fn drop(&mut self) {
+        let outer = self.outer_latched.take();
+        let _ = PHASE_REFUSAL.try_with(|state| {
+            let mut state = state.borrow_mut();
+            state.depth = state.depth.saturating_sub(1);
+            state.latched = outer;
+        });
+    }
+}
+
+/// Runs `f` inside a phase-refusal containment scope.
+///
+/// Any out-of-phase host call made through [`check_access`] inside `f` latches a [`PhaseRefusal`]
+/// (first refusal wins) and unwinds without invoking the panic hook, returning `Err(refusal)` even
+/// if the mod caught the unwind internally. Non-phase panics continue to propagate.
+pub fn contain_phase_refusals<R>(f: impl FnOnce() -> R) -> Result<R, PhaseRefusal> {
+    let guard = PhaseContainmentGuard::enter();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    let latched = guard.take_latched();
+    drop(guard);
+    match outcome {
+        Ok(value) => match latched {
+            Some(refusal) => Err(refusal),
+            None => Ok(value),
+        },
+        Err(payload) => {
+            if payload.is::<PhaseRefusalUnwind>()
+                && let Some(refusal) = latched
+            {
+                Err(refusal)
+            } else {
+                std::panic::resume_unwind(payload)
+            }
+        }
+    }
+}
+
+/// Runs one generated dispatch listener inside a phase-refusal containment scope when outside
+/// [`ModPhase::World`]. A refused out-of-phase call is logged and skips only that listener so
+/// remaining listeners still run; unrelated panics continue to propagate.
+#[inline]
+pub(crate) fn contain_listener_refusal(f: impl FnOnce() -> bool) -> bool {
+    if current_phase() == ModPhase::World {
+        return f();
+    }
+    match contain_phase_refusals(f) {
+        Ok(stop) => stop,
+        Err(refusal) => {
+            log::warn!("Horizon: refused out-of-phase mod call: {refusal}");
+            false
+        }
+    }
+}
+
 /// One cell read at the generated API boundary, not a tick scan or registry lookup.
-/// Native callers currently panic on refusal. The wasm host dispatcher checks
-/// `access_allowed` before entering these methods and returns a named phase refusal
-/// instead; the guest must never consult its own independent phase state.
+/// Inside [`contain_phase_refusals`], an out-of-phase call latches a [`PhaseRefusal`] and unwinds
+/// to the containment boundary without panicking the game. Outside a containment scope, it panics
+/// naming the operation and phase. The wasm host dispatcher checks `access_allowed` before entering
+/// these methods and returns a named phase refusal instead; the guest must never consult its own
+/// independent phase state.
 #[inline]
 pub fn check_access(operation: &str, access: LoadAccess) {
-    assert!(
-        access_allowed(operation, access),
-        "mod API {operation} is unavailable during {:?}",
-        current_phase()
-    );
+    if !access_allowed(operation, access) {
+        refuse_access(operation);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn refuse_access(operation: &str) -> ! {
+    let phase = current_phase();
+    let contained = PHASE_REFUSAL
+        .try_with(|state| state.borrow().depth > 0)
+        .unwrap_or(false);
+    if contained {
+        let refusal = PhaseRefusal {
+            r#mod: crate::content::crash::current_native_mod()
+                .unwrap_or("unknown")
+                .to_owned(),
+            operation: operation.to_owned(),
+            phase,
+        };
+        let _ = PHASE_REFUSAL.try_with(|state| {
+            let mut state = state.borrow_mut();
+            if state.latched.is_none() {
+                state.latched = Some(refusal);
+            }
+        });
+        std::panic::resume_unwind(Box::new(PhaseRefusalUnwind));
+    }
+    panic!("mod API {operation} is unavailable during {phase:?}");
 }
 
 /// Whether an operation is available in this thread's current load phase.
@@ -423,6 +569,7 @@ pub struct RegistrationData {
     /// The same load-owned behavior owners that supply the game's default providers.
     capability_coverage: Option<fn(crate::ProvidedBy, &str, &str) -> bool>,
     block_entity_coverage: Option<fn(&str, &str) -> bool>,
+    entity_living: Option<fn(&str) -> bool>,
 }
 
 impl RegistrationData {
@@ -439,6 +586,7 @@ impl RegistrationData {
             runtime,
             capability_coverage: None,
             block_entity_coverage: None,
+            entity_living: None,
             registries: registries
                 .into_iter()
                 .map(|(name, ids)| (name, ids.into()))
@@ -463,6 +611,11 @@ impl RegistrationData {
     ) -> Self {
         self.capability_coverage = Some(coverage);
         self.block_entity_coverage = Some(block_entity_coverage);
+        self
+    }
+    /// Bind the game's pure living-entity-type predicate for registration-time family coverage.
+    pub fn with_entity_living(mut self, entity_living: fn(&str) -> bool) -> Self {
+        self.entity_living = Some(entity_living);
         self
     }
     fn registry(&self, name: &str) -> Option<Arc<[String]>> {
@@ -504,6 +657,12 @@ pub(crate) fn block_entity_covers(kind: &str, block: &str) -> bool {
         .and_then(|data| data.block_entity_coverage)
         .is_some_and(|coverage| coverage(kind, block))
 }
+
+pub(crate) fn game_entity_type_is_living(id: &str) -> bool {
+    registration_data()
+        .and_then(|data| data.entity_living)
+        .is_some_and(|is_living| is_living(id))
+}
 /// Read-only view of the startup package inventory, shared: cloning it copies no package.
 // no wire: zero-byte phase token: decoding rebinds the installed package inventory rather than transferring entries.
 #[derive(Clone)]
@@ -537,6 +696,18 @@ impl LoadedMods {
     /// Find a package by ID. This linear lookup is intended for registration, not hot paths.
     pub fn get(&self, id: &str) -> Option<&PackageInfo> {
         self.entries.iter().find(|entry| entry.id() == id)
+    }
+
+    /// Display name to show for `id`: `"Minecraft"` for `"minecraft"`, the package's
+    /// manifest [`name`](PackageInfo::name) when non-empty, otherwise `id` itself.
+    pub fn display_name<'a>(&'a self, id: &'a str) -> &'a str {
+        if id == "minecraft" {
+            return "Minecraft";
+        }
+        match self.get(id) {
+            Some(entry) if !entry.name().is_empty() => entry.name(),
+            _ => id,
+        }
     }
 }
 
@@ -829,6 +1000,30 @@ pub trait LoopContext {
 
     /// The same loaded-mod view available during registration.
     fn mods(&self) -> LoadedMods;
+
+    /// Whether `item` is in the owning generation's merged item tag `tag`.
+    /// Returns `None` before authoritative item tags or keys are ready;
+    /// loaded unknown tags return `Some(false)`. Zero-allocation read.
+    fn is_in_tag(&self, item: crate::ItemKey, tag: crate::TagKey) -> Option<bool> {
+        let _ = (item, tag);
+        None
+    }
+
+    /// Number of items in the owning generation's merged item tag `tag`, in
+    /// authoritative source order. Returns `None` before item tags are ready;
+    /// loaded unknown tags return `Some(0)`. Zero-allocation read.
+    fn item_count(&self, tag: crate::TagKey) -> Option<usize> {
+        let _ = tag;
+        None
+    }
+
+    /// The `index`-th item in the owning generation's merged item tag `tag`, in
+    /// authoritative source order. Returns `None` before item tags are ready,
+    /// for unknown tags, or when `index` is out of bounds. Zero-allocation read.
+    fn item_at(&self, tag: crate::TagKey, index: usize) -> Option<crate::ItemKey> {
+        let _ = (tag, index);
+        None
+    }
 }
 
 /// Immutable resource-generation reads supplied by an owning loop.
@@ -837,6 +1032,21 @@ pub trait LoopReader: Sync {
     fn mod_recipe_property_contains(&self, set: &str, item: crate::ItemKey) -> bool {
         let _ = (set, item);
         false
+    }
+    /// Frozen item-tag membership from the owning generation.
+    fn is_in_tag(&self, item: crate::ItemKey, tag: crate::TagKey) -> Option<bool> {
+        let _ = (item, tag);
+        None
+    }
+    /// Number of items in an item tag in authoritative source order.
+    fn item_count(&self, tag: crate::TagKey) -> Option<usize> {
+        let _ = tag;
+        None
+    }
+    /// Indexed item in an item tag in authoritative source order.
+    fn item_at(&self, tag: crate::TagKey, index: usize) -> Option<crate::ItemKey> {
+        let _ = (tag, index);
+        None
     }
     /// Registry names in ID order.
     fn registry(&self, name: &str) -> Option<Arc<[String]>>;
@@ -882,6 +1092,15 @@ impl LoopContext for OwningLoop<'_> {
     fn mods(&self) -> LoadedMods {
         self.mods.clone()
     }
+    fn is_in_tag(&self, item: crate::ItemKey, tag: crate::TagKey) -> Option<bool> {
+        self.source.is_in_tag(item, tag)
+    }
+    fn item_count(&self, tag: crate::TagKey) -> Option<usize> {
+        self.source.item_count(tag)
+    }
+    fn item_at(&self, tag: crate::TagKey, index: usize) -> Option<crate::ItemKey> {
+        self.source.item_at(tag, index)
+    }
 }
 
 /// The view of a hook fired while a feature generates, where no game is at
@@ -923,6 +1142,14 @@ pub trait WorldgenHost {
         value: &str,
     ) -> Option<crate::BlockState>;
 
+    /// `BlockState.getValue`: the value of property `key` on `state` as the block's state
+    /// definition spells it (`"north"`, `"true"`, `"3"`), or `None` when the block has no such
+    /// property, `state` is unknown, or this worldgen context has no block states at hand.
+    fn state_property(&self, state: crate::BlockState, key: &str) -> Option<String> {
+        let _ = (state, key);
+        None
+    }
+
     /// `BlockState.is(TagKey)` for `block`: whether it is in the server's merged block tag
     /// `tag` as of its last resource load (start or `/reload`), the tags the live game's
     /// `LevelHost::block_in_tag` answers from. An unknown tag answers false; None before the
@@ -942,6 +1169,7 @@ pub struct OwningWorldgen<'a> {
     registry: &'a dyn Fn(&str) -> Option<Arc<[String]>>,
     setting: &'a dyn Fn(&str, &str) -> Option<String>,
     state_with_property: &'a StateWithProperty<'a>,
+    state_property: Option<&'a StateProperty<'a>>,
     block_in_tag: Option<&'a BlockInTag<'a>>,
     mods: LoadedMods,
 }
@@ -949,6 +1177,9 @@ pub struct OwningWorldgen<'a> {
 /// `BlockState.setValue` as the game answers it for [`OwningWorldgen`].
 type StateWithProperty<'a> =
     dyn Fn(crate::BlockState, &str, &str) -> Option<crate::BlockState> + 'a;
+
+/// `BlockState.getValue` as the game answers it for [`OwningWorldgen`].
+type StateProperty<'a> = dyn Fn(crate::BlockState, &str) -> Option<String> + 'a;
 
 /// `BlockState.is(TagKey)` as the game answers it for [`OwningWorldgen`].
 type BlockInTag<'a> = dyn Fn(crate::BlockKey, &str) -> Option<bool> + 'a;
@@ -965,9 +1196,16 @@ impl<'a> OwningWorldgen<'a> {
             registry,
             setting,
             state_with_property,
+            state_property: None,
             block_in_tag: None,
             mods: LoadedMods::new(),
         }
+    }
+
+    /// The same context, answering `state_property` through `state_property`.
+    pub fn with_state_property(mut self, state_property: &'a StateProperty<'a>) -> Self {
+        self.state_property = Some(state_property);
+        self
     }
 
     /// The same context, answering `block_in_tag` through `block_in_tag`.
@@ -994,6 +1232,9 @@ impl WorldgenHost for OwningWorldgen<'_> {
         value: &str,
     ) -> Option<crate::BlockState> {
         (self.state_with_property)(state, key, value)
+    }
+    fn state_property(&self, state: crate::BlockState, key: &str) -> Option<String> {
+        (self.state_property?)(state, key)
     }
     fn block_in_tag(&self, block: crate::BlockKey, tag: &str) -> Option<bool> {
         (self.block_in_tag?)(block, tag)
@@ -1113,5 +1354,89 @@ fn the_registration_context_lists_installed_packages_with_their_details() {
         let base = context.mods().get("base").unwrap();
         assert_eq!(base.runtime(), None);
         assert!(context.mods().get("missing").is_none());
+    });
+}
+
+#[test]
+fn owning_worldgen_reads_state_property_or_returns_none_when_unavailable() {
+    let state = crate::BlockState::from(crate::BlockStateRecord::new(crate::BlockKey(1), 2));
+    let bare = OwningWorldgen::new(&|_| None, &|_, _| None, &|_, _, _| None);
+    assert_eq!(bare.state_property(state, "facing"), None);
+
+    let read = |asked: crate::BlockState, key: &str| {
+        (asked == state && key == "facing").then(|| "south".to_owned())
+    };
+    let with_read = bare.with_state_property(&read);
+    assert_eq!(
+        with_read.state_property(state, "facing").as_deref(),
+        Some("south")
+    );
+    assert_eq!(with_read.state_property(state, "lit"), None);
+}
+
+#[test]
+fn a_host_reads_an_installed_packages_name_and_version() {
+    use crate::prelude::ConfigHost;
+    struct TestHost;
+    impl crate::Host for TestHost {}
+    crate::impl_host_areas!(TestHost);
+
+    let details = crate::PackageDetails {
+        name: "Machines".to_owned(),
+        ..Default::default()
+    };
+    let packages = vec![
+        PackageInfo::new(
+            "machines".to_owned(),
+            "2.1.0".to_owned(),
+            PackageKind::Code,
+            crate::Side::Both,
+            vec!["machines".to_owned()],
+            vec![],
+        )
+        .with_details(details),
+    ];
+    with_test_package_inventory(packages, || {
+        let host: &dyn crate::Host = &TestHost;
+        let mods = ConfigHost::mods(host);
+        let machines = mods.get("machines").expect("installed package");
+        assert_eq!(machines.name(), "Machines");
+        assert_eq!(machines.version(), "2.1.0");
+        assert!(mods.get("minecraft").is_none());
+        assert!(mods.get("missing").is_none());
+    });
+}
+
+#[test]
+fn a_mods_display_name_is_minecraft_for_the_game_and_its_id_without_a_name() {
+    let named = crate::PackageDetails {
+        name: "Machines".to_owned(),
+        ..Default::default()
+    };
+    let packages = vec![
+        PackageInfo::new(
+            "machines".to_owned(),
+            "2.1.0".to_owned(),
+            PackageKind::Code,
+            crate::Side::Both,
+            vec!["machines".to_owned()],
+            vec![],
+        )
+        .with_details(named),
+        PackageInfo::new(
+            "unnamed".to_owned(),
+            "1.0.0".to_owned(),
+            PackageKind::Content,
+            crate::Side::Client,
+            vec!["unnamed".to_owned()],
+            vec![],
+        ),
+    ];
+    with_test_package_inventory(packages, || {
+        let mods = LoadedMods::new();
+        assert_eq!(mods.display_name("minecraft"), "Minecraft");
+        assert_eq!(mods.display_name("machines"), "Machines");
+        assert_eq!(mods.display_name("unnamed"), "unnamed");
+        assert_eq!(mods.display_name("missing"), "missing");
     });
 }

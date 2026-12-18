@@ -20,6 +20,8 @@ mod optical_flow;
 
 use super::external;
 use glam::{DMat4, DVec3, Mat4};
+
+use super::world_warp::{WarpedMotion, WorldWarp};
 use std::{
     sync::{
         Arc,
@@ -61,6 +63,7 @@ pub(super) fn native_pack_allowed() -> bool {
 
 pub struct FrameGen {
     pub on: bool,
+    pub supported: bool,
     /// The refusal reason last logged, so a standing one logs once, not per frame.
     pub logged_refusal: Option<String>,
     /// The present thread failed to show a frame (or died): until the renderer has
@@ -80,7 +83,7 @@ pub struct FrameGen {
     last: Option<Instant>,
     interval: Duration,
     /// The last frame's unjittered `view_proj` and camera.
-    previous: Option<(DMat4, DVec3)>,
+    previous: Option<(DMat4, DVec3, Option<WorldWarp>)>,
     /// The last frame's hand vertices and the bob and view they were drawn with.
     hand: Vec<crate::mesher::Vertex>,
     hand_view: Mat4,
@@ -124,17 +127,45 @@ pub struct Camera {
     pub depth: wgpu::TextureView,
     pub render_size: [u32; 2],
     pub jitter: [f32; 2],
-    /// This frame's unjittered clip space to the previous frame's, `None` without one.
-    pub reproject: Option<Mat4>,
+    /// This frame's unjittered clip space to the previous frame's, `None` without one, and the
+    /// same through a world warp when either frame is bent (`camera_motion`).
+    pub reproject: Option<(Mat4, WarpedMotion)>,
     pub near: f32,
     pub far: f32,
     pub fov_y: f32,
+    /// `WorldWarp::uniform` of the frame's warp, which moving things are drawn with.
+    pub world_warp: super::world_warp::WarpUniform,
 }
 
 impl FrameGen {
-    pub fn new() -> Self {
+    pub fn supported(adapter: &wgpu::Adapter, device: &wgpu::Device) -> bool {
+        let info = adapter.get_info();
+        if info.backend == wgpu::Backend::Gl {
+            return false;
+        }
+        let flags = adapter.get_downlevel_capabilities().flags;
+        if !flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) {
+            return false;
+        }
+        let limits = device.limits();
+        if limits.max_compute_invocations_per_workgroup < 256
+            || limits.max_storage_textures_per_shader_stage < 2
+        {
+            return false;
+        }
+        let has_storage = |fmt: wgpu::TextureFormat| {
+            adapter
+                .get_texture_format_features(fmt)
+                .allowed_usages
+                .contains(wgpu::TextureUsages::STORAGE_BINDING)
+        };
+        has_storage(wgpu::TextureFormat::Rgba16Float) && has_storage(wgpu::TextureFormat::R32Float)
+    }
+
+    pub fn new(supported: bool) -> Self {
         Self {
             on: false,
+            supported,
             logged_refusal: None,
             paused: false,
             refused: false,
@@ -242,10 +273,21 @@ impl FrameGen {
 
     /// This frame's unjittered clip space to the last frame's, from their `view_proj`s
     /// (relative to `camera`); `None` on the first frame.
-    pub fn camera_motion(&mut self, view_proj: Mat4, camera: DVec3) -> Option<Mat4> {
+    pub fn camera_motion(
+        &mut self,
+        view_proj: Mat4,
+        camera: DVec3,
+        warp: Option<WorldWarp>,
+    ) -> Option<(Mat4, WarpedMotion)> {
         let current = view_proj.as_dmat4();
-        let previous = self.previous.replace((current, camera));
-        previous.map(|(p, pc)| super::world_post::reprojection(p, pc, current, camera).as_mat4())
+        let warp = warp.filter(WorldWarp::is_valid);
+        let previous = self.previous.replace((current, camera, warp));
+        previous.map(|(p, pc, pw)| {
+            (
+                super::world_post::reprojection(p, pc, current, camera).as_mat4(),
+                WarpedMotion::new((p, pc, pw), (current, camera, warp)),
+            )
+        })
     }
 
     /// Frames to draw the real and the made frame into, from the present thread's
@@ -323,6 +365,7 @@ impl FrameGen {
                         | wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default());
             let interpolation = interpolation::Interpolation::new(device, size);
@@ -376,7 +419,9 @@ impl FrameGen {
     ) -> bool {
         let gpu = self.gpu.as_mut().expect("world() ran this frame");
         let reset = gpu.reset || camera.reproject.is_none();
-        let reproject = camera.reproject.unwrap_or(Mat4::IDENTITY);
+        let (reproject, warped) = camera
+            .reproject
+            .unwrap_or((Mat4::IDENTITY, bytemuck::Zeroable::zeroed()));
         let motion = self
             .motion
             .as_mut()
@@ -388,6 +433,8 @@ impl FrameGen {
             camera.jittered,
             camera.view_proj,
             reproject * camera.view_proj,
+            camera.world_warp,
+            warped,
         );
         let object_motion = motion.draw(device, encoder, &camera.depth);
         gpu.flow
@@ -402,6 +449,7 @@ impl FrameGen {
                 render_size: camera.render_size,
                 jitter: camera.jitter,
                 reproject,
+                motion: warped,
                 object_motion: &object_motion,
                 near: camera.near,
                 far: camera.far,
@@ -512,6 +560,7 @@ impl super::Renderer {
             .then(|| {
                 (self.world_post).resolve_taa_staged(
                     &self.device,
+                    &self.queue,
                     &mut self.uploads,
                     encoder,
                     self.own_timing.as_mut(),
@@ -522,14 +571,26 @@ impl super::Renderer {
                 let fxaa = (native_tonemap && engine_resolve && self.world_post.antialias)
                     .then(|| self.world_post.resolved(&self.device))
                     .flatten()?;
-                self.world_post
-                    .finish(&mut self.uploads, encoder, &fxaa, self.own_timing.as_mut());
+                self.world_post.finish(
+                    &self.device,
+                    &self.queue,
+                    &mut self.uploads,
+                    encoder,
+                    &fxaa,
+                    self.own_timing.as_mut(),
+                );
                 Some(fxaa)
             });
         if !native_tonemap {
             let timing = self.own_timing.as_mut();
-            self.world_post
-                .finish(&mut self.uploads, encoder, &world, timing);
+            self.world_post.finish(
+                &self.device,
+                &self.queue,
+                &mut self.uploads,
+                encoder,
+                &world,
+                timing,
+            );
         } else {
             let native = self.external.as_mut().expect("checked above");
             native.run_output(external::WorldOutput {
@@ -626,6 +687,7 @@ fn frame(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Te
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST,
         view_formats: &config.view_formats,
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -788,7 +850,7 @@ mod tests {
     /// another item shows as it is.
     #[test]
     fn the_made_frame_s_hand_is_halfway_on_screen() {
-        let mut fg = FrameGen::new();
+        let mut fg = FrameGen::new(true);
         let mut out = Vec::new();
         fg.halfway_hand(
             &[vertex(Vec3::new(0.0, 0.0, -1.0))],

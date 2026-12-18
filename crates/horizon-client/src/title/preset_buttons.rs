@@ -1,6 +1,14 @@
 use super::*;
 impl Title {
     pub(super) fn buttons(&self, w: f32, h: f32) -> Vec<Button> {
+        let mut buttons = self.raw_buttons(w, h);
+        if !self.removed_children.is_empty() {
+            buttons.retain(|b| !self.is_child_removed(&self.child_id(b)));
+        }
+        buttons
+    }
+
+    pub(super) fn raw_buttons(&self, w: f32, h: f32) -> Vec<Button> {
         // The game rules draw and press their own.
         if self.rules.borrow().is_some() {
             return Vec::new();
@@ -11,6 +19,7 @@ impl Title {
             y,
             w,
             label: label.into(),
+            label_key: None,
             enabled,
             id,
             agent_id: None,
@@ -21,7 +30,14 @@ impl Title {
         match &self.mode {
             Mode::Main => {
                 let cx = (w / 2.0).floor();
-                let y = (h / 4.0).floor() + 48.0;
+                let added = self.added_buttons();
+                let extra = added.len() as f32;
+                let mut y = (h / 4.0).floor() + 48.0;
+                if !added.is_empty() {
+                    // Lift on short screens so Options/Quit stay clear of the copyright line.
+                    y = y.min(h - 128.0 - extra * 24.0);
+                }
+                let shift = extra * 24.0;
                 let mut buttons = vec![
                     b(
                         cx - 100.0,
@@ -31,7 +47,8 @@ impl Title {
                         true,
                         1,
                     )
-                    .identified("singleplayer"),
+                    .identified("singleplayer")
+                    .key("menu.singleplayer"),
                     b(
                         cx - 100.0,
                         y + 24.0,
@@ -40,7 +57,8 @@ impl Title {
                         self.allows_multiplayer,
                         4,
                     )
-                    .identified("multiplayer"),
+                    .identified("multiplayer")
+                    .key("menu.multiplayer"),
                     b(
                         cx - 100.0,
                         y + 48.0,
@@ -51,32 +69,27 @@ impl Title {
                         self.allows_multiplayer,
                         8,
                     )
-                    .identified("minecraft-realms"),
-                    b(
-                        cx - 100.0,
-                        y + 96.0,
-                        98.0,
-                        &lang::get_or("menu.options", "Options..."),
-                        true,
-                        3,
-                    )
-                    .identified("options")
-                    .does(crate::widgets::Action::Options),
-                    b(
-                        cx + 2.0,
-                        y + 96.0,
-                        98.0,
-                        &lang::get_or("menu.quit", "Quit Game"),
-                        true,
-                        2,
-                    )
-                    .identified("quit-game")
-                    .does(crate::widgets::Action::Exit),
+                    .identified("minecraft-realms")
+                    .key("menu.online"),
                 ];
+                for (i, (id, button)) in added.into_iter().enumerate() {
+                    let mut added = b(
+                        cx - 100.0,
+                        y + 72.0 + i as f32 * 24.0,
+                        200.0,
+                        &lang::get(button.label()),
+                        true,
+                        id,
+                    )
+                    .key(button.label());
+                    if matches!(button.opens(), horizon_hooks::title::Opens::Mods) && i == 0 {
+                        added = added.identified("mods");
+                    }
+                    buttons.push(added);
+                }
                 // CommonButtons' icon buttons; Horizon's Join a Friend (an
                 // invite code) sits behind vanilla's Friends button.
                 for (i, (key, plain, agent_id, id, icon)) in [
-                    ("horizon.mods.screen.title", "Mods", "mods", 9, "icon/mods"),
                     (
                         "gui.friends.open",
                         "Friends",
@@ -103,17 +116,44 @@ impl Title {
                 .enumerate()
                 {
                     let mut button = b(
-                        cx - 46.0 + i as f32 * 24.0,
-                        y + 72.0,
+                        cx - 34.0 + i as f32 * 24.0,
+                        y + 72.0 + shift,
                         20.0,
                         &lang::get_or(key, plain),
                         id != 5 || crate::net::joins_friends(),
                         id,
                     )
-                    .identified(agent_id);
+                    .identified(agent_id)
+                    .key(key);
                     button.icon = Some((icon, 15.0));
                     buttons.push(button);
                 }
+                buttons.push(
+                    b(
+                        cx - 100.0,
+                        y + 96.0 + shift,
+                        98.0,
+                        &lang::get_or("menu.options", "Options..."),
+                        true,
+                        3,
+                    )
+                    .identified("options")
+                    .key("menu.options")
+                    .does(crate::widgets::Action::Options),
+                );
+                buttons.push(
+                    b(
+                        cx + 2.0,
+                        y + 96.0 + shift,
+                        98.0,
+                        &lang::get_or("menu.quit", "Quit Game"),
+                        true,
+                        2,
+                    )
+                    .identified("quit-game")
+                    .key("menu.quit")
+                    .does(crate::widgets::Action::Exit),
+                );
                 buttons
             }
             Mode::Select { worlds, selected } => {
@@ -369,6 +409,30 @@ impl Title {
                         &lang::get_or("gui.no", "No"),
                         true,
                         105,
+                    ),
+                ]
+            }
+            // ConfirmScreen's Yes and No under the question.
+            Mode::ConfirmCreation { .. } => {
+                let y = confirm_top(h, self.message_lines.get())
+                    + 41.0
+                    + self.message_lines.get() as f32 * 9.0;
+                vec![
+                    b(
+                        (w / 2.0).floor() - 152.0,
+                        y,
+                        150.0,
+                        &lang::get_or("gui.yes", "Yes"),
+                        true,
+                        106,
+                    ),
+                    b(
+                        (w / 2.0).floor() + 2.0,
+                        y,
+                        150.0,
+                        &lang::get_or("gui.no", "No"),
+                        true,
+                        107,
                     ),
                 ]
             }

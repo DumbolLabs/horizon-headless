@@ -19,6 +19,32 @@ pub trait EffectsClientHost {
     #[access(ClientSetup)]
     fn muffle_sounds(&mut self, amount: f32, lowpass: f32, ticks: u32, exempt: &[&str]) -> bool;
     /// Side: client.
+    /// Scales `source`'s live volume by `scale` (`0.0` to `1.0`, clamped; `NaN` is ignored),
+    /// updating channels already playing too. The scale multiplies the player's volume slider
+    /// without changing or saving it, and stays separate from vanilla category fades (such as
+    /// music fading). Scaling [`SoundSource::Master`] scales every source. Shared across all
+    /// mods (last call wins). No-op on a server.
+    #[access(ClientSetup)]
+    fn set_sound_source_scale(&mut self, source: SoundSource, scale: f32);
+    /// Side: client.
+    /// Reads the effective mod volume scale for `source` (`0.0` to `1.0`), including
+    /// [`SoundSource::Master`]'s scale for any other source. `1.0` when unscaled or on a server.
+    #[access(ClientSetup)]
+    fn sound_source_scale(&self, source: SoundSource) -> f32;
+    /// Side: client.
+    /// Pauses every playing sound (`paused` true), music and UI included, until `false`
+    /// resumes them. Takes effect at the next client audio tick, composing with both the
+    /// game's own pause and per-source pauses: resuming never unpauses a paused game or a
+    /// paused source, and the game resuming never ends a mod's pause. Shared across all mods
+    /// (last call wins). No-op on a server.
+    #[access(ClientSetup)]
+    fn set_sounds_paused(&mut self, paused: bool);
+    /// Side: client.
+    /// Returns whether a client mod currently has global audio paused via [`Self::set_sounds_paused`].
+    /// `false` when unpaused or on a server.
+    #[access(ClientSetup)]
+    fn sounds_paused(&self) -> bool;
+    /// Side: client.
     /// A small local vanilla particle; caller should rate-limit emission.
     #[access(WorldOnly)]
     fn flame_particle(&mut self, at: [f64; 3], soul: bool);
@@ -31,7 +57,9 @@ pub trait EffectsClientHost {
     /// (`SimpleSoundInstance.forUI`); `SoundPlay::at` at a position in the client's level,
     /// fading with distance (`volume` past 1 carries farther, 16 blocks times the volume), as
     /// thunder heard after the flash or a blast heard when its shock wave arrives. Its
-    /// `SoundRef` follows and controls this play: `state`, `stop` and `fade`. None, with nothing
+    /// `SoundRef` follows and controls this play: `state`, `stop`, `fade` and `set_pitch`.
+    /// `sound.effects` sets per-sound gain, filtering and shared reverb sends from the first
+    /// buffer (validated with `SoundEffects::valid`). None, with nothing
     /// played, on a server or for a value out of range; an event the resources don't have plays
     /// nothing, as vanilla's, and its handle reads `Stopped` once the update has tried it.
     #[access(ClientSetup)]
@@ -78,6 +106,11 @@ pub trait EffectsClientHost {
     /// `play_local_sound` plays asked with it. False on a server.
     #[access(ClientSetup)]
     fn sound_source_pause(&self, source: SoundSource, paused: bool) -> bool;
+    /// Side: client.
+    /// Returns whether `source` is currently paused via [`Self::sound_source_pause`].
+    /// `false` when unpaused or on a server.
+    #[access(ClientSetup)]
+    fn sound_source_paused(&self, source: SoundSource) -> bool;
     /// Side: client.
     /// Stops every sound of `source` playing, a paused one too, as a stop-sound packet naming
     /// only the source does (`SoundEngine.stop(null, source)`, `/stopsound @s <source>`); a sound
@@ -146,6 +179,12 @@ pub trait EffectsClientBackend {
     #[access(ClientSetup)]
     fn sound_fade(&self, sound: SoundRef, volume: f32, ticks: u32) -> bool;
     /// Side: client.
+    /// Plays the sound at `pitch` (as `SoundPlay`'s, held to 0.5 to 2) from the next audio
+    /// update; the mixer glides to it, so a pitch set each tick slides between the ticks. False,
+    /// changing nothing, for a pitch that isn't a number above 0, a sound that is already over,
+    /// and on a server.
+    #[access(ClientSetup)]
+    fn sound_set_pitch(&self, sound: SoundRef, pitch: f32) -> bool;
     /// Moves the sound to `position` in the client's level from the next audio update, as a
     /// sound following its entity moves: a song played at its player follows them. A relative
     /// sound's position is an offset from the listener. False for a position that isn't finite,

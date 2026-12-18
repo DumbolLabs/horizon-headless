@@ -48,6 +48,7 @@ mod mod_api {
     pub mod __private { pub fn listened(_: super::HookId) -> bool { true } }
 }
 enum Source { Keyboard }
+enum Played { KeyboardMouse }
 struct Bindings;
 impl Bindings { fn translate_all(&self, _: i32) -> Vec<std::result::Result<i32, i32>> { vec![Ok(10), Ok(11), Err(2)] } }
 struct Settings { keys: Bindings }
@@ -60,14 +61,16 @@ impl Game {
         assert_eq!((*screen, name, modifiers), ("options", "key.keyboard.a", 5));
         self.calls.set(self.calls.get() + 1); *canceled = self.cancel;
     }
-    fn mapped_key(&mut self, key: i32, pressed: bool, repeat: bool, raw: i32, _: Source) -> Result<()> {
-        assert!(!pressed && !repeat && raw == 1); self.released.push((false, key)); Ok(())
+    fn dispatch_mapped_key(&mut self, key: i32, pressed: bool, repeat: bool, raw: i32, _: Source) -> Result<bool> {
+        assert!(!pressed && !repeat && raw == 1); self.released.push((false, key)); Ok(false)
     }
     fn shared_default_acts(&self, _: i32, _: Option<&str>) -> bool { true }
-    fn mouse_mapping(&mut self, button: i32, pressed: bool, _: Source) -> Result<()> {
+    fn pressed_in_play(&mut self, _: Played) {}
+    fn apply_mouse_mapping(&mut self, button: i32, pressed: bool, _: Source) -> Result<()> {
         assert!(!pressed); self.released.push((true, button)); Ok(())
     }
     fn inventory_pick_key(&mut self) { panic!("release cannot clone") }
+    fn shader_pack_key_press(&mut self, _: &str) -> bool { panic!("release cannot toggle shaders") }
     GATE
     MAPPING
     fn dispatch(&mut self, event: WindowEvent) -> Result<()> {

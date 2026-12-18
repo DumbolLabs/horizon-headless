@@ -13,7 +13,8 @@ pub(super) struct PositionState<'a> {
         [i32; 3],
         horizon_client::block_entity_anim::EndGateway,
     >,
-    pub(super) hoppers: &'a mut std::collections::HashMap<Pos, super::machines::HopperState>,
+    pub(super) hoppers:
+        &'a mut horizon_client::fast_hash::FxHashMap<Pos, super::machines::HopperState>,
 }
 
 pub(super) enum PositionChange {
@@ -65,7 +66,7 @@ pub(super) fn take_position_data(world: &mut World, from: Pos) -> Compound {
 }
 pub(super) fn land_position_data(world: &mut World, at: Pos, data: &Compound) {
     if let Some(name) = data.get(&"Name".into()) {
-        world.block_names.insert(at, name.clone());
+        world.set_block_name(at, Some(name.clone()));
     }
     let pending_loot = data
         .get(&"PendingLoot".into())
@@ -106,7 +107,9 @@ impl Game<'_> {
                         }
                         self.be_anims.present_revision = None;
                         self.world.shulkers.remove(&p);
-                        self.world.chest_openers.remove(&at);
+                        self.world
+                            .chest_openers
+                            .remove(&self.world.block_entities.stored(at));
                         self.lid_openers.remove(&at);
                         self.far_beacons.remove(&at);
                         self.test_highlights.remove(&at);
@@ -164,8 +167,8 @@ impl Game<'_> {
                     if self.world.block_entities.get(&at).is_none() {
                         self.world
                             .set_block_entity_extras(at, BlockEntityExtras::default());
-                        self.world.block_names.remove(&at);
-                        self.hoppers.remove(&at);
+                        self.world.set_block_name(at, None);
+                        self.hoppers.remove(&self.world.block_entities.stored(at));
                     }
                     self.mark_block_entity_updated(at);
                 }

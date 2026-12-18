@@ -5,25 +5,22 @@ impl Launcher {
     /// After a native crash with no report (`backend::native_crash_exit`): when the game's output
     /// ends while its Vulkan or OpenGL renderer started, a crash in the graphics driver
     /// (arismoko/horizon#746, #18291), switches the game to `backend::start_crash_fallback`
-    /// (DirectX 12 on Windows, OpenGL after Vulkan on Linux; only where the crashed run left the
-    /// graphics API on Auto, `backend::switch_after_start_crash`). The crashed API's label and the
-    /// new one's when it did.
-    pub(crate) fn switched_after_start_crash(&self) -> Option<(&'static str, &'static str)> {
-        let crashed = backend::renderer_start_crash(&self.prepare_log)?;
-        let (api, label) = backend::start_crash_fallback(crashed, std::env::consts::OS)?;
+    /// when on Auto, or reports [`backend::StartCrashAction::Manual`] when the player chose the
+    /// crashed API explicitly.
+    pub(crate) fn start_crash_action(&self) -> Option<backend::StartCrashAction> {
         let game_home = backend::game_home();
         let run_home = self
             .client_home
             .clone()
             .unwrap_or_else(|| game_home.clone());
         let build = self.client_build.as_deref().unwrap_or_default();
-        match backend::switch_after_start_crash(&run_home, &game_home, api, build) {
-            Ok(switched) => switched.then_some((crashed.label(), label)),
-            Err(e) => {
-                eprintln!("Horizon launcher: could not switch to {label}: {e}");
-                None
-            }
-        }
+        backend::start_crash_action(
+            &self.prepare_log,
+            std::env::consts::OS,
+            &run_home,
+            &game_home,
+            build,
+        )
     }
 
     /// The version Play starts. A Horizon instance with a missing pin has no playable build.
@@ -53,8 +50,12 @@ impl Launcher {
     pub(crate) fn install(&mut self, release: &Release) {
         if release.asset.is_none()
             || (self.installing.is_some()
-                && !self.prepare_tag.as_deref().is_some_and(|tag| {
-                    prepare_overlaps_install(tag, &backend::prepared_in(tag), &release.tag)
+                && !self.prepare_job.as_ref().is_some_and(|job| {
+                    prepare_overlaps_install(
+                        &job.tag,
+                        &backend::prepared_in(&job.tag),
+                        &release.tag,
+                    )
                 }))
             || self.removing.contains(&release.tag)
         {
@@ -65,7 +66,7 @@ impl Launcher {
             .map_or_else(|| instances::DEFAULT.into(), |i| i.id.clone());
         match instances::manual_install_target(id) {
             Ok(target) => self.queue_install(release.clone(), InstallSource::Manual(target)),
-            Err(e) => self.install_error = Some((release.tag.clone(), e)),
+            Err(e) => self.record_install_error(release.tag.clone(), e),
         }
     }
 
@@ -84,20 +85,22 @@ impl Launcher {
             return;
         }
         let preparing = self
-            .prepare_tag
-            .as_deref()
-            .map(|tag| (tag, backend::prepared_in(tag)));
+            .prepare_job
+            .as_ref()
+            .map(|job| (job.tag.clone(), backend::prepared_in(&job.tag)));
         while let Some(QueuedInstall { release, source }) = take_next_install(
             &mut self.install_queue,
             &self.removing,
-            preparing.as_ref().map(|(tag, base)| (*tag, base.as_str())),
+            preparing
+                .as_ref()
+                .map(|(tag, base)| (tag.as_str(), base.as_str())),
         ) {
             match source {
                 InstallSource::Instance => {
                     // A different window may already have supplied an instance's queued build.
                     if backend::is_installed(&release.tag) {
                         if !self.installed.contains(&release.tag) {
-                            self.installed = backend::installed();
+                            self.refresh_installed();
                         }
                         self.stable_install
                             .take_if(|stable| stable.tag == release.tag);
@@ -198,37 +201,205 @@ impl Launcher {
             };
             let _ = this.update(cx, |this, cx| {
                 // Another picker's import, or a removal, may have started meanwhile.
-                this.start_build_import(path, cx);
+                this.start_build_import(path, false, cx);
             });
         })
         .detach();
     }
     /// Whether a build may be imported now. A removal still running could take
-    /// the folder of the same program imported again.
+    /// the folder of the same program imported again; a build waiting for the
+    /// player's answer is the one import at a time.
     pub(crate) fn can_import_build(&self) -> bool {
-        !self.importing_build && self.removing.is_empty()
+        !self.importing_build && self.pending_build_import.is_none() && self.removing.is_empty()
     }
-    /// Starts importing the build at `path` on a thread, as the picker does.
-    /// Separate from [`Self::import_build`] so a file dropped on the window can
-    /// start the same import (`import_dropped`) without a picker. Does nothing
-    /// when one is already running. `Msg::Imported` ends it.
-    pub(crate) fn start_build_import(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
-        let Some(instance) = self
-            .selected_instance()
-            .filter(|_| self.can_import_build())
-            .cloned()
-        else {
+    /// Asks the player to trust the build at `path` before it is imported
+    /// ([`Self::build_import_consent`]), as the picker does. Separate from
+    /// [`Self::import_build`] so a file dropped on the window asks the same
+    /// question (`import_dropped`) without a picker. Does nothing when an import
+    /// is already running or asked about.
+    pub(crate) fn start_build_import(
+        &mut self,
+        path: std::path::PathBuf,
+        dropped: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(instance) = self.selected_instance().cloned() else {
             return;
         };
-        self.importing_build = true;
+        if !self.can_import_build() {
+            return;
+        }
         self.import_error = None;
+        self.importing.note = None;
+        self.active_build_import_route = Some(BuildImportRoute {
+            origin: self.page,
+            dropped,
+        });
+        self.build_import_origin = Some(self.page);
+        self.build_import_dropped = dropped;
+        self.pending_build_import = Some(PendingBuildImport { path, instance });
+        cx.notify();
+    }
+    /// The player trusts the build asked about: imports it on a thread.
+    /// `Msg::Imported` ends it. The only way the window imports a build.
+    fn trust_build_import(&mut self, cx: &mut Context<Self>) {
+        let Some(PendingBuildImport { path, instance }) = self.pending_build_import.take() else {
+            return;
+        };
+        self.deferred_play_after_build = None;
+        self.importing_build = true;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Imported(build_import::import_for(
-                &path, None, &instance,
+                &path, None, &instance, true,
             )));
         });
         cx.notify();
+    }
+    /// Cancel and Escape: the build asked about is not imported.
+    pub(crate) fn cancel_build_import(&mut self) {
+        self.pending_build_import = None;
+        self.active_build_import_route = None;
+        self.clear_build_import_notice();
+        self.resume_deferred_play_after_build();
+    }
+
+    fn resume_deferred_play_after_build(&mut self) {
+        let Some((wanted, built)) = self.deferred_play_after_build.take() else {
+            return;
+        };
+        if self
+            .selected_instance()
+            .is_some_and(|i| i.id == wanted && i.version.as_deref() == Some(built.as_str()))
+        {
+            self.play();
+        }
+    }
+
+    pub(crate) fn clear_build_import_notice(&mut self) {
+        self.build_import_origin = None;
+        self.build_import_dropped = false;
+    }
+    /// The question before a picked or dropped build is imported: nothing signed
+    /// it, so it runs with the player's rights only if they say they trust it,
+    /// as `import-build --trust-unsigned` does.
+    pub(crate) fn build_import_consent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let path = self.pending_build_import.as_ref()?.path.clone();
+        if !self.build_import_focus.contains_focused(window, cx) {
+            window.focus(&self.build_import_focus, cx);
+        }
+        let t = self.theme;
+        let file = path.display().to_string();
+        Some(
+            div()
+                .track_focus(&self.build_import_focus)
+                .tab_group()
+                .tab_stop(false)
+                .absolute()
+                .inset_0()
+                .occlude()
+                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    let key = ev.keystroke.key.as_str();
+                    if key == "escape" {
+                        this.cancel_build_import();
+                    } else if key == "tab" {
+                        KEYBOARD.store(true, Ordering::Relaxed);
+                        let shift = ev.keystroke.modifiers.shift;
+                        let target = if shift {
+                            if this.build_import_trust_focus.is_focused(window) {
+                                &this.build_import_cancel_focus
+                            } else {
+                                &this.build_import_trust_focus
+                            }
+                        } else if this.build_import_cancel_focus.is_focused(window) {
+                            &this.build_import_trust_focus
+                        } else {
+                            &this.build_import_cancel_focus
+                        };
+                        window.focus(target, cx);
+                    } else {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(crate::glass_ui::scrim())
+                .child(
+                    if t.glass {
+                        crate::glass_ui::dialog_plate(horizon_theme::glass::radius::MODAL)
+                    } else {
+                        plate(&t)
+                            .bg(t.surface)
+                            .rounded(px(16.))
+                            .border_1()
+                            .border_color(t.rule)
+                            .shadow_lg()
+                    }
+                    .w(px(520.))
+                    .p(px(28.))
+                    .flex()
+                        .flex_col()
+                        .gap(px(18.))
+                        .child(
+                            div()
+                                .size(px(48.))
+                                .rounded(px(12.))
+                                .bg(t.warn.opacity(0.12))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(crate::glass_ui::icon("information-circle", 26., t.warn)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(24.))
+                                .font_weight(FontWeight::BOLD)
+                                .child(tr("Import an unsigned build?")),
+                        )
+                        .child(div().font_weight(FontWeight::BOLD).child(file))
+                        .child(tr("Nothing signed this program: Horizon can't check where it came from. It runs with your rights, so it can read and change your files. Import it only if you trust who built it."))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(12.))
+                                .child(
+                                    button(
+                                        "build-import-cancel",
+                                        tr("Cancel"),
+                                        Kind::Secondary,
+                                        &t,
+                                    )
+                                        .track_focus(&self.build_import_cancel_focus)
+                                        .w(px(120.))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.cancel_build_import();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    button(
+                                        "build-import-trust",
+                                        tr("Trust and import"),
+                                        Kind::Primary,
+                                        &t,
+                                    )
+                                    .track_focus(&self.build_import_trust_focus)
+                                    .w(px(160.))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.trust_build_import(cx);
+                                    })),
+                                ),
+                        ),
+                ),
+        )
     }
 
     /// Prepares the selected version, its Minecraft files from the player's install or, for an
@@ -274,8 +445,43 @@ impl Launcher {
         }
     }
 
+    /// The game refused `tag`'s prepared resources: they are marked stale and prepared again,
+    /// then `instance` (the run that crashed) starts once that ends well. False when the
+    /// preparation didn't start (another job owns it, or the version is gone).
+    pub(crate) fn prepare_again(&mut self, tag: String, instance: Option<String>) -> bool {
+        // The same guard `prepare_version` starts under, before the manifest is touched:
+        // an install of this version could still replace it, so a blocked recovery must
+        // leave its prepared resources (and manifest) unchanged.
+        if self.preparing
+            || self.installing.as_ref().is_some_and(|(install, _)| {
+                prepare_overlaps_install(&tag, &backend::prepared_in(&tag), install)
+            })
+        {
+            return false;
+        }
+        let line = match backend::unprepare(&tag) {
+            Ok(()) => format!(
+                "Horizon launcher: the game refused the prepared resources of {tag}, so they are prepared again"
+            ),
+            Err(e) => format!("Horizon launcher: the prepared resources of {tag} weren't reset: {e}"),
+        };
+        eprintln!("{line}");
+        // Starting a preparation clears the log: the line goes in after.
+        let started = self.prepare_version(tag.clone(), backend::MinecraftFrom::Install);
+        crate::console_page::keep_line(&mut self.prepare_log, &mut self.log_revision, line);
+        if !started {
+            return false;
+        }
+        self.crash = None;
+        self.client_error = None;
+        if let Some(instance) = instance {
+            self.play_when_prepared = Some((tag, instance));
+        }
+        true
+    }
+
     pub(super) fn prepare_and_play(&mut self) {
-        if self.play_blocked_by_migration() {
+        if self.pending_build_import.is_some() || self.play_blocked_by_migration() {
             return;
         }
         let Some((tag, instance)) = self
@@ -306,8 +512,6 @@ impl Launcher {
         {
             return false;
         }
-        self.prepare_tag = Some(tag.clone());
-        horizon_launcher::mojang::CANCEL.store(false, Ordering::Relaxed);
         let minecraft = self
             .settings
             .minecraft_dir
@@ -318,46 +522,33 @@ impl Launcher {
         self.prepare_fix = None;
         self.prepare_log
             .push_back("Checking Java and your Minecraft install".into());
-        let tx = self.tx.clone();
-        // The checks may download the server jar, so they run on the thread too.
-        std::thread::spawn(move || {
-            let log = |line| {
-                let _ = tx.send(Msg::Line(Job::Prepare, line));
-            };
-            // A native build reads its base's files: those are the ones prepared.
-            let tag = backend::prepared_in(&tag);
-            let result = backend::preparer(&tag, &minecraft, from, &log)
-                .inspect(|(_, minecraft)| backend::sounds(&tag, minecraft, &log))
-                .map(|(p, _)| {
-                    backend::set_prepare_step(backend::PrepareStep::Prepare);
-                    p
-                })
-                .and_then(|p| match p {
-                    backend::Preparer::Process(cmd) => {
-                        backend::spawn(Job::Prepare, cmd, tx.clone()).map(|_running| false)
-                    }
-                    backend::Preparer::InProcess(options) => {
-                        backend::prepare_in_process(&options, &log).map(|_| true)
-                    }
-                });
-            match result {
-                // A process sends its own Exit when it ends.
-                Ok(false) => {}
-                Ok(true) => {
-                    let _ = tx.send(Msg::Exit(Job::Prepare, Ok(())));
-                }
-                Err(e) => {
-                    let _ = tx.send(Msg::Exit(Job::Prepare, Err(e)));
-                }
-            }
-        });
+        self.prepare_job = Some(backend::prepare_job::Preparation::start(
+            tag,
+            minecraft,
+            from,
+            self.tx.clone(),
+        ));
         self.preparing = true;
         self.prepare_started = Some(Instant::now());
         self.download_seen = None;
         true
     }
 
+    pub(super) fn cancel_preparation(&mut self) {
+        if let Some(job) = &self.prepare_job {
+            job.cancel();
+            self.play_when_prepared = None;
+            if self.native_prepare_first.is_some() {
+                self.cancel_dependent_build(&backend::prepared_in(&job.tag));
+            }
+        }
+    }
+
     pub(crate) fn play(&mut self) {
+        if self.pending_build_import.is_some() {
+            return;
+        }
+        self.deferred_play_after_build = None;
         let id = self
             .selected_instance()
             .map_or(instances::DEFAULT, |i| i.id.as_str());
@@ -412,8 +603,12 @@ impl Launcher {
     /// (downloaded the first time, their lines in the log), then `drain` starts the game when
     /// the command arrives.
     pub(crate) fn start_java(&mut self, instance: instances::Instance, server: Option<String>) {
+        if self.pending_build_import.is_some() {
+            return;
+        }
         self.client_error = None;
         self.crash = None;
+        self.client_stop_pressed = false;
         self.prepare_log.clear();
         self.client_started =
             Some(std::time::SystemTime::now() - std::time::Duration::from_secs(2));
@@ -480,6 +675,7 @@ impl Launcher {
     pub(crate) fn can_start(&self, tag: &str) -> bool {
         let running = self.client.is_some() || self.starting_client.is_some();
         self.settings.instance_versions_migrated
+            && self.pending_build_import.is_none()
             && starts_now(backend::is_prepared(tag), self.preparing, running)
     }
 
@@ -494,6 +690,9 @@ impl Launcher {
     /// a start whose pre-launch command still runs owns the window's Stop (Windows), and the
     /// queued Play waits rather than taking the Stop over.
     pub(crate) fn start_queued_play(&mut self) -> bool {
+        if self.pending_build_import.is_some() {
+            return false;
+        }
         let start_busy = self.preparing
             || self.pre_launch_stoppable()
             || self.starting_client.is_some()
@@ -535,6 +734,9 @@ impl Launcher {
     /// Whether a server's Join starts the selected instance now: a Java instance too, as Play
     /// would (no game running or starting).
     pub(crate) fn can_join_selected(&self) -> bool {
+        if self.pending_build_import.is_some() {
+            return false;
+        }
         match self.selected_instance() {
             Some(i) if i.java.is_some() => self.client.is_none() && self.starting_client.is_none(),
             _ => self.can_start_selected(),
@@ -552,10 +754,21 @@ impl Launcher {
         true
     }
 
+    /// Stops the running game process on user request.
+    pub(crate) fn stop_client(&mut self) {
+        if let Some(client) = &self.client {
+            self.client_stop_pressed = true;
+            client.kill();
+        }
+    }
+
     /// Starts the game: the session first (a network round trip when the token needs
     /// renewing), then `drain` starts the process when it arrives.
     pub(crate) fn start_client(&mut self, tag: String, instance_id: Option<String>) {
-        if self.play_blocked_by_migration() || !self.version_still_installed(&tag) {
+        if self.pending_build_import.is_some()
+            || self.play_blocked_by_migration()
+            || !self.version_still_installed(&tag)
+        {
             self.starting_pack = None;
             self.joining = None;
             self.quick_play = None;
@@ -579,6 +792,7 @@ impl Launcher {
         self.starting_work = work;
         self.client_error = None;
         self.crash = None;
+        self.client_stop_pressed = false;
         self.prepare_log.clear();
         // A little earlier than the spawn: file times can be coarse.
         self.client_started =
@@ -602,16 +816,44 @@ impl Launcher {
             });
         let mods_tx = self.mods.tx.clone();
         let auto_enabled = self.settings.auto_updates_mods();
+        let pack = self.starting_pack.clone();
+        let launched = instance_id.clone();
         std::thread::spawn(move || {
-            // One step at a time, on stderr and in the window.
-            let say = |stderr: &str, shown: &str| play_step::say(&tx, stderr, shown.into());
-            say(
+            // One step at a time, timed on stderr and shown in the window.
+            let step = play_step::begin(
+                &tx,
                 "checking the game's assets",
-                tr("Checking the game's assets…"),
+                tr("Checking the game's assets…").into(),
             );
             backend::complete_assets(&tag);
+            step.done();
+            // The game folder this start uses gets the index the launcher verified last, found as the start finds
+            // it (`handle_game_session`), not by the window's list.
+            let home_result = match (&pack, launched.as_deref()) {
+                (Some(work), _) => Some(horizon_launcher::instances::pack_for_launch(work)),
+                (None, Some(id)) => Some(horizon_launcher::instances::for_launch_id(id)),
+                (None, None) => None,
+            };
+            if let Some(result) = home_result {
+                let step = backend::PlayStepTimer::start("syncing the registry index");
+                match result {
+                    Ok(instance) => {
+                        let synced = horizon_launcher::browser::horizon::sync_copy(&instance.home);
+                        step.done_with(if synced.is_some() {
+                            "synced"
+                        } else {
+                            "skipped"
+                        });
+                    }
+                    Err(_) => step.failed(backend::PlayStepFailure::Unavailable),
+                }
+            }
             if let Some(auto) = auto {
-                say("updating registry mods", tr("Updating registry mods…"));
+                let step = play_step::begin(
+                    &tx,
+                    "updating registry mods",
+                    tr("Updating registry mods…").into(),
+                );
                 // The project downloading now, once per project.
                 let last = std::cell::RefCell::new(String::new());
                 let progress = |project: &str| {
@@ -623,18 +865,33 @@ impl Launcher {
                     }
                 };
                 let lines = mods_page::auto_update(&[auto], auto_enabled, &progress);
-                if !lines.is_empty() {
+                let updated = !lines.is_empty();
+                if updated {
                     let _ = mods_tx.send(mods_page::Event::AutoUpdated(lines));
                 }
+                step.done_with(if updated { "updated" } else { "up to date" });
             }
-            say("reading the sign-in", tr("Reading the sign-in…"));
+            let step = play_step::begin(
+                &tx,
+                "reading the sign-in",
+                tr("Reading the sign-in…").into(),
+            );
             let session = if horizon_launcher::developer_offline::enabled(&tag) {
+                step.done_with("offline");
                 Ok(None)
             } else {
-                account::session_for_game(&backend::game_home()).map(Some)
+                let result = account::session_for_game(&backend::game_home()).map(Some);
+                match &result {
+                    Ok(_) => step.done(),
+                    Err(refused) => step.failed(if refused.keyring.is_some() {
+                        backend::PlayStepFailure::Keyring
+                    } else {
+                        backend::PlayStepFailure::Account
+                    }),
+                }
+                result
             };
-            say("starting the game", tr("Starting the game…"));
-            let _ = tx.send(Msg::Session(session));
+            send_game_session(&tx, session);
         });
     }
 
@@ -775,6 +1032,18 @@ impl Launcher {
     }
 }
 
+/// On refusal, leave the failed sign-in as the last step in both the log and the window.
+fn send_game_session(
+    tx: &Sender<Msg>,
+    session: Result<Option<account::GameSession>, account::NoOwner>,
+) {
+    if session.is_ok() {
+        horizon_launcher::launcher_log::info("Play: starting the game");
+        play_step::say(tx, "starting the game", tr("Starting the game…").into());
+    }
+    let _ = tx.send(Msg::Session(session));
+}
+
 fn clear_install_error_for(error: &mut Option<(String, String)>, tag: &str) {
     error.take_if(|(failed, _)| failed == tag);
 }
@@ -844,6 +1113,17 @@ mod tests {
         InstallSource, QueuedInstall, QueuedPlay, Release, VecDeque,
     };
 
+    #[test]
+    fn a_refused_session_never_announces_game_start() {
+        use super::{send_game_session, Msg};
+        let (tx, rx) = std::sync::mpsc::channel();
+        send_game_session(&tx, Err(Default::default()));
+        send_game_session(&tx, Ok(None));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Session(Err(_)))));
+        assert!(matches!(rx.try_recv(), Ok(Msg::PlayStep(_))));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Session(Ok(None)))));
+    }
+
     fn queued() -> Option<(String, String)> {
         Some(("nightly-2026-11-19".into(), "instance-1".into()))
     }
@@ -858,6 +1138,7 @@ mod tests {
             asset: Some(("fixture".into(), 1)),
             prerelease: false,
             nightly: None,
+            minecraft: None,
         };
         QueuedInstall { release, source }
     }

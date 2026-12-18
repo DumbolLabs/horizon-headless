@@ -95,6 +95,7 @@ pub(super) struct EntitySections {
     /// A projectile row is lent during its individual tick. Position reads during its write
     /// boundary use this value until the row is restored.
     pub(super) write_position: Option<(u32, [f64; 3])>,
+    pub(super) player_write: Option<(u32, horizon_client::motion::PlayerPositionWrite)>,
     /// Projectile ids seen by the current pass; kept to forget rows removed during settlement.
     pub(super) projectile_ids: Vec<u32>,
     /// Projectile ids resident after settlement; kept to avoid a fresh set per pass.
@@ -185,9 +186,140 @@ struct LiveSectionHost {
     current: Option<(u32, [f64; 3])>,
 }
 
-mod_api::impl_host_areas!(LiveSectionHost);
+mod_api::impl_host_areas!(LiveSectionHost, except(keys, items, block_states));
 mod_api::impl_server_host_areas!(LiveSectionHost);
-mod_api::impl_backend_areas!(LiveSectionHost, except(entities));
+mod_api::impl_backend_areas!(LiveSectionHost, except(entities, keys, levels));
+
+impl mod_api::prelude::KeysHost for LiveSectionHost {
+    fn biome_key(&self, _: &str) -> Option<mod_api::BiomeKey> {
+        None
+    }
+
+    fn game_event_key(&self, _: &str) -> Option<mod_api::GameEventKey> {
+        None
+    }
+
+    fn block_key(&self, _: &str) -> Option<mod_api::BlockKey> {
+        None
+    }
+
+    fn effect_key(&self, _: &str) -> Option<mod_api::EffectKey> {
+        None
+    }
+
+    fn registry_entry(&self, _: &str, _: &str) -> Option<mod_api::RegistryEntry> {
+        None
+    }
+
+    fn registry_entries(&self, _: &str) -> Option<Vec<mod_api::Identifier>> {
+        None
+    }
+
+    fn registry_entry_in_tag(&self, _: &mod_api::RegistryEntry, _: &str) -> Option<bool> {
+        None
+    }
+
+    fn registry_entry_key_slot(&self, _: &mod_api::RegistryEntry) -> Option<u32> {
+        None
+    }
+
+    fn block_keys(&self) -> Vec<mod_api::BlockKey> {
+        Vec::new()
+    }
+
+    fn item_keys(&self) -> Vec<mod_api::ItemKey> {
+        Vec::new()
+    }
+
+    fn entity_type_keys(&self) -> Vec<mod_api::EntityTypeKey> {
+        Vec::new()
+    }
+
+    fn menu_keys(&self) -> Vec<mod_api::MenuKey> {
+        Vec::new()
+    }
+
+    fn enchantment_keys(&self) -> Vec<mod_api::EnchantmentKey> {
+        Vec::new()
+    }
+
+    fn registry_protocol_id(
+        &self,
+        _: &mod_api::Identifier,
+        _: &mod_api::Identifier,
+    ) -> Option<i32> {
+        None
+    }
+}
+
+impl mod_api::prelude::ItemsHost for LiveSectionHost {
+    fn item_key(&self, _: &mod_api::Identifier) -> Option<mod_api::ItemKey> {
+        None
+    }
+}
+
+impl mod_api::prelude::BlockStatesHost for LiveSectionHost {
+    fn fluid_key(&self, _: &str) -> Option<mod_api::FluidKey> {
+        None
+    }
+}
+
+impl mod_api::prelude::KeysBackend for LiveSectionHost {
+    fn biome_key_id(&self, _: mod_api::BiomeKey) -> Result<String, mod_api::BiomeKeyError> {
+        Err(mod_api::BiomeKeyError::Unavailable)
+    }
+
+    fn game_event_key_id(
+        &self,
+        _: mod_api::GameEventKey,
+    ) -> Result<String, mod_api::GameEventKeyError> {
+        Err(mod_api::GameEventKeyError::Unavailable)
+    }
+
+    fn block_key_id(&self, _: mod_api::BlockKey) -> String {
+        String::new()
+    }
+
+    fn item_key_id(&self, _: mod_api::ItemKey) -> String {
+        String::new()
+    }
+
+    fn effect_key_id(&self, _: mod_api::EffectKey) -> String {
+        String::new()
+    }
+
+    fn effect_category(&self, _: mod_api::EffectKey) -> Option<mod_api::EffectCategory> {
+        None
+    }
+
+    fn fluid_key_id(&self, _: mod_api::FluidKey) -> String {
+        String::new()
+    }
+
+    fn block_entity_type_key_id(&self, _: mod_api::BlockEntityTypeKey) -> String {
+        String::new()
+    }
+
+    fn entity_type_key_id(&self, _: mod_api::EntityTypeKey) -> String {
+        String::new()
+    }
+
+    fn menu_key_id(&self, _: mod_api::MenuKey) -> String {
+        String::new()
+    }
+
+    fn enchantment_key_id(&self, _: mod_api::EnchantmentKey) -> String {
+        String::new()
+    }
+}
+
+impl mod_api::prelude::LevelsClientBackend for LiveSectionHost {}
+
+impl mod_api::prelude::LevelsBackend for LiveSectionHost {
+    fn dimension_key_id(&self, _: DimensionKey) -> Option<String> {
+        None
+    }
+}
 
 impl mod_api::prelude::EntitiesBackend for LiveSectionHost {
     fn entity_position(&self, entity: EntityRef) -> Option<[f64; 3]> {
@@ -212,14 +344,14 @@ impl mod_api::ServerHost for LiveSectionHost {}
 /// owns only the section table, so it can run while the mob's borrowed world
 /// view is still live.
 pub(crate) struct LiveSectionObserver {
-    sections: std::rc::Rc<std::cell::RefCell<EntitySections>>,
+    sections: std::sync::Arc<std::sync::Mutex<EntitySections>>,
     scope: Scope,
     current: Option<(u32, [f64; 3])>,
 }
 
 impl LiveSectionObserver {
     pub(crate) fn new(
-        sections: std::rc::Rc<std::cell::RefCell<EntitySections>>,
+        sections: std::sync::Arc<std::sync::Mutex<EntitySections>>,
         scope: Scope,
     ) -> Self {
         Self {
@@ -230,7 +362,12 @@ impl LiveSectionObserver {
     }
 
     fn tell(&mut self) {
-        let Some(mut batch) = self.sections.borrow_mut().begin_telling() else {
+        let Some(mut batch) = self
+            .sections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_telling()
+        else {
             return;
         };
         let mut host = LiveSectionHost {
@@ -250,7 +387,10 @@ impl LiveSectionObserver {
             );
         }
         batch.clear();
-        let mut sections = self.sections.borrow_mut();
+        let mut sections = self
+            .sections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         sections.telling = batch;
         sections.busy = false;
     }
@@ -264,12 +404,15 @@ impl crate::mobs::living::section_writes::WriteObserver for LiveSectionObserver 
         to: horizon_core::geometry::Vec3,
     ) {
         self.current = Some((id, [to.x, to.y, to.z]));
-        self.sections.borrow_mut().moved(
-            self.scope,
-            id,
-            Some([from.x, from.y, from.z]),
-            [to.x, to.y, to.z],
-        );
+        self.sections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .moved(
+                self.scope,
+                id,
+                Some([from.x, from.y, from.z]),
+                [to.x, to.y, to.z],
+            );
         self.tell();
         self.current = None;
     }
@@ -448,8 +591,10 @@ impl Game<'_> {
         rotation: Option<[f32; 2]>,
         relative: [bool; 3],
         turn_riders: bool,
+        reset_camera: bool,
     ) -> Option<[f64; 3]> {
-        let from = self.place_teleport_in_level(t, pos, rotation, relative, turn_riders);
+        let from =
+            self.place_teleport_in_level(t, pos, rotation, relative, turn_riders, reset_camera);
         if let (Some(entity), Some(to)) = (self.network_entity_id(t), self.target_position(t)) {
             self.entity_section_moved(entity as u32, from, to);
         }
@@ -534,6 +679,38 @@ impl Game<'_> {
         }
         if respawned {
             self.entity_section_forget(self.own_entity_id() as u32);
+        }
+        result
+    }
+
+    /// Record the write-time values while motion borrows the world, then deliver through
+    /// Game so listeners retain all normal host reads, including rotation and dimension.
+    pub(in crate::game) fn with_local_player_section_observer<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Ok(id) = u32::try_from(self.own_entity_id()) else {
+            return f(self);
+        };
+        if id == 0 || self.entity_section_scope().is_none() {
+            return f(self);
+        }
+        let (result, writes) = horizon_client::motion::record_player_writes(|| f(self));
+        for write in writes {
+            let from = [write.from.x, write.from.y, write.from.z];
+            let to = [write.to.x, write.to.y, write.to.z];
+            let sections = &mut self.native_lifecycle.entity_sections;
+            let previous = sections.player_write.replace((id, write));
+            let position = sections.write_position.replace((id, to));
+            let delivered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.entity_section_step(id, from, to);
+            }));
+            let sections = &mut self.native_lifecycle.entity_sections;
+            sections.write_position = position;
+            sections.player_write = previous;
+            if let Err(payload) = delivered {
+                std::panic::resume_unwind(payload);
+            }
         }
         result
     }

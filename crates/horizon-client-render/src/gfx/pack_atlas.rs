@@ -9,6 +9,9 @@
 
 #[path = "pack_atlas/atlases.rs"]
 mod atlases;
+#[path = "pack_atlas/section.rs"]
+mod section;
+pub(super) use section::{Face, TerrainInput};
 #[path = "pack_atlas/stitch.rs"]
 mod stitch;
 
@@ -179,6 +182,7 @@ impl PackAtlas {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let atlas = Self {
@@ -298,6 +302,7 @@ impl PackAtlas {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -567,25 +572,40 @@ uint hz_corner_offset(uint hz_rel, uint hz_side, uint hz_du, uint hz_dw) {\n    
     return hz_rel == 0u ? hz_side : (hz_rel == 1u ? hz_du : hz_dw);\n\
 }\n\
 void hz_record_corner(uvec3 hz_lo, uvec3 hz_hi, uint hz_k, out uvec3 hz_p, out uint hz_uv) {\n    \
+    bool hz_rect = (hz_hi.z & 0x40000000u) != 0u;\n    \
     uint hz_o = (hz_hi.z >> 12u) & 0x3ffffu;\n    \
     uvec3 hz_block = uvec3(hz_o & 15u, (hz_o >> 4u) & 15u, (hz_o >> 8u) & 15u);\n    \
-    uint hz_axis = (hz_o >> 12u) & 3u;\n    \
+    uint hz_axis = (hz_rect ? hz_hi.z >> 20u : hz_o >> 12u) & 3u;\n    \
     uint hz_side = (hz_o >> 14u) & 1u;\n    \
-    uint hz_step = (((hz_o >> 15u) & 3u) + (((hz_o >> 17u) & 1u) == 1u ? 4u - hz_k : hz_k)) & 3u;\n    \
+    uint hz_start = (hz_rect ? hz_hi.z >> 22u : hz_o >> 15u) & 3u;\n    \
+    uint hz_dir = (hz_rect ? hz_hi.z >> 24u : hz_o >> 17u) & 1u;\n    \
+    uint hz_step = (hz_start + (hz_dir == 1u ? 4u - hz_k : hz_k)) & 3u;\n    \
     uint hz_du = (hz_step == 1u || hz_step == 2u) ? 1u : 0u;\n    \
     uint hz_dw = hz_step >= 2u ? 1u : 0u;\n    \
+    float hz_scale = 1.0;\n    \
+    if (hz_rect) {\n        \
+        hz_block = uvec3(0u);\n        \
+        hz_side = hz_lo.y & 511u;\n        \
+        hz_du = ((hz_lo.y >> 9u) & 511u) + hz_du * (((hz_lo.y >> 27u) & 15u) + 1u);\n        \
+        hz_dw = ((hz_lo.y >> 18u) & 511u) + hz_dw * (((hz_hi.z >> 16u) & 15u) + 1u);\n        \
+        hz_scale = 0.0625;\n    \
+    }\n    \
     uvec3 hz_pos = hz_block + uvec3(hz_corner_offset((3u - hz_axis) % 3u, hz_side, hz_du, hz_dw),\n        \
         hz_corner_offset((4u - hz_axis) % 3u, hz_side, hz_du, hz_dw),\n        \
         hz_corner_offset((5u - hz_axis) % 3u, hz_side, hz_du, hz_dw));\n    \
     uint hz_sel = hz_lo.z >> 24u;\n    \
     uint hz_u = (hz_lo.z >> (6u * ((hz_sel >> (2u * hz_k)) & 1u))) & 63u;\n    \
     uint hz_v = (hz_lo.z >> (12u + 6u * ((hz_sel >> (2u * hz_k + 1u)) & 1u))) & 63u;\n    \
-    hz_p = floatBitsToUint(vec3(hz_pos));\n    \
+    hz_p = floatBitsToUint(vec3(hz_pos) * hz_scale);\n    \
     hz_uv = (hz_u << 10u) | (hz_v << 26u);\n\
 }\n\
 uvec2 hz_record_rest(uvec3 hz_lo, uvec3 hz_hi, uint hz_k) {\n    \
-    uint hz_l = hz_k == 0u ? hz_hi.x >> 16u : (hz_k == 1u ? hz_hi.y : (hz_k == 2u ? hz_hi.y >> 12u : hz_hi.z));\n    \
-    hz_l &= 0xfffu;\n    \
+    bool hz_rect = (hz_hi.z & 0x40000000u) != 0u;\n    \
+    uint hz_l = hz_k == 0u ? hz_hi.x >> 16u : (hz_k == 1u ? hz_hi.y\n        \
+        : (hz_k == 2u ? hz_hi.y >> (hz_rect ? 16u : 12u) : hz_hi.z));\n    \
+    if (hz_rect) {\n        \
+        return uvec2((hz_hi.x & 0xffffu) | ((hz_l & 0xffffu) << 16u), hz_lo.x);\n    \
+    }\n    \
     uint hz_pl = ((hz_l & 63u) << 2u) | (((hz_l >> 6u) & 63u) << 10u);\n    \
     uint hz_g = (hz_lo.y >> (8u * hz_k)) & 255u;\n    \
     uint hz_t = hz_lo.x;\n    \
@@ -767,12 +787,12 @@ pub fn game_terrain(
 }
 
 impl PackAtlas {
-    /// The vertex inputs of a gbuffers program drawing terrain (`TerrainVertex`, terrain.wgsl's
-    /// `vs_terrain` or, for `flat` draws, `vs_terrain_flat`), in atlas coordinates.
-    pub fn terrain_inputs(&self, flat: bool) -> horizon_shaders::GbuffersInputs {
-        // Flat draws pull their vertices from the arena page (`PULL_FLAT`), which may hold
-        // solid quads in the compact layout; others read them as vertex attributes.
-        let mut declarations = if flat {
+    /// Indexed section draws already include the arena base (`SectionLists::draw_paged`'s
+    /// `base_vertex`) in `gl_VertexIndex`. Only the origin differs from flat draws.
+    pub fn terrain_inputs(&self, input: TerrainInput) -> horizon_shaders::GbuffersInputs {
+        let flat = input == TerrainInput::Flat;
+        let pull = input != TerrainInput::Attributes;
+        let mut declarations = if pull {
             String::from(
                 "vec3 hz_v_pos; uvec2 hz_v_uv; uint hz_v_layer; vec4 hz_v_color; uvec2 hz_v_light;\n",
             )
@@ -780,7 +800,11 @@ impl PackAtlas {
             String::from(
                 "layout(location = 0) in vec3 hz_v_pos;\nlayout(location = 1) in uvec2 hz_v_uv;\n\
                  layout(location = 2) in uint hz_v_layer;\nlayout(location = 3) in vec4 hz_v_color;\n\
-                 layout(location = 4) in uvec2 hz_v_light;\n",
+                 layout(location = 4) in uvec2 hz_v_light;\n\
+                 layout(location = 6) in vec4 hz_frame;\n\
+                 layout(location = 7) in vec2 hz_tangent_yz;\n\
+                 layout(location = 8) in uvec2 hz_uv_sum;\n\
+                 layout(location = 9) in uvec2 hz_owner;\n",
             )
         };
         let origin = if flat {
@@ -788,6 +812,12 @@ impl PackAtlas {
                 "layout(set = 1, binding = 0) readonly buffer HzBlockSlots { uint hz_block_slots[]; };\n\
                  layout(set = 1, binding = 1) readonly buffer HzSlotOrigins { vec4 hz_slot_origins[]; };\n",
             );
+            "hz_slot_origins[hz_block_slots[hz_slot >> 6u]]"
+        } else {
+            declarations.push_str("layout(location = 5) in vec4 hz_v_origin;\n");
+            "hz_v_origin"
+        };
+        if pull {
             // Source metadata follows each quad in its arena page. The immutable table
             // holds sprite rectangles and the current pack's ids of source states.
             declarations.push_str(
@@ -796,16 +826,12 @@ impl PackAtlas {
                  layout(set = 3, binding = 2) readonly buffer HzTerrainTables { int hz_tables[]; };\n",
             );
             declarations.push_str(CORNER_FN);
-            "hz_slot_origins[hz_block_slots[hz_slot >> 6u]]"
-        } else {
-            declarations.push_str("layout(location = 5) in vec4 hz_v_origin;\n");
-            "hz_v_origin"
-        };
+        }
         let [width, height] = self.size();
         // A sprite's cell in its own sides, and the share of the atlas a side is: from the table
-        // in flat draws (`rects_table`), from the grid in others.
+        // on both storage paths (`rects_table`), from the grid with vertex attributes.
         let columns = self.columns;
-        let (cell, side, scale) = if flat {
+        let (cell, side, scale) = if pull {
             (
                 "uvec2 hz_rect = uvec2(0u, 1u);\n    \
                  if (2u * hz_layer + 1u < uint(hz_tables[0])) hz_rect = uvec2(hz_tables[2u + 2u * hz_layer], hz_tables[3u + 2u * hz_layer]);\n    \
@@ -852,14 +878,14 @@ impl PackAtlas {
              hz_MultiTexCoord0 = vec4((hz_cell + clamp(vec2(hz_v_uv) * hz_uv_scale, 0.0, 1.0)) * hz_scale, 0.0, 1.0);\n    \
              hz_MultiTexCoord1 = vec4(float(hz_v_light.y), float(hz_v_light.x), 0.0, 1.0);\n    \
              hz_MultiTexCoord2 = hz_MultiTexCoord1;\n    \
-             hz_Color = vec4(hz_v_color.rgb, {color_a});\n    \
-             hz_Normal = vec3(0.0, 1.0, 0.0);\n    \
-             hz_tangent = vec4(1.0, 0.0, 0.0, 1.0);\n",
+             hz_Color = vec4(hz_v_color.rgb, {color_a});\n",
             scale[0], scale[1],
         );
         let mut body = body;
-        if flat {
+        if pull {
             body.insert_str(0, PULL_FLAT);
+            // Degenerate triangles or UVs have no frame.
+            body.push_str("    hz_Normal = vec3(0.0, 1.0, 0.0);\n    hz_tangent = vec4(1.0, 0.0, 0.0, 1.0);\n");
             body.push_str(FACE);
             body.push_str(
                 "    uint hz_quad = hz_rec ? hz_slot : hz_av;\n    \
@@ -869,57 +895,58 @@ impl PackAtlas {
                  int hz_material = -1;\n    \
                  if (hz_known_source && hz_source.x < uint(hz_tables[1])) hz_material = hz_tables[2u + uint(hz_tables[0]) + 2u * hz_source.x + ((hz_source.y >> 12u) & 1u)];\n",
             );
+        } else {
+            body.push_str(
+                "    hz_Normal = normalize(hz_frame.xyz);\n    \
+                 hz_tangent = vec4(normalize(vec3(hz_frame.w, hz_tangent_yz)), (hz_owner.y & 4194304u) != 0u ? -1.0 : 1.0);\n    \
+                 hz_mid = vec2(hz_uv_sum | ((uvec2(hz_owner.y >> 18u, hz_owner.y >> 20u) & 3u) << 16u)) * (0.25 * hz_uv_scale);\n    \
+                 uvec2 hz_source = hz_owner;\n    \
+                 bool hz_known_source = (hz_source.y & 8192u) != 0u;\n    \
+                 int hz_material = int(hz_source.x);\n",
+            );
         }
         declarations.push_str(
             "vec2 hz_cell; vec2 hz_scale; vec2 hz_mid; float hz_uv_scale; vec4 hz_tangent;\n",
         );
-        let entity = if flat {
-            "vec4(float(hz_material), hz_known_source ? float((hz_source.y >> 12u) & 1u) : 0.0, 0.0, 0.0)"
-        } else {
-            "vec4(-1.0, 0.0, 0.0, 0.0)"
-        };
+        let entity = "vec4(float(hz_material), hz_known_source ? float((hz_source.y >> 12u) & 1u) : 0.0, 0.0, 0.0)";
         // The mesher's owning cell, even for inset, offset, multipart or extended faces;
         // w is the source's emitted light, independent of sprite and smooth light.
-        let mid_block = if flat {
-            "(hz_known_source ? vec4((vec3(float(hz_source.y & 15u), float((hz_source.y >> 4u) & 15u), float((hz_source.y >> 8u) & 15u)) + 0.5 - hz_v_pos) * 64.0, float((hz_source.y >> 14u) & 15u)) : vec4(0.0))"
-        } else {
-            "vec4(0.0)"
-        };
-        let attributes = [
+        let mid_block = "(hz_known_source ? vec4((vec3(float(hz_source.y & 15u), float((hz_source.y >> 4u) & 15u), float((hz_source.y >> 8u) & 15u)) + 0.5 - hz_v_pos) * 64.0, float((hz_source.y >> 14u) & 15u)) : vec4(0.0))";
+        let attributes = vec![
             // section_instance stores 1 - visibility in a positive origin's mantissa.
             // Negative origins encode a distant-terrain handover, fully visible here
             // just as terrain.wgsl's instance_visibility treats them.
             (
                 "mc_chunkFade",
+                "float",
                 "(hz_origin.w > 0.0 ? 1.0 - float(floatBitsToUint(hz_origin.w) & 0x7fffffu) / 8388608.0 : 1.0)",
             ),
-            ("mc_Entity", entity),
-            ("at_midBlock", mid_block),
+            ("mc_Entity", "vec4", entity),
+            ("at_midBlock", "vec4", mid_block),
             // Horizon's own: the face's HDR tier (`mesher::emitting`'s code in the colour's low
             // alpha nibble): 0 for none, 1 to 4 for low to very bright, plus 4 when the whole
             // face shines (`mesher::WHOLE`).
             (
                 "horizonTier",
+                "float",
                 "float(15u - (uint(round(hz_v_color.a * 255.0)) & 15u))",
             ),
             (
                 "mc_midTexCoord",
+                "vec4",
                 "vec4((hz_cell + hz_mid) * hz_scale, 0.0, 1.0)",
             ),
-            ("at_tangent", "hz_tangent"),
-            ("vaPosition", "hz_Vertex.xyz"),
-            ("vaUV0", "hz_MultiTexCoord0.xy"),
-            ("vaUV2", "hz_MultiTexCoord1.xy"),
-            ("vaColor", "hz_Color"),
-            ("vaNormal", "hz_Normal"),
+            ("at_tangent", "vec4", "hz_tangent"),
+            ("vaPosition", "vec3", "hz_Vertex.xyz"),
+            ("vaUV0", "vec2", "hz_MultiTexCoord0.xy"),
+            ("vaUV2", "ivec2", "hz_MultiTexCoord1.xy"),
+            ("vaColor", "vec4", "hz_Color"),
+            ("vaNormal", "vec3", "hz_Normal"),
         ];
         horizon_shaders::GbuffersInputs {
             declarations,
             body,
-            attributes: attributes
-                .iter()
-                .map(|&(n, v)| (n.to_owned(), v.to_owned()))
-                .collect(),
+            attributes,
             after: String::new(),
             alpha_test: None,
             parts: None,
@@ -944,16 +971,137 @@ mod midpoint_test;
 mod tests {
     use super::*;
 
+    #[test]
+    fn partial_terrain_record_decodes_to_the_original_vertices_on_gpu() {
+        use crate::gfx::test_gpu;
+        use crate::mesher::{TerrainVertex, packed};
+
+        let positions = [
+            [4.25, 11.5, 16.0],
+            [3.25, 11.5, 16.0],
+            [3.25, 11.0, 16.0],
+            [4.25, 11.0, 16.0],
+        ];
+        let vertices: [_; 4] = std::array::from_fn(|i| TerrainVertex {
+            pos: positions[i],
+            uv: [[0, 32768], [32768, 32768], [32768, 16384], [0, 16384]][i],
+            color: 0xFA1E_8073,
+            light: [0x0109, 0x0823, 0x83EF, 0x19C1][i],
+            layer: 0x8134,
+        });
+        let [a, b, c, d, e, f] = packed::pack_quad(&vertices, packed::UNKNOWN_TINT).unwrap();
+        let wgsl = super::super::terrain_shader()
+            + &format!(
+                r#"
+@group(0) @binding(29) var<storage, read_write> decoded: array<u32>;
+@compute @workgroup_size(4)
+fn main(@builtin(local_invocation_index) i: u32) {{
+    let v = packed_corner(vec3({a}u, {b}u, {c}u), vec3({d}u, {e}u, {f}u), i);
+    let j = 6u * i;
+    decoded[j] = v.p.x;
+    decoded[j + 1u] = v.p.y;
+    decoded[j + 2u] = v.p.z;
+    decoded[j + 3u] = v.r.x;
+    decoded[j + 4u] = v.r.y;
+    decoded[j + 5u] = v.r.z;
+}}"#,
+            );
+        let glsl = format!(
+            r#"#version 450
+layout(local_size_x = 4) in;
+layout(set = 0, binding = 29, std430) buffer Decoded {{ uint hz_vertices[]; }};
+{CORNER_FN}
+void main() {{
+    uint i = gl_LocalInvocationIndex;
+    uvec3 lo = uvec3({a}u, {b}u, {c}u), hi = uvec3({d}u, {e}u, {f}u);
+    uvec3 pos;
+    uint uv;
+    hz_record_corner(lo, hi, i, pos, uv);
+    uvec2 rest = hz_record_rest(lo, hi, i);
+    uint j = 6u * i;
+    hz_vertices[j] = pos.x;
+    hz_vertices[j + 1u] = pos.y;
+    hz_vertices[j + 2u] = pos.z;
+    hz_vertices[j + 3u] = uv;
+    hz_vertices[j + 4u] = rest.x;
+    hz_vertices[j + 5u] = rest.y;
+}}"#,
+        );
+        let glsl = naga::front::glsl::Frontend::default()
+            .parse(
+                &naga::front::glsl::Options::from(naga::ShaderStage::Compute),
+                &glsl,
+            )
+            .expect("GLSL decoder parses");
+        let _gpu = test_gpu::lock();
+        let Some((_, device, queue)) = test_gpu::optional_device() else {
+            return;
+        };
+        let size = std::mem::size_of_val(&vertices) as u64;
+        let buffer = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let output = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        for source in [
+            wgpu::ShaderSource::Wgsl(wgsl.into()),
+            wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(glsl)),
+        ] {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source,
+            });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &shader,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 29,
+                    resource: output.as_entire_binding(),
+                }],
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&output, 0, &read, 0, size);
+            queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            read.map_async(wgpu::MapMode::Read, .., move |result| {
+                tx.send(result).unwrap()
+            });
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            rx.recv().unwrap().unwrap();
+            assert_eq!(
+                &*read.get_mapped_range(..).unwrap(),
+                bytemuck::cast_slice::<_, u8>(&vertices)
+            );
+            read.unmap();
+        }
+    }
+
     /// Two arrays of 2x2 sprites, one layer split; each layer a colour of its own.
     #[test]
     fn layers_land_in_their_cells() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let (split, layers, sprite) = (3u32, 5u32, 2u32);
         let arrays: Vec<wgpu::Texture> = (0..2)
             .map(|a| {
@@ -977,6 +1125,7 @@ mod tests {
                         format: wgpu::TextureFormat::Rgba8Unorm,
                         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     },
                     wgpu::util::TextureDataOrder::LayerMajor,
                     &pixels,
@@ -1062,6 +1211,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             &data,
@@ -1074,12 +1224,9 @@ mod tests {
     #[test]
     fn stitched_sprites_keep_their_own_size_and_padding() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let array = upscaled_array(&device, &queue, &[2, 4, 1]);
         let mut encoder = device.create_command_encoder(&Default::default());
         let atlas =
@@ -1142,13 +1289,10 @@ mod tests {
     }
 
     fn material_fixture(animated: bool) {
-        let instance = crate::gfx::test_gpu::instance();
         // No adapter (a CI runner without a GPU): skip, as the module's other readback tests do.
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let colour_array = upscaled_array(&device, &queue, &[2, 4, 1]);
         let mut encoder = device.create_command_encoder(&Default::default());
         let colour = PackAtlas::stitched(
@@ -1194,6 +1338,7 @@ mod tests {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
                 &pixels,
@@ -1284,11 +1429,9 @@ mod tests {
     #[test]
     fn terrain_inputs_respects_separate_ao() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some((_, device, _)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
-        let (device, _) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -1302,6 +1445,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let mut atlas = PackAtlas {
@@ -1313,7 +1457,7 @@ mod tests {
             separate_ao: false,
             stitched: None,
         };
-        let inputs_default = atlas.terrain_inputs(false);
+        let inputs_default = atlas.terrain_inputs(TerrainInput::Attributes);
         assert!(
             inputs_default
                 .body
@@ -1321,7 +1465,7 @@ mod tests {
         );
 
         atlas.separate_ao = true;
-        let inputs_separate = atlas.terrain_inputs(false);
+        let inputs_separate = atlas.terrain_inputs(TerrainInput::Attributes);
         assert!(
             inputs_separate
                 .body

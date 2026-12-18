@@ -67,10 +67,12 @@ pub(super) const IMPORTS: &[&str] = &[
     "CauldronInteractions",
     "SectionGeometryRenderers",
     "SectionGeometryContext",
+    "SkinProcessors",
     "ParticleProviders",
     "EnchantmentDamageEffects",
     "PoiTypeExtensions",
     "VillagerProfessions",
+    "VillagerTypes",
     "LoadConditions",
     "CauldronFluidContents",
     "BlockAndTintGetter",
@@ -79,6 +81,13 @@ pub(super) const IMPORTS: &[&str] = &[
     "ServerReloadResources",
     "CriterionContext",
     "UnspawnedMobEdits",
+];
+
+/// Imported traits some calls hand over (a loot event lends its tags) and every other call
+/// reaches through another's method: the lent one first, else `(accessor, expression on h)`.
+pub(super) const LENT_OR_REACHED: &[(&str, &str, &str)] = &[
+    ("Tags", "level_host", "h.tags()"),
+    ("Tags", "host", "h.tags()"),
 ];
 
 /// Imported traits a call never hands over, each reached through another's method instead.
@@ -154,6 +163,7 @@ const EXPORTS: &[&str] = &[
     "BlockTintSource",
     "Interaction",
     "SectionGeometry",
+    "SkinProcessor",
     "ParticleProvider",
     "EnchantmentDamageEffect",
     "CommandArgumentType",
@@ -162,6 +172,8 @@ const EXPORTS: &[&str] = &[
     "PlaceProvider",
     "TooltipAppender",
     "CriterionTest",
+    // Registration sends the owner to the game, never back to another mod.
+    "CraftingRecipeHandlerV2",
 ];
 
 /// Every exported trait: [`EXPORTS`], then the handler traits `mod_api`'s capability keys name
@@ -195,7 +207,8 @@ const LOAD_CONTEXTS: &[&str] = &[
 
 /// The traits the game calls on its worker threads: a mod's structure types and their pieces on
 /// the worldgen workers, its block tint sources, colour resolvers and section geometry on the
-/// meshing workers. They keep no mutable state and get no `Host`.
+/// meshing workers, its skin processors on the skin download workers. They keep no mutable state and get
+/// no `Host`.
 const WORKERS: &[&str] = &[
     "BlockEntityTransform",
     "StructureType",
@@ -203,6 +216,7 @@ const WORKERS: &[&str] = &[
     "BlockTintSource",
     "BiomeColorResolver",
     "SectionGeometry",
+    "SkinProcessor",
 ];
 
 /// What a call of `method` is to the runtime, for its limits and its wait. A method given the
@@ -316,6 +330,15 @@ pub(super) struct Surface<'a> {
     pub(super) parts: Vec<(&'static str, String)>,
 }
 
+/// The calls a wasm mod is denied, with the reply the host gives a binary that still imports
+/// one. Their trait methods are `#[cfg(not(target_arch = "wasm32"))]`, so the wasm guest has no
+/// impl of them, and a mod that calls one fails to compile for wasm; the import names stay in the
+/// table so the runtime can refuse a binary built before (#20072).
+pub(super) const WASM_DENIED: &[(&str, &str, &str)] = &[
+    ("ClientHost", "clipboard_text", "None::<String>"),
+    ("ClientHost", "set_clipboard_text", "false"),
+];
+
 /// The line on a method's doc that keeps it off wasm, and says why.
 const NOT_ON_WASM: &str = "Not on wasm: ";
 
@@ -339,34 +362,27 @@ fn not_on_wasm(attrs: &[syn::Attribute]) -> bool {
 
 /// The methods of the bound traits, with their types resolved. `hooks` and `host` are the
 /// generated sources `mod_api` includes.
+#[cfg(test)]
 pub(super) fn surface<'a>(
     root: &'a Path,
     included: &'a [(&'a str, &'a str)],
 ) -> Result<Surface<'a>, String> {
-    surface_reading(root, included, None)
+    surface_with_index(root, Index::new(root, included), None, None)
 }
 
-/// Half-open private record ranges first allocated while resolving native-only hooks.
+/// Half-open private record ranges first allocated while resolving exported hook methods.
 pub(super) type NativeHookRecords = std::collections::BTreeMap<String, Vec<(usize, usize)>>;
 
-/// [`surface`]; with `missing`, a listed boundary trait the tree does not have is pushed there
-/// instead of refusing the tree (the surface export reads older trees whose API predates a
-/// listed trait; the build never does).
-pub(super) fn surface_reading<'a>(
+/// Resolves the bound traits' methods from an existing [`Index`]. With `missing`, a listed
+/// boundary trait the tree does not have is pushed there instead of refusing the tree (the
+/// surface export reads older trees whose API predates a listed trait; the build never does).
+pub(super) fn surface_with_index<'a>(
     root: &'a Path,
-    included: &'a [(&'a str, &'a str)],
-    missing: Option<&mut Vec<String>>,
-) -> Result<Surface<'a>, String> {
-    surface_with_records(root, included, missing, None)
-}
-
-fn surface_with_records<'a>(
-    root: &'a Path,
-    included: &'a [(&'a str, &'a str)],
+    index: Index<'a>,
     mut missing: Option<&mut Vec<String>>,
     mut native_records: Option<&mut NativeHookRecords>,
 ) -> Result<Surface<'a>, String> {
-    let mut types = Types::new(Index::new(root, included))?;
+    let mut types = Types::new(index)?;
     let api = types.index.module("mod_api", &[])?;
     let (imported, mut exported, paths) = trait_roles::declared(root)?;
     types.index.read.borrow_mut().extend(paths);
@@ -441,15 +457,14 @@ fn surface_with_records<'a>(
         for (module, via, function) in &members {
             let name = function.sig.ident.to_string();
             let subscription = SUBSCRIBED.iter().any(|(o, n)| o == owner && *n == name);
-            if hidden(&function.attrs) && !subscription {
+            if (hidden(&function.attrs) && !subscription) || computed_in_mod(owner, &name) {
                 continue;
             }
             let native_only = not_on_wasm(&function.attrs);
             if native_only {
                 excused.push((*owner, name.clone()));
             }
-            let record_hook = native_only
-                && native_records.is_some()
+            let record_hook = native_records.is_some()
                 && exports().contains(owner)
                 && hooks.iter().any(|(_, hook_name)| hook_name == &name);
             let first_record = types.defs.len();
@@ -472,12 +487,14 @@ fn surface_with_records<'a>(
     }
     // A method the API keeps off wasm (`Not on wasm:`) is gated out of the trait on that target:
     // no table holds it, and a native build of the guest answers that it is unavailable.
-    let (excused_methods, methods): (Vec<Method>, Vec<Method>) = methods
-        .into_iter()
-        .partition(|m| excused.iter().any(|(o, n)| *o == m.owner && *n == m.name));
+    // Keep LevelHost::tags with the local frame proxies even though wasm can now
+    // use it. It has no import and must not shift the IDs of later imports.
+    let (dropped, methods): (Vec<Method>, Vec<Method>) = methods.into_iter().partition(|m| {
+        excused.iter().any(|(o, n)| *o == m.owner && *n == m.name)
+            || (m.owner == "LevelHost" && m.name == "tags" && frame_accessor(m))
+    });
     let target = root.join("target");
     std::fs::create_dir_all(&target).map_err(|e| format!("creating wire report directory: {e}"))?;
-    let dropped = excused_methods;
     // Track the source of checked codecs as a build-script dependency. Module
     // lookup loads it into Index even though call generation never parses its fields.
     types
@@ -647,6 +664,12 @@ fn method(
     })
 }
 
+/// Methods the guest proxy computes locally from its own trait impls (no wire call of their own;
+/// their returned handle's methods cross through the backend imports).
+fn computed_in_mod(owner: &str, name: &str) -> bool {
+    matches!((owner, name), ("LevelHost", "block_states"))
+}
+
 fn hidden(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         matches!(&attr.meta, syn::Meta::List(list)
@@ -664,18 +687,19 @@ pub struct Generated {
 }
 
 pub fn generate(root: &Path, included: &[(&str, &str)]) -> Result<Generated, String> {
-    generate_with_records(root, included, None)
+    let mut index = Index::new(root, included);
+    let providers = crate::capability_providers::generate_from_index(&mut index)?;
+    generate_with_index(root, index, providers, None)
 }
 
-pub(super) fn generate_with_records(
-    root: &Path,
-    included: &[(&str, &str)],
+pub(super) fn generate_with_index<'a>(
+    root: &'a Path,
+    mut index: Index<'a>,
+    providers: impl Into<std::borrow::Cow<'a, str>>,
     native_records: Option<&mut NativeHookRecords>,
 ) -> Result<Generated, String> {
-    let providers = crate::capability_providers::generate(root, included)?.0;
-    let mut with_providers = included.to_vec();
-    with_providers.push(("capability_providers_generated.rs", providers.as_str()));
-    let surface = surface_with_records(root, &with_providers, None, native_records)?;
+    index.add_included("capability_providers_generated.rs", providers);
+    let surface = surface_with_index(root, index, None, native_records)?;
     coverage(&surface)?;
     names::check_names(&surface.methods)?;
     let mut wire = borrowed::calls(&surface.types);
@@ -987,6 +1011,11 @@ fn codecs(root: &Path) -> Result<(u64, Vec<std::path::PathBuf>), String> {
     for dir in &dirs {
         walk(dir, &mut files)?;
     }
+    // Every `.rs` file the scan reads, individually: a directory entry would
+    // fingerprint the whole `src` trees recursively, docs and fixtures
+    // included. A new codec file arrives with an edit to its tracked `mod`
+    // parent.
+    let mut sources = files.clone();
     let mut keyed: Vec<(String, std::path::PathBuf)> = files
         .into_iter()
         .map(|path| {
@@ -1065,8 +1094,6 @@ fn codecs(root: &Path) -> Result<(u64, Vec<std::path::PathBuf>), String> {
     if found != 2 {
         return Err(format!("{NBT}: no `Tag::id` or `Limits::default` to hash"));
     }
-    // The directories, so a codec in a new file reruns the build script too.
-    let mut sources = dirs.to_vec();
     sources.push(nbt);
     Ok((hash, sources))
 }
@@ -1113,6 +1140,11 @@ mod tests {
         let with_shape = json(shape);
         assert_eq!(with_shape, json(&shape.replace("fn helper", "fn other")));
         assert_ne!(with_shape, json(&shape.replace("size", "width")));
+        // The reported sources are the files the scan reads, not the `src`
+        // directory roots, whose recursive fingerprint would subsume them.
+        let sources = super::codecs(&root).unwrap().1;
+        assert!(sources.contains(&wire.join("tag_tree.rs")), "{sources:?}");
+        assert!(sources.iter().all(|path| path.is_file()), "{sources:?}");
         std::fs::remove_dir_all(&root).ok();
     }
 

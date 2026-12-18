@@ -83,6 +83,200 @@ fn leaving_physical_guest_keeps_then_discards_its_queued_input_credit() {
     });
 }
 
+/// Packets held for a player away in a resident region reach its hub in order and none is dropped, a command
+/// among them while a native mod is loaded: the mod's hooks run in the region (`AwayInbox`), and nothing waits for
+/// the server's thread.
+#[test]
+fn an_away_players_packets_reach_their_region_in_order_with_a_native_mod_loaded() {
+    let (mut hub, _out) = hub_with_a_guest();
+    let conn = hub.guests[0].conn;
+    hub.away.insert(conn);
+    hub.mods_loaded = true;
+    publish_packet(&hub, S::PlayerLoaded(horizon_protocol::packets::Empty));
+    publish_packet(
+        &hub,
+        S::ChatCommand(horizon_protocol::packets::play::ChatCommand {
+            command: "fill 0 0 0 1 1 1 stone".to_owned(),
+        }),
+    );
+    publish_packet(&hub, S::ClientTickEnd(horizon_protocol::packets::Empty));
+    with_input_context(|ctx| drop(hub.poll(ctx)));
+    let mut region = hub.region_shell();
+    region.guests.push(hub.guests.remove(0));
+    with_input_context(|ctx| drop(region.poll_region(ctx)));
+    let inbox: Vec<_> = region.guests[0].inbox.iter().collect();
+    assert!(matches!(
+        inbox.as_slice(),
+        [
+            InboxItem::Packet(S::PlayerLoaded(_), _),
+            InboxItem::Packet(S::ChatCommand(_), _),
+            InboxItem::Packet(S::ClientTickEnd(_), _),
+        ]
+    ));
+    assert_eq!(hub.away_inbox.peek(conn, |events| events.len()), 0);
+}
+
+fn say(text: &str) -> S {
+    S::Chat(horizon_protocol::packets::play::Chat {
+        message: text.to_owned(),
+        timestamp: 0,
+        salt: 0,
+        signature: None,
+        last_seen: horizon_protocol::packets::play::LastSeenUpdate {
+            offset: 0,
+            acknowledged: [0; 3],
+            checksum: 0,
+        },
+    })
+}
+
+/// A line the mods let through (the SMP's case: `ChatSubmitted`, then `broadcast_chat`) reaches the players in other
+/// regions too, except the receivers a mod hid it from.
+#[test]
+fn a_line_broadcast_after_the_mods_in_a_region_reaches_the_other_regions() {
+    let (hub, _out) = hub_with_a_guest();
+    let hidden_uuid = hub.guests[0].uuid;
+    let mut region = hub.region_shell();
+    let message = chat::ChatMessage {
+        sender: 7,
+        index: 0,
+        signature: None,
+        content: "hello".to_owned(),
+        timestamp: 0,
+        salt: 0,
+        last_seen: Vec::new(),
+        unsigned_content: None,
+    };
+    let bound = horizon_protocol::packets::play::ChatTypeBound {
+        chat_type: horizon_protocol::packets::play::ChatTypeHolder::Registry(0),
+        name: crate::lan::data::component_nbt(&crate::text::Text::literal("a").component()),
+        target: None,
+    };
+    region.broadcast_chat(
+        &message,
+        &bound,
+        "<a> hello".to_owned(),
+        &[hidden_uuid],
+        &mut Vec::new(),
+    );
+    assert_eq!(region.region_chat_out.len(), 1);
+    let (mut other, other_out) = hub_with_a_guest();
+    other.deliver_chat(&region.region_chat_out[0]);
+    assert_eq!(
+        other.guests[0].chat_index, 0,
+        "the hidden receiver is sent nothing"
+    );
+    region.region_chat_out[0].hidden.clear();
+    other.deliver_chat(&region.region_chat_out[0]);
+    assert_eq!(other.guests[0].chat_index, 1);
+    drop(other_out);
+}
+
+/// A chat line of a player away in a region is handled by the region and is no reason to bring every region
+/// home; a command still is. The line is kept for the server's thread to carry to the other players.
+#[test]
+fn a_line_said_in_a_region_stays_there_and_is_kept_for_the_others() {
+    let (mut hub, _out) = hub_with_a_guest();
+    let conn = hub.guests[0].conn;
+    hub.away.insert(conn);
+    publish_packet(&hub, say("hello"));
+    with_input_context(|ctx| drop(hub.poll(ctx)));
+    let mut region = hub.region_shell();
+    region.guests.push(hub.guests.remove(0));
+    with_input_context(|ctx| {
+        drop(region.poll_region(ctx));
+        drop(region.drain_packets(ctx));
+    });
+    assert_eq!(hub.away_inbox.held(conn), 0);
+    assert_eq!(region.region_chat_out.len(), 1);
+    assert_eq!(region.region_chat_out[0].message.content, "hello");
+    // Players elsewhere are sent it by `deliver_chat`, numbered for their own connection.
+    let (mut other, other_out) = hub_with_a_guest();
+    other.deliver_chat(&region.region_chat_out[0]);
+    assert_eq!(other.guests[0].chat_index, 1);
+    drop(other_out);
+
+    // The chat filter is the server's one: the region's hub holds the same, and a line it refuses is handled in
+    // the region too (the hit is counted in the shared filter, the sender told by their region).
+    struct Words;
+    impl horizon_server_files::chat_guard::ChatGuard for Words {
+        fn matches(&self, text: &str) -> bool {
+            text.contains("badword")
+        }
+        fn muted(&self, _: u128, _: i64) -> Option<&horizon_server_files::chat_guard::Mute> {
+            None
+        }
+        fn mutes(&self, _: i64) -> Vec<&horizon_server_files::chat_guard::Mute> {
+            Vec::new()
+        }
+        fn mute(&mut self, _: u128, _: &str, _: Option<i64>, _: &str, _: Option<String>) {}
+        fn strike(
+            &mut self,
+            _: u128,
+            _: &str,
+            _: i64,
+        ) -> (u32, horizon_server_files::chat_guard::Action) {
+            (1, horizon_server_files::chat_guard::Action::Refused)
+        }
+        fn unmute(&mut self, _: &str) -> Option<String> {
+            None
+        }
+        fn log(
+            &mut self,
+            _: i64,
+            _: &str,
+            _: u128,
+            _: horizon_server_files::chat_guard::Place,
+            _: u32,
+            _: horizon_server_files::chat_guard::Action,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let (mut hub, _out) = hub_with_a_guest();
+    hub.set_chat_filter(Some(Box::new(Words)));
+    assert!(hub.region_handles(&say("hello")));
+    assert!(hub.region_handles(&say("a badword here")));
+    let mut region = hub.region_shell();
+    region.copy_region_settings(&hub);
+    assert!(std::sync::Arc::ptr_eq(
+        region.chat_filter.as_ref().unwrap(),
+        hub.chat_filter.as_ref().unwrap()
+    ));
+    assert!(region.chat_filter_matches("a badword here"));
+
+    // A command is the player's region's too: the server's hub holds it for the region.
+    let (mut hub, _out) = hub_with_a_guest();
+    let conn = hub.guests[0].conn;
+    hub.away.insert(conn);
+    publish_packet(
+        &hub,
+        S::ChatCommand(horizon_protocol::packets::play::ChatCommand {
+            command: "list".to_owned(),
+        }),
+    );
+    with_input_context(|ctx| drop(hub.poll(ctx)));
+    assert_eq!(hub.away_inbox.held(conn), 1);
+}
+
+/// The timer's balance is given a player's own time since it was last ticked, by whichever hub ticks it: a player
+/// lent to a resident region is given its time there by the region's hub, whose clock had not run for it.
+#[test]
+fn the_timer_gives_a_lent_player_its_time_in_the_region() {
+    let (mut hub, _out) = hub_with_a_guest();
+    hub.set_anticheat(horizon_anticheat::Config::default());
+    hub.anticheat_tick(20.0);
+    let mut region = hub.region_shell();
+    region.guests.push(hub.guests.remove(0));
+    for _ in 0..2 {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        region.anticheat_tick(20.0);
+    }
+    let ms = region.guests[0].anticheat.timer.ms;
+    assert!(ms >= 300.0, "300 ms passed, the balance was given {ms:.0}");
+}
+
 #[test]
 fn derived_action_replies_wait_for_the_next_frozen_receiving_turn() {
     let (mut hub, _out) = hub_with_a_guest();
@@ -138,6 +332,51 @@ fn rotation(yaw: f32) -> S {
         pitch: 0.0,
         flags: 1,
     })
+}
+
+/// #24560: a held drop key sends several drops a tick, and they all come
+/// before the move the client sends for that tick. Every one of them is handed
+/// to the game in the same tick, as vanilla handles every packet of the tick in
+/// order; only the move waits for the next one.
+#[test]
+fn every_drop_before_a_move_is_handled_in_its_tick() {
+    let (mut hub, _out) = hub_with_a_guest();
+    hub.guests.update(0, |g| g.load_timeout = 0);
+    let toss = || {
+        S::PlayerAction(play::PlayerAction {
+            action: 5,
+            pos: [0; 3],
+            direction: 0,
+            sequence: 0,
+        })
+    };
+    for _ in 0..3 {
+        publish_packet(&hub, toss());
+    }
+    publish_packet(&hub, rotation(10.0));
+    with_input_context(|ctx| {
+        drop(hub.poll(ctx));
+        let handled: Vec<S> = hub
+            .drain_packets(ctx)
+            .into_iter()
+            .filter_map(|event| match event {
+                HostEvent::Packet(_, packet) => Some(*packet),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            handled
+                .iter()
+                .filter(|p| matches!(p, S::PlayerAction(a) if a.action == 5))
+                .count(),
+            3,
+            "every drop before the move was handed over: {handled:?}"
+        );
+        assert_eq!(hub.guests[0].yaw, 0.0, "the move waits for the next tick");
+        drop(hub.poll(ctx));
+        drop(hub.drain_packets(ctx));
+        assert_eq!(hub.guests[0].yaw, 10.0, "the move runs in the next tick");
+    });
 }
 
 #[test]
@@ -572,4 +811,289 @@ fn busy_raw_root_keeps_the_head_and_yields_until_the_next_receiving_turn() {
             assert!(credit.upgrade().is_none());
         });
     });
+}
+
+/// A player's violation levels and timer balance are their own: they go with them when a region hands them to
+/// another region's hub, and a change of the server's settings reaches a region's anticheat.
+#[test]
+fn a_players_anticheat_state_follows_them_across_hubs() {
+    use horizon_anticheat::Check;
+    let (mut hub, _out) = hub_with_a_guest();
+    hub.set_anticheat(horizon_anticheat::Config::default());
+    let config = hub.anticheat.as_ref().unwrap().config.clone();
+    let mut first = hub.region_shell();
+    first.copy_region_settings(&hub);
+    first.guests.push(hub.guests.remove(0));
+    first.guests.update(0, |g| {
+        g.anticheat.flag(&config, Check::Ground, 3.0, 100);
+        g.anticheat.timer.ms = 123.0;
+    });
+    // Handed to the hub of another region.
+    let mut second = hub.region_shell();
+    second.copy_region_settings(&hub);
+    let guest = first.guests.take_rows().pop().unwrap();
+    second.guests.push(guest);
+    let g = &second.guests[0];
+    assert!(g.anticheat.vl(&config, Check::Ground, 100) >= 2.9);
+    assert_eq!(g.anticheat.timer.ms, 123.0);
+    // The server's settings changed: the region's hub takes them at its next start.
+    let mut changed = config.clone();
+    changed.log = "logs/changed.log".to_owned();
+    hub.set_anticheat(changed.clone());
+    second.copy_region_settings(&hub);
+    assert_eq!(second.anticheat.as_ref().unwrap().config, changed);
+}
+
+/// A reused region shell updated for another dimension's host hub picks up that host's
+/// `encoder.mod_level` so `block_entity_update_tag` receives the new dimension's `LevelRef`.
+#[test]
+fn copy_region_settings_updates_reused_shell_encoder_mod_level() {
+    use std::sync::Mutex;
+
+    static SEEN: Mutex<Option<([i32; 3], mod_api::LevelRef)>> = Mutex::new(None);
+    fn record(
+        pos: [i32; 3],
+        level: mod_api::LevelRef,
+        _: &crate::containers::ModBlockEntity,
+    ) -> Option<horizon_core::nbt::Compound> {
+        *SEEN.lock().unwrap() = Some((pos, level));
+        Some(horizon_core::nbt::Compound::new())
+    }
+
+    let overworld = mod_api::LevelRef::new(
+        mod_api::WorldEpoch::new(1),
+        mod_api::DimensionKey::OVERWORLD,
+    );
+    let nether = mod_api::LevelRef::new(mod_api::WorldEpoch::new(1), mod_api::DimensionKey::NETHER);
+
+    let (mut ow_hub, _ow_out) = hub_with_a_guest();
+    ow_hub.encoder.mod_level = overworld;
+    ow_hub.encoder.mod_update_tag = Some(record);
+
+    // Spare region shell initially detached for an Overworld region.
+    let mut shell = ow_hub.region_shell();
+    assert_eq!(shell.encoder.mod_level, overworld);
+
+    // Reused for a Nether region (`lend_region` re-dimensions and copies region settings).
+    let (mut nether_hub, _nether_out) = hub_with_a_guest();
+    nether_hub.set_dimension("minecraft:the_nether");
+    nether_hub.encoder.mod_level = nether;
+    shell.set_dimension(&nether_hub.config.dimension.clone());
+    shell.copy_region_settings(&nether_hub);
+    assert_eq!(shell.encoder.mod_level, nether);
+
+    let entity =
+        crate::containers::BlockEntity::Mod(Box::new(crate::containers::ModBlockEntity::new(
+            "test:holder".into(),
+            crate::containers::ModBlockEntityFields::default(),
+        )));
+    *SEEN.lock().unwrap() = None;
+    assert!(shell.encoder.update_tag((4, 64, -2), 0, &entity).is_some());
+    assert_eq!(*SEEN.lock().unwrap(), Some(([4, 64, -2], nether)));
+}
+
+/// Unsigned `/say`, `/me`, and console/source chat reach players in other regions via the shared
+/// roster while honoring `chat_recipient` hidden lists and client `chat_visibility`.
+#[test]
+fn unsigned_command_and_source_chat_reach_remote_regions_and_honor_hidden() {
+    use crate::lan::Out;
+    use horizon_protocol::packets::configuration::ClientInformation;
+    use std::sync::atomic::AtomicI32;
+
+    let (mut server, server_out) = hub_with_a_guest();
+    let remote_uuid = server.guests[0].uuid;
+    server.publish_roster();
+
+    let mut region = server.region_shell();
+    let (sender_tx, _sender_rx) = std::sync::mpsc::channel();
+    let mut sender = Guest::new(
+        Joined {
+            conn: 99,
+            uuid: 999,
+            name: "Alice".into(),
+            properties: Vec::new(),
+            info: ClientInformation::new(2),
+            brand: "test".into(),
+            sender: PlayerSender::new(sender_tx, Arc::default()),
+            latency: Arc::new(AtomicI32::new(0)),
+            address: "127.0.0.1:25565".parse().unwrap(),
+            expected: false,
+        },
+        200,
+        [0.0, 64.0, 0.0],
+        2,
+    );
+    sender.placed = true;
+    sender.loaded = true;
+    region.guests.push(sender);
+    region.publish_roster();
+
+    let disguised_texts = |rx: &std::sync::mpsc::Receiver<Out>| -> Vec<String> {
+        let mut out = Vec::new();
+        for item in rx.try_iter() {
+            let bodies = match item {
+                Out::Packet(b) => vec![b],
+                Out::Packets(bs) => bs,
+                Out::Disconnect(_) => continue,
+            };
+            for body in bodies {
+                let mut reader = horizon_protocol::buf::Reader::new(&body);
+                let id = reader.varint().unwrap();
+                if let C::DisguisedChat(p) = C::decode(id, reader.rest()).unwrap() {
+                    out.push(horizon_protocol::text::plain(
+                        &p.message,
+                        &Default::default(),
+                    ));
+                }
+            }
+        }
+        out
+    };
+
+    // Unsigned `/say` from region reaches remote player on server hub.
+    region.broadcast_command_chat(0, "say_command", None, "hello all", &[], &mut Vec::new());
+    assert_eq!(disguised_texts(&server_out), vec!["hello all"]);
+
+    // Unsigned `/me` hidden by `chat_recipient` does NOT reach the hidden remote player.
+    region.broadcast_command_chat(
+        0,
+        "emote_command",
+        None,
+        "secret emote",
+        &[remote_uuid],
+        &mut Vec::new(),
+    );
+    assert!(disguised_texts(&server_out).is_empty());
+
+    // Source chat (console `/say`) reaches remote players.
+    let bound = region.bind_chat_type(
+        "say_command",
+        horizon_protocol::text::literal("Server"),
+        None,
+    );
+    region.broadcast_source_chat(
+        &bound,
+        horizon_protocol::text::literal("console hi"),
+        None,
+        &[],
+    );
+    assert_eq!(disguised_texts(&server_out), vec!["console hi"]);
+
+    // Remote player with chat hidden (`chat_visibility != 0`) is skipped.
+    server.guests.update(0, |g| g.info.chat_visibility = 2);
+    server.publish_roster();
+    region.broadcast_command_chat(0, "say_command", None, "filtered", &[], &mut Vec::new());
+    assert!(disguised_texts(&server_out).is_empty());
+}
+
+/// `Hub::broadcast_system_all` (`ServerHost::broadcast`) delivers system chat to remote-region
+/// players even when the caller's hub has no local guests (e.g. global tick / console).
+#[test]
+fn broadcast_system_all_reaches_remote_region_guests_with_empty_local_hub() {
+    use crate::lan::Out;
+
+    let (region_a, out_a) = hub_with_a_guest();
+    region_a.publish_roster();
+
+    // Global hub has zero local guests, sharing the same roster.
+    let global = region_a.region_shell();
+    assert!(global.guests.is_empty());
+    global.broadcast_system_all(&C::SystemChat(play::SystemChat {
+        content: horizon_protocol::text::literal("Server restart in 5m"),
+        overlay: false,
+    }));
+
+    let mut texts = Vec::new();
+    for item in out_a.try_iter() {
+        let bodies = match item {
+            Out::Packet(b) => vec![b],
+            Out::Packets(bs) => bs,
+            Out::Disconnect(_) => continue,
+        };
+        for body in bodies {
+            let mut reader = horizon_protocol::buf::Reader::new(&body);
+            let id = reader.varint().unwrap();
+            if let C::SystemChat(p) = C::decode(id, reader.rest()).unwrap() {
+                texts.push(horizon_protocol::text::plain(
+                    &p.content,
+                    &Default::default(),
+                ));
+            }
+        }
+    }
+    assert_eq!(texts, vec!["Server restart in 5m"]);
+}
+
+/// `Hub::say` (console `/say`) delivers disguised chat to remote-region guests even when the
+/// server hub has zero local guests, while honoring client `chat_visibility`.
+#[test]
+fn hub_say_reaches_remote_region_guests_with_empty_local_hub() {
+    use crate::lan::Out;
+
+    let (mut region_a, out_a) = hub_with_a_guest();
+    region_a.publish_roster();
+
+    // Global server hub has zero local guests, sharing the same roster.
+    let global = region_a.region_shell();
+    assert!(global.guests.is_empty());
+    global.say("Server", "hello across regions");
+
+    let mut messages = Vec::new();
+    for item in out_a.try_iter() {
+        let bodies = match item {
+            Out::Packet(b) => vec![b],
+            Out::Packets(bs) => bs,
+            Out::Disconnect(_) => continue,
+        };
+        for body in bodies {
+            let mut reader = horizon_protocol::buf::Reader::new(&body);
+            let id = reader.varint().unwrap();
+            if let C::DisguisedChat(p) = C::decode(id, reader.rest()).unwrap() {
+                messages.push((
+                    horizon_protocol::text::plain(&p.chat_type.name, &Default::default()),
+                    horizon_protocol::text::plain(&p.message, &Default::default()),
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        messages,
+        vec![("Server".to_owned(), "hello across regions".to_owned())]
+    );
+
+    // Remote player with chat hidden (`chat_visibility != 0`) is skipped.
+    region_a.guests.update(0, |g| g.info.chat_visibility = 2);
+    region_a.publish_roster();
+    global.say("Server", "hidden line");
+    assert!(out_a.try_iter().next().is_none());
+}
+
+/// `Hub::refresh_permissions` immediately republishes changed operator permissions to the shared
+/// roster so server-thread permission checks (`online_level` / `operator_level` / async mod
+/// replies) observe the updated level without waiting for the 601-tick roster refresh.
+#[test]
+fn refresh_permissions_updates_shared_roster_for_remote_regions() {
+    let (mut region_a, _out_a) = hub_with_a_guest();
+    let uuid = region_a.guests[0].uuid;
+    region_a.guests.update(0, |g| g.permission = 0);
+    region_a.publish_roster();
+
+    let global = region_a.region_shell();
+    assert_eq!(global.far_player(uuid).unwrap().permission, 0);
+
+    region_a.ops.insert(uuid, 4);
+    region_a.refresh_permissions();
+    assert_eq!(
+        global.far_player(uuid).unwrap().permission,
+        4,
+        "shared roster must reflect the refreshed op level immediately"
+    );
+
+    region_a.ops.remove(&uuid);
+    region_a.refresh_permissions();
+    assert_eq!(
+        global.far_player(uuid).unwrap().permission,
+        0,
+        "shared roster must reflect deop immediately"
+    );
 }

@@ -87,7 +87,7 @@ impl Game<'_> {
             self.journal_block_entity((x, y, z));
             if let Some(BlockEntity::Mod(m)) = self.world.block_entities.get_mut(&(x, y, z)) {
                 m.nbt.insert(JavaString::from("energy"), Tag::Int(after));
-                self.world.modified.insert((x >> 4, z >> 4));
+                self.world.mark_dirty((x >> 4, z >> 4));
             }
         }
         moved.unsigned_abs()
@@ -147,6 +147,7 @@ mod tests {
             max_extract,
             insert_faces: [true; 6],
             extract_faces: [true; 6],
+            facing: None,
         }
     }
 

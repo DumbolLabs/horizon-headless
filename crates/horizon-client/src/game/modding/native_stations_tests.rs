@@ -92,7 +92,12 @@ fn a_table_with_no_block_keeps_to_its_item_and_lets_the_mods_keep_its_grid() {
         let table = |game: &crate::game::Game<'_>| {
             let menus = game.lan.as_ref().unwrap().menus.get(&1)?;
             let (w, _, menu, pos) = menus.crafting.table.as_ref()?;
-            Some((*w, menu.slot(1).cloned(), menu.slot(0).map(|r| r.item.clone()), *pos))
+            Some((
+                *w,
+                menu.slot(1).cloned(),
+                menu.slot(0).map(|r| r.item.clone()),
+                *pos,
+            ))
         };
         let (w, first, result, pos) = table(game).unwrap();
         assert_eq!(w, window);
@@ -193,7 +198,10 @@ fn a_station_opened_with_inputs_is_prepared_and_a_leaving_player_asks_no_mod() {
             .unwrap();
         let menus = game.lan.as_ref().unwrap().menus.get(&1).unwrap();
         let station = menus.station.as_ref().unwrap();
-        assert_eq!(station.menu.slot(3).map(|s| &*s.item), Some("minecraft:emerald"));
+        assert_eq!(
+            station.menu.slot(3).map(|s| &*s.item),
+            Some("minecraft:emerald")
+        );
 
         game.guest_disconnected(1);
         assert_eq!(*CLOSED.lock().unwrap(), ["minecraft:crafting"]);
@@ -301,5 +309,43 @@ fn a_station_opening_refuses_another_from_its_hooks() {
                 .is_some(),
             "the next open works"
         );
+    });
+}
+
+/// The player's own smithing table (singleplayer, the LAN host) asks `prepare_smithing` too, as a
+/// guest's does: the mods' result replaces the recipes' (none here).
+#[test]
+#[ignore = "daily"]
+fn the_own_smithing_table_asks_the_mods_for_its_result() {
+    const CASE: &str = "HORIZON_OWN_SMITHING_CHILD";
+    if run_fresh_cases(
+        "game::native_stations_tests::the_own_smithing_table_asks_the_mods_for_its_result",
+        CASE,
+        &["own"],
+    ) {
+        return;
+    }
+    struct Infuse;
+    #[mod_api::__subscriptions]
+    impl Hooks for Infuse {
+        fn prepare_smithing(
+            &self,
+            _: &mut dyn ServerHost,
+            _: &mut PrepareSmithingEvent<'_>,
+        ) -> Option<mod_api::ItemStack> {
+            mod_api::ItemStack::new(mod_api::__private::item_key("minecraft:emerald")?, 1)
+        }
+    }
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new("infuse", Box::new(Infuse))].into();
+    mod_platform::__private::install(mods.clone());
+    crate::game::api_values::install_parts(&mods).unwrap();
+    with_game(|game| {
+        use crate::game::stations::{Kind, Station};
+        let mut station = Station::new_kind(Kind::Smithing, [0, 64, 0]);
+        station.inputs[1] = Some(ItemStack::new("minecraft:dirt", 1));
+        game.station = Some(station);
+        game.station_changed();
+        let result = game.station.as_ref().unwrap().result.as_ref();
+        assert_eq!(result.map(|s| &*s.item), Some("minecraft:emerald"));
     });
 }

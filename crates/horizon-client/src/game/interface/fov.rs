@@ -39,6 +39,44 @@ fn valid_fov_modifier(modifier: f32, fallback: f32) -> f32 {
 /// on-foot movement step refreshes here: a passenger's is stale, and a player
 /// made anew in its boat by a dimension change keeps 0, half the field of view
 /// (#19117). It stands in only for a map without the attribute.
+/// `Abilities.DEFAULT_WALKING_SPEED`: the server never sends a remote
+/// player's abilities (`RemotePlayer.abilities` keeps the constructed
+/// defaults), so a spectated player's field of view divides by this.
+const REMOTE_PLAYER_WALKING_SPEED: f32 = 0.1;
+
+/// `AbstractClientPlayer.getFieldOfViewModifier` for a spectated player.
+fn spectated_player_fov(
+    m: &horizon_client::mobs::Mob,
+    is_spyglass: impl Fn(&horizon_client::items::ItemStack) -> bool,
+) -> Option<FovPlayer> {
+    if &*m.kind.id != "minecraft:player" {
+        return None;
+    }
+    let using = (m.extra.using_item > 0).then(|| {
+        let slot = if m.extra.using_off_hand {
+            horizon_items::equipment::OFFHAND
+        } else {
+            horizon_items::equipment::MAINHAND
+        };
+        let item = m.extra.slot_stack(slot).map_or(UseItem::Other, |stack| {
+            if is_spyglass(stack) {
+                UseItem::Spyglass
+            } else if &*stack.item == "minecraft:bow" {
+                UseItem::Bow
+            } else {
+                UseItem::Other
+            }
+        });
+        (item, m.extra.using_item)
+    });
+    Some(FovPlayer {
+        flying: false,
+        walking_speed: REMOTE_PLAYER_WALKING_SPEED,
+        movement_speed: m.movement_speed(),
+        using,
+    })
+}
+
 fn fov_movement_speed(attributes: &Live, kept: f32) -> f64 {
     attributes
         .key("minecraft:movement_speed")
@@ -47,11 +85,17 @@ fn fov_movement_speed(attributes: &Live, kept: f32) -> f64 {
 }
 
 impl Game<'_> {
-    /// `Player.isScoping`: using a spyglass.
+    /// `Player.isScoping`: using a spyglass (or a stack with `spyglass_scope`).
     pub(super) fn scoping(&self) -> bool {
         self.using
             .and_then(|(slot, _)| self.stack_in(slot))
-            .is_some_and(|s| &*s.item == "minecraft:spyglass")
+            .is_some_and(|s| {
+                self.stack_can_perform(
+                    s,
+                    super::item_abilities::ability::SPYGLASS_SCOPE,
+                    &*s.item == "minecraft:spyglass",
+                )
+            })
     }
     /// `options.fovEffectScale`.
     pub(super) fn fov_effect_scale(&self) -> f32 {
@@ -84,10 +128,20 @@ impl Game<'_> {
         let p = self.player.as_ref()?;
         let using = self.using.and_then(|(slot, ticks)| {
             let stack = self.stack_in(slot)?;
-            let item = match &*stack.item {
-                "minecraft:bow" => UseItem::Bow,
-                "minecraft:spyglass" => UseItem::Spyglass,
-                _ => UseItem::Other,
+            let item = if self.stack_can_perform(
+                stack,
+                super::item_abilities::ability::SPYGLASS_SCOPE,
+                &*stack.item == "minecraft:spyglass",
+            ) {
+                UseItem::Spyglass
+            } else if self
+                .items()
+                .get(&stack.item)
+                .is_some_and(|i| i.is("minecraft:bow"))
+            {
+                UseItem::Bow
+            } else {
+                UseItem::Other
             };
             Some((item, ticks as i32))
         });
@@ -110,12 +164,54 @@ impl Game<'_> {
             valid_fov_modifier(modifier, base)
         });
         let target = self.zoomed_fov_target(target);
-        // A server's spectator camera on a mob or an armor stand: its eye
-        // height. Its modifier stays 1 (another player's own modifier is not
-        // modelled here); the zoom extra still narrows it.
+        let snap_eye_height =
+            cfg!(feature = "horizon-extras") && self.settings.extras.pvp.tweaks.sneak_snap;
+        horizon_client::mobs::anim::set_legacy_crouch_pose(
+            cfg!(feature = "horizon-extras") && self.settings.extras.pvp.tweaks.legacy_crouch_pose,
+        );
+        // A server's spectator camera on another entity: its eye height,
+        // and its own field-of-view modifier when it is a player (vanilla's
+        // `AbstractClientPlayer` branch), else 1; the zoom extra still
+        // narrows it.
         if let Some(e) = self.spectated_camera_snapshot() {
-            self.view
-                .tick(Some(e.eye_height), self.zoomed_fov_target(1.0));
+            let player = self.camera_mob().and_then(|m| {
+                spectated_player_fov(m, |s| {
+                    self.stack_can_perform(
+                        s,
+                        super::item_abilities::ability::SPYGLASS_SCOPE,
+                        &*s.item == "minecraft:spyglass",
+                    )
+                })
+                .map(|mut player| {
+                    // A content mod's bow (templated on `minecraft:bow`) narrows
+                    // the spectated view like a vanilla bow's draw.
+                    if m.extra.using_item > 0
+                        && m.extra
+                            .slot_stack(if m.extra.using_off_hand {
+                                horizon_items::equipment::OFFHAND
+                            } else {
+                                horizon_items::equipment::MAINHAND
+                            })
+                            .is_some_and(|s| {
+                                self.items()
+                                    .get(&s.item)
+                                    .is_some_and(|i| i.is("minecraft:bow"))
+                            })
+                        && let Some((item, _)) = &mut player.using
+                    {
+                        *item = UseItem::Bow;
+                    }
+                    player
+                })
+            });
+            let target = player.map_or(1.0, |player| {
+                field_of_view_modifier(&player, first_person, effect)
+            });
+            self.view.tick_with_eye_height(
+                Some(e.eye_height),
+                self.zoomed_fov_target(target),
+                snap_eye_height,
+            );
             return;
         }
         let eye = self.player.as_ref().map(|p| {
@@ -125,7 +221,7 @@ impl Game<'_> {
                 p.dimensions.eye_height
             }
         });
-        self.view.tick(eye, target);
+        self.view.tick_with_eye_height(eye, target, snap_eye_height);
     }
     /// The player's `deathTime` while dead or dying: whole ticks counted by
     /// `LivingEntity.tickDeath`, so `deathTime + partialTicks` in
@@ -316,15 +412,23 @@ impl Game<'_> {
             .play("minecraft:item.spyglass.stop_using", at, 1.0, 1.0);
     }
     /// `Hud.extractCameraOverlays`: the spyglass scope, its size easing
-    /// towards 1.125 by half the frame's game ticks and reset to 0.5 while
-    /// not scoping in first person.
-    pub(super) fn draw_spyglass(&mut self, batch: &mut HudBatch) {
-        self.scope_scale += 0.5 * self.frame_ticks * (1.125 - self.scope_scale);
+    /// towards 1.125 by half the frame's `DeltaTracker.getGameTimeDeltaTicks`
+    /// (the clock's tickrate-aware advance, not the frame's raw length) and
+    /// reset to 0.5 while not scoping in first person.
+    pub(super) fn advance_spyglass(&mut self) -> bool {
+        self.scope_scale += 0.5 * self.clock.game_time_delta_ticks() * (1.125 - self.scope_scale);
         if !self.camera_type.is_first_person() {
-            return;
+            return false;
         }
         if !self.scoping() {
             self.scope_scale = 0.5;
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn draw_spyglass(&mut self, batch: &mut HudBatch) {
+        if !self.advance_spyglass() {
             return;
         }
         let draws =
@@ -337,8 +441,59 @@ impl Game<'_> {
 mod tests {
     use super::{
         FovPlayer, camera_effects_enabled, field_of_view_modifier, fov_movement_speed,
-        studio_draws_hand, valid_fov_modifier,
+        spectated_player_fov, studio_draws_hand, valid_fov_modifier,
     };
+
+    /// A mob of `kind`: the player type the game itself builds, renamed
+    /// (`minecraft:player` gets no loaded type).
+    fn mob(kind: &str) -> horizon_client::mobs::Mob {
+        use std::sync::Arc;
+        let mut t = (*super::super::perspective::server_player_type()).clone();
+        t.id = kind.to_owned();
+        horizon_client::mobs::Mob::new(9, Arc::new(t), horizon_core::geometry::Vec3::ZERO, 0.0)
+    }
+
+    /// `Camera.tickFov` on a spectated player: the modifier is the
+    /// spectated player's own (`AbstractClientPlayer.getFieldOfViewModifier`
+    /// over a `RemotePlayer`'s default abilities), not the local player's
+    /// and not 1: sprinting at twice the walking speed is
+    /// (0.2 × 1.3 / 0.1 + 1) / 2 = 1.8. A mob is never a player: no modifier.
+    #[test]
+    fn a_spectated_players_own_modifier_drives_the_field_of_view() {
+        let mut player = mob("minecraft:player");
+        player.attrs.speed = 0.2;
+        player.extra.sprinting = true;
+        let fov =
+            spectated_player_fov(&player, |s| &*s.item == "minecraft:spyglass").expect("a player");
+        assert!(!fov.flying);
+        assert_eq!(fov.walking_speed, 0.1);
+        let modifier = field_of_view_modifier(&fov, true, 1.0);
+        assert!((modifier - 1.8).abs() < 1e-6, "{modifier}");
+
+        let zombie = mob("minecraft:zombie");
+        assert!(spectated_player_fov(&zombie, |s| &*s.item == "minecraft:spyglass").is_none());
+    }
+
+    /// The spectated player's spyglass narrows the view in first person
+    /// (0.1, as the local player's does) and not in third, where its
+    /// movement speed alone counts.
+    #[test]
+    fn a_spectated_players_spyglass_narrows_only_in_first_person() {
+        let mut player = mob("minecraft:player");
+        player.attrs.speed = 0.1;
+        player.extra.using_item = 5;
+        player.extra.set_slot_stack(
+            horizon_items::equipment::MAINHAND,
+            Some(horizon_client::items::ItemStack::new(
+                "minecraft:spyglass",
+                1,
+            )),
+        );
+        let fov =
+            spectated_player_fov(&player, |s| &*s.item == "minecraft:spyglass").expect("a player");
+        assert_eq!(field_of_view_modifier(&fov, true, 1.0), 0.1);
+        assert_eq!(field_of_view_modifier(&fov, false, 1.0), 1.0);
+    }
     #[test]
     fn a_player_made_anew_in_its_boat_keeps_its_field_of_view() {
         // A dimension change makes the player anew in its boat: its movement speed attribute is
@@ -437,6 +592,32 @@ mod tests {
         game.view.fov_modifier = 1.0;
         game.tick_fov();
         assert_eq!(game.view.fov_modifier, 1.0);
+    }
+
+    /// `Hud.extractCameraOverlays`: the spyglass scope eases by
+    /// `DeltaTracker.getGameTimeDeltaTicks`, so at `/tick rate 10` a 100 ms
+    /// frame eases by one game tick (100 ms over the 100 ms tick target),
+    /// whatever the frame's raw length in twentieths was.
+    #[test]
+    #[ignore = "daily"]
+    fn spyglass_easing_uses_game_time_delta_ticks() {
+        use horizon_client::{hud::HudBatch, items::ItemStack};
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.inventory[game.selected] = Some(ItemStack::new("minecraft:spyglass", 1));
+            game.using = Some((game.selected, 0));
+            assert!(game.scoping(), "holding the use button on a spyglass");
+            game.clock.set_rate(10.0);
+            let target = game.tick_target_millis();
+            game.clock
+                .advance(std::time::Duration::from_millis(100), target);
+            assert_eq!(game.clock.game_time_delta_ticks(), 1.0);
+            game.frame_ticks = 999.0;
+            game.scope_scale = 0.5;
+            let mut batch = HudBatch::scratch([640, 480]);
+            game.draw_spyglass(&mut batch);
+            // 0.5 + 0.5 * 1.0 * (1.125 - 0.5), as `Mth.lerp(0.5 * delta, ...)`.
+            assert_eq!(game.scope_scale, 0.8125);
+        });
     }
 
     #[test]

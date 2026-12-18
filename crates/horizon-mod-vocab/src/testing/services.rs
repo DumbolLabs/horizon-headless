@@ -14,6 +14,10 @@ pub struct FakeCommands {
     pub ran: Vec<String>,
     /// Each feedback line given, in order.
     pub feedback: Vec<Text>,
+    /// Whether each feedback line was sent with admin broadcast, parallel to `feedback`.
+    pub feedback_broadcast: Vec<bool>,
+    /// Each failure line given, in order.
+    pub failure: Vec<Text>,
 }
 
 impl FakeCommands {
@@ -32,15 +36,30 @@ impl Commands for FakeCommands {
     fn run_command_with_output(&mut self, line: &str) -> CommandResult {
         CommandResult::new(self.run_command(line), Vec::new())
     }
+    fn run_console_command(&mut self, line: &str) -> CommandResult {
+        self.run_command_with_output(line)
+    }
     fn feedback(&mut self, line: Text) -> Result<(), crate::text::TextFormError> {
         line.validate_depth()?;
         self.feedback.push(line);
+        self.feedback_broadcast.push(false);
+        Ok(())
+    }
+    fn feedback_broadcast(&mut self, line: Text) -> Result<(), crate::text::TextFormError> {
+        line.validate_depth()?;
+        self.feedback.push(line);
+        self.feedback_broadcast.push(true);
+        Ok(())
+    }
+    fn failure(&mut self, line: Text) -> Result<(), crate::text::TextFormError> {
+        line.validate_depth()?;
+        self.failure.push(line);
         Ok(())
     }
 }
 
 // no wire: in-process testing harness state, not a mod boundary payload.
-/// The server's message service: the lines broadcast, in order, and the texts the chat filter
+/// The server's message service: the lines broadcast, in order, and the texts `text_allowed`
 /// blocks.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
@@ -50,7 +69,7 @@ pub struct FakeMessages {
 }
 
 impl FakeMessages {
-    /// Makes the chat filter block text `text`.
+    /// Makes `text_allowed` answer false for `text`.
     pub fn blocked(&mut self, text: &str) -> &mut Self {
         self.blocked.insert(text.to_owned());
         self
@@ -69,5 +88,24 @@ impl Messages for FakeMessages {
     }
     fn text_allowed(&self, text: &str) -> Option<bool> {
         Some(!self.blocked.contains(text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fake_commands_records_feedback_and_broadcast_flags() {
+        let mut commands = FakeCommands::default();
+        commands.feedback(Text::literal("quiet")).unwrap();
+        commands
+            .feedback_broadcast(Text::literal("announced"))
+            .unwrap();
+        assert_eq!(
+            commands.feedback,
+            vec![Text::literal("quiet"), Text::literal("announced")]
+        );
+        assert_eq!(commands.feedback_broadcast, vec![false, true]);
     }
 }

@@ -471,6 +471,84 @@ fn hoglin_broadcast_obeys_target_cancellation_and_redirection() {
     });
 }
 
+/// `StartHuntingHoglin`'s `broadcastAngerTarget`: the joined piglin's anger
+/// follows the target the hunt event accepted. A listener that redirects
+/// the hunted hoglin to another mob makes the piglin angry at that mob, and
+/// one that cancels leaves it with no target and no anger.
+#[test]
+#[ignore = "daily"]
+fn hunt_hoglin_anger_follows_the_accepted_target() {
+    use crate::game::native_entity_refs::tests::with_game;
+    use horizon_client::mobs::{Mob, MobEvent, Who};
+    use horizon_core::geometry::Vec3;
+
+    let state = Arc::new(std::sync::Mutex::new((0, None, None)));
+    let mods = vec![mod_api::ModEntry::new(
+        "hoglin_target_listener",
+        Box::new(BroadcastTargetListener {
+            state: state.clone(),
+        }),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            let piglin = game
+                .res
+                .mob_types()
+                .get("minecraft:piglin")
+                .unwrap()
+                .clone();
+            let hoglin = game
+                .res
+                .mob_types()
+                .get("minecraft:hoglin")
+                .unwrap()
+                .clone();
+            game.mobs
+                .push(Mob::new(9001, piglin, Vec3::new(0.0, 64.0, 0.0), 0.0));
+            for (id, x) in [(9002, 4.0), (9003, 8.0)] {
+                game.mobs
+                    .push(Mob::new(id, hoglin.clone(), Vec3::new(x, 64.0, 0.0), 0.0));
+            }
+            let hunt = || {
+                vec![
+                    MobEvent::HuntHoglin {
+                        mob: 9001,
+                        target: 9002,
+                    },
+                    MobEvent::PiglinHuntWait { mob: 9001 },
+                ]
+            };
+            use horizon_core::random::RandomSource;
+            let mut control = game.world.random.clone();
+            game.handle_mob_events(hunt()).unwrap();
+            assert_eq!(game.mobs[0].ai.target, None, "cancellation clears");
+            let wait = 600 + control.next_int_bound(1801).unwrap();
+            assert_eq!(game.mobs[0].extra.piglin.hunt_wait, Some(i64::from(wait)));
+            assert_eq!(
+                game.mobs[0].extra.piglin.angry_at, None,
+                "a cancelled hunt leaves no anger"
+            );
+            let epoch = game.native_lifecycle.epoch().unwrap();
+            state.lock().unwrap().1 = Some(mod_api::LivingRef::new(mod_api::EntityRef::new(
+                epoch, 9003,
+            )));
+            game.handle_mob_events(hunt()).unwrap();
+            assert_eq!(game.mobs[0].ai.target, Some(Who::Mob(9003)));
+            assert_eq!(
+                game.mobs[0].extra.piglin.angry_at,
+                Some(Who::Mob(9003)),
+                "the anger follows the accepted target, not the hunted hoglin"
+            );
+            let _ = control.next_int_bound(1801).unwrap(); // anger at the redirected hoglin
+            let wait = 600 + control.next_int_bound(1801).unwrap();
+            assert_eq!(game.mobs[0].extra.piglin.hunt_wait, Some(i64::from(wait)));
+            assert_eq!(game.world.random.next_int(), control.next_int());
+        });
+    });
+}
+
 /// The broadcast as the flush applies it (`MobEvent::HoglinAttackTarget`).
 fn broadcast(game: &mut Game<'_>, mob: u32, from: u32, target: horizon_client::mobs::Who) {
     let player = game

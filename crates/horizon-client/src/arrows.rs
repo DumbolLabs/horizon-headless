@@ -15,7 +15,7 @@ use crate::{
 };
 use horizon_core::nbt::Tag;
 use horizon_core::{
-    geometry::{Aabb, Direction, Vec3, sweep_intersected_blocks},
+    geometry::{Aabb, Direction, Vec3, VoxelShape, sweep_intersected_blocks},
     position::BlockPos,
     random::RandomSource,
 };
@@ -121,6 +121,9 @@ pub enum ArrowEvent {
         reaction: BlockReaction,
         /// The arrow's owner (`Projectile.getOwner`), who owns a TNT it primes.
         owner: Option<Who>,
+        /// On a server, the guest (by connection) a `Who::Player` owner means:
+        /// the side that applies the reaction asks their `mayInteract`.
+        guest: Option<u32>,
     },
     /// The SPLASH and PROJECTILE_SHOOT game events.
     SplashEvent,
@@ -204,9 +207,6 @@ pub struct ArrowState {
     pub was_eye_in_water: bool,
     pub first_tick: bool,
     pub has_been_shot: bool,
-    /// `Projectile.canBreak`: the decoded top-level projectile predicate,
-    /// independent of its pickup item and firing weapon.
-    pub can_break: Option<horizon_core::nbt::Tag>,
     /// `ThrownTrident.dealtDamage`: it has hit an entity (or sat in a block
     /// for over 4 ticks) and hits no more.
     pub dealt_damage: bool,
@@ -302,7 +302,6 @@ impl ArrowState {
             was_eye_in_water: false,
             first_tick: true,
             has_been_shot: false,
-            can_break: None,
             dealt_damage: false,
             removed: false,
             events: Vec::new(),
@@ -400,6 +399,9 @@ pub struct ArrowScene<'a, 'r> {
     pub owners: &'a dyn OwnerLookup,
     /// `AbstractArrow.canHitEntity`'s `Player.canHarmPlayer` rule.
     pub can_harm_player: &'a dyn CanHarmPlayer,
+    /// The world border's [minX, minZ, maxX, maxZ], which stops the arrow's
+    /// ray (`clipIncludingBorder`); None: no border.
+    pub border: Option<[f64; 4]>,
 }
 /// `EntityReference.getEntity` for an owner the arrow only knows by UUID.
 pub trait OwnerLookup {
@@ -438,12 +440,11 @@ impl ArrowScene<'_, '_> {
         let origin = Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z));
         !self.is_air(state)
             && self
-                .collision_boxes(state, p)
-                .iter()
-                .any(|b| b.move_by(origin).contains(at))
+                .collision_shape(state, p)
+                .is_some_and(|s| s.boxes().iter().any(|b| b.move_by(origin).contains(at)))
     }
     /// `BlockState.getCollisionShape(level, pos)` (an empty collision context).
-    fn collision_boxes(&self, state: BlockStateId, p: BlockPos) -> Vec<Aabb> {
+    fn collision_shape(&self, state: BlockStateId, p: BlockPos) -> Option<VoxelShape> {
         let mut scene = SceneCollisions {
             world: self.world,
             binding: self.collision,
@@ -451,6 +452,11 @@ impl ArrowScene<'_, '_> {
         };
         self.collision
             .collision_shape(&mut scene, state, [p.x, p.y, p.z])
+            .ok()
+    }
+    /// [`Self::collision_shape`]'s boxes, copied out.
+    fn collision_boxes(&self, state: BlockStateId, p: BlockPos) -> Vec<Aabb> {
+        self.collision_shape(state, p)
             .map(|s| s.boxes().to_vec())
             .unwrap_or_default()
     }
@@ -492,23 +498,63 @@ impl ArrowScene<'_, '_> {
         let hit = hit.ok().flatten()?;
         Some((hit.location, hit.block, hit.direction.normal()))
     }
-    /// `CollisionGetter.noCollision(null, box)` over blocks.
+    /// The arrow's clip with the world border (`CollisionGetter.clipIncludingBorder`
+    /// over [`Self::clip`]): the block hit, or the stop on the border, and
+    /// whether it is the border's (`BlockHitResult.isWorldBorderHit`).
+    fn clip_including_border(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        ignored: Option<BlockPos>,
+    ) -> (Option<(Vec3, BlockPos, [i32; 3])>, bool) {
+        let hit = self.clip(from, to, ignored);
+        let end = hit.map_or(to, |h| h.0);
+        match self
+            .border
+            .and_then(|bounds| crate::projectiles::border_stop(from, end, bounds))
+        {
+            Some(stop) => (Some((stop.at, stop.block, stop.face.normal())), true),
+            None => (hit, false),
+        }
+    }
+    /// `CollisionGetter.noCollision(null, box)` over blocks: no block within
+    /// the box and the one-block ring around it (a fence or a wall reaches
+    /// above its cell) has a collision box that meets `b`. The answer does not
+    /// depend on the order the blocks are asked in, so the blocks the box
+    /// itself reaches go first: a stuck arrow or trident asks this every tick
+    /// (`shouldFall`), and the block it is stuck in, which answers it, is one
+    /// of those few instead of the last of the 27.
     pub fn no_block_collision(&self, b: Aabb) -> bool {
         let (lo, hi) = (b.min_position(), b.max_position());
-        for x in (lo.x.floor() as i32 - 1)..=(hi.x.floor() as i32 + 1) {
-            for y in (lo.y.floor() as i32 - 1)..=(hi.y.floor() as i32 + 1) {
-                for z in (lo.z.floor() as i32 - 1)..=(hi.z.floor() as i32 + 1) {
-                    let p = BlockPos::new(x, y, z);
-                    let state = self.block(p);
-                    if self.is_air(state) {
+        let inner = [lo.x, lo.y, lo.z].map(|v| v.floor() as i32);
+        let inner_hi = [hi.x, hi.y, hi.z].map(|v| v.floor() as i32);
+        let meets = |x: i32, y: i32, z: i32| {
+            let p = BlockPos::new(x, y, z);
+            let state = self.block(p);
+            if self.is_air(state) {
+                return false;
+            }
+            let origin = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
+            self.collision_shape(state, p)
+                .is_some_and(|s| s.boxes().iter().any(|c| c.move_by(origin).intersects(b)))
+        };
+        let within = |v: i32, axis: usize| (inner[axis]..=inner_hi[axis]).contains(&v);
+        for x in inner[0]..=inner_hi[0] {
+            for y in inner[1]..=inner_hi[1] {
+                for z in inner[2]..=inner_hi[2] {
+                    if meets(x, y, z) {
+                        return false;
+                    }
+                }
+            }
+        }
+        for x in (inner[0] - 1)..=(inner_hi[0] + 1) {
+            for y in (inner[1] - 1)..=(inner_hi[1] + 1) {
+                for z in (inner[2] - 1)..=(inner_hi[2] + 1) {
+                    if within(x, 0) && within(y, 1) && within(z, 2) {
                         continue;
                     }
-                    let origin = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
-                    if self
-                        .collision_boxes(state, p)
-                        .iter()
-                        .any(|c| c.move_by(origin).intersects(b))
-                    {
+                    if meets(x, y, z) {
                         return false;
                     }
                 }
@@ -642,10 +688,23 @@ fn signum(v: f64) -> f64 {
         v
     }
 }
+/// Whether this arrow's next [`tick`] reads the boxes it is handed. A stuck arrow with physics (in the ground,
+/// not a returning trident) ends its tick in the ground branch before any box is asked, also on the tick its
+/// block goes and it starts to fall: a caller may hand it none and skip gathering them.
+pub fn reads_targets(p: &Projectile) -> bool {
+    p.arrow
+        .as_ref()
+        .is_none_or(|st| !(st.in_ground && !st.no_physics))
+}
 /// One arrow tick: whether to keep it and what it hit. An arrow that hit an
 /// entity stops there and is not kept: the game hands it to
 /// `finish_entity_hit` once it has hurt the entity.
 pub fn tick(p: &mut Projectile, scene: &ArrowScene, targets: &[(Who, Aabb)]) -> (bool, Hit) {
+    horizon_threads::work::set_chunk(
+        horizon_core::jmath::floor_i32(p.position.x) >> 4,
+        horizon_core::jmath::floor_i32(p.position.z) >> 4,
+    );
+    horizon_threads::work::set_entity(horizon_threads::work::entity_id(p.entity_type()));
     tick_with(p, scene, targets, true, false)
 }
 /// One arrow tick whose hit is canceled (`ProjectileImpactEvent`): the arrow
@@ -737,7 +796,7 @@ pub fn finish_entity_hit(p: &mut Projectile, scene: &ArrowScene, outcome: Entity
     let Some(mut st) = p.arrow.take() else {
         return false;
     };
-    let trident = matches!(p.kind, ProjectileKind::Trident);
+    let trident = matches!(p.kind, ProjectileKind::Trident { .. });
     let mut ticker = Ticker {
         p,
         st: &mut st,
@@ -789,7 +848,7 @@ impl Ticker<'_, '_, '_, '_> {
     /// Whether this is a `ThrownTrident` (`AbstractArrow` with its own water
     /// inertia, sounds and hit).
     fn trident(&self) -> bool {
-        matches!(self.p.kind, ProjectileKind::Trident)
+        matches!(self.p.kind, ProjectileKind::Trident { .. })
     }
     fn tick(&mut self, targets: &[(Who, Aabb)], impact: bool) -> Hit {
         // ThrownTrident.tick.
@@ -836,6 +895,11 @@ impl Ticker<'_, '_, '_, '_> {
             if !self.st.removed {
                 let at = self.position();
                 self.apply_effects_from_blocks(at, at);
+            }
+            if !self.client {
+                // `AbstractArrow.tick`'s stuck branch sets the shared fire
+                // flag from the remaining ticks (no base tick, no countdown).
+                self.st.synced_fire = self.st.fire_ticks > 0 || self.p.has_visual_fire;
             }
             // Arrow.tick on the server: a tipped arrow stuck for 600 ticks sends
             // entity event 0 (the clients' burst of particles in its colour,
@@ -940,8 +1004,13 @@ impl Ticker<'_, '_, '_, '_> {
         self.st.fluids = fluids;
         if self.client {
             self.st.clear_fire();
-        } else if self.st.fire_ticks > 0 {
-            self.st.fire_ticks -= 1;
+        } else {
+            // `Entity.baseTick`'s fire step: the countdown, then the shared
+            // flag (`setSharedFlagOnFire` also reads a visual fire).
+            if self.st.fire_ticks > 0 {
+                self.st.fire_ticks -= 1;
+            }
+            self.st.synced_fire = self.st.fire_ticks > 0 || self.p.has_visual_fire;
         }
         if !self.st.first_tick && self.st.fluids.is_in_fluid(&Tags, LAVA) {
             self.st.fall_distance *= 0.5;
@@ -1004,7 +1073,7 @@ impl Ticker<'_, '_, '_, '_> {
             .st
             .canceled_impact_inside
             .then(|| self.block_position());
-        let block = self.scene.clip(from, to, ignored);
+        let (block, border_hit) = self.scene.clip_including_border(from, to, ignored);
         let end = block.map_or(to, |b| b.0);
         // findHitEntities: ProjectileUtil.computeMargin and the search box.
         let margin = f64::from(((self.p.age as i32 - 2) as f32 / 20.0).clamp(0.0, 0.3));
@@ -1061,6 +1130,10 @@ impl Ticker<'_, '_, '_, '_> {
             return Hit::None;
         };
         if self.st.removed {
+            return Hit::None;
+        }
+        if border_hit {
+            self.border_bounce();
             return Hit::None;
         }
         let state = self.scene.block(pos);
@@ -1131,6 +1204,21 @@ impl Ticker<'_, '_, '_, '_> {
         self.p.velocity = Vec3::new(v.x * (-0.02 * 0.5), v.y * (-0.2 * 0.5), v.z * (-0.02 * 0.5));
         self.p.yaw += rotation;
     }
+    /// The world border's branch of `Projectile.hitTargetOrDeflectSelf`
+    /// (`AbstractArrow.shouldBounceOnWorldBorder`): `deflect(REVERSE, 0.2)`
+    /// and no `onHit`, so the arrow neither sticks nor sounds. `deflect` turns
+    /// nothing on a client, which only stops the arrow on the border.
+    fn border_bounce(&mut self) {
+        if self.client {
+            return;
+        }
+        // `this.owner` hands the deflection the same owner back, a vehicle too.
+        let owner = (self.p.owner, self.p.owner_uuid, self.p.guest);
+        let vehicle = self.p.owner_vehicle;
+        self.p
+            .deflect(crate::projectiles::Turn::Reverse, [0.2; 3], owner, false);
+        self.p.owner_vehicle = vehicle;
+    }
     /// `onHitEntity` when the entity took no damage: `deflect(REVERSE, 0.2)`,
     /// a half turn give or take ten degrees at a tenth of the speed; one
     /// left almost still drops its pickup (ALLOWED) and is discarded.
@@ -1157,6 +1245,7 @@ impl Ticker<'_, '_, '_, '_> {
                 pos,
                 reaction,
                 owner: self.p.owner,
+                guest: self.p.guest,
             });
         }
         let v = self.p.velocity;
@@ -1181,6 +1270,8 @@ impl Ticker<'_, '_, '_, '_> {
     }
     /// `Projectile.mayInteract`: a mob's arrows need `mob_griefing`, or a
     /// mod's yes for the owner (NeoForge's `canEntityGrief(level, owner)`).
+    /// A player's (`ServerPlayer.mayInteract`: spawn protection and the world
+    /// border) is asked where the event lands, which knows the player.
     fn may_interact(&self) -> bool {
         match self.p.owner {
             Some(Who::Mob(owner)) => match self.scene.mob_hooks {
@@ -1233,13 +1324,22 @@ impl Ticker<'_, '_, '_, '_> {
             return;
         }
         let scene = self.scene;
-        let (fire_ticks, extinguished) =
-            scene.apply_block_effects(from, to, self.st.fire_ticks, |state, p, precise| {
+        let (fire_ticks, extinguished) = scene.apply_block_effects(
+            from,
+            to,
+            self.st.fall_distance,
+            self.st.fire_ticks,
+            |state, p, precise| {
                 let name = &*scene.facts.get(state).name;
                 if name == "minecraft:bubble_column" && precise {
                     self.bubble_column(state, p);
                 }
-            });
+                // HoneyBlock.entityInside: the slide resets the fall.
+                if name == "minecraft:honey_block" && self.p.honey_slide([p.x, p.y, p.z]) {
+                    self.st.fall_distance = 0.0;
+                }
+            },
+        );
         self.st.fire_ticks = fire_ticks;
         if extinguished {
             // Entity.playEntityOnFireExtinguishedSound: keep the entity RNG order.
@@ -1328,15 +1428,32 @@ impl ArrowScene<'_, '_> {
         &self,
         from: Vec3,
         to: Vec3,
+        fall_distance: f64,
         mut fire_ticks: i32,
         mut visit: impl FnMut(BlockStateId, BlockPos, bool),
     ) -> (i32, bool) {
         let previous_fire = fire_ticks;
         let mut visited = HashSet::new();
         let mut effects = Collector::default();
-        let used = self.check_inside_blocks(from, to, &mut visited, &mut effects, 16, &mut visit);
+        let used = self.check_inside_blocks(
+            from,
+            to,
+            fall_distance,
+            &mut visited,
+            &mut effects,
+            16,
+            &mut visit,
+        );
         if 16 - used <= 0 {
-            self.check_inside_blocks(to, to, &mut visited, &mut effects, 1, &mut visit);
+            self.check_inside_blocks(
+                to,
+                to,
+                fall_distance,
+                &mut visited,
+                &mut effects,
+                1,
+                &mut visit,
+            );
         }
         for effect in effects.finish() {
             match effect {
@@ -1370,6 +1487,7 @@ impl ArrowScene<'_, '_> {
         &self,
         from: Vec3,
         to: Vec3,
+        fall_distance: f64,
         visited: &mut HashSet<BlockPos>,
         effects: &mut Collector,
         max_iterations: i32,
@@ -1396,8 +1514,26 @@ impl ArrowScene<'_, '_> {
             if self.is_air(state) {
                 continue;
             }
-            // getEntityInsideCollisionShape: the whole block for these.
-            let inside_block = true;
+            // `getEntityInsideCollisionShape`: the whole block for most
+            // blocks; powder snow falling fast, the filled cauldrons,
+            // tripwires and end portals sweep their own boxes.
+            let inside_block = match self.registry.state(state) {
+                Some(definition) => {
+                    match crate::block_contact::entity_inside_shape(
+                        &definition.name,
+                        &definition.properties,
+                        fall_distance,
+                        p,
+                    ) {
+                        crate::block_contact::InsideShape::Full => true,
+                        crate::block_contact::InsideShape::Empty => false,
+                        crate::block_contact::InsideShape::Boxes(boxes) => {
+                            bounds(from).collided_along_vector(to.subtract(from), &boxes)
+                        }
+                    }
+                }
+                None => true,
+            };
             let fluid = self.fluids.fluid(state);
             let inside_fluid = self.collided_with_fluid(fluid, p, from, to);
             if !(inside_block || inside_fluid) || !visited.insert(p) {

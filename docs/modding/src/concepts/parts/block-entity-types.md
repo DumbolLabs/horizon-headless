@@ -33,6 +33,10 @@ restart. Use a type ID, not a block ID (`minecraft:shulker_box`, not `minecraft:
 Lookup keys may answer capabilities for vanilla and native types. `block_entity_part` accepts only
 native types and returns `BlockEntityPartError::VanillaType { kind }` immediately for a vanilla key. Native
 Parts are expanded after every mod has registered, so a Part can target a type declared later.
+To run on a vanilla block entity that is already in the world (a furnace, a hopper, a spawner),
+attach the Part to its block instead: `let hopper = r.block_key("minecraft:hopper");
+r.block_entity_part_on_block(hopper, Watch);` reaches the block-scoped hooks, such as
+`block_entity_tick_post`, once per tick of that block's block entity.
 
 ## Part state
 
@@ -104,6 +108,50 @@ let done = Press::edit_state(host, entity, |_, progress| {
 identity and position. Like `merge_data`, it loads transactionally and synchronizes the change; it returns
 `Err(BlockEntityError::Stale)` for an invalidated handle, or `Ok(false)` for data the entity cannot
 load or an unchanged result.
+
+### Fields the engine keeps
+
+A mod block entity's own compound holds everything except the top-level fields the engine manages
+around it (transient menu data slots from `ContainerData` are runtime-only and are never saved):
+
+- `id`, `x`, `y`, `z`: type identity and world coordinates. Stripped from the mod's compound on load,
+  ignored in `merge_data` and `replace_data`, omitted from `BlockEntityRef::data`, restored over
+  `.transform(...)` output, and written by the engine on chunk save, `/data get block`, and item or
+  structure copies.
+- `Items`: when a saved `Items` list matches vanilla's byte-indexed slot format (up to 256 slots)
+  and round-trips cleanly, the engine decodes it into the entity's item slots (used by a declared
+  `ModContainer`) and strips it from the mod's compound; non-empty slots are re-encoded as `Items`
+  on save and read, and omitted when all slots are empty. An `Items` field that does not match that
+  item-list format stays in the mod's compound untouched.
+- `horizon:attachments`: engine-owned attachment storage (including codec-backed
+  `BlockEntityPartState`). A valid compound is loaded into the block entity's live attachment map
+  on chunk load, and the live attachment map replaces or clears `horizon:attachments` on chunk save.
+- `horizon:stack_limit`: per-container stack limit override kept in side metadata when set via
+  `container_set_stack_limit` and written on chunk save.
+- `CustomName`: plain-text custom name stored in side metadata on load and updated via
+  `block_entity_set_name`, `/data`, `merge_data`, or `replace_data`.
+- `lock`: container lock item predicate (`LockCode`) stored in side metadata and read or updated
+  via `block_entity_lock`, `block_entity_set_lock`, `/data`, `merge_data`, or `replace_data`.
+- `components`: explicit block entity data component map stored in side metadata when non-empty and
+  carried across item copies. Unlike vanilla block entities, mod block entities do not synthesize an
+  empty `components: {}` compound when none is present.
+- `keepPacked`: chunk-only save flag omitted from `/data get block`, `BlockEntityRef::data`, and
+  item copies.
+
+Three current gaps apply to reads and clears when a loaded payload already contained one of the
+side-stored fields:
+
+- `horizon:attachments` is left in the mod's compound at load and live reads do not overlay the live
+  attachment map, so `BlockEntityRef::data` and `/data get block` show the `horizon:attachments`
+  compound as last loaded rather than live attachment values (chunk saves still write the live
+  attachments).
+- `CustomName` is left in the mod's compound at load while `block_entity_set_name` updates only the
+  side name table. `/data get block` inserts `CustomName` only when absent, so a loaded `CustomName`
+  wins over a name set later with `block_entity_set_name`; clearing the name with
+  `block_entity_set_name(None)` also leaves a loaded `CustomName` visible in reads and chunk saves.
+- `lock` is likewise left in the mod's compound at load while `block_entity_set_lock(None)` clears
+  only the side lock metadata, so clearing a lock that was present at load does not remove it from
+  the mod's compound (setting a new lock overwrites it in reads).
 
 ### State on a vanilla water cauldron
 

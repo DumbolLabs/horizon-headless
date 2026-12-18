@@ -81,6 +81,9 @@ pub struct RenderAssets {
     /// The block sprites' RGBA, layer by layer: as built until a renderer has
     /// them, then kept compressed ([`SpritePixels`]).
     pub pixels: SpritePixels,
+    /// Native-resolution first frames (square RGBA8) retained for layers whose native side
+    /// exceeded `sprite_size`; empty for packs where every texture fits in the array edge.
+    pub oversized_pixels: std::collections::BTreeMap<u32, Vec<u8>>,
     pub texture_layers: u32,
     pub model_catalog: crate::models::StateModels,
     /// Shared parsed resources; item-only validation errors surface at item preparation.
@@ -89,6 +92,9 @@ pub struct RenderAssets {
     pub model_gallery: Vec<Value>,
     pub animations: Vec<crate::sprites::SpriteAnimation>,
     pub sprite_layers: std::collections::BTreeMap<String, u32>,
+    /// Sprite names whose `sprite_layers` entry is the missing texture (a failed load or a
+    /// capacity drop): a fluid look naming one has no loaded sprite to draw.
+    pub missing_sprites: std::collections::HashSet<String>,
     /// OptiFine's emissive block overlays: base sprite and overlay sprite names.
     pub emissive: Vec<(String, String)>,
     pub translucent_layers: Vec<bool>,
@@ -104,6 +110,8 @@ pub struct RenderAssets {
     /// Fusion connected textures (empty without Fusion's connecting textures and models).
     pub fusion: crate::fusion::FusionTextures,
     pub(crate) better_grass: Option<crate::better_grass::BetterGrass>,
+    /// Resource pack light palettes, shared with the renderer for this load.
+    pub lightmaps: Option<Arc<dyn crate::pack_hooks::Lightmaps>>,
     /// The keyframe animations mods and packs ship (`neoforge/animations/entity`), by id.
     pub mod_animations: crate::mod_animations::Animations,
     /// The mods' registered render pipelines as this load built them.
@@ -231,43 +239,50 @@ fn invalid(message: &str) -> io::Error {
 }
 impl Assets {
     pub fn load(root: &Path) -> Result<Self> {
-        let manifest: Value = horizon_world::json_file::read(&root.join("horizon-resources.json"))?;
-        if manifest["data_version"].as_i64() != Some(i64::from(DATA_VERSION)) {
+        #[derive(serde::Deserialize)]
+        struct Manifest {
+            data_version: i64,
+        }
+        let manifest: Manifest =
+            horizon_world::json_file::read(&root.join("horizon-resources.json"))?;
+        if manifest.data_version != i64::from(DATA_VERSION) {
             return Err(invalid("resources do not match Horizon's pinned data version").into());
         }
         let (registry, flags) = horizon_world::level::data::load_registry_with_flags(root)?;
-        let bundle: Value = horizon_world::json_file::read(&root.join("block-tags.json"))?;
+        // Parse the bundle straight into its string map instead of a `Value`
+        // tree that is only unwrapped back into tag texts. Tag order cannot
+        // matter here: the tags read below land in sets, and any tag left
+        // unresolved by `build` errors either way.
+        let bundle: std::collections::BTreeMap<String, String> =
+            horizon_world::json_file::read(&root.join("block-tags.json"))?;
         let mut definitions = TagDefinitions::default();
-        for (name, text) in bundle
-            .as_object()
-            .ok_or_else(|| invalid("invalid block tag bundle"))?
-        {
-            definitions.apply_json(
-                name,
-                "vanilla",
-                text.as_str()
-                    .ok_or_else(|| invalid("invalid block tag text"))?,
-            )?;
+        for (name, text) in &bundle {
+            definitions.apply_json(name, "vanilla", text)?;
         }
         let built =
             definitions.build(|name, _| registry.default_state(name).map(|_| name.to_owned()))?;
         if !built.missing.is_empty() {
             return Err(invalid("unresolved block tags").into());
         }
-        let motion: BTreeSet<_> = built
+        // Sorted name lists searched by binary search: building two
+        // `BTreeSet`s cost a node allocation per entry, and the per-state
+        // facts below only ever ask whether one name is listed.
+        let mut motion: Vec<&str> = built
             .tags
             .get("minecraft:blocks_motion_in_heightmap")
             .ok_or_else(|| invalid("missing motion tag"))?
             .iter()
             .map(String::as_str)
             .collect();
-        let no_leaves: BTreeSet<_> = built
+        motion.sort_unstable();
+        let mut no_leaves: Vec<&str> = built
             .tags
             .get("minecraft:blocks_motion_in_heightmap_no_leaves")
             .ok_or_else(|| invalid("missing no-leaves motion tag"))?
             .iter()
             .map(String::as_str)
             .collect();
+        no_leaves.sort_unstable();
         let blocks_fluid_flow = built
             .tags
             .get("minecraft:blocks_fluid_flow")
@@ -275,25 +290,34 @@ impl Assets {
             .iter()
             .cloned()
             .collect();
-        let properties = Properties(Arc::new(
-            flags
-                .iter()
-                .enumerate()
-                .map(|(i, &(air, fluid))| {
-                    let name = &registry
-                        .state(BlockStateId(i as u32))
-                        .ok_or_else(|| invalid("missing registry state"))?
-                        .name;
-                    Ok(StateFacts {
-                        air,
-                        fluid,
-                        air_block: name == "minecraft:air",
-                        motion: motion.contains(name.as_str()),
-                        no_leaves: no_leaves.contains(name.as_str()),
-                    })
-                })
-                .collect::<Result<_>>()?,
-        ));
+        // Consecutive states usually belong to one block, so the three
+        // name-derived facts are looked up once per run of equal names
+        // instead of once per state.
+        let mut facts = Vec::with_capacity(flags.len());
+        let mut last_name = "";
+        let mut last = (false, false, false);
+        for (i, &(air, fluid)) in flags.iter().enumerate() {
+            let state = registry
+                .state(BlockStateId(i as u32))
+                .ok_or_else(|| invalid("missing registry state"))?;
+            let name: &str = &state.name;
+            if name != last_name {
+                last_name = name;
+                last = (
+                    name == "minecraft:air",
+                    motion.binary_search(&name).is_ok(),
+                    no_leaves.binary_search(&name).is_ok(),
+                );
+            }
+            facts.push(StateFacts {
+                air,
+                fluid,
+                air_block: last.0,
+                motion: last.1,
+                no_leaves: last.2,
+            });
+        }
+        let properties = Properties(Arc::new(facts));
         let mut material_states = [BlockStateId(0); 6];
         for (layer, name) in MATERIALS.iter().enumerate() {
             material_states[layer] = registry
@@ -423,6 +447,14 @@ impl RenderAssets {
                 sprites.insert(name)?;
             }
         }
+        // The flat layer first: the optional look sprites below must not take the last
+        // layer it needs and leave a sprite-less fluid with the missing texture.
+        if crate::fluid_models::has_flat_look() {
+            sprites.insert_flat(crate::fluid_render::FLAT_SPRITE)?;
+        }
+        for name in crate::fluid_models::look_sprites() {
+            let _ = sprites.try_insert(&name);
+        }
         for stage in 0..10 {
             sprites.insert(&format!("minecraft:block/destroy_stage_{stage}"))?;
             sprites.insert(&format!("minecraft:block/destroy_oit_stage_{stage}"))?;
@@ -444,11 +476,21 @@ impl RenderAssets {
             // A side's sprite, for rules that connect by tile: the first quad facing it.
             let catalog = &models.catalog;
             let mut found = Vec::new();
+            let iron_bars = if ctm_rules.is_empty() {
+                std::collections::HashSet::new()
+            } else {
+                iron_bars_blocks(root.prepared())?
+            };
             crate::connected::ConnectedTextures::load(
                 root.source(),
                 ctm_rules,
                 registry,
                 &mut sprites,
+                |state| {
+                    registry
+                        .state(state)
+                        .is_some_and(|s| iron_bars.contains(s.name.as_str()))
+                },
                 |state, face| {
                     let side = horizon_assets::model::Direction::ALL[face as usize];
                     catalog
@@ -484,18 +526,21 @@ impl RenderAssets {
         }
         // `finish` grows the buffer by doubling: keep only the bytes in use.
         sprites.pixels.shrink_to_fit();
+        let missing_sprites = sprites.missing_sprites();
         let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         Ok(Self {
             sprite_size: sprites.size,
             sprite_minimum_size: sprites.minimum_size,
             texture_layers: u32::try_from(sprites.count())?,
             pixels: SpritePixels::new(sprites.pixels),
+            oversized_pixels: sprites.oversized_pixels,
             model_catalog: models.catalog,
             model_library,
             model_placements: models.placements,
             model_gallery: models.states,
             animations: sprites.animations,
             sprite_layers: sprites.layers,
+            missing_sprites,
             emissive,
             translucent_layers: sprites.translucent,
             sprite_mips: sprites.mips,
@@ -505,12 +550,44 @@ impl RenderAssets {
             connected,
             fusion,
             better_grass,
+            lightmaps: if draws {
+                crate::pack_hooks::formats().lightmaps(root.source())
+            } else {
+                None
+            },
             mod_animations: crate::mod_animations::Animations::load(root.source()),
             // A required pipeline that doesn't build fails the load: nothing of it is published.
             mod_pipelines: crate::mod_pipelines::Pipelines::load(root.source(), generation)?,
             generation,
         })
     }
+}
+
+/// Block ids whose vanilla class chain includes `IronBarsBlock` (iron bars, glass panes, and mod
+/// panes/bars extending the same class), read from prepared `block-behaviours.json`.
+fn iron_bars_blocks(prepared: &Path) -> Result<std::collections::HashSet<String>> {
+    #[derive(Default, serde::Deserialize)]
+    struct BlockClasses {
+        #[serde(default)]
+        blocks: Vec<BlockClassEntry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct BlockClassEntry {
+        name: String,
+        #[serde(default)]
+        class: Vec<String>,
+    }
+    let behaviours = match std::fs::read(prepared.join("block-behaviours.json")) {
+        Ok(bytes) => serde_json::from_slice::<BlockClasses>(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => BlockClasses::default(),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(behaviours
+        .blocks
+        .into_iter()
+        .filter(|b| b.class.iter().any(|c| c == "IronBarsBlock"))
+        .map(|b| b.name)
+        .collect())
 }
 
 #[cfg(test)]
@@ -700,5 +777,36 @@ mod tests {
         );
         assert_eq!(*stored.get(), pixels);
         assert_eq!(stored.len(), pixels.len());
+    }
+
+    #[test]
+    fn iron_bars_blocks_reads_class_chain_not_name() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(super::iron_bars_blocks(dir.path())?.is_empty());
+        std::fs::write(
+            dir.path().join("block-behaviours.json"),
+            serde_json::json!({
+                "blocks": [
+                    {
+                        "name": "mod:crystal_pane",
+                        "class": ["StainedGlassPaneBlock", "IronBarsBlock", "CrossCollisionBlock", "Block"]
+                    },
+                    {
+                        "name": "minecraft:iron_bars",
+                        "class": ["IronBarsBlock", "CrossCollisionBlock", "Block"]
+                    },
+                    {
+                        "name": "mod:fake_glass_pane",
+                        "class": ["Block"]
+                    }
+                ]
+            })
+            .to_string(),
+        )?;
+        let panes = super::iron_bars_blocks(dir.path())?;
+        assert!(panes.contains("mod:crystal_pane"));
+        assert!(panes.contains("minecraft:iron_bars"));
+        assert!(!panes.contains("mod:fake_glass_pane"));
+        Ok(())
     }
 }

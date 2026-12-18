@@ -26,6 +26,11 @@ pub(super) struct EntityInitialization {
     players: HashMap<u128, u32>,
     /// The holder being told now: its attachments are reachable before it is in the level.
     pub(super) active: Option<Holder>,
+    /// The network id and packet type of the client entity whose AddEntity
+    /// dispatch is running: construction callbacks resolve that handle to
+    /// the packet type before the entity is tracked (or over the stale
+    /// occupant an id reuse replaces). Cleared when the dispatch ends.
+    pub(super) constructing_kind: Option<(u32, String)>,
 }
 
 impl Game<'_> {
@@ -42,8 +47,15 @@ impl Game<'_> {
             return;
         }
         let previous = self.entity_initialization.active.replace(holder);
-        self.native_entity_constructing(holder, kind);
+        // A listener that panics unwinds through here: the holder it was told about stops
+        // being the active one either way, so later attachment access is not misrouted.
+        let told = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.native_entity_constructing(holder, kind);
+        }));
         self.entity_initialization.active = previous;
+        if let Err(panic) = told {
+            std::panic::resume_unwind(panic);
+        }
         // Listener stores skip binding while their holder is being constructed.
         // A resident part has no separate join callback, so finish its binding
         // here even when construction was triggered by an inspection.
@@ -161,6 +173,11 @@ pub(super) struct TransferredEntityState {
 }
 
 impl TransferredEntityState {
+    /// Whether `entity_set_saved(_, false)` kept this entity out of world saves.
+    pub(in crate::game) fn is_unsaved(&self) -> bool {
+        self.unsaved
+    }
+
     /// Move the single accepted-hit owner onto a reconstructed living body.
     pub(in crate::game) fn restore_mob(&mut self, mob: &mut horizon_client::mobs::Mob) {
         if mob.health > 0.0 {
@@ -248,7 +265,24 @@ impl Game<'_> {
 }
 
 impl Game<'_> {
+    /// The packet type of the client entity whose AddEntity dispatch is
+    /// running for `entity`, if any: construction listeners resolve the
+    /// handle they were just told about before it is tracked.
+    pub(super) fn constructing_kind(&self, entity: mod_api::EntityRef) -> Option<&str> {
+        let (id, kind) = self.entity_initialization.constructing_kind.as_ref()?;
+        (self.native_lifecycle.epoch() == Some(entity.epoch()) && *id == entity.id())
+            .then_some(kind.as_str())
+    }
+
     pub(super) fn forget_remote_entity_construction(&mut self, id: i32) {
+        if self
+            .entity_initialization
+            .constructing_kind
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == id as u32)
+        {
+            self.entity_initialization.constructing_kind = None;
+        }
         self.forget_entity_initialization(Holder::Entity(id as u32));
         if let Some(uuid) = self
             .remote

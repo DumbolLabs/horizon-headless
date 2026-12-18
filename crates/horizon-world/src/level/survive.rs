@@ -10,11 +10,12 @@ use super::{
 use crate::registry::BlockStateId;
 use horizon_core::{geometry::Direction, position::BlockPos};
 
-impl<L: LevelAccess + ?Sized> Sim<'_, L> {
+impl<L: LevelAccess + ?Sized> Signals<'_, L> {
     /// `BlockState.canSurvive(level, pos)`.
     pub fn can_survive(&self, state: BlockStateId, pos: BlockPos) -> bool {
         let mut survives = None;
-        self.level.before_can_survive(pos, state, &mut survives);
+        self.level
+            .before_can_survive(self.ticks, pos, state, &mut survives);
         survives.unwrap_or_else(|| self.can_survive_at(0, state, pos))
     }
     fn can_survive_at(&self, depth: usize, state: BlockStateId, pos: BlockPos) -> bool {
@@ -519,23 +520,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// from its side `face`: the level's answer, else the world's
     /// `neoforge:flammable` value, else `FireBlock.bootStrap`'s table.
     fn fire_odds(&self, state: BlockStateId, pos: BlockPos, face: Direction) -> (i32, i32) {
-        if self.b.is_waterlogged(state) {
-            return (0, 0);
-        }
-        let mut odds = None;
-        self.level.before_fire_odds(state, pos, face, &mut odds);
-        let b = self.b;
-        let odds = odds.or_else(|| {
-            b.read_block_maps(|maps| maps.flammable(&b.table.info(b.block(state)).name))
-        });
-        match odds {
-            // Burn rolls are at most 300; spread speed has no upper cap.
-            Some((ignite, burn)) => (ignite.max(0), burn.clamp(0, 300)),
-            None => {
-                let data = self.b.data(state);
-                (data.ignite_odds, data.burn_odds)
-            }
-        }
+        self.b.fire_odds_read_only(self.level, state, pos, face)
     }
     /// `CampfireBlock.isSmokeSource`: a hay bale, unless the level answers.
     pub(crate) fn is_smoke_source(&self, state: BlockStateId) -> bool {
@@ -659,7 +644,104 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
 
 /// `Sim` reads these through its [`Signals`], so there is one implementation of each.
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
+    /// `BlockState.canSurvive(level, pos)`.
+    pub fn can_survive(&self, state: BlockStateId, pos: BlockPos) -> bool {
+        self.signals().can_survive(state, pos)
+    }
+    pub(crate) fn bell_connected_direction(&self, state: BlockStateId) -> Direction {
+        self.signals().bell_connected_direction(state)
+    }
+    pub(crate) fn face_attached_connected(&self, state: BlockStateId) -> Direction {
+        self.signals().face_attached_connected(state)
+    }
+    pub(crate) fn multiface_has_face(&self, state: BlockStateId, direction: Direction) -> bool {
+        self.signals().multiface_has_face(state, direction)
+    }
+    pub(crate) fn growing_plant_pair(
+        &self,
+        block: super::states::BlockId,
+    ) -> (super::states::BlockId, super::states::BlockId) {
+        self.signals().growing_plant_pair(block)
+    }
+    pub(crate) fn is_valid_fire_location(&self, pos: BlockPos) -> bool {
+        self.signals().is_valid_fire_location(pos)
+    }
+    pub(crate) fn neighbour_can_burn(&self, pos: BlockPos, direction: Direction) -> bool {
+        self.signals().neighbour_can_burn(pos, direction)
+    }
+    pub(crate) fn can_burn(&self, state: BlockStateId, pos: BlockPos, face: Direction) -> bool {
+        self.signals().can_burn(state, pos, face)
+    }
+    pub(crate) fn ignite_odds(&self, state: BlockStateId, pos: BlockPos, face: Direction) -> i32 {
+        self.signals().ignite_odds(state, pos, face)
+    }
+    pub(crate) fn burn_odds(&self, state: BlockStateId, pos: BlockPos, face: Direction) -> i32 {
+        self.signals().burn_odds(state, pos, face)
+    }
+    pub(crate) fn is_smoke_source(&self, state: BlockStateId) -> bool {
+        self.signals().is_smoke_source(state)
+    }
+    pub(crate) fn scaffolding_distance(&self, pos: BlockPos) -> i32 {
+        self.signals().scaffolding_distance(pos)
+    }
+    pub(crate) fn is_valid_speleothem_placement(
+        &self,
+        block: super::states::BlockId,
+        pos: BlockPos,
+        tip: Direction,
+    ) -> bool {
+        self.signals()
+            .is_valid_speleothem_placement(block, pos, tip)
+    }
+    pub(crate) fn vine_updated_state(&self, state: BlockStateId, pos: BlockPos) -> BlockStateId {
+        self.signals().vine_updated_state(state, pos)
+    }
+    pub(crate) fn vine_count_faces(&self, state: BlockStateId) -> usize {
+        self.signals().vine_count_faces(state)
+    }
     pub(crate) fn direction_prop(&self, direction: Direction) -> super::states::PropKey {
         self.signals().direction_prop(direction)
+    }
+}
+
+impl super::Behaviours {
+    /// `FireBlock.getIgniteOdds` and `getBurnOdds` of `state` at `pos`, asked
+    /// from its side `face`, without mutable level access or ticks: the level's
+    /// `before_fire_odds` answer, else the world's `neoforge:flammable` value,
+    /// else `FireBlock.bootStrap`'s table. Waterlogged states return `(0, 0)`.
+    pub fn fire_odds_read_only<L: LevelAccess + ?Sized>(
+        &self,
+        level: &L,
+        state: BlockStateId,
+        pos: BlockPos,
+        face: Direction,
+    ) -> (i32, i32) {
+        if self.is_waterlogged(state) {
+            return (0, 0);
+        }
+        let mut odds = None;
+        level.before_fire_odds(state, pos, face, &mut odds);
+        let odds = odds.or_else(|| {
+            self.read_block_maps(|maps| maps.flammable(&self.table.info(self.block(state)).name))
+        });
+        match odds {
+            // Burn rolls are at most 300; spread speed has no upper cap.
+            Some((ignite, burn)) => (ignite.max(0), burn.clamp(0, 300)),
+            None => {
+                let data = self.data(state);
+                (data.ignite_odds, data.burn_odds)
+            }
+        }
+    }
+
+    /// Read-only `BlockState.canSurvive(level, pos)` for a caller holding the level shared.
+    pub fn can_survive_read<L: LevelAccess + ?Sized>(
+        &self,
+        level: &L,
+        ticks: &super::Ticks,
+        pos: BlockPos,
+        state: BlockStateId,
+    ) -> bool {
+        self.signals(level, ticks).can_survive(state, pos)
     }
 }

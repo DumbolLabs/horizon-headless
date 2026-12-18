@@ -57,9 +57,17 @@ clouds = true              # optional: false when the pack draws its own clouds
 sun = true                 # optional: false when the pack draws its own sun
 moon = true                # optional: false when the pack draws its own moon
 stars = true               # optional: false when the pack draws its own stars
-sun_path_rotation = 0.0    # optional: the sun's and moon's path tilted by this many degrees (-90 to 90), as
-                           # `sunPathRotation`: sun_direction, moon_direction, light_direction, the shadow
-                           # camera and Minecraft's sun, moon and stars turn with it
+sun_path_rotation = 0.0           # optional: the sun's and moon's path tilted by this many degrees (-90 to 90), as
+                                  # `sunPathRotation`: sun_direction, moon_direction, light_direction, the shadow
+                                  # camera and Minecraft's sun, moon and stars turn with it
+sun_path_rotation_option = "tilt" # optional: an int or choice-of-numbers option whose value (-90 to 90) replaces sun_path_rotation
+moon_period = 8.0                 # optional: days (1 to 1000) the moon takes to fall a whole turn behind the sun
+                                  # (full at noon of day 0, new at noon of day moon_period / 2); moves moon_direction,
+                                  # light_direction by night and the shadow camera
+moon_period_option = "moon_orbit" # optional: an option moon_period holds while it is non-zero (needs moon_period)
+scale = 1.0                       # optional: 1, 0.5 or 0.25 (1 when absent): draw the sky stage at that share of
+                                  # the world's size and stretch it over the world; Minecraft's sun, moon and stars
+                                  # stay sharp over it
 
 [material]
 file = "material.wgsl"
@@ -81,12 +89,17 @@ solid_materials = [10]     # optional: [[materials]] ids drawn into the map whol
 option = "shadows"         # optional: drawn while this option is not 0 (else always); off, there is no shadow pass
 resolution_option = "shadow_resolution"   # optional: an int, or a choice of numbers, whose value replaces resolution
 distance_option = "shadow_distance"       # optional: the same for distance
+entities_option = "mob_shadows"           # optional: a bool option entities cast into the map while it is on (else always); off, they keep vanilla's round shadows
+# With the Shadow Cache option on and neither [vertex] nor [displacement], the terrain's map is kept while the light,
+# the scene and the camera hold still, and only entities draw again; frame.light_direction and shadow_view_proj then
+# move in steps of 0.25 degrees of the sky's angle, so a running day keeps it for about 0.8 s at a time.
 
 [[post]]                   # full-screen passes, in the order they run (12 at most)
 file = "post/grade.wgsl"
 name = "Colour grade"      # optional: the GPU time overlay's label
 output = "bloom"           # optional, not on the last pass: writes this target, read by name in later passes
 scale = 0.5                # optional, with output: 1, 0.5 or 0.25 of the world's size
+option = "bloom_on"          # optional, not on the last pass: runs only while this option is not 0
 
 [[options]]                # 64 at most; `id` is the WGSL `override` it sets
 id = "saturation"
@@ -100,7 +113,7 @@ step = 0.05
 [[materials]]              # 1024 at most: MaterialInput.material (and RayHit.material), the first entry that matches
 id = 10                    # 1 to 65535; 0 is a sprite no entry names
 sprites = ["block/*_leaves"]   # sprite names, any number of * each
-blocks = ["oak_log", "grass_block:snowy=true"]   # optional: the sprites these blocks' models draw with, where no entry's sprites name them
+blocks = ["oak_log", "#logs", "grass_block:snowy=true"]   # optional: the sprites these blocks' (or #block_tags') models draw with, where no entry's sprites name them
 translucent = false        # optional: this id's sprites draw in the translucent pass, clear texels and all
 
 [[pages]]                  # optional: the options page's layout, the first the one it opens on
@@ -120,6 +133,7 @@ id = "noise"
 file = "noise.png"
 filter = "linear"          # optional: linear (default) or nearest
 wrap = "repeat"            # optional: repeat (default) or clamp
+# depth = 32               # optional: a texture_3d<f32> of 32 slices stacked top to bottom in the PNG
 
 [[lights]]                 # 256 at most: block_light_color's colour, the first entry that matches
 color = [0.3, 0.7, 1.0]    # each channel 0 to 4
@@ -204,9 +218,8 @@ keeps drawing. What a pack works with:
 - **`[entity]`**, `fn entity(input: EntityInput) -> Surface`: the lit colour of what is no block terrain (entities,
   block entities, dropped and framed items, particles; `input.kind` says which), from its texture, tint, vanilla's
   shade and hurt flash, its light and a normal, with the material stage's shadow maps and coloured lights. It returns
-  the material stage's `Surface`, so a pack lights both with one function. The game draws entities and block
-  entities through it so far (`kind` 0 and 1); items and particles keep Horizon's lighting until later releases, and
-  the reference lists what stays Horizon's.
+  the material stage's `Surface`, so a pack lights both with one function. The game draws every
+  `kind` through it (0 to 4), the hand under `blend = "gamma"`; the reference lists what stays Horizon's.
 - **`[frame] primaries`**: `"bt709"` (the default) or `"bt2020"`, the primaries of every colour a stage reads or
   returns. BT.2020 holds colours outside sRGB, which HDR displays show. It needs `blend = "linear"`. `Frame` says
   which in `primaries`, with that space's luminance weights in `luminance`, after `black_level`. `"bt2020"` passes
@@ -228,6 +241,12 @@ keeps drawing. What a pack works with:
   it in `frame.jitter` and `frame.previous_jitter`, for a temporal pass of the pack's own; Horizon adds no resolve,
   history or upscaling for it. Under a pack the renderer resolves it changes nothing
   ([reference](shaders-reference-0.2.md#frame-jitter)).
+- **`option = "<option>"`**: on `[[post]]`, `[[before_world]]` and `[[resource]]` entries, the entry runs only while
+  that option is not 0 (a bool on, a number other than 0). The option does not need a WGSL `override`, and the last
+  `[[post]]` entry cannot have one. A raster post pass left out is omitted from the chain and its `output` stays
+  zeroed. A disabled compute or `[[before_world]]` pass creates no pipeline, and a disabled resource has no GPU
+  allocation. Passes that read, write or use a gated resource as their output must use the same option. Changing
+  the option rebuilds the pack.
 - **`[frame] fog`**: `"engine"` (the default) or `"pack"`, which fogs what its stages draw itself. Under `"pack"`
   Horizon skips its fog on what `material` and `entity` return, and every stage gets `vanilla_fog(position)`,
   vanilla's fog at a point, with the frame's two fog distances it reads (`fog_environment`, `fog_render`), so a pack
@@ -242,7 +261,7 @@ file = "tonemap.wgsl"
 file = "material.wgsl"
 coverage = "engine"        # optional: engine (default) or pack, when the material cuts its own holes
 
-[entity]                   # optional: the colour of entities and block entities (items and particles later)
+[entity]                   # optional: the colour of entities, block entities, items and particles
 file = "entity.wgsl"
 coverage = "engine"        # optional: engine (default) or pack, when the stage cuts or fades entities itself
 surface = true             # optional, default false: the stage gets `set_surface`, and `surface_at` reads entities too
@@ -304,13 +323,96 @@ when 0.2 went on by default ([hdr-linear-light.md](../design/hdr-linear-light.md
 
 ## Not there yet
 
-An overlay showing what each pass draws (F3 already shows what each costs), and items and particles drawn through a
-pack: shader API 0.2's `[entity]` stage has their kinds, and the game draws entities and block entities through it,
-but still lights dropped and framed items and particles itself. Block entities kept on the GPU (chests, banners) cast
-no shadow into a pack's shadow map yet, and the first-person hand has no stage.
+An overlay showing what each pass draws (F3 already shows what each costs).
 
 ## Changelog
 
+- 2026-12-16: API 0.2 (fix): block entities kept on the GPU (chests, signs, banners, shulker boxes and the
+  other cached ones) cast into a pack's `shadow_map` like the rest of the entities, in view or not (#24899, step 5 of #14583).
+  No WGSL name changes.
+- 2026-12-16: API 0.2 (addition): `[shadow] entities_option`: a bool option entities cast into the shadow map
+  while it is on (#24891). While it is off the map holds the terrain alone and entities draw vanilla's round
+  shadows, as without a map. Like the size options it needs no `override`.
+- 2026-12-15: API 0.2 (addition, experimental): `frame.held_item` (`vec2<u32>`) holds the
+  `[[entity_materials]]` ids of the items in the main hand (x) and off hand (y), 1..65535, from
+  the pack's first entry whose `items` name them; 0 where a hand is empty or no entry names its
+  item. Only a pack whose files name `held_item` has the field (#21385).
+- 2026-12-14: API 0.2 (addition, experimental): `option = "<option>"` on `[[post]]`, `[[before_world]]` and `[[resource]]`
+  entries skips the entry at build time while the option is 0: a raster post pass is left out of the chain (its
+  `output` stays zeroed), compute and before-world passes create no pipeline, and disabled resources have no GPU
+  allocation. Passes using a gated resource must use the same option. The option needs no `override`, and the last
+  `[[post]]` entry cannot be conditional (#21394).
+- 2026-12-14: API 0.2 (addition, experimental): `Frame` gets the player's state for screen effects (#21389):
+  `health`, `food`, `air`, `armor` (0..1, -1 in creative and spectator), `max_health` (-1 in creative and
+  spectator), `mood` (cave mood, 0..1), and the `u32` flags `is_hurt`, `is_burning`, `is_sneaking`,
+  `is_sprinting`, `is_swimming`, `is_gliding`, `is_spectator`, `is_invisible`, `is_riding`, `is_on_ground`,
+  `right_handed` and `first_person`. Only a pack whose files name one of them gets the group.
+- 2026-12-14: API 0.2 (addition, experimental): `frame.dynamic_lights` holds the 16 nearest light-giving items
+  held or dropped and burning entities while Horizon's dynamic lights are on: xyz camera-relative position, w the
+  light's level 1..15, nearest first. `frame.dynamic_light_count` is how many entries are set (0..16, and 0
+  while dynamic lights are off). A pack that names either field gets both.
+- 2026-12-14: API 0.2 (addition, experimental): `frame.boss_battle` (`u32`) reports which boss bar shows:
+  0 none, 1 the ender dragon, 2 the Wither, 3 a raid, 4 another, mapped from Horizon's boss bar classification
+  (`BossOverlay::boss_battle`). Only a pack whose files name `boss_battle` has the field (#21391).
+- 2026-12-13: API 0.2 (addition, experimental): `frame.selected_block.xyz` is the selected block's corner
+  relative to the camera, in world axes. `w` is 1 when a block is selected. `frame.selected_block_material` is
+  the pack's material ID for that block's particle sprite. Both fields clear to zero when there is no selection.
+- 2026-12-12: API 0.2 (addition, experimental): `frame.lightning.xyz` is the nearest active lightning bolt's foot
+  relative to the camera, in world axes. `frame.lightning.w` is 1 while a bolt is present. All components are
+  zero when there are no bolts. Packs that name the field can use it to light surfaces facing the bolt.
+- 2026-12-11: API 0.2 (addition, experimental): `frame.end_flash` is the End sky flash's strength (0 to 1).
+  `frame.end_flash_direction` is a unit world-space vector toward the flash, for lighting surfaces that face it.
+  Both are zero while no flash is visible. A pack that names either field gets both. Horizon's existing sky and
+  lightmap effects still apply.
+- 2026-12-11: API 0.2 (change, experimental): with the Shadow Cache option on, a pack with `[shadow]` and neither
+  `[vertex]` nor `[displacement]` keeps its terrain's shadow map between frames while the light, the scene and the
+  camera hold still, and draws only entities again. Its `frame.light_direction` and `shadow_view_proj` then move in
+  steps of 0.25° of the sky's angle. With the option off (the default), or for other packs, nothing changes (#21374).
+- 2026-12-10: API 0.2 (addition, experimental): `[sky] scale`, 1, 0.5 or 0.25 (1 when absent): the pack's sky stage
+  is drawn at that share of the world's size and stretched over the world, at the frame's own format, so a float
+  frame keeps its values; Minecraft's sun, moon and stars stay sharp over it (#21385). A pack without the key is
+  unchanged. Older 0.2 builds refuse unknown `[sky]` keys, so a pack that sets it doesn't load there.
+- 2026-12-10: API 0.2 (addition, experimental): `Frame` gets `camera_block` and `camera_fraction` (the camera's
+  block as integers and its place in it, for world-anchored noise far from the origin), `has_skylight`,
+  `has_ceiling`, `min_y`, `world_height` and `logical_height`, and `darkness_factor`, the Darkness effect's
+  strength without its pulse, times the Darkness Effect option (#21385). Only a pack whose files name them has
+  them, so other packs' `Frame` is unchanged.
+- 2026-12-10: API 0.2 (addition, experimental): `[[materials]] blocks` take block tags, `#name` or
+  `#namespace:name` (`#logs`, `#c:ores`), resolved against the world's tags, a server's when connected. The first
+  entry that matches wins, a tag's blocks where the tag stands. A pack that names a tag is built again when the
+  world's tags change, one still building too. A tag that isn't a name (`#`, `##logs`, `#:logs`) refuses the pack
+  (#21380).
+- 2026-12-09: API 0.2 (change, experimental): a pack's `[entity]` stage now lights the first-person hand and what it
+  holds (`kind` 3), each held item with its `[[entity_materials]] items` id and the arm with 0. The hand is still
+  drawn over the finished frame, after the post stages, with the stage's colour-only pipeline; `scene_depth` and the
+  post stages don't see it. Under `[frame] blend = "linear"`, HDR output or frame generation Horizon lights it itself.
+  A pack without `[entity]` is drawn as before.
+- 2026-12-09: API 0.2 (change, experimental): a pack's `[entity]` stage now lights particles (`kind` 4), opaque and
+  translucent. Translucent ones set `input.translucent`, and under `[entity] surface = true` they write the colour
+  alone. Particles stay out of the ray scene's entity layer. Additive glows (a resource pack's glowing particles, the
+  dragon's death rays) stay Horizon's. A pack without `[entity]` is drawn as before.
+- 2026-12-09: API 0.2 (addition, experimental): `[[textures]] depth = N` (2 to 256) makes the entry a
+  `texture_3d<f32>` of N slices, its PNG holding them stacked top to bottom, slice 0 first, so its height is N slices
+  of equal height. Its width and slice height are each at most 256 and its texels at most 16 MiB of RGBA8;
+  `horizon-shader check` refuses one that is not. The sampler wraps or clamps all three coordinates. Without `depth`
+  an entry is a `texture_2d<f32>` as before.
+- 2026-12-09: API 0.2 (change, experimental): a pack may declare 16 `[[resource]]` entries (was 8), and they now sit
+  at group 3 from binding 96 (was 64), two bindings each up to 127: 16 from 64 would have run into the ray scene's
+  lights and looks at 80 and 81. Passes name resources, not bindings, so a pack's WGSL is unchanged; the device's own
+  limits (sampled textures and storage per stage) still apply, and a pack over them is refused at load as before.
+- 2026-12-09: API 0.2 (change, experimental): a pack's `[entity]` stage now lights items too (`kind` 2): dropped
+  items, those in item frames and item displays, and translucent items (stained glass, ice, a slime block, also one a
+  mob holds, with the mob's `kind`) blended as before. `[[entity_materials]] items` names reach them. Under
+  `[entity] surface = true` the translucent items write the colour alone. Items stay out of the ray scene's entity
+  layer. A pack without `[entity]` is drawn as before.
+- 2026-12-07: API 0.2 (fix, experimental): `frame.dimension` is where the camera is, as documented: 2 in a
+  dimension a data pack or a mod adds, and 1 in the End with Horizon's sky off. Before, it followed which sky and
+  lighting Horizon drew: 1 under an End sky, -1 under the Nether's lighting and 0 otherwise, so a mod's
+  dimension read as whichever it drew and the End with Horizon's sky off as the Overworld (#21385).
+- 2026-12-07: API 0.2 (fix, experimental): a resource pack's LabPBR maps past the device's layers per array (2048)
+  now reach `block_normal_map`, `block_specular_map`, `hit_normal_map` and `[displacement]`. The engine stacks the
+  arrays into one texture per map for Horizon packs the first time one needs them. Before, every layer past the
+  first array read the defaults, which hit packs with connected-texture variants (#21385).
 - 2026-11-24: API 0.2 (addition, experimental): `[frame] jitter` (off by default), `true` or an option's id: under
   the pack's own `[[post]]` chain the world moves by TAA's sub-pixel offset every frame, read in `frame.jitter` and
   `frame.previous_jitter`, so a temporal pass has sub-pixel detail to gather (#20296). A pack without the key is
@@ -327,6 +429,12 @@ no shadow into a pack's shadow map yet, and the first-person hand has no stage.
   treat entities like solid terrain. Translucent entities store their frontmost point; quads Horizon draws itself
   (beacon beams, End portals) and mods' prepared models store none. A pack without the key is drawn and checked as
   before, its prelude has no new name, and the surface target stays 1x1 unless its material calls `set_surface`.
+- 2026-11-22: API 0.2 (change, preview; first build: Nightly `TBD`; an older 0.2 build refuses a pack past 12
+  post passes, 64 options or 20 000 expressions): a pack may chain 40 post passes (was 12), declare 128 options (was
+  64), and a stage may hold 24 000 naga expressions (was 20 000), room for a traced GI chain (ReSTIR, a temporal
+  denoise, light probes, each with its kept copy) and the options of a full ray-traced pack. Every pack that passed
+  still passes, unchanged; `budget.gpu_ms` and the post target memory are as they were. The device still bounds the
+  `output`s a pass reads (its sampled textures a stage): the game refuses a chain it cannot bind (Limits).
 
 - 2026-11-22: API 0.2 (addition, preview): `[sky] sun_path_rotation`, degrees from -90 to 90 (0 when absent): the
   tilt of the sun's and moon's path, as `shaders/` packs' `sunPathRotation`. It turns `sun_direction`,
@@ -664,3 +772,31 @@ no shadow into a pack's shadow map yet, and the first-person hand has no stage.
 - 2026-11-01: API 0.1 (additions): the material stage's `set_surface` and the post stage's `surface_at` and `scene_surface`: a normal, a smoothness and a value of the pack's own per pixel of solid terrain. Only a material stage that calls `set_surface` pays for the target.
 - 2026-11-01: API 0.1 (additions): `[[materials]] blocks`, ids by block, and `translucent`, moving an id's sprites into the translucent pass. `sprites` may be left out when `blocks` is there.
 - 2026-11-01: API 0.1 (additions): the `[vertex]` stage, `fn vertex(input: VertexInput) -> vec3<f32>`: waving plants and rolling water, in the world and the shadow map.
+
+## Temporary world effects from native mods
+
+A client mod can request a resource-defined post chain for the current world frame through
+`Hooks::mod_post_effects`. This works with the player's selected shader pack and with
+shaders turned off. The world and its existing post effects render first, then the mod
+effects in qualified ID order, then the HUD. The hook runs again next frame. Leaving
+the request out stops the effect.
+
+Put the chain at `assets/<namespace>/post_effect/<path>.json` in your package and use
+an ID in a namespace the package owns. Each translated pass can read four floats
+private to that chain with `layout(std140) uniform HorizonModEffect { vec4 Cue; };`.
+The hook supplies this reserved block each frame, even if the pass JSON declares
+values under `uniforms.HorizonModEffect`.
+Sample the scene from `minecraft:main`, draw to an intermediate target, then blit back
+to main. This keeps every effect's output available to the next one.
+
+```rust,ignore
+fn mod_post_effects(&self, _: &dyn ClientHost, event: &mut ModPostEffectsEvent<'_>) {
+    let strength = self.recovery_strength() * event.distortion_scale;
+    if strength > 0.0 {
+        event.effects.push(ModPostEffect {
+            id: Identifier::parse("example:focus").unwrap(),
+            params: [strength, 0.0, 0.0, 0.0],
+        });
+    }
+}
+```

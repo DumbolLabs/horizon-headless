@@ -12,6 +12,11 @@ use super::*;
 use crate::glass_ui::{self as ui, white};
 use horizon_theme::glass::{ink, radius};
 
+/// The index of Updates in [`SECTIONS`], for deep-linking straight to Settings → Updates.
+pub(super) const UPDATES_SECTION: usize = 3;
+/// Total number of sections in [`SECTIONS`].
+pub(super) const SECTION_COUNT: usize = SECTIONS.len();
+
 /// The list's entries: name and icon. The settings sections, in the mockup's order.
 const SECTIONS: [(&str, &str); 10] = [
     ("General", "sliders-horizontal"),
@@ -29,11 +34,7 @@ const SECTIONS: [(&str, &str); 10] = [
 /// What the search finds in each section, in [`SECTIONS`]' order: its rows' names and words a
 /// player may look for them by. English; a query matches them and their translation.
 const INDEX: [&[&str]; 10] = [
-    &[
-        "Language",
-        "While playing",
-        "Show the Horizon logo at startup",
-    ],
+    &["Language", "While playing"],
     &[
         "Theme",
         "Accent",
@@ -60,6 +61,8 @@ const INDEX: [&[&str]; 10] = [
     &[
         "Install new versions automatically",
         "Delete old versions automatically",
+        "Show outdated Minecraft versions",
+        "Outdated",
         "Check now",
         "Nightly",
     ],
@@ -80,6 +83,7 @@ const INDEX: [&[&str]; 10] = [
         "Data folder",
         "Logs",
         "Applications menu",
+        "Command line",
     ],
 ];
 
@@ -108,8 +112,9 @@ fn search(query: &str) -> Vec<(usize, Option<&'static str>)> {
 pub(super) struct Built {
     pub install: Stateful<Div>,
     pub prune: Stateful<Div>,
-    pub opening: Stateful<Div>,
+    pub show_outdated: Stateful<Div>,
     pub menu_entry: Stateful<Div>,
+    pub cli_path: Stateful<Div>,
     pub horizon: String,
     pub horizon_action: Option<AnyElement>,
     pub launcher: String,
@@ -165,7 +170,7 @@ fn tile(lead: AnyElement, title: String, note: String, action: AnyElement) -> Di
                 .child(title),
         )
         .child(
-            ui::text(13., FontWeight::NORMAL, 0.6)
+            ui::tabular(ui::text(13., FontWeight::NORMAL, 0.6))
                 .mt(px(2.))
                 .truncate()
                 .child(note),
@@ -502,7 +507,7 @@ impl Launcher {
     /// bounds are where layout put it, before the scroll (`ScrollHandle` keeps the offset apart):
     /// the scroll is taken off them here. Reading them as they were left the list on the first
     /// section until the pane hit its end.
-    fn settings_section(&self, count: usize) -> usize {
+    pub(super) fn settings_section(&self, count: usize) -> usize {
         let pane = self.settings_pane.bounds();
         let scrolled = -self.settings_pane.offset().y;
         let tops: Vec<f32> = (0..count)
@@ -559,6 +564,9 @@ impl Launcher {
             .map(|tag| self.version_name(tag));
         let tone = if self.updates.horizon.is_some() {
             ui::Tone::Accent(ui::look().accent_soft)
+        } else if self.checking_updates {
+            // An in-flight check outranks a stale error from the last one.
+            ui::Tone::Busy
         } else if self.update_error.is_some() {
             ui::Tone::Warn
         } else if self.checked.is_some() {
@@ -642,6 +650,19 @@ impl Launcher {
                 ),
                 Some(b.prune.into_any_element()),
                 &t,
+            ))
+            .child(index_row(
+                0,
+                tr("Show outdated Minecraft versions"),
+                Some(
+                    div()
+                        .child(tr(
+                            "Show older Minecraft versions in Versions and Instance Settings. Older versions are unsupported and do not receive security or bug fixes.",
+                        ))
+                        .into_any_element(),
+                ),
+                Some(b.show_outdated.into_any_element()),
+                &t,
             ));
         // No light or dark to pick: each theme is one look.
         let appearance = section(1)
@@ -656,14 +677,7 @@ impl Launcher {
             .child(self.reset_look_row(cx));
         let launcher = section(0)
             .child(self.language_row(cx))
-            .child(self.while_playing_row(n, cx))
-            .child(index_row(
-                0,
-                tr("Show the Horizon logo at startup"),
-                note("Shown for a moment while the version list loads."),
-                Some(b.opening.into_any_element()),
-                &t,
-            ));
+            .child(self.while_playing_row(n, cx));
         let network = section(5).child(self.proxy_row(n, cx));
         let game = section(4)
             .child(self.game_architecture_row(n, cx))
@@ -711,6 +725,19 @@ impl Launcher {
                         "Not in your desktop's menu."
                     }),
                     Some(b.menu_entry.into_any_element()),
+                    &t,
+                ))
+            })
+            .when(cfg!(target_os = "macos"), |d| {
+                d.child(index_row(
+                    0,
+                    tr("Command line"),
+                    note(if self.settings.cli_path() {
+                        "Horizon sets up the command line tool automatically."
+                    } else {
+                        "Horizon does not set up the command line tool."
+                    }),
+                    Some(b.cli_path.into_any_element()),
                     &t,
                 ))
             });
@@ -842,6 +869,7 @@ impl Launcher {
         let field = div()
             .id("settings-search")
             .track_focus(&self.settings_query_focus)
+            .child(crate::pad_nav::field(&self.settings_query_focus))
             .relative()
             .flex()
             .items_center()
@@ -925,6 +953,11 @@ impl Launcher {
 #[cfg(test)]
 mod search_tests {
     use super::{search, SECTIONS};
+
+    #[test]
+    fn updates_section_constant_matches_updates_entry() {
+        assert_eq!(SECTIONS[super::UPDATES_SECTION].0, "Updates");
+    }
 
     #[test]
     fn search_finds_rows_and_sections_by_every_word() {

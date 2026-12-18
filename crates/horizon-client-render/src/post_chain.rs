@@ -23,6 +23,7 @@ use horizon_assets::resource_source::ResourceSource;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc;
+use wgpu::util::DeviceExt;
 
 /// `PostChain.MAIN_TARGET_ID`.
 const MAIN: &str = "minecraft:main";
@@ -211,7 +212,8 @@ impl Config {
                 let size = |key: &str| -> Result<Option<u32>, String> {
                     match t.get(key) {
                         None => Ok(None),
-                        Some(v) => match v.as_u64() {
+                        // ExtraCodecs.POSITIVE_INT: an int from 1 up.
+                        Some(v) => match v.as_u64().and_then(|n| i32::try_from(n).ok()) {
                             Some(n) if n > 0 => Ok(Some(n as u32)),
                             _ => Err(format!("target {id}: a bad {key}")),
                         },
@@ -387,6 +389,7 @@ enum Block {
     Custom(wgpu::Buffer),
     /// A block the request sets every frame (`Extras::blocks`), by name.
     Dynamic(String, wgpu::Buffer),
+    ModEffect(wgpu::Buffer),
 }
 
 /// A pass running the resources' own GLSL, translated by `post_glsl`.
@@ -484,6 +487,8 @@ pub struct Request<'a> {
 /// declared targets (`post_targets`), kept between frames, and uniform blocks set every frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Extras {
+    /// Private per-chain values for the reserved HorizonModEffect uniform.
+    pub mod_effects: BTreeMap<String, [f32; 4]>,
     pub targets: BTreeMap<String, InternalTarget>,
     /// Each block's std140 bytes, by its name (`PolyGlobals`, an expression uniform's).
     pub blocks: BTreeMap<String, Vec<u8>>,
@@ -757,26 +762,19 @@ impl PostEffects {
         let (tx, rx) = mpsc::channel();
         let (device, queue, root) = (device.clone(), queue.clone(), root.to_owned());
         let format = format.remove_srgb_suffix();
-        let spawned = std::thread::Builder::new()
-            .name("Post effects".into())
-            .spawn({
-                let ids = ids.clone();
-                move || {
-                    for id in ids {
-                        let mut chain = Self::load(&root, &device, &queue, &id, &Extras::default());
-                        if let Ok(Some(chain)) = &mut chain {
-                            for pass in &mut chain.passes {
-                                if let Some(translated) = &mut pass.translated {
-                                    translated.ensure_pipeline(&device, format);
-                                }
-                            }
-                        }
-                        if tx.send((id, chain)).is_err() {
-                            return;
-                        }
+        // wgpu validates each pass's module again, and runs its backend, on this thread.
+        let spawned = horizon_shaders::spawn_on_glsl_stack("Post effects", {
+            let ids = ids.clone();
+            move || {
+                for id in ids {
+                    let chain =
+                        Self::load_checked(&root, &device, &queue, &id, &Extras::default(), format);
+                    if tx.send((id, chain)).is_err() {
+                        return;
                     }
                 }
-            });
+            }
+        });
         if let Ok(worker) = spawned {
             #[cfg(test)]
             self.test_workers.push(worker);
@@ -860,6 +858,32 @@ impl PostEffects {
             })
     }
 
+    /// `load`, then the pipelines for `format`, in an error scope of their own: whatever
+    /// the GPU refuses in a pack's chain fails that chain (`failedPostEffects`) instead
+    /// of the frame it was loaded in.
+    fn load_checked(
+        root: &ResourceSource,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: &str,
+        extras: &Extras,
+        format: wgpu::TextureFormat,
+    ) -> Result<Option<Chain>, String> {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut chain = Self::load(root, device, queue, id, extras);
+        if let Ok(Some(chain)) = &mut chain {
+            for pass in &mut chain.passes {
+                if let Some(translated) = &mut pass.translated {
+                    translated.ensure_pipeline(device, format);
+                }
+            }
+        }
+        match pollster::block_on(scope.pop()) {
+            Some(e) => Err(e.to_string()),
+            None => chain,
+        }
+    }
+
     /// `PostChain.load` for the file of `id`: `Ok(None)` when it does not exist,
     /// except registered spectator chains, whose missing resources are diagnosed.
     fn load(
@@ -878,6 +902,15 @@ impl PostEffects {
                 .targets
                 .entry(target.clone())
                 .or_insert_with(|| t.clone());
+        }
+        // A target the GPU cannot make fails the chain, rather than the frame.
+        let max = device.limits().max_texture_dimension_2d;
+        if let Some((target, _)) = config
+            .targets
+            .iter()
+            .find(|(_, t)| t.width.is_some_and(|w| w > max) || t.height.is_some_and(|h| h > max))
+        {
+            return Err(format!("target {target} is larger than {max} pixels"));
         }
         // isPostEffectValid / LevelTargetBundle.MAIN_TARGETS: the frame is the one
         // external target Horizon has.
@@ -978,6 +1011,31 @@ impl PostEffects {
             let block = match name.as_str() {
                 "SamplerInfo" => Block::Info,
                 "Globals" => Block::Globals,
+                "HorizonModEffect" => {
+                    for module in [&program.vertex, &program.fragment] {
+                        for (_, var) in module.global_variables.iter() {
+                            if var
+                                .binding
+                                .as_ref()
+                                .is_some_and(|b| b.group == 0 && b.binding == *binding)
+                                && !matches!(
+                                    &module.types[var.ty].inner,
+                                    naga::TypeInner::Struct { span: 16, .. }
+                                )
+                            {
+                                return Err(format!(
+                                    "pass {n}: HorizonModEffect must be one std140 vec4"
+                                ));
+                            }
+                        }
+                    }
+                    Block::ModEffect(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("Mod post effect parameters"),
+                        size: 16,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }))
+                }
                 other if !p.uniforms.contains_key(other) && extras.blocks.contains_key(other) => {
                     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("Post effect pack uniforms"),
@@ -1156,6 +1214,13 @@ impl PostEffects {
         let file = format!("assets/{ns}/textures/effect/{path}.png");
         let bytes = root.read(&file).map_err(|e| format!("{file}: {e}"))?;
         let (info, rgba) = Self::decode_image(bytes)?;
+        let max = device.limits().max_texture_dimension_2d;
+        if info.width == 0 || info.height == 0 || info.width > max || info.height > max {
+            return Err(format!(
+                "{file}: {}x{} is not a size the GPU can make",
+                info.width, info.height
+            ));
+        }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Post effect image"),
             size: wgpu::Extent3d {
@@ -1169,6 +1234,7 @@ impl PostEffects {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             texture.as_image_copy(),
@@ -1208,6 +1274,7 @@ impl PostEffects {
                 | wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         (texture, view)
@@ -1235,6 +1302,7 @@ impl PostEffects {
         self.use_root(req.root);
         self.collect_preloaded();
         self.extra_blocks = req.extras.map(|e| e.blocks.clone()).unwrap_or_default();
+        let format = frame.format().remove_srgb_suffix();
         let mut applied = Vec::new();
         for effect in req.effects {
             let id = normalise(effect);
@@ -1245,14 +1313,15 @@ impl PostEffects {
             if !self.chains.contains_key(&id) {
                 let empty = Extras::default();
                 let extras = req.extras.unwrap_or(&empty);
-                let loaded = match Self::load(&self.root, device, queue, &id, extras) {
-                    Ok(chain) => chain,
-                    Err(e) => {
-                        log::warn!("Failed to load post effect {id}: {e}");
-                        self.failed.insert(id.clone());
-                        None
-                    }
-                };
+                let loaded =
+                    match Self::load_checked(&self.root, device, queue, &id, extras, format) {
+                        Ok(chain) => chain,
+                        Err(e) => {
+                            log::warn!("Failed to load post effect {id}: {e}");
+                            self.failed.insert(id.clone());
+                            None
+                        }
+                    };
                 self.chains.insert(id.clone(), loaded);
             }
             if matches!(self.chains.get(&id), Some(Some(_))) {
@@ -1262,7 +1331,6 @@ impl PostEffects {
         if applied.is_empty() {
             return false;
         }
-        let format = frame.format().remove_srgb_suffix();
         if self.work.as_ref().is_none_or(|(t, _)| {
             t.size().width != size[0] || t.size().height != size[1] || t.format() != format
         }) {
@@ -1321,6 +1389,31 @@ impl PostEffects {
         let depth = depth.and(gl_depth.as_ref().map(|(_, v)| v));
         for id in &applied {
             let mut chain = self.chains.remove(id).flatten().expect("loaded above");
+            let params = req
+                .extras
+                .and_then(|e| e.mod_effects.get(id))
+                .copied()
+                .unwrap_or_default();
+            // Encode the upload before the draw. Two views can use different
+            // values for the same chain within a single queue submission.
+            let mut upload = None;
+            for (_, block) in chain
+                .passes
+                .iter()
+                .filter_map(|p| p.translated.as_ref())
+                .flat_map(|t| &t.blocks)
+            {
+                if let Block::ModEffect(buffer) = block {
+                    let source = upload.get_or_insert_with(|| {
+                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("Mod effect frame values"),
+                            contents: bytemuck::bytes_of(&params),
+                            usage: wgpu::BufferUsages::COPY_SRC,
+                        })
+                    });
+                    encoder.copy_buffer_to_buffer(source, 0, buffer, 0, 16);
+                }
+            }
             self.run_chain(
                 device,
                 queue,
@@ -1426,6 +1519,7 @@ impl PostEffects {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&Default::default());
             self.gl_depth_target = Some((texture, view));
@@ -1486,7 +1580,12 @@ impl PostEffects {
             .collect();
         // PostChain.addToFrame: internal targets at their size, cleared to their
         // colour; a persistent one only when it is made.
-        let remade = chain.size != size || chain.textures.len() + 1 != chain.targets.len();
+        let remade = chain.size != size
+            || chain.textures.len() + 1 != chain.targets.len()
+            || chain
+                .textures
+                .first()
+                .is_some_and(|(texture, _)| texture.format() != format);
         if remade {
             chain.size = size;
             chain.textures = sizes[1..]
@@ -1518,6 +1617,7 @@ impl PostEffects {
                             usage: wgpu::TextureUsages::TEXTURE_BINDING
                                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
                             view_formats: &[],
+                            texture_binding_view_dimension: None,
                         });
                         let view = texture.create_view(&Default::default());
                         (texture, view)
@@ -1657,7 +1757,7 @@ impl PostEffects {
             let buffer = match block {
                 Block::Info => &pass.info,
                 Block::Globals => &self.globals,
-                Block::Custom(buffer) => buffer,
+                Block::Custom(buffer) | Block::ModEffect(buffer) => buffer,
                 Block::Dynamic(name, buffer) => {
                     if let Some(bytes) = self.extra_blocks.get(name) {
                         let n = bytes.len().min(UNIFORM_BYTES as usize) & !3;
@@ -1904,6 +2004,8 @@ mod tests {
         // 0x81FF0000: alpha 129, red 255.
         assert_eq!(t.clear, [1.0, 0.0, 0.0, 129.0 / 255.0]);
         assert!(Config::parse(r#"{"targets":{"a":{"width":0}}}"#).is_err());
+        // Past an int: refused, not wrapped round to 0.
+        assert!(Config::parse(r#"{"targets":{"a":{"width":4294967296}}}"#).is_err());
     }
 
     #[test]
@@ -1989,31 +2091,34 @@ mod tests {
     }
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        device_where(|_| true)
+        device_where(|_| true, "")
     }
 
     /// A device for a chain that reads the frame's depth. On GL the depth is copied into an
     /// `R32Float` target first, which an adapter without `EXT_color_buffer_float` (Mesa's llvmpipe)
     /// cannot render to: skip there, as the other GPU tests skip a missing capability.
     fn depth_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        device_where(|adapter| {
-            crate::gfx::test_gpu::supports_texture_usage(
-                adapter,
-                wgpu::TextureFormat::R32Float,
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            )
-        })
+        device_where(
+            |adapter| {
+                crate::gfx::test_gpu::supports_texture_usage(
+                    adapter,
+                    wgpu::TextureFormat::R32Float,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                )
+            },
+            "adapter lacks R32Float RENDER_ATTACHMENT | TEXTURE_BINDING",
+        )
     }
 
     fn device_where(
         supported: impl Fn(&wgpu::Adapter) -> bool,
+        missing_reason: &str,
     ) -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        if !supported(&adapter) {
+        let adapter = crate::gfx::test_gpu::adapter()?;
+        if !crate::gfx::test_gpu::require_support(supported(&adapter), missing_reason) {
             return None;
         }
-        let pair = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+        let pair = crate::gfx::test_gpu::request_device(&adapter, &Default::default())?;
         eprintln!("post-effect GPU: {:?}", adapter.get_info());
         Some(pair)
     }
@@ -2034,6 +2139,17 @@ mod tests {
         root: &ResourceSource,
         names: &[String],
     ) -> (bool, [u8; 4]) {
+        run_with_params(device, queue, effects, root, names, None)
+    }
+
+    fn run_with_params(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        effects: &mut PostEffects,
+        root: &ResourceSource,
+        names: &[String],
+        extras: Option<&Extras>,
+    ) -> (bool, [u8; 4]) {
         let frame = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -2047,6 +2163,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = frame.create_view(&Default::default());
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -2083,7 +2200,7 @@ mod tests {
                 root,
                 menu_blur_radius: 5.0,
                 globals: Globals::default(),
-                extras: None,
+                extras,
             },
             None,
         );
@@ -2182,6 +2299,7 @@ mod tests {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let mut pixels = Vec::new();
         for y in 0..4 {
@@ -2349,6 +2467,7 @@ mod tests {
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let frame = texture(
@@ -2438,6 +2557,62 @@ mod tests {
             writer.write_image_data(&[128, 255, 255, 255]).unwrap();
         }
         std::fs::write(effect.join("tint.png"), png_bytes).unwrap();
+    }
+
+    /// Two instances of the same shader use separate parameters and see the
+    /// preceding chain's output. A later frame can omit either request.
+    #[test]
+    fn mod_chains_have_private_frame_parameters() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let json = INVERT_THEN_BLIT
+            .replacen("minecraft:core/screenquad", "minecraft:core/quad", 1)
+            .replace("minecraft:post/invert", "minecraft:post/mod_tint")
+            .replace("[1.0, 0.0, 0.5, 1.0]", "[1, 1, 1, 1]");
+        let root = scratch("mod_first", &json);
+        own_glsl(&root);
+        let assets = root.join("assets/minecraft");
+        // The second chain declares a conflicting constant. Its rendered pixels
+        // must still follow the values requested by the mod for this frame.
+        let mut second: serde_json::Value = serde_json::from_str(&json).unwrap();
+        second["passes"][0]["uniforms"] = serde_json::json!({
+            "HorizonModEffect": [{"name": "Cue", "type": "vec4", "value": [0, 0, 0, 0]}]
+        });
+        std::fs::write(
+            assets.join("post_effect/mod_second.json"),
+            second.to_string(),
+        )
+        .unwrap();
+        std::fs::write(assets.join("shaders/post/mod_tint.fsh"),
+            "#version 330\nuniform sampler2D InSampler;\nlayout(std140) uniform HorizonModEffect { vec4 Cue; };\nlayout(location=0) in vec2 texCoord;\nlayout(location=0) out vec4 fragColor;\nvoid main(){ vec4 c=texture(InSampler, texCoord); fragColor=vec4(c.rgb*Cue.x+Cue.y, c.a); }").unwrap();
+        let source = ResourceSource::directory(root.clone());
+        let mut post = PostEffects::new(&device);
+        let ids = [
+            "minecraft:mod_first".to_owned(),
+            "minecraft:mod_second".to_owned(),
+        ];
+        let mut extras = Extras::default();
+        extras
+            .mod_effects
+            .insert(ids[0].clone(), [0.5, 0.0, 0.0, 0.0]);
+        extras
+            .mod_effects
+            .insert(ids[1].clone(), [1.0, 0.2, 0.0, 0.0]);
+        for (ids, expected) in [
+            (&ids[..], [77u8, 102, 128, 255]),
+            (&ids[1..], [102, 153, 204, 255]),
+        ] {
+            let (ran, px) =
+                run_with_params(&device, &queue, &mut post, &source, ids, Some(&extras));
+            assert!(
+                ran && px.iter().zip(expected).all(|(p, e)| p.abs_diff(e) <= 2),
+                "{px:?}"
+            );
+        }
+        assert!(!run_with_params(&device, &queue, &mut post, &source, &[], Some(&extras)).0);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A chain `preload` loaded arrives with its pipelines compiled on the loading

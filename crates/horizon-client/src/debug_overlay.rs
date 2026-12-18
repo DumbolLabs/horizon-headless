@@ -324,11 +324,11 @@ pub fn scale(
 ) -> (f32, [i32; 2]) {
     let scale = match option {
         -1 => gui_scale,
-        // Half the automatic scale, rounded up: an odd scale has no exact
-        // half, and truncating it put the overlay at a third of the GUI
-        // scale instead of a half on a window whose automatic scale is odd
-        // (1280x720 is 3). Even scales are unchanged.
-        0 => (crate::window::calculate_scale(framebuffer, 0, unicode) + 1) / 2,
+        // Half the automatic scale, truncated (`DebugScreenOverlay`'s
+        // `maxGuiScale / 2`): an odd automatic scale halves down, so a
+        // 1280x720 window (auto 3) draws the overlay at a third of the GUI
+        // scale. Even scales are unchanged.
+        0 => crate::window::calculate_scale(framebuffer, 0, unicode) / 2,
         n => crate::window::calculate_scale(framebuffer, n, unicode),
     };
     if scale < gui_scale && scale > 0 {
@@ -640,6 +640,7 @@ mod tests {
             color: 7,
             depth: 0.0,
             glint_uv: [0.0; 2],
+            cit_tint: u32::MAX,
             text: 1,
         };
         let layout = ([1920, 1080], 2.0f32.to_bits(), 5);
@@ -957,12 +958,10 @@ mod tests {
             (0.5, [960, 540])
         );
         // A window whose automatic scale is odd: 1280x720 is 3, whose half
-        // rounds to 2. Truncating gave 1, a third of the GUI scale, which is
-        // why a restored-down window drew the overlay smaller than a
-        // maximised one.
+        // truncates to 1 (`maxGuiScale / 2`), a third of the GUI scale.
         assert_eq!(
             scale([1280, 720], 3, 0, false, [427, 240]),
-            (2.0 / 3.0, [640, 360])
+            (1.0 / 3.0, [1280, 720])
         );
         // A GUI scale already at or under the debug scale is kept.
         assert_eq!(

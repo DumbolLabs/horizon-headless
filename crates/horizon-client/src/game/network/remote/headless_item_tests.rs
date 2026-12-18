@@ -12,7 +12,7 @@ fn show_item(game: &mut Game<'_>, at: [f64; 3]) {
     game.remote.as_mut().unwrap().loaded_sent = true;
     game.streaming
         .insert_remote(&mut game.world, horizon_client::chunk::Chunk::empty(0, 0));
-    game.spawn_entity(ID as i32, "minecraft:item", at, [0.0; 3]);
+    game.spawn_entity(ID as i32, u128::from(ID), "minecraft:item", at, [0.0; 3]);
     let stack = ItemStack::new("minecraft:diamond", 1);
     let position = Vec3::new(at[0], at[1], at[2]);
     game.dropped

@@ -46,6 +46,20 @@ impl Game<'_> {
         (at.owner.dimension == dimension).then_some(uuid).flatten()
     }
 
+    /// [`Self::known_resident_entity_uuid_at`] for a reader that may run while
+    /// the table is borrowed: `None` then, as for an entity it does not file.
+    pub(super) fn try_known_resident_entity_uuid_at(
+        &self,
+        dimension: mod_api::DimensionKey,
+        id: u32,
+    ) -> Option<[i32; 4]> {
+        let mut table = self.resident_entities.table.try_borrow_mut().ok()?;
+        let (at, _, details) =
+            table.server_admitted_identity(id, |at| self.locate_server_resident_owner(at))?;
+        let uuid = details.known_uuid;
+        (at.owner.dimension == dimension).then_some(uuid).flatten()
+    }
+
     pub(super) fn resident_target_id(&self, target: Target) -> Option<u32> {
         match target {
             Target::Player => match self.lan_acting {
@@ -91,6 +105,7 @@ impl Game<'_> {
         self.resident_entities.local_player.retire();
         self.player_state.attachments.retire();
         self.player = None;
+        self.native_camera_frame = None;
     }
 
     pub(super) fn bind_local_player_residency(&mut self) {
@@ -203,7 +218,7 @@ impl Game<'_> {
                     .map(|at| (at.owner, at.source))
                     .unwrap_or((
                         Owner {
-                            dimension: super::Dim::from_id(&guest.dimension).key(),
+                            dimension: super::Dim::from_name(guest.dimension).key(),
                             kind: Kind::Hook,
                         },
                         Source::Hook { caster: Some(conn) },

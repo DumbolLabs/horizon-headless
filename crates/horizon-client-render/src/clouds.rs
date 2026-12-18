@@ -1,6 +1,6 @@
 //! Cloud visibility and flat/fancy cell geometry (`CloudRenderer`).
 /// `EnvironmentAttributes.CLOUD_HEIGHT`'s default, and the overworld's `visual/cloud_height`.
-pub const CLOUD_HEIGHT: f64 = 192.33;
+pub const CLOUD_HEIGHT: f32 = 192.33;
 
 /// Whether the cloud color has any packed alpha (vanilla gates the clouds on it).
 pub fn has_color(alpha: f32) -> bool {
@@ -10,6 +10,19 @@ pub fn has_color(alpha: f32) -> bool {
 /// `LevelRenderer`: skip OFF clouds and colors with no packed alpha.
 pub fn visible(mode: &str, alpha: f32) -> bool {
     mode != "false" && has_color(alpha)
+}
+
+/// `compute_cloud_color`'s answer: the edited colour replaces the game's only when every
+/// component is finite and in 0..=1; otherwise the game's whole colour stays.
+pub fn accepted_color(original: [f32; 4], edited: [f32; 4]) -> [f32; 4] {
+    if edited
+        .iter()
+        .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    {
+        edited
+    } else {
+        original
+    }
 }
 
 /// `buildFlatCell`: bottom plane, in both windings for the culled cloud pipeline.
@@ -71,6 +84,12 @@ pub fn radius_cells(cloud_range_chunks: i32) -> i32 {
 /// taken the alpha to 0 (`entity.wgsl`'s `fs_entity`), so the extra cells cost only the
 /// vertices they add.
 const SNAP_CELLS: i64 = 4;
+
+/// From this many cells a rebuild shares them with the frame's helper threads
+/// (`crate::par::extend_frame`): a few hundred microseconds of cells on one core, where waking
+/// the helpers costs tens. The default 128-chunk range walks about 96,000, a rebuild of
+/// milliseconds on the frame that crosses a snap cell.
+const SHARED_CELLS: usize = 16_384;
 
 #[derive(Clone)]
 pub struct CellIter {
@@ -139,6 +158,8 @@ pub struct Input<'a> {
     pub texture: &'a (u32, u32, Vec<bool>),
     pub uv: [f32; 2],
     pub camera: glam::DVec3,
+    /// Camera-sampled `visual/cloud_height` (`EnvironmentAttributes.CLOUD_HEIGHT`).
+    pub height: f32,
     pub time: i64,
     pub partial_tick: f64,
     pub range: i32,
@@ -168,6 +189,18 @@ pub(crate) struct Uniform {
     colors: [[f32; 4]; 4],
 }
 
+impl Uniform {
+    #[inline]
+    pub fn offset(&self) -> [f32; 3] {
+        [self.offset[0], self.offset[1], self.offset[2]]
+    }
+
+    #[inline]
+    pub fn alpha(&self) -> f32 {
+        self.colors[0][3]
+    }
+}
+
 /// How far the clouds have drifted, in ticks: the game time within one trip across the cloud
 /// texture (`width` cells of 400 ticks), plus the partial tick (`CloudRenderer.prepare`).
 pub fn drift(time: i64, partial_tick: f64, width: u32) -> f64 {
@@ -175,6 +208,15 @@ pub fn drift(time: i64, partial_tick: f64, width: u32) -> f64 {
 }
 
 impl Input<'_> {
+    /// The vertical offset and exterior face tests for the cloud parity probe.
+    #[cfg(feature = "test-support")]
+    pub fn layer_state(&self) -> (f32, bool, bool) {
+        let (key, uniform) = self.state();
+        (uniform.offset[1], key.top, key.bottom)
+    }
+
+    /// `CloudRenderer.prepare`: offset the sampled layer by the camera's double-precision
+    /// position before narrowing it to a float for both the mesh and the shader.
     fn state(&self) -> (MeshKey, Uniform) {
         let (w, h, _) = self.texture;
         let offset = drift(self.time, self.partial_tick, *w);
@@ -185,7 +227,7 @@ impl Input<'_> {
         z -= (z / th).floor() * th;
         let cell_x = (x / 12.0).floor() as i64 / SNAP_CELLS * SNAP_CELLS;
         let cell_z = (z / 12.0).floor() as i64 / SNAP_CELLS * SNAP_CELLS;
-        let bottom = (CLOUD_HEIGHT - self.camera.y) as f32;
+        let bottom = (f64::from(self.height) - self.camera.y) as f32;
         // In fast mode every filled cell emits the same flat double-sided quad regardless of
         // camera height, so vertical movement through the cloud layer needs no mesh rebuild.
         let (top, bottom_face, sub_x, sub_z) = if self.fast {
@@ -315,6 +357,24 @@ impl CloudMask {
     }
 }
 
+/// Number of clockwise angular pie sectors partitioning the cloud disc around `(0, 0)`.
+/// Because a camera frustum cuts a single arc through the disc, visible sectors coalesce
+/// into 1–2 contiguous index ranges (1–2 `draw_indexed` calls per pass) while still
+/// culling ~70–75% of cloud vertices outside the camera's field of view.
+const SECTOR_COUNT: usize = 16;
+
+/// A contiguous index range in [`Mesh::tile_indices`] for one angular sector of the cloud slab.
+/// Bounds are in mesh-local coordinates; add [`Uniform::offset`] per frame for camera-relative AABB.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CloudTile {
+    pub min_x: f32,
+    pub max_x: f32,
+    pub min_z: f32,
+    pub max_z: f32,
+    pub first_index: u32,
+    pub index_count: u32,
+}
+
 /// The cloud cells around a snapped origin, rebuilt when the key changes: once every
 /// [`SNAP_CELLS`] cells the camera crosses, and every cell while the camera is inside the
 /// layer, where the inward faces follow it. The renderer copies the vertices to the GPU on
@@ -328,6 +388,9 @@ pub(crate) struct Mesh {
     wrap_x: Vec<usize>,
     wrap_z: Vec<usize>,
     pub vertices: Vec<crate::mesher::Vertex>,
+    pub tile_indices: Vec<u32>,
+    tiles: Vec<CloudTile>,
+    quad_tile: Vec<u8>,
 }
 
 #[inline(always)]
@@ -504,6 +567,102 @@ impl Mesh {
         self.key = None;
     }
 
+    /// Spatial tiles partitioning [`Self::tile_indices`], ordered nearest-first from the slab center.
+    pub fn tiles(&self) -> &[CloudTile] {
+        &self.tiles
+    }
+
+    /// Top Y height of the cloud slab in mesh-local coordinates (`0.0` for fast, `4.0` for fancy).
+    pub fn tile_top(&self) -> f32 {
+        if self.key.as_ref().is_some_and(|k| k.fast) {
+            0.0
+        } else {
+            4.0
+        }
+    }
+
+    fn rebuild_tiles(&mut self, _radius: i32) {
+        self.tiles.clear();
+        self.tile_indices.clear();
+        let quads = self.vertices.len() / 4;
+        if quads == 0 {
+            self.tile_indices.shrink_to_fit();
+            self.quad_tile.clear();
+            self.quad_tile.shrink_to_fit();
+            return;
+        }
+        let inv_tau = SECTOR_COUNT as f32 / std::f32::consts::TAU;
+        let mut counts = [0u32; SECTOR_COUNT];
+        let mut min_x = [f32::INFINITY; SECTOR_COUNT];
+        let mut max_x = [f32::NEG_INFINITY; SECTOR_COUNT];
+        let mut min_z = [f32::INFINITY; SECTOR_COUNT];
+        let mut max_z = [f32::NEG_INFINITY; SECTOR_COUNT];
+        self.quad_tile.clear();
+        self.quad_tile.reserve(quads);
+        for q in 0..quads {
+            let v = &self.vertices[q * 4..q * 4 + 4];
+            let qmin_x = v[0].pos[0]
+                .min(v[1].pos[0])
+                .min(v[2].pos[0])
+                .min(v[3].pos[0]);
+            let qmax_x = v[0].pos[0]
+                .max(v[1].pos[0])
+                .max(v[2].pos[0])
+                .max(v[3].pos[0]);
+            let qmin_z = v[0].pos[2]
+                .min(v[1].pos[2])
+                .min(v[2].pos[2])
+                .min(v[3].pos[2]);
+            let qmax_z = v[0].pos[2]
+                .max(v[1].pos[2])
+                .max(v[2].pos[2])
+                .max(v[3].pos[2]);
+            let cx = 0.5 * (qmin_x + qmax_x);
+            let cz = 0.5 * (qmin_z + qmax_z);
+            // Map angle in [-PI, PI] into clockwise sector 0..SECTOR_COUNT so
+            // frustum-visible sectors form a single contiguous arc (at most 2
+            // ranges across the wrap boundary).
+            let angle = cz.atan2(cx) + std::f32::consts::PI;
+            let s = ((angle * inv_tau) as usize).min(SECTOR_COUNT - 1);
+            self.quad_tile.push(s as u8);
+            counts[s] += 1;
+            min_x[s] = min_x[s].min(qmin_x);
+            max_x[s] = max_x[s].max(qmax_x);
+            min_z[s] = min_z[s].min(qmin_z);
+            max_z[s] = max_z[s].max(qmax_z);
+        }
+        let mut write_pos = [0usize; SECTOR_COUNT];
+        let mut cursor = 0u32;
+        for s in 0..SECTOR_COUNT {
+            if counts[s] == 0 {
+                continue;
+            }
+            let idx_count = counts[s] * 6;
+            write_pos[s] = cursor as usize;
+            self.tiles.push(CloudTile {
+                min_x: min_x[s],
+                max_x: max_x[s],
+                min_z: min_z[s],
+                max_z: max_z[s],
+                first_index: cursor,
+                index_count: idx_count,
+            });
+            cursor += idx_count;
+        }
+        self.tile_indices.resize(quads * 6, 0);
+        for (q, &sector) in self.quad_tile.iter().enumerate() {
+            let s = sector as usize;
+            let dst = write_pos[s];
+            let b = (q as u32) * 4;
+            self.tile_indices[dst..dst + 6].copy_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+            write_pos[s] = dst + 6;
+        }
+        let needed = quads * 6;
+        if self.tile_indices.capacity() > (needed + needed / 2).max(6144) {
+            self.tile_indices.shrink_to(needed + needed / 4);
+        }
+    }
+
     pub fn prepare(&mut self, input: &Input<'_>) -> (bool, Uniform) {
         let (key, uniform) = input.state();
         if self.key.as_ref() == Some(&key) {
@@ -516,6 +675,7 @@ impl Mesh {
         self.vertices.clear();
         if mask.filled_count == 0 {
             self.vertices.shrink_to_fit();
+            self.rebuild_tiles(key.radius);
             self.key = Some(key);
             return (true, uniform);
         }
@@ -555,6 +715,9 @@ impl Mesh {
         let uv = input.uv;
         let vert_mask = u8::from(key.bottom) | (u8::from(key.top) << 1);
         let (sub_x, sub_z) = (key.sub_x, key.sub_z);
+        // Each cell's quads come from its own texel alone: a large range's cells are shared with
+        // the frame's helper threads, their quads appended in the cells' order either way.
+        let share = self.cells.len() >= SHARED_CELLS;
 
         if w.is_power_of_two() && h.is_power_of_two() {
             let w_mask = (w - 1) as usize;
@@ -563,33 +726,37 @@ impl Mesh {
             let base_x = cell_x.rem_euclid(i64::from(w)) as usize;
             let base_z = cell_z.rem_euclid(i64::from(h)) as usize;
             if input.fast {
-                for &(dx, dz) in &self.cells {
-                    let (dx, dz) = (i32::from(dx), i32::from(dz));
-                    let tx = base_x.wrapping_add(dx as isize as usize) & w_mask;
-                    let tz = base_z.wrapping_add(dz as isize as usize) & h_mask;
-                    if mask_bits[(tz << w_shift) | tx] == 0 {
-                        continue;
+                crate::par::extend_frame(&self.cells, share, &mut self.vertices, |cells, out| {
+                    for &(dx, dz) in cells {
+                        let (dx, dz) = (i32::from(dx), i32::from(dz));
+                        let tx = base_x.wrapping_add(dx as isize as usize) & w_mask;
+                        let tz = base_z.wrapping_add(dz as isize as usize) & h_mask;
+                        if mask_bits[(tz << w_shift) | tx] == 0 {
+                            continue;
+                        }
+                        emit_flat_cell(out, dx as f32 * 12.0, dz as f32 * 12.0, uv);
                     }
-                    emit_flat_cell(&mut self.vertices, dx as f32 * 12.0, dz as f32 * 12.0, uv);
-                }
+                });
             } else {
-                for &(dx, dz) in &self.cells {
-                    let (dx, dz) = (i32::from(dx), i32::from(dz));
-                    let tx = base_x.wrapping_add(dx as isize as usize) & w_mask;
-                    let tz = base_z.wrapping_add(dz as isize as usize) & h_mask;
-                    let bits = mask_bits[(tz << w_shift) | tx];
-                    if bits == 0 {
-                        continue;
+                crate::par::extend_frame(&self.cells, share, &mut self.vertices, |cells, out| {
+                    for &(dx, dz) in cells {
+                        let (dx, dz) = (i32::from(dx), i32::from(dz));
+                        let tx = base_x.wrapping_add(dx as isize as usize) & w_mask;
+                        let tz = base_z.wrapping_add(dz as isize as usize) & h_mask;
+                        let bits = mask_bits[(tz << w_shift) | tx];
+                        if bits == 0 {
+                            continue;
+                        }
+                        emit_fancy_cell(
+                            out,
+                            vert_mask,
+                            bits,
+                            [dx - sub_x, dz - sub_z],
+                            [dx as f32 * 12.0, dz as f32 * 12.0],
+                            uv,
+                        );
                     }
-                    emit_fancy_cell(
-                        &mut self.vertices,
-                        vert_mask,
-                        bits,
-                        [dx - sub_x, dz - sub_z],
-                        [dx as f32 * 12.0, dz as f32 * 12.0],
-                        uv,
-                    );
-                }
+                });
             }
         } else {
             let r = key.radius.max(0);
@@ -617,31 +784,35 @@ impl Mesh {
             }
             let (wrap_x, wrap_z) = (&self.wrap_x, &self.wrap_z);
             if input.fast {
-                for &(dx, dz) in &self.cells {
-                    let (dx, dz) = (i32::from(dx), i32::from(dz));
-                    let idx = wrap_z[(dz + r) as usize] + wrap_x[(dx + r) as usize];
-                    if mask_bits[idx] == 0 {
-                        continue;
+                crate::par::extend_frame(&self.cells, share, &mut self.vertices, |cells, out| {
+                    for &(dx, dz) in cells {
+                        let (dx, dz) = (i32::from(dx), i32::from(dz));
+                        let idx = wrap_z[(dz + r) as usize] + wrap_x[(dx + r) as usize];
+                        if mask_bits[idx] == 0 {
+                            continue;
+                        }
+                        emit_flat_cell(out, dx as f32 * 12.0, dz as f32 * 12.0, uv);
                     }
-                    emit_flat_cell(&mut self.vertices, dx as f32 * 12.0, dz as f32 * 12.0, uv);
-                }
+                });
             } else {
-                for &(dx, dz) in &self.cells {
-                    let (dx, dz) = (i32::from(dx), i32::from(dz));
-                    let idx = wrap_z[(dz + r) as usize] + wrap_x[(dx + r) as usize];
-                    let bits = mask_bits[idx];
-                    if bits == 0 {
-                        continue;
+                crate::par::extend_frame(&self.cells, share, &mut self.vertices, |cells, out| {
+                    for &(dx, dz) in cells {
+                        let (dx, dz) = (i32::from(dx), i32::from(dz));
+                        let idx = wrap_z[(dz + r) as usize] + wrap_x[(dx + r) as usize];
+                        let bits = mask_bits[idx];
+                        if bits == 0 {
+                            continue;
+                        }
+                        emit_fancy_cell(
+                            out,
+                            vert_mask,
+                            bits,
+                            [dx - sub_x, dz - sub_z],
+                            [dx as f32 * 12.0, dz as f32 * 12.0],
+                            uv,
+                        );
                     }
-                    emit_fancy_cell(
-                        &mut self.vertices,
-                        vert_mask,
-                        bits,
-                        [dx - sub_x, dz - sub_z],
-                        [dx as f32 * 12.0, dz as f32 * 12.0],
-                        uv,
-                    );
-                }
+                });
             }
         }
 
@@ -656,6 +827,7 @@ impl Mesh {
             }
         }
 
+        self.rebuild_tiles(key.radius);
         self.key = Some(key);
         (true, uniform)
     }
@@ -671,6 +843,7 @@ mod tests {
             texture: &texture,
             uv: [0.5; 2],
             camera: glam::DVec3::new(1.0, 100.0, 1.0),
+            height: CLOUD_HEIGHT,
             time: 0,
             partial_tick: 0.0,
             range: 2,
@@ -691,7 +864,10 @@ mod tests {
             assert!(!rebuilt);
             assert_eq!(mesh.vertices.as_ptr(), pointer);
             assert_eq!(bytemuck::cast_slice::<_, u8>(&mesh.vertices), vertices);
-            assert_eq!(uniform.offset[1], (192.33 - input.camera.y) as f32);
+            assert_eq!(
+                uniform.offset[1],
+                (f64::from(192.33_f32) - input.camera.y) as f32
+            );
             assert_eq!(
                 uniform.colors[1],
                 [0.8 * 0.7, 0.7 * 0.7, 0.6 * 0.7, 0.5].map(|v| (v * 255.0) as u8 as f32 / 255.0)
@@ -706,7 +882,7 @@ mod tests {
         for (x, y, z, range, fast) in [
             (far_cell, 101.0, 1.0, 2, false),
             (far_cell, 101.0, -5.0, 2, false),
-            (far_cell, 192.33, -5.0, 2, false),
+            (far_cell, f64::from(CLOUD_HEIGHT), -5.0, 2, false),
             (far_cell, 196.34, -5.0, 2, false),
             (far_cell, 196.34, -5.0, 3, false),
             (far_cell, 196.34, -5.0, 3, true),
@@ -741,6 +917,47 @@ mod tests {
         assert!(!reloaded.prepare(&input).0);
     }
 
+    /// A range past `SHARED_CELLS` rebuilds, its cells shared among threads, the very mesh one
+    /// thread builds, for a texture whose sides are powers of two and one whose aren't, fast and
+    /// fancy, from below the layer and from inside it (the inward faces).
+    #[test]
+    fn a_shared_rebuild_is_the_serial_one() {
+        let square = (8, 8, (0..64).map(|i| i % 3 != 0).collect());
+        let odd = (6, 5, (0..30).map(|i| i % 4 != 1).collect());
+        for texture in [&square, &odd] {
+            for fast in [false, true] {
+                for y in [100.0, 194.0] {
+                    let input = Input {
+                        texture,
+                        uv: [0.5; 2],
+                        camera: glam::DVec3::new(30.0, y, -17.0),
+                        height: CLOUD_HEIGHT,
+                        time: 0,
+                        partial_tick: 0.0,
+                        range: 64,
+                        fast,
+                        color: [1.0; 4],
+                    };
+                    let mut serial = Mesh::default();
+                    assert!(serial.prepare(&input).0);
+                    assert!(serial.cells.len() >= SHARED_CELLS);
+                    let mut shared = Mesh::default();
+                    let rebuilt = crate::par::with_test_pool(crate::par::FOUR_THREADS, || {
+                        shared.prepare(&input).0
+                    });
+                    assert!(rebuilt);
+                    assert_eq!(
+                        bytemuck::cast_slice::<_, u8>(&shared.vertices),
+                        bytemuck::cast_slice::<_, u8>(&serial.vertices),
+                        "{}x{} texture, fast {fast}, camera at y {y}",
+                        texture.0,
+                        texture.1
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_snap_cell_of_motion_keeps_the_mesh_at_the_same_world_cells() {
         let texture = (8, 8, (0..64).map(|i| i % 3 != 0).collect());
@@ -748,6 +965,7 @@ mod tests {
             texture: &texture,
             uv: [0.5; 2],
             camera: glam::DVec3::new(1.0, 100.0, 1.0),
+            height: CLOUD_HEIGHT,
             time: 0,
             partial_tick: 0.0,
             range: 2,
@@ -789,6 +1007,7 @@ mod tests {
             texture: &texture,
             uv: [0.5; 2],
             camera: glam::DVec3::new(1.0, 101.0, 1.0),
+            height: CLOUD_HEIGHT,
             time: 0,
             partial_tick: 0.0,
             range: 2,
@@ -984,6 +1203,7 @@ mod tests {
                             texture,
                             uv: [0.25, 0.75],
                             camera: glam::DVec3::new(x, y, z),
+                            height: CLOUD_HEIGHT,
                             time: 1234,
                             partial_tick: 0.4,
                             range: 4,
@@ -1012,6 +1232,7 @@ mod tests {
             texture: &texture,
             uv: [0.5; 2],
             camera: glam::DVec3::new(1.0, 100.0, 1.0),
+            height: CLOUD_HEIGHT,
             time: 0,
             partial_tick: 0.0,
             range: 32,
@@ -1022,14 +1243,115 @@ mod tests {
         assert!(mesh.prepare(&input).0);
         let big_cap = mesh.vertices.capacity();
         assert!(big_cap > 4096);
-        // Crossing into and above the cloud layer in fast mode emits identical quads.
-        for y in [192.33, 194.0, 196.33, 250.0] {
+        // The flat plane also moves with the sampled layer without changing its quads.
+        input.height = -12.25;
+        for y in [-13.0, -12.25, -10.0, -8.25, 250.0] {
             input.camera.y = y;
-            assert!(!mesh.prepare(&input).0, "fast clouds rebuilt at y={y}");
+            let (rebuilt, uniform) = mesh.prepare(&input);
+            assert!(!rebuilt, "fast clouds rebuilt at y={y}");
+            assert_eq!(uniform.offset[1], (-12.25 - y) as f32);
         }
         // Shrinking cloud range releases excess vertex buffer capacity.
         input.range = 2;
         assert!(mesh.prepare(&input).0);
         assert!(mesh.vertices.capacity() < big_cap / 2);
+    }
+
+    #[test]
+    fn spatial_tiles_cover_every_quad_once_with_tight_bounds() {
+        let texture = (
+            16,
+            16,
+            (0..256).map(|i| (i * 7 + i / 16 * 3) % 4 != 0).collect(),
+        );
+        let input = Input {
+            texture: &texture,
+            uv: [0.5; 2],
+            camera: glam::DVec3::new(17.5, 100.0, -42.25),
+            height: CLOUD_HEIGHT,
+            time: 100,
+            partial_tick: 0.25,
+            range: 8,
+            fast: false,
+            color: [1.0; 4],
+        };
+        let mut mesh = Mesh::default();
+        assert!(mesh.prepare(&input).0);
+        let quads = mesh.vertices.len() / 4;
+        assert!(quads > 0);
+        assert_eq!(mesh.tile_indices.len(), quads * 6);
+        let mut seen = vec![false; quads];
+        let mut total_indices = 0u32;
+        for tile in mesh.tiles() {
+            assert_eq!(tile.first_index, total_indices);
+            assert!(tile.index_count > 0 && tile.index_count % 6 == 0);
+            total_indices += tile.index_count;
+            let slice = &mesh.tile_indices
+                [tile.first_index as usize..(tile.first_index + tile.index_count) as usize];
+            for tri in slice.as_chunks::<6>().0 {
+                let b = tri[0];
+                assert_eq!(b % 4, 0);
+                assert_eq!(tri, &[b, b + 1, b + 2, b, b + 2, b + 3]);
+                let q = (b / 4) as usize;
+                assert!(!seen[q], "quad {q} emitted twice");
+                seen[q] = true;
+                for v in &mesh.vertices[q * 4..q * 4 + 4] {
+                    assert!(v.pos[0] >= tile.min_x && v.pos[0] <= tile.max_x);
+                    assert!(v.pos[2] >= tile.min_z && v.pos[2] <= tile.max_z);
+                }
+            }
+        }
+        assert_eq!(total_indices as usize, quads * 6);
+        assert!(seen.into_iter().all(|s| s));
+    }
+
+    #[test]
+    fn cloud_layer_follows_input_height() {
+        let texture = (8, 8, (0..64).map(|i| i % 3 != 0).collect());
+        let mut input = Input {
+            texture: &texture,
+            uv: [0.5; 2],
+            camera: glam::DVec3::new(1.0, 100.0, 1.0),
+            height: 120.0,
+            time: 0,
+            partial_tick: 0.0,
+            range: 2,
+            fast: false,
+            color: [1.0; 4],
+        };
+        let mut mesh = Mesh::default();
+        let (rebuilt, uniform) = mesh.prepare(&input);
+        assert!(rebuilt);
+        assert_eq!(uniform.offset[1], 20.0);
+        // A pack can move the layer through a stationary camera. Rebuild only as the
+        // visible faces change, but update the draw offset even on a cache hit.
+        for (height, offset, rebuild) in [
+            (100.0, 0.0, true),
+            (96.0, -4.0, false),
+            (95.5, -4.5, true),
+            (80.0, -20.0, false),
+        ] {
+            input.height = height;
+            let (rebuilt, uniform) = mesh.prepare(&input);
+            assert_eq!(rebuilt, rebuild);
+            assert_eq!(uniform.offset[1], offset);
+        }
+    }
+
+    #[test]
+    fn a_mod_cloud_colour_is_accepted_only_when_finite_and_in_range() {
+        let original = [0.4, 0.5, 0.6, 0.7];
+        assert_eq!(
+            accepted_color(original, [0.0, 1.0, 0.25, 0.0]),
+            [0.0, 1.0, 0.25, 0.0]
+        );
+        for edited in [
+            [f32::NAN, 0.5, 0.5, 1.0],
+            [0.5, f32::INFINITY, 0.5, 1.0],
+            [0.5, 0.5, -0.1, 1.0],
+            [0.5, 0.5, 0.5, 1.1],
+        ] {
+            assert_eq!(accepted_color(original, edited), original, "{edited:?}");
+        }
     }
 }

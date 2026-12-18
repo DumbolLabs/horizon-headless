@@ -12,7 +12,9 @@
 
 use horizon_shader_api::stages::{RAY_ENTITY, RAY_ENTITY_QUAD};
 
-use super::{BUILDS_PER_FRAME, ENTITY_STRIDE, Slots, geometry_size, largest_entity_binding};
+use super::{
+    BUILDS_PER_FRAME, ENTITY_STRIDE, Slots, geometry_size, keep_reach, largest_entity_binding,
+};
 use crate::block_entity_render::StaticSectionSnapshot;
 use crate::fast_hash::FxHashMap;
 use crate::mesher::Vertex;
@@ -81,7 +83,7 @@ fn plan(
         let at = snapshots.binary_search_by_key(&key, |s| s.section).ok();
         let stays = at.is_some_and(|i| {
             let fresh = snapshots[i].revision == revision;
-            near(key, column, reach + 2) && (fresh || near(key, column, reach))
+            near(key, column, keep_reach(reach)) && (fresh || near(key, column, reach))
         });
         if stays {
             revisions.insert(key, revision);
@@ -300,7 +302,14 @@ impl Retained {
             let transform = [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, z];
             // Below `MOST_QUADS`, so it fits the custom data's 24 bits.
             let first_quad = self.slots.first(*key).map_or(0, |at| at / 4) as u32;
-            wgpu::TlasInstance::new(blas, transform, first_quad, RAY_ENTITY as u8)
+            wgpu::TlasInstance::new(
+                blas,
+                transform,
+                first_quad,
+                RAY_ENTITY as u8,
+                0,
+                wgpu::AccelerationStructureInstanceFlags::empty(),
+            )
         })
     }
 }

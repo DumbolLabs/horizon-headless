@@ -3,6 +3,7 @@ use super::*;
 use std::cell::RefCell;
 
 #[test]
+#[ignore = "daily"]
 fn block_entity_neighbor_notices_and_weak_changes() {
     struct Observer {
         inner: TestLevel,
@@ -43,17 +44,18 @@ fn block_entity_neighbor_notices_and_weak_changes() {
         }
 
         fn observe_neighbor_changed(
-            &self,
+            &mut self,
             _: &mut Ticks,
             pos: BlockPos,
             _: BlockStateId,
             _: BlockId,
             _: bool,
-        ) {
+        ) -> bool {
             self.seen.borrow_mut().push((pos, BlockPos::new(-99, 0, 0)));
+            false
         }
     }
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let b = &f.behaviours;
     let origin = BlockPos::new(0, 64, 0);
     let adjacent = BlockPos::new(1, 64, 0);
@@ -155,8 +157,9 @@ fn block_entity_neighbor_notices_and_weak_changes() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn block_entity_neighbor_default_is_vanilla() {
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let b = &f.behaviours;
     let mut level = TestLevel::new(b);
     let origin = BlockPos::new(0, 64, 0);

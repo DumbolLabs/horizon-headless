@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -5,9 +6,10 @@ from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 from tools.ci import stale_prs as sp
+from tests.environment import patched_environment
 
 NOW = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
-DAYS = {sp.CONFLICT: 4, sp.CHANGES: 7, "grace": 3}
+DAYS = {sp.CONFLICT: 4, sp.CHANGES: 7, sp.DRAFT: 7, "grace": 3}
 HEAD = "a" * 40
 OTHER = "b" * 40
 
@@ -132,9 +134,72 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(decide(pr(mergeable="MERGEABLE", idle=30)), "skip")
 
     def test_exclusions(self):
-        for p in (pr(draft=True), pr(base="feature"), pr(queue=True), pr(labels=["Keep-Open"]),
+        for p in (pr(base="feature"), pr(queue=True), pr(labels=["Keep-Open"]),
                   pr(labels=["proposal"]), pr(labels=["tracker"]), pr(labels=["release-now"]), pr(labels=["pinned"])):
             self.assertEqual(decide(p), "skip")
+
+
+class DraftTests(unittest.TestCase):
+    def test_a_draft_warns_after_seven_idle_days(self):
+        self.assertEqual(decide(pr(draft=True, idle=7.1)), "warn")
+        self.assertEqual(decide(pr(draft=True, idle=6.9)), "skip")
+        # A clean, mergeable draft counts too: being an idle draft is the reason on its own.
+        self.assertEqual(decide(pr(draft=True, mergeable="MERGEABLE", idle=7.1)), "warn")
+
+    def test_a_draft_only_reports_the_draft_reason(self):
+        # Five idle days would warn a conflicting ready pull request, but a draft gets the longer window.
+        self.assertEqual(decide(pr(draft=True, idle=5)), "skip")
+        self.assertEqual(sp.reasons(pr(draft=True, idle=5), NOW, DAYS), set())
+        # At ten days a draft that also conflicts and has changes requested still reports only `draft`.
+        p = pr(draft=True, idle=10, review=(10, HEAD))
+        self.assertEqual(sp.reasons(p, NOW, DAYS), {sp.DRAFT})
+        self.assertEqual(decide(p), "warn")
+
+    def test_the_draft_clock_is_the_authors(self):
+        # The same author clock as conflicts (#19327): only the author's own activity resets it.
+        self.assertEqual(decide(pr(draft=True, idle=10, comments=[comment(ago(1), login="author")])), "skip")
+        self.assertEqual(decide(pr(draft=True, idle=10, comments=[comment(ago(1))])), "warn")
+        self.assertEqual(decide(pr(draft=True, idle=10, comments=[comment(ago(1), bot=True)])), "warn")
+        self.assertEqual(decide(pr(draft=True, idle=10, pushed=1)), "skip")
+        self.assertEqual(decide(pr(draft=True, idle=10, pushed=10, suite_updated=1)), "warn")
+        author_thread = [{"publishedAt": ago(1), "author": {"login": "author", "__typename": "User"}}]
+        reviewer_thread = [{"publishedAt": ago(1), "author": {"login": "reviewer", "__typename": "User"}}]
+        self.assertEqual(decide(pr(draft=True, idle=10, threads=author_thread)), "skip")
+        self.assertEqual(decide(pr(draft=True, idle=10, threads=reviewer_thread)), "warn")
+
+    def test_a_reopen_resets_only_an_authors_draft_clock(self):
+        for actor, outcome in (("author", "skip"), ("maintainer", "warn")):
+            p = pr(draft=True, idle=10)
+            p["timelineItems"]["nodes"].append({"__typename": "ReopenedEvent", "createdAt": ago(1),
+                                                "actor": {"login": actor}})
+            self.assertEqual(decide(p), outcome)
+
+    def test_converting_to_a_draft_resets_only_an_authors_clock(self):
+        # An author who converts a long-waiting ready pull request to a draft to rework it has just acted;
+        # without the event in `ACTIVITY` the next sweep would mark it stale at once. The query is a
+        # machine-consumed contract, so pin it here: the synthetic timeline alone would pass either way.
+        self.assertIn("CONVERT_TO_DRAFT_EVENT", sp.ACTIVITY)
+        self.assertIn("ConvertToDraftEvent", sp.ACTIVITY)
+        for actor, outcome in (("author", "skip"), ("maintainer", "warn")):
+            p = pr(draft=True, idle=10)
+            p["timelineItems"]["nodes"].append({"__typename": "ConvertToDraftEvent", "createdAt": ago(1),
+                                                "actor": {"login": actor}})
+            self.assertEqual(decide(p), outcome)
+
+    def test_draft_exclusions_still_apply(self):
+        for p in (pr(draft=True, base="feature"), pr(draft=True, queue=True), pr(draft=True, labels=["keep-open"]),
+                  pr(draft=True, labels=["proposal"]), pr(draft=True, labels=["tracker"]),
+                  pr(draft=True, labels=["release-now"]), pr(draft=True, labels=["pinned"])):
+            self.assertEqual(decide(p), "skip")
+        # A labelled draft that gains a protected label clears, like any other excluded pull request.
+        self.assertEqual(decide(pr(draft=True, labels=["stale", "keep-open"],
+                                   comments=[notice(ago(5), reasons=(sp.DRAFT,))])), "clear")
+
+    def test_unknown_draft_is_never_acted_on(self):
+        self.assertEqual(decide(pr(draft=True, mergeable="UNKNOWN", idle=30)), "skip")
+        labelled = pr(draft=True, mergeable="UNKNOWN", idle=30, labels=["stale"],
+                      comments=[notice(ago(5), reasons=(sp.DRAFT,))])
+        self.assertEqual(decide(labelled), "wait")
 
 
 class NoticeTests(unittest.TestCase):
@@ -167,9 +232,52 @@ class NoticeTests(unittest.TestCase):
         self.assertEqual(decide(pr(mergeable="MERGEABLE", labels=["stale"])), "unclear")
         self.assertEqual(decide(pr(mergeable="UNKNOWN", labels=["stale"])), "unclear")
 
-    def test_an_exclusion_label_or_draft_clears(self):
+    def test_an_exclusion_label_clears(self):
         self.assertEqual(decide(pr(labels=["stale", "keep-open"], comments=[notice(ago(5))])), "clear")
-        self.assertEqual(decide(pr(draft=True, labels=["stale"], comments=[notice(ago(5))])), "clear")
+
+    def test_a_draft_marked_ready_clears(self):
+        for actor in ("author", "maintainer"):
+            p = pr(draft=True, labels=["stale"], comments=[notice(ago(2), reasons=(sp.DRAFT,))])
+            p["timelineItems"]["nodes"].append({"__typename": "ReadyForReviewEvent", "createdAt": ago(1),
+                                                "actor": {"login": actor}})
+            p["isDraft"] = False
+            self.assertEqual(decide(p), "clear")
+
+    def test_a_ready_draft_notice_clears_whatever_it_is_now(self):
+        # Even with no ready event in the window: the named `draft` reason is gone once it is ready, so the
+        # label clears instead of closing on an old draft notice. The next run judges it afresh.
+        for mergeable in ("MERGEABLE", "CONFLICTING"):
+            p = pr(mergeable=mergeable, labels=["stale"], comments=[notice(ago(4), reasons=(sp.DRAFT,))])
+            self.assertEqual(decide(p), "clear")
+
+    def test_a_draft_clears_on_activity_after_the_notice(self):
+        # A push (a new head), a person's comment and a reopen after the notice all take the label off.
+        self.assertEqual(decide(pr(draft=True, labels=["stale"], head=OTHER,
+                                   comments=[notice(ago(2), reasons=(sp.DRAFT,))])), "clear")
+        for comments in ([comment(ago(1))], [comment(ago(1), login="author")]):
+            p = pr(draft=True, labels=["stale"],
+                   comments=[notice(ago(2), reasons=(sp.DRAFT,)), *comments])
+            self.assertEqual(decide(p), "clear")
+        p = pr(draft=True, labels=["stale"], comments=[notice(ago(2), reasons=(sp.DRAFT,))])
+        p["timelineItems"]["nodes"].append({"__typename": "ReopenedEvent", "createdAt": ago(1),
+                                            "actor": {"login": "maintainer"}})
+        self.assertEqual(decide(p), "clear")
+
+    def test_a_draft_closes_after_the_grace(self):
+        self.assertEqual(decide(pr(draft=True, labels=["stale"],
+                                   comments=[notice(ago(3.1), reasons=(sp.DRAFT,))])), "close")
+        self.assertEqual(decide(pr(draft=True, labels=["stale"],
+                                   comments=[notice(ago(2.9), reasons=(sp.DRAFT,))])), "wait")
+
+    def test_the_draft_notice_names_the_reason_and_the_head(self):
+        text = sp.notice_text("o/r", {sp.DRAFT}, HEAD, DAYS)
+        self.assertIn("draft", text)
+        self.assertIn("7 days", text)
+        self.assertIn("ready for review", text)
+        self.assertNotIn("conflicts", text)
+        self.assertIn("closed in 3 days", text)
+        self.assertEqual(sp.MARKER.search(text).groups(), ("draft", HEAD))
+        self.assertIn("ready for review", sp.closing_text("o/r", DAYS))
 
     def test_closes_three_days_after_the_notice(self):
         self.assertEqual(decide(pr(labels=["stale"], comments=[notice(ago(3.1))])), "close")
@@ -285,11 +393,20 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(api.calls, [])
 
     def test_a_warning_reads_the_pull_request_again(self):
-        for fresh in (pr(1, idle=10, draft=True), pr(1, idle=10, labels=["keep-open"]),
+        for fresh in (pr(1, idle=1, draft=True), pr(1, mergeable="MERGEABLE", idle=10),
+                      pr(1, idle=10, labels=["keep-open"]),
                       pr(1, idle=10, comments=[comment(ago(0.1), login="author")])):
             api = FakeApi([pr(1, idle=10)], fresh={1: fresh}, fresh_after={1: 0})
             self.assertEqual(sweep(api)["recheck"], [1])
             self.assertEqual(api.calls, [])
+
+    def test_a_draft_is_warned_and_then_closed(self):
+        api = FakeApi([pr(1, draft=True, mergeable="MERGEABLE", idle=10)])
+        self.assertEqual(sweep(api)["warn"], [1])
+        self.assertEqual(api.calls, [("comment", 1), ("label", 1)])
+        api = FakeApi([pr(2, draft=True, labels=["stale"], comments=[notice(ago(4), reasons=(sp.DRAFT,))])])
+        self.assertEqual(sweep(api)["close"], [2])
+        self.assertEqual(api.calls, [("close", 2), ("comment", 2)])
 
     def test_a_missing_label_after_notice_adds_only_the_label(self):
         # If comment succeeded and labelling failed on a prior run, next run adds only the label (no duplicate).
@@ -322,7 +439,7 @@ class SweepTests(unittest.TestCase):
             raise RuntimeError("a later write failed")
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "out")
-            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": out}), mock.patch.object(sp, "sweep", fake):
+            with patched_environment({"GITHUB_OUTPUT": out}), mock.patch.object(sp, "sweep", fake):
                 with self.assertRaises(RuntimeError):
                     sp.main(["--apply"])
             with open(out, encoding="utf-8") as f:
@@ -334,7 +451,12 @@ class SweepTests(unittest.TestCase):
         sweep(api, waits=waits)
         self.assertEqual(waits, [sp.MERGEABLE_WAIT_S])
         waits.clear()
+        # Drafts are swept now, so an unknown draft waits like any other pull request; an excluded one does not.
         sweep(FakeApi([pr(1, mergeable="UNKNOWN", draft=True)]), waits=waits)
+        self.assertEqual(waits, [sp.MERGEABLE_WAIT_S])
+        waits.clear()
+        sweep(FakeApi([pr(1, mergeable="UNKNOWN", draft=True, labels=["keep-open"])]),
+              waits=waits)
         self.assertEqual(waits, [])
 
     def test_the_command_line(self):
@@ -343,7 +465,9 @@ class SweepTests(unittest.TestCase):
             sp.main([])
             sp.main(["--dry-run", "--conflict-days", "5"])
             sp.main(["--apply", "--max-actions", "50"])
-        self.assertEqual(seen, [(False, DAYS, 30), (False, {**DAYS, sp.CONFLICT: 5}, 30), (True, DAYS, 50)])
+            sp.main(["--draft-days", "9"])
+        self.assertEqual(seen, [(False, DAYS, 30), (False, {**DAYS, sp.CONFLICT: 5}, 30), (True, DAYS, 50),
+                                (False, {**DAYS, sp.DRAFT: 9}, 30)])
         with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
             sp.main(["--apply", "--dry-run"])
 
@@ -351,6 +475,38 @@ class SweepTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             sweep(FakeApi([pr(1)], labels=()))
         sweep(FakeApi([pr(1)], apply=False, labels=()))  # a dry run doesn't need it
+
+
+class ApiFailureTests(unittest.TestCase):
+    TRUNCATED = "gh api graphql: unexpected end of JSON input"
+
+    def test_truncated_list_page_retries_without_losing_items(self):
+        def page(number, cursor):
+            return json.dumps({"data": {"repository": {"pullRequests": {
+                "nodes": [{"number": number}],
+                "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor},
+            }}}})
+
+        responses = [page(1, "next"), RuntimeError(self.TRUNCATED), page(2, None)]
+        with mock.patch.object(sp, "gh", side_effect=responses) as gh, mock.patch.object(sp.time, "sleep") as wait:
+            self.assertEqual(sp.Api("o/r", apply=False).open_pulls(), [{"number": 1}, {"number": 2}])
+        self.assertEqual(gh.call_args_list[1], gh.call_args_list[2])
+        wait.assert_called_once_with(sp.READ_RETRY_S)
+
+    def test_failed_reads_remain_errors(self):
+        for message, attempts in ((self.TRUNCATED, sp.READ_ATTEMPTS), ("gh api graphql: HTTP 403", 1)):
+            with self.subTest(message=message), mock.patch.object(sp, "gh", side_effect=RuntimeError(message)) as gh, \
+                    mock.patch.object(sp.time, "sleep") as wait:
+                with self.assertRaises(RuntimeError):
+                    sp.Api("o/r", apply=False).open_pulls()
+                self.assertEqual(gh.call_count, attempts)
+                self.assertEqual(wait.call_count, attempts - 1)
+
+    def test_comment_is_not_repeated_after_an_ambiguous_response(self):
+        with mock.patch.object(sp, "gh", side_effect=RuntimeError("gh api: unexpected end of JSON input")) as gh:
+            with self.assertRaises(RuntimeError):
+                sp.Api("o/r", apply=True).comment(1, "Fixture notice")
+        self.assertEqual(gh.call_count, 1)
 
 
 if __name__ == "__main__":

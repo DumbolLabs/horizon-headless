@@ -28,6 +28,8 @@ mod developer_play;
 mod export_page;
 mod frame;
 mod game_tools;
+mod gamepad;
+mod gamescope;
 mod github_mods_page;
 mod glass_account;
 mod glass_home;
@@ -37,11 +39,13 @@ mod glass_home_packs;
 mod glass_home_tabs;
 mod glass_instance;
 mod glass_instance_java;
+mod glass_instance_versions;
 mod glass_mod_states;
 mod glass_palette;
 mod glass_settings;
 mod glass_sheet;
 mod glass_shot_blur;
+mod glass_smp;
 mod glass_storage;
 mod glass_toast;
 mod glass_ui;
@@ -77,6 +81,7 @@ mod new_instance;
 mod notes_cache;
 mod owner_page;
 mod packs_page;
+mod pad_nav;
 mod partner;
 mod perf;
 mod picture_cache;
@@ -207,6 +212,8 @@ enum SelfUpdate {
 /// The last game the launcher started ended badly: what it left behind.
 #[derive(Clone)]
 struct Crash {
+    /// The game folder of the run that produced this crash.
+    home: std::path::PathBuf,
     /// The crash report the run wrote, if it wrote one.
     report: Option<std::path::PathBuf>,
     /// One line on what went wrong: the report's error, else how the process ended.
@@ -214,6 +221,9 @@ struct Crash {
     copied: bool,
     /// The game refused its folder leases before it started (exit 78): no game log exists.
     leases_refused: bool,
+    /// The game refused its prepared resources: the version to prepare again, and the instance
+    /// to start once that is done ("Prepare again").
+    prepare: Option<(String, Option<String>)>,
 }
 
 /// What the Prepare error's notice offers to do about it.
@@ -223,24 +233,6 @@ enum PrepareFix {
     Reinstall(String),
     /// The Minecraft folders lack a library of the game: download the version's from Mojang.
     Mojang(String),
-}
-
-/// The opening: the wordmark holds at least `OPENING_HOLD` (until the release
-/// list is in, at most `OPENING_MAX`), then the launcher appears over `OPENING_REVEAL`.
-const OPENING_HOLD: Duration = horizon_theme::OPENING_HOLD;
-const OPENING_MAX: Duration = horizon_theme::OPENING_MAX;
-const OPENING_REVEAL: Duration = horizon_theme::OPENING_REVEAL;
-
-/// The phase of the opening at one moment: how far the reveal has gone, 0 to 1.
-struct Opening {
-    /// Set on the first frame, so a slow start does not eat into the hold.
-    started: Option<Instant>,
-    reveal: Option<Instant>,
-    focus: FocusHandle,
-}
-
-fn ease_out_cubic(x: f32) -> f32 {
-    horizon_theme::ease_out_cubic(x)
 }
 
 enum Load<T> {
@@ -264,6 +256,17 @@ struct QueuedInstall {
     source: InstallSource,
 }
 
+#[derive(Clone, Copy)]
+struct BuildImportRoute {
+    origin: Page,
+    dropped: bool,
+}
+
+struct PendingBuildImport {
+    path: std::path::PathBuf,
+    instance: instances::Instance,
+}
+
 struct Launcher {
     theme: Theme,
     page: Page,
@@ -272,6 +275,8 @@ struct Launcher {
     /// How many times the page changed, for the page transition.
     switches: usize,
     content_scroll: Scrollbar,
+    /// The instance sheet's body.
+    sheet_scroll: Scrollbar,
     /// The top bar's page tabs, including their horizontal overflow controls.
     nav_strip: nav_strip::NavStrip,
     /// The glass Settings page's own scroll: its sections beside their list.
@@ -282,19 +287,28 @@ struct Launcher {
     settings_query_focused: bool,
     /// The tags whose "What's new" the glass Versions page shows open; None is the newest's.
     whats_new_open: Option<std::collections::HashSet<String>>,
+    /// Explicit open/closed choice per Minecraft version on the Versions page (#23669).
+    /// Absent entries use the default (current open, earlier closed unless an error is shown).
+    versions_open: HashMap<String, bool>,
     /// The section the glass Settings list marked when last drawn (`glass_settings`).
     settings_marked: usize,
+    /// Window-space top of the Blocky Settings "Updates" heading, for scrolling straight to it.
+    blocks_updates_top: std::rc::Rc<std::cell::Cell<Option<Pixels>>>,
     /// The Game version dropdown of the instance dialog and sheet is open.
     version_menu: bool,
+    /// The instance dialog's Minecraft version picker is open (#23669).
+    minecraft_menu: bool,
     /// The instance sheet's Storage: which instance was measured, and its size once known.
     sheet_size: Option<(String, Option<u64>)>,
     /// The Mods page's project card, kept in view beside its list.
     mods_sticky: sticky::Sticky,
     /// The rows of the page's long list (Versions) last drawn.
     long_list: cull::Cull,
-    opening: Option<Opening>,
     updates: Updates,
     checked: Option<Instant>,
+    /// An update check is in flight (its thread has not answered yet): the
+    /// Settings tiles say "Checking…" instead of the last check's outcome.
+    checking_updates: bool,
     update_error: Option<String>,
     self_update: SelfUpdate,
     self_update_hidden: bool,
@@ -319,7 +333,12 @@ struct Launcher {
     /// The install bar's previous and current fraction, so it moves rather than jumps.
     bar: (f32, f32),
     releases: Load<Vec<Release>>,
+    /// "Horizon's update list is N days old", when the releases list is (`dist::stale_notice`).
+    stale_list: Option<String>,
     installed: Vec<String>,
+    /// Cached `research-lock.json` Minecraft version per installed tag, refreshed alongside
+    /// `installed` so render never touches disk.
+    installed_minecraft: HashMap<String, String>,
     installing: Option<(String, f32)>,
     /// The versions being deleted on background threads. Each is already out of `installed`, so
     /// nothing can launch, select or prepare it, and its row can't install or remove it again.
@@ -359,6 +378,19 @@ struct Launcher {
     /// and why the last one failed.
     importing_build: bool,
     import_error: Option<String>,
+    /// A picked or dropped build waiting for the player to trust it (`build_import_consent`).
+    pending_build_import: Option<PendingBuildImport>,
+    /// A finished "Build and play" waiting for the unsigned-build consent dialog to close.
+    deferred_play_after_build: Option<(String, String)>,
+    /// Routing for the build import that is waiting for consent or running.
+    active_build_import_route: Option<BuildImportRoute>,
+    /// The page where a dropped build import started, so its progress and result stay there.
+    build_import_origin: Option<Page>,
+    build_import_dropped: bool,
+    /// The unsigned-build question owns focus while it is visible.
+    build_import_focus: FocusHandle,
+    build_import_cancel_focus: FocusHandle,
+    build_import_trust_focus: FocusHandle,
     /// Native mods (`native_mods`, on the Mods page): the build's step while it runs, why it
     /// failed, and the warning before a build while it is open, with the mods it names.
     native_step: Option<String>,
@@ -367,7 +399,7 @@ struct Launcher {
     native_stopping: bool,
     /// A build waiting for its base version's preparation, or for an install of it, kept as it
     /// was started (#18659).
-    native_prepare_first: Option<native_mods::prepare_first::Waiting>,
+    native_prepare_first: Option<native_build::Pending>,
     /// Where the build under way is, for the card's stages and bar.
     native_progress: Option<native_mods::Progress>,
     /// The first build's one-time download (the compiler), in bytes; `None` once it is there.
@@ -389,6 +421,14 @@ struct Launcher {
     consent_error: Option<String>,
     /// The instance (id) the build under way, or the last one's error, is for.
     native_for: Option<String>,
+    /// The last build asked for (its instance id, its base when one was given or resolved,
+    /// and its back-up choice): Install for missing build tools resumes that build, not
+    /// the instance and version now selected.
+    native_failed_request: Option<(String, Option<String>, bool)>,
+    /// The build-tools installation under way (`install_tools_button`): the build it resumes
+    /// when it ends. A build started meanwhile clears it, so its end then applies nothing
+    /// over that build.
+    native_tools_install: Option<(String, Option<String>, bool)>,
     /// The native mods the build under way (or the last one) was given (`native_build.rs`).
     native_built_mods: Vec<String>,
     /// Where truncating texts were laid out, for their full-text hover labels (`glass_ui::cut`).
@@ -481,6 +521,8 @@ struct Launcher {
     /// ends or the player answers.
     api_notice: std::cell::RefCell<Option<ApiNoticeOf>>,
     crash: Option<Crash>,
+    /// The player pressed Stop for the running game, so its killed exit does not auto-open logs.
+    client_stop_pressed: bool,
     /// The Servers page (`servers_page.rs`).
     servers: servers_page::Servers,
     /// Its Friends over the internet panel (`internet.rs`).
@@ -520,6 +562,10 @@ struct Launcher {
     pre_launch_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Play was pressed on a version not prepared yet: it starts once this preparation ends well.
     play_when_prepared: Option<(String, String)>,
+    /// The version the launcher prepared again on its own after the game refused its resources.
+    /// Another such crash of it shows the crash notice with "Prepare again" instead, so a
+    /// preparation that can't help never loops.
+    auto_prepared: Option<String>,
     /// Join a friend: the code typed on the Play page, and the one the game
     /// starting now joins.
     friend_code: line_edit::LineEdit,
@@ -564,7 +610,7 @@ struct Launcher {
     install_started: Option<Instant>,
     prepare_started: Option<Instant>,
     /// The version the preparation under way is for: its end checks that one is ready.
-    prepare_tag: Option<String>,
+    prepare_job: Option<backend::prepare_job::Preparation>,
     /// The download under way as first seen (when, files done), for the time left.
     download_seen: Option<(Instant, usize)>,
     /// The tab open under Home's hero (`home_tabs.rs`).
@@ -663,6 +709,7 @@ actions!(horizon_launcher, [Quit, CloseWindow]);
 /// What closing the last window does: stop the servers this launcher started, send the telemetry,
 /// exit. A game that is running keeps running. Cmd+Q goes through here too.
 fn shut_down(cx: &mut App) {
+    backend::prepare_job::stop_on_quit();
     servers_page::stop_on_quit();
     telemetry::send_before_exit();
     // A downloaded launcher update goes in once this process has exited; the game keeps running.
@@ -682,6 +729,63 @@ fn key_bindings() -> Vec<KeyBinding> {
 #[cfg(not(target_os = "macos"))]
 fn key_bindings() -> Vec<KeyBinding> {
     Vec::new()
+}
+
+impl Launcher {
+    /// Refreshes `self.installed` from disk, refreshes the cached `research-lock.json`
+    /// Minecraft versions for installed builds, and enriches any loaded release entries
+    /// missing Minecraft metadata.
+    pub(crate) fn refresh_installed(&mut self) {
+        self.installed = backend::installed();
+        self.installed_minecraft = self
+            .installed
+            .iter()
+            .filter_map(|tag| {
+                horizon_launcher::version_groups::installed_minecraft(&backend::version_dir(tag))
+                    .map(|mc| (tag.clone(), mc))
+            })
+            .collect();
+        if let Load::Ready(list) = &mut self.releases {
+            for release in list.iter_mut().filter(|r| r.minecraft.is_none()) {
+                if let Some(mc) = self.installed_minecraft.get(&release.tag) {
+                    release.minecraft = Some(mc.clone());
+                }
+            }
+        }
+    }
+
+    /// The validated Minecraft version `tag` plays, from signed release metadata or the
+    /// cached `research-lock.json` of an installed build.
+    pub(crate) fn minecraft_of_tag(&self, tag: &str) -> Option<&str> {
+        let from_releases = match &self.releases {
+            Load::Ready(list) => horizon_launcher::version_groups::minecraft_of(list, tag),
+            _ => None,
+        };
+        from_releases.or_else(|| self.installed_minecraft.get(tag).map(String::as_str))
+    }
+
+    /// Whether a build in an earlier Minecraft group or `Other builds` must remain visible on
+    /// the Versions page even when the outdated-versions opt-in is off.
+    pub(crate) fn keep_version_row(&self, tag: &str) -> bool {
+        self.installed.iter().any(|t| t == tag)
+            || self.removing.iter().any(|t| t == tag)
+            || self.installing.as_ref().is_some_and(|(t, _)| t == tag)
+            || self.install_error.as_ref().is_some_and(|(t, _)| t == tag)
+            || self
+                .instances
+                .list
+                .iter()
+                .any(|i| i.java.is_none() && i.version.as_deref() == Some(tag))
+    }
+
+    /// Records an actionable version error and clears any explicit fold choice on that
+    /// version's Minecraft group so the error is immediately surfaced.
+    pub(crate) fn record_install_error(&mut self, tag: String, error: String) {
+        if let Some(mc) = self.minecraft_of_tag(&tag).map(str::to_owned) {
+            self.versions_open.remove(&mc);
+        }
+        self.install_error = Some((tag, error));
+    }
 }
 
 /// A data folder that did not open starts on Settings, where the message, Retry and
@@ -831,6 +935,58 @@ mod tests {
         assert_eq!(
             super::row_menu_after_press(Some(("Other".into(), true)), "Horizon"),
             open("Horizon")
+        );
+    }
+
+    #[test]
+    fn right_clicking_another_row_moves_the_open_menu_there() {
+        use gpui::{point, px};
+        // Horizon's menu was open; this press lands on Other's row, so the menu's
+        // mouse-down-out already closed Horizon's and recorded its owner there.
+        let at_other = point(px(10.), px(60.));
+        assert_eq!(
+            super::row_menu_after_press_closed(
+                None,
+                Some((at_other, "Horizon".to_string())),
+                Some(at_other),
+                "Other",
+            ),
+            Some(("Other".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn right_clicking_the_row_whose_menu_just_closed_leaves_it_closed() {
+        use gpui::{point, px};
+        let at_horizon = point(px(10.), px(20.));
+        assert_eq!(
+            super::row_menu_after_press_closed(
+                None,
+                Some((at_horizon, "Horizon".to_string())),
+                Some(at_horizon),
+                "Horizon",
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_menu_closed_on_empty_space_stays_closed_until_the_next_press() {
+        use gpui::{point, px};
+        // The press on empty space only ran the menu's mouse-down-out: nothing is open,
+        // and its record sits at that empty position.
+        let at_empty = point(px(200.), px(20.));
+        let at_horizon = point(px(10.), px(20.));
+        let closed = Some((at_empty, "Horizon".to_string()));
+        // The next press, on Horizon's row at its own position, is new: it opens.
+        assert_eq!(
+            super::row_menu_after_press_closed(None, closed.clone(), Some(at_horizon), "Horizon",),
+            Some(("Horizon".to_string(), false))
+        );
+        // A keyboard click has no press position, so it toggles as before too.
+        assert_eq!(
+            super::row_menu_after_press_closed(None, closed, None, "Horizon"),
+            Some(("Horizon".to_string(), false))
         );
     }
 

@@ -227,6 +227,53 @@ fn a_screen_drops_the_clicks_and_holds_nothing() {
     });
 }
 
+/// On a server's client the screen-open tick keeps `missTime` at 10000
+/// (`Minecraft.tick`: `gui.screen() != null`), so a screen-close grab's
+/// first attack does nothing until the button is released and
+/// `continueAttack` clears it.
+#[test]
+#[ignore = "daily"]
+fn a_screen_close_grab_on_a_remote_client_blocks_the_first_attack() {
+    with_pressing_game(|game, packets, _| {
+        game.forced_hit = None;
+        game.screen = Screen::Paused;
+        game.remote_handle_input();
+        assert_eq!(game.clicks.miss_time, 10000);
+        // The screen closes and grabs the mouse, as `Gui.setScreen(null)` does.
+        game.screen = Screen::Playing;
+        game.capture(true);
+        assert_eq!(game.set_mapping_down("key.attack", true), Ok(()));
+        assert_eq!(game.click_mapping("key.attack"), Ok(()));
+        game.remote_handle_input();
+        assert_eq!(sent(packets), Vec::<String>::new(), "startAttack blocked");
+        assert!(game.clicks.miss_time > 0);
+        assert_eq!(game.set_mapping_down("key.attack", false), Ok(()));
+        game.remote_handle_input();
+        assert_eq!(game.clicks.miss_time, 0, "cleared on release");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn queued_drop_uses_the_last_source_and_highest_physical_slot() {
+    use winit::keyboard::KeyCode;
+    with_pressing_game(|game, packets, _| {
+        game.inventory[6] = Some(ItemStack::new("minecraft:stone", 1));
+        game.key_pressed(KeyCode::Digit7, KeyCode::Digit7).unwrap();
+        assert_eq!(game.click_mapping("key.hotbar.2"), Ok(()));
+        game.key_pressed(KeyCode::Digit3, KeyCode::Digit3).unwrap();
+        game.key_pressed(KeyCode::KeyQ, KeyCode::KeyQ).unwrap();
+        game.remote_handle_input();
+        assert_eq!(game.selected, 6);
+        assert!(game.inventory[6].is_none());
+        assert!(
+            sent(packets)
+                .iter()
+                .any(|id| id == "minecraft:player_action")
+        );
+    });
+}
+
 /// A hotbar click selects its slot on the next tick, through the host as a mod calls it; the names
 /// are refused as the contract lists, and nothing is pressed with no player in a world.
 #[test]
@@ -243,6 +290,12 @@ fn the_host_presses_by_name_and_refuses_the_others() {
         // `MultiPlayerGameMode.tick` tells the server first thing in the next tick.
         game.remote_handle_input();
         assert_eq!(sent(packets), ["minecraft:set_carried_item"]);
+        // A mod's clicks keep their order (the last one wins), where the keyboard's go 0..9.
+        for key in ["key.hotbar.7", "key.hotbar.2"] {
+            assert_eq!(ClientInputClientHost::click_mapping(game, key), Ok(()));
+        }
+        game.remote_handle_input();
+        assert_eq!(game.selected, 1);
         assert_eq!(
             ClientInputClientHost::click_mapping(game, "key.screenshot"),
             Err(MappingError::NotGameplay {
@@ -311,5 +364,30 @@ fn opening_a_screen_releases_mod_holds() {
             &winit::keyboard::KeyCode::KeyW,
             horizon_client::held::Source::Mod
         ));
+    });
+}
+
+/// `Gui.handleKeybinds` opens the chat screen from key.chat (T) and key.command (`/`) only: no
+/// vanilla `KeyMapping` defaults to Enter, and a key with no mapping reaches the client unchanged,
+/// so Enter in play must leave the world as it is (#20879).
+#[test]
+#[ignore = "daily"]
+fn enter_opens_no_chat_where_t_opens_the_message_chat() {
+    with_pressing_game(|game, _packets, _triggered| {
+        game.key_pressed(
+            winit::keyboard::KeyCode::Enter,
+            winit::keyboard::KeyCode::Enter,
+        )
+        .unwrap();
+        assert_eq!(game.screen, Screen::Playing, "Enter opened a screen");
+        assert!(game.ui.chat_screen.is_none(), "Enter opened the chat");
+        game.key_pressed(
+            winit::keyboard::KeyCode::KeyT,
+            winit::keyboard::KeyCode::KeyT,
+        )
+        .unwrap();
+        assert_eq!(game.screen, Screen::Chat, "T opens the message chat");
+        let chat = game.ui.chat_screen.as_ref().unwrap();
+        assert_eq!(chat.input.value, "", "T opens an empty message");
     });
 }

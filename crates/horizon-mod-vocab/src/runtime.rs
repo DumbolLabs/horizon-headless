@@ -132,6 +132,15 @@ pub(crate) fn installed() -> Option<&'static Installed> {
     MODS.get()
 }
 
+/// Per-hook "some installed mod subscribes" bits for the production `listened` fast path:
+/// filled once by `install`, which the OnceLock admits exactly once per process, before any
+/// tick runs. One relaxed load answers `listened` with no OnceLock read and no pointer chase
+/// through `Installed` into the subscriber starts. Tests keep the table lookup below: their
+/// thread-local installs can replace the list, which shared bits could not follow.
+#[cfg(not(any(test, feature = "testing")))]
+static LISTENED_BITS: [std::sync::atomic::AtomicBool; generated::HOOK_COUNT] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; generated::HOOK_COUNT];
+
 /// Install the process-wide ordered list of mods.
 pub(crate) fn install(mods: Mods) -> &'static Installed {
     let installed = Installed::new(mods);
@@ -145,7 +154,14 @@ pub(crate) fn install(mods: Mods) -> &'static Installed {
     #[cfg(not(any(test, feature = "testing")))]
     {
         assert!(MODS.set(installed).is_ok(), "trait mods are installed once");
-        MODS.get().unwrap()
+        let installed = MODS.get().unwrap();
+        for hook in 0..generated::HOOK_COUNT {
+            LISTENED_BITS[hook].store(
+                installed.subscribers.contains_any(hook),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        installed
     }
 }
 
@@ -188,8 +204,22 @@ pub(crate) fn mods() -> &'static [ModEntry] {
     installed().map_or(&[], |installed| &installed.mods)
 }
 
+#[inline]
 pub(crate) fn listened(hook: generated::HookId) -> bool {
+    #[cfg(not(any(test, feature = "testing")))]
+    return LISTENED_BITS[hook as usize].load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(any(test, feature = "testing"))]
     installed().is_some_and(|installed| installed.subscribers.contains_any(hook as usize))
+}
+
+pub(crate) fn listening_mods(hook: generated::HookId) -> Vec<&'static str> {
+    installed().map_or_else(Vec::new, |installed| {
+        installed
+            .subscribers
+            .indices(hook as usize)
+            .map(|index| installed.mods[index].id)
+            .collect()
+    })
 }
 
 pub(crate) fn enabled_listened(hook: generated::HookId) -> bool {
@@ -209,8 +239,8 @@ pub(crate) fn set_mod_enabled(id: &str, on: bool) -> bool {
     let mut found = false;
     for (entry, disabled) in installed.mods.iter().zip(&*installed.disabled) {
         if entry.id == id {
-            if disabled.swap(!on, std::sync::atomic::Ordering::Relaxed) == on {
-                MODS_SWITCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if disabled.swap(!on, std::sync::atomic::Ordering::Release) == on {
+                MODS_SWITCHED.fetch_add(1, std::sync::atomic::Ordering::Release);
                 if !on {
                     horizon_mod_runtime::water_tickets::remove_owner(id);
                 }
@@ -227,7 +257,12 @@ static MODS_SWITCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 /// The count of mod switches so far.
 pub(crate) fn mods_switched() -> u64 {
-    MODS_SWITCHED.load(std::sync::atomic::Ordering::Relaxed)
+    MODS_SWITCHED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Notify capability caches that a provider registration was disabled.
+pub(crate) fn bump_mods_switched() {
+    MODS_SWITCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether an installed mod subscribes to an injected hook.
@@ -279,6 +314,31 @@ pub(crate) fn entered_with_id(
     hook: &'static str,
 ) -> impl Iterator<Item = (&'static str, &'static dyn Hooks)> {
     entered_subscribers(hook_id, hook).map(|entry| (entry.id, &*entry.hooks))
+}
+
+/// [`entered_with_id`] for the one mod whose `[mod] id` is `owner`: the hook is not called on any
+/// other mod, so they are never handed what the event carries. For a hook that names the mod it
+/// asks (`owner = "<argument>"` with `answered_by = "mod"`).
+pub(crate) fn entered_owned_with_id<'a>(
+    hook_id: generated::HookId,
+    hook: &'static str,
+    owner: &'a str,
+) -> impl Iterator<Item = (&'static str, &'static dyn Hooks)> + 'a {
+    let mut crash_guard = crate::dispatch_scope::ModGuard::empty();
+    let scope = crate::dispatch_scope::snapshot();
+    listening(hook_id)
+        .filter(move |(_, entry)| entry.id == owner)
+        .map(move |(_, entry)| {
+            scope.replace(
+                &mut crash_guard,
+                crate::content::crash::ModCall {
+                    id: entry.id,
+                    hook,
+                    part: None,
+                },
+            );
+            (entry.id, &*entry.hooks)
+        })
 }
 
 /// A hook's enabled subscribers in dispatch order (descending priority, then dependency order),

@@ -22,6 +22,7 @@ const CUSTOM_DATA: &str = "minecraft:custom_data";
 /// `minecraft:custom_data` (which vanilla loads as is).
 fn loot_item(s: &horizon_world::loot::LootStack) -> ItemStack {
     let mut item = ItemStack {
+        stack_id: horizon_core::provenance::StackId::NONE,
         item: Arc::from(s.item.as_str()),
         count: s.count.max(0) as u32,
         damage: s.damage.max(0) as u32,
@@ -80,7 +81,7 @@ pub fn loot_item_with_components(s: &horizon_world::loot::LootStack) -> ItemStac
 
 /// The exploration map search an item still waits for, removed from it.
 pub fn take_pending_map(item: &mut ItemStack) -> Option<horizon_world::loot::ExplorationMap> {
-    let data = item.extra.as_deref_mut()?;
+    let data = item.extra.as_mut().map(std::sync::Arc::make_mut)?;
     let i = data
         .other
         .iter()
@@ -176,6 +177,7 @@ fn loot_key(root: &Path, overlay: &horizon_world::loot::PackOverlay) -> u64 {
     let mut hasher = DefaultHasher::new();
     root.hash(&mut hasher);
     overlay.files.hash(&mut hasher);
+    overlay.hidden.hash(&mut hasher);
     overlay.conditions.hash(&mut hasher);
     hasher.finish()
 }
@@ -185,6 +187,7 @@ fn load_loot(
     overlay: &horizon_world::loot::PackOverlay,
     defaults: &ItemDefaults,
 ) -> LoadedLoot {
+    let _step = crate::spans::startup::step("loot.data");
     let data = match LootData::load(root, overlay, defaults) {
         Ok(data) => Some(Arc::new(data)),
         Err(e) => {
@@ -295,9 +298,13 @@ fn generated_block_entity(block: &str, nbt: &Compound) -> Option<BlockEntity> {
     });
     let id = declared.or_else(|| fallback.as_ref().map(BlockEntity::id))?;
     let mut tag = nbt.clone();
+    let mod_container = declared.is_some() && crate::save::mod_container_slots(block).is_some();
     // RandomizableContainer.tryLoadLootTable: with a table the items are not read.
     if declared.is_none() && text(&tag, "LootTable").is_some() {
         tag.remove(&JavaString::from("Items"));
+    } else if mod_container {
+        tag.remove(&JavaString::from("LootTable"));
+        tag.remove(&JavaString::from("LootTableSeed"));
     }
     // The declaration owns identity; structures supply its payload, not a factory call.
     if declared.is_some() || !tag.contains_key(&JavaString::from("id")) {
@@ -312,30 +319,55 @@ fn generated_block_entity(block: &str, nbt: &Compound) -> Option<BlockEntity> {
         .or(fallback)
 }
 
+/// Promote pending block-entity NBT (from structure pieces, features, or a mod chunk generator)
+/// onto a full client chunk (`LevelChunk.promotePendingBlockEntity`).
+///
+pub fn promote<'a>(
+    pending: &[([i32; 3], Compound)],
+    block_name: impl Fn(i32, i32, i32) -> &'a str,
+    names: &mut Vec<((i32, i32, i32), Tag)>,
+    extras: &mut crate::save::ChunkExtras,
+) -> Vec<((i32, i32, i32), BlockEntity)> {
+    let mut out = Vec::new();
+    for (pos, nbt) in pending {
+        let [x, y, z] = *pos;
+        let block = block_name(x, y, z);
+        if let Some(entity) = generated_block_entity(block, nbt) {
+            let mut source = nbt.clone();
+            for (key, v) in ["x", "y", "z"].into_iter().zip(pos) {
+                source.insert(key.into(), Tag::Int(*v));
+            }
+            let be = ((x, y, z), entity);
+            crate::save::retain_entity_metadata(extras, names, &be, block, Tag::Compound(source));
+            out.push(be);
+        } else if let Some(id) = crate::lan::chunks::block_entity_type(block) {
+            let mut nbt = nbt.clone();
+            nbt.insert("id".into(), Tag::String(id.into()));
+            for (key, v) in ["x", "y", "z"].into_iter().zip(pos) {
+                nbt.insert(key.into(), Tag::Int(*v));
+            }
+            extras.block_entities.push(Tag::Compound(nbt));
+        }
+    }
+    out
+}
+
 /// Client block entities for the generated block entities of a chunk, and the
 /// pending loot metadata of its containers.
 pub fn block_entities(
     chunk: &ProtoChunk,
 ) -> (
     Vec<((i32, i32, i32), BlockEntity)>,
-    std::collections::HashMap<(i32, i32, i32), crate::save::PendingContainerLoot>,
+    crate::fast_hash::FxHashMap<(i32, i32, i32), crate::save::PendingContainerLoot>,
 ) {
-    let mut out = Vec::new();
-    let mut pending = std::collections::HashMap::new();
-    for (pos, nbt) in &chunk.block_entities {
-        let [x, y, z] = *pos;
-        let Some(entity) = generated_block_entity(chunk.block_name(x, y, z), nbt) else {
-            continue;
-        };
-        if matches!(entity, BlockEntity::Chest(_))
-            && let Some(loot) =
-                crate::save::PendingContainerLoot::from_tag(&Tag::Compound(nbt.clone()))
-        {
-            pending.insert((x, y, z), loot);
-        }
-        out.push(((x, y, z), entity));
-    }
-    (out, pending)
+    let mut extras = crate::save::ChunkExtras::default();
+    let out = promote(
+        &chunk.block_entities,
+        |x, y, z| chunk.block_name(x, y, z),
+        &mut Vec::new(),
+        &mut extras,
+    );
+    (out, extras.pending_loot)
 }
 
 #[cfg(test)]

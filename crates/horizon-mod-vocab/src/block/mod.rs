@@ -2,6 +2,7 @@
 
 pub(crate) mod block_entity_data;
 pub(crate) mod block_entity_items;
+pub(crate) mod block_entity_shapes;
 pub(crate) mod block_entity_type;
 /// Read-only block metadata and typed operation errors.
 pub mod block_metadata;
@@ -27,3 +28,4 @@ pub(crate) mod poi_types;
 pub(crate) mod rail_shape;
 pub(crate) mod types;
 pub(crate) mod unresolved_fluid;
+pub(crate) mod voxel_shape;

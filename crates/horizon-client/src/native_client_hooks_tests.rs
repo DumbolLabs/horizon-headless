@@ -9,22 +9,41 @@ use horizon_world::native_load_context::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The server-side jumps the installed `living_jump` heard.
-pub(crate) static JUMPS: AtomicUsize = AtomicUsize::new(0);
-/// The asks the installed `menu_still_valid` heard.
-pub(crate) static STILL_VALID_ASKED: AtomicUsize = AtomicUsize::new(0);
-
 thread_local! {
+    /// Cancel just the carried item's override, leaving plain pickup enabled.
+    pub(crate) static CANCEL_CARRIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The server-side jumps the installed `living_jump` heard on this thread. Per thread, as the
+    /// hooks are process-wide: every other test's mobs jump through them too.
+    static JUMPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The asks the installed `menu_still_valid` heard on this thread.
+    static STILL_VALID_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The last velocity passed to `living_jump_velocity` on this thread's server side.
+    static LAST_JUMP_VELOCITY: std::cell::Cell<Option<[f64; 3]>> = const { std::cell::Cell::new(None) };
     /// The item hooks this thread asked: the hook, the stack's item, and the answer it arrived
     /// with.
     static ITEM_ASKS: std::cell::RefCell<Vec<(&'static str, String, bool)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The last velocity passed to `living_jump_velocity` on this thread's server side.
+pub(crate) fn last_jump_velocity() -> Option<[f64; 3]> {
+    LAST_JUMP_VELOCITY.get()
+}
+
 /// The item hooks this thread asked since the last call, oldest first: the hook, the stack's
 /// item, and the answer it arrived with.
 pub(crate) fn item_asks() -> Vec<(&'static str, String, bool)> {
     ITEM_ASKS.with_borrow_mut(std::mem::take)
+}
+
+/// The server-side jumps the installed `living_jump` heard on this thread.
+pub(crate) fn jumps() -> usize {
+    JUMPS.get()
+}
+
+/// The asks the installed `menu_still_valid` heard on this thread.
+pub(crate) fn still_valid_asked() -> usize {
+    STILL_VALID_ASKED.get()
 }
 
 /// A server loop context whose `item_parts` setting `hook` holds `answers`: comma-separated
@@ -66,7 +85,7 @@ pub(crate) fn install() {
     ONCE.call_once(|| {
         let installed = super::install(NativeClientHooks {
             menu_still_valid: |context, player, menu, _, eye, valid| {
-                STILL_VALID_ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                STILL_VALID_ASKED.set(STILL_VALID_ASKED.get() + 1);
                 if menu == "test:rules" && player == 2 && eye[2] == 0.0 {
                     *valid = context.setting("rules_mod", "stack").is_some();
                 }
@@ -74,8 +93,21 @@ pub(crate) fn install() {
             // A part answers on the vanilla chest menu too: the game must
             // still never ask it, because it is not a mod menu type.
             menu_still_valid_listens: |menu| matches!(menu, "test:rules" | "minecraft:generic_9x3"),
-            item_stacked_on_other: |context, _, canceled| {
-                *canceled = context.setting("rules_mod", "stack").is_some();
+            blockless_menu_still_valid: |_, _, _, _, _, _| {},
+            blockless_menu_still_valid_listens: |_| false,
+            block_interaction_range: |context, _, pos, _, within| {
+                if context.setting("rules_mod", "reach").is_some() {
+                    if pos == horizon_core::position::BlockPos::new(10, 64, 0) {
+                        *within = true;
+                    } else if pos == horizon_core::position::BlockPos::new(2, 64, 0) {
+                        *within = false;
+                    }
+                }
+            },
+            item_stacked_on_other: |context, event, canceled| {
+                *canceled = context.setting("rules_mod", "stack").is_some()
+                    || (CANCEL_CARRIED.get()
+                        && event.direction == mod_api::StackedOnOtherDirection::CarriedOnOther);
             },
             living_heal: |context, _, amount, cancel| {
                 if context.setting("rules_mod", "stack").is_some() {
@@ -84,25 +116,30 @@ pub(crate) fn install() {
                 }
             },
             living_heal_cause: |_, _, _, _| {},
-            living_breathe: |context, _, kind, can_breathe, consume, _| {
-                if context.setting("rules_mod", "stack").is_some() {
-                    // A cod breathes on land; a salmon loses all its air at once.
-                    *can_breathe = kind == "minecraft:cod";
-                    *consume = match kind {
-                        "minecraft:salmon" => i32::MAX,
-                        _ => *consume + 4,
-                    };
-                }
-            },
             player_login_profile: |player, name, properties| {
                 if mod_api::__private::listened(mod_api::HookId::PlayerLoginProfile) {
                     mod_api::dispatch_player_login_profile(player, name, properties);
                 }
             },
+            connection_accepted: |address, cancel| {
+                if mod_api::__private::listened(mod_api::HookId::ConnectionAccepted) {
+                    mod_api::dispatch_connection_accepted(address, cancel);
+                }
+            },
+            player_login_start: |address, name, protocol, host, cancel, reason| {
+                if !mod_api::__private::listened(mod_api::HookId::PlayerLoginStart) {
+                    return;
+                }
+                let mut api = None;
+                mod_api::dispatch_player_login_start(
+                    address, name, protocol, host, &mut api, cancel,
+                );
+                *reason = api.and_then(|text| crate::api_text::to_engine(&text).ok());
+            },
             farmland_trample: |context, _, _, _, _, cancel| {
                 *cancel = context.setting("rules_mod", "stack").is_some();
             },
-            has_mods: || false,
+            has_mods: || CANCEL_CARRIED.get(),
             player_name_format: |context, _, displayname| {
                 if let Some(value) = context.setting("rules_mod", "stack") {
                     *displayname = crate::text::Text::literal(&value);
@@ -128,10 +165,12 @@ pub(crate) fn install() {
                 }
             },
             living_jump: |context, _, _| {
-                JUMPS.fetch_add(
-                    usize::from(context.side() == LoopSide::Server),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                JUMPS.set(JUMPS.get() + usize::from(context.side() == LoopSide::Server));
+            },
+            living_jump_velocity: |context, _, _, velocity| {
+                if context.side() == LoopSide::Server {
+                    LAST_JUMP_VELOCITY.set(Some(velocity));
+                }
             },
             living_jump_power: |context, _, _, power| {
                 *power += context.setting("rules_mod", "stack").map_or(0.0, |_| 1.0);
@@ -185,7 +224,19 @@ pub(crate) fn install() {
                     && cause == mod_api::BlockSoundCause::Step
                 {
                     sound.step = "rules_mod:block.rules.step".into();
-                    sound.volume = 2.0;
+                }
+            },
+            sound_type_v2: |level, pos, state, entity, cause, sound| {
+                crate::block_sounds::native_sound_type(
+                    level.loop_context,
+                    pos,
+                    state,
+                    entity,
+                    cause,
+                    sound,
+                );
+                if sound.step.as_ref() == "rules_mod:block.rules.step" {
+                    sound.volume *= 2.0;
                 }
             },
             can_grindstone_repair: |context, stack, can_repair| {
@@ -196,6 +247,11 @@ pub(crate) fn install() {
             },
             can_fit_inside_container_items: |context, stack, fits| {
                 item_part(context, "can_fit_inside_container_items", stack, fits);
+            },
+            max_stack_size: |context, _, max| {
+                if let Some(value) = context.setting("item_parts", "max_stack_size") {
+                    *max = value.parse().unwrap();
+                }
             },
             // Every match is listed, so the matcher's choosing path runs in every test (unless
             // a test turns `NOT_LISTENING` on); the choice stays the first unless a test's

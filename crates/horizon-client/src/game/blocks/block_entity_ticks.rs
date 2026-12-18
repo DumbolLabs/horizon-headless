@@ -11,7 +11,8 @@ use horizon_client::{
     block_entities::{Pos, Ticking},
     block_entity_anim::Ticker,
     containers::{BlockEntity, FurnaceKind, HOPPER_SLOTS},
-    furnace::FurnaceCooking,
+    fast_hash::FxHashSet,
+    furnace::{Cooked, FurnaceCooking},
 };
 use horizon_core::position::BlockPos;
 use horizon_gameplay::block_entity_ticks::{block_ticking_at, ticker_name};
@@ -287,6 +288,101 @@ impl Drop for Enclosing<'_, '_> {
 }
 
 impl Game<'_> {
+    /// The ticking-state tables, built once (`BlockEntities::set_states` and
+    /// the mod container, fluid and energy tables beside it). Promotion of
+    /// pending tickers reads them, so a pass that promotes early (the
+    /// geysers among the moving pistons) builds them first too.
+    fn ensure_block_entity_states(&mut self) {
+        if !self.world.block_entities.has_states() {
+            let states = self.ticking_states();
+            self.world.block_entities.set_states(states);
+            let containers = self.native_containers();
+            self.world.block_entities.set_mod_containers(containers);
+            let fluids = self.native_fluid_tables();
+            self.world.block_entities.set_mod_fluids(fluids);
+            let energy = self.native_energy_tables();
+            self.world.block_entities.set_mod_energy(energy);
+        }
+    }
+
+    /// The geysers whose ticker pushes entities this tick
+    /// (`PotentSulfurBlockEntity.LAUNCH_ENTITY_TICKER`: erupting or
+    /// continuous), in ticker join order, each with when its ticker joined
+    /// the list (taken when its slot was requested, carried by
+    /// `awake_block_entity_tickers`). `tick_moving_pistons` runs them
+    /// between the moving pistons by that number, as
+    /// `Level.tickBlockEntities` runs its one list in join order: a geyser
+    /// requested before a piston started pushes before it, one requested
+    /// after it pushes after it.
+    ///
+    /// With no potent sulfur block entity there is nothing to promote or
+    /// scan: the common tick pays one empty-set look. Otherwise the awake
+    /// ticker list is walked once, taking each geyser's join number from
+    /// the list itself: a sleeping geyser is absent from it, and
+    /// `launch_geyser` would skip it asleep anyway.
+    pub(super) fn geyser_launchers(&mut self) -> Vec<((Pos, u32), u64)> {
+        // A native mod build may install a `[[native.loop]]` slot on
+        // `block_entities.tick` that returns `LoopFlow::Skip` or `Stop` for
+        // `TickedKind::PotentSulfur`; keep geyser launches inside that loop so
+        // the published-loop contract is never bypassed.
+        if !self.mods.native.built().is_empty() {
+            return Vec::new();
+        }
+        let pots: FxHashSet<Pos> = self
+            .world
+            .block_entities
+            .listed(horizon_client::block_entities::Listed::PotentSulfur)
+            .map(|(p, _)| *p)
+            .collect();
+        if pots.is_empty() {
+            return Vec::new();
+        }
+        self.ensure_block_entity_states();
+        // Promotion is the start of `Level.tickBlockEntities`, here at the
+        // start of its moving-piston part: pending slots join with the join
+        // number of their request, freed ones leave.
+        let awake = self.world.awake_block_entity_tickers();
+        let mut launchers: Vec<((Pos, u32), u64)> = awake
+            .iter()
+            .copied()
+            .filter(|(pos, _, _)| pots.contains(pos) && self.launches(*pos))
+            .map(|(pos, slot, order)| ((pos, slot), order))
+            .collect();
+        launchers.sort_by_key(|&(_, joined)| joined);
+        launchers
+    }
+
+    /// The push of the geyser in ticker `slot`, unless a tick before it this
+    /// pass removed it (`TickingBlockEntity.isRemoved`), put it to sleep, or
+    /// it stands where block entities do not tick. A push that ran is
+    /// recorded, so the geyser's own block entity tick later in the pass
+    /// does not launch it again. The local player's push is the client half
+    /// of the same ticker: where `tick_block_entities` runs it (the client
+    /// role, as in a singleplayer window simulating its world), it runs
+    /// here under the same stamp, between the pistons, instead of after
+    /// every piston push in `client_tick_potent_sulfur`.
+    pub(super) fn launch_geyser(&mut self, slot: (Pos, u32)) {
+        let pos = slot.0;
+        if self.world.block_entities.is_asleep(&pos)
+            || !self.world.block_entities.is_live(slot)
+            || !self.block_ticking_at(pos.0, pos.2)
+            || !self.border.contains(f64::from(pos.0), f64::from(pos.2))
+            || !self.launches(pos)
+            || (self.native_authoritative()
+                && crate::game::code_block_owners::suppressed(
+                    self.pack.assets.registry,
+                    self.world.block(pos.0, pos.1, pos.2),
+                ))
+        {
+            return;
+        }
+        self.geyser_early_launches.push((slot, self.world.game_time));
+        self.launch_potent_sulfur(pos);
+        if self.options.execution_role.is_client() {
+            self.launch_local_player_ticker(pos);
+        }
+    }
+
     /// The published loop `block_entities.tick` (`published_loops.rs`): with no
     /// `[[native.loop]]` mod its slot is `()`, and a mod build installs its own copy of this
     /// function, with the mods' slots, through its replacement cell.
@@ -326,16 +422,7 @@ impl Game<'_> {
         this.tick_container_reach();
         this.load_entity_types();
         this.ensure_stateful_entity_table();
-        if !this.world.block_entities.has_states() {
-            let states = this.ticking_states();
-            this.world.block_entities.set_states(states);
-            let containers = this.native_containers();
-            this.world.block_entities.set_mod_containers(containers);
-            let fluids = this.native_fluid_tables();
-            this.world.block_entities.set_mod_fluids(fluids);
-            let energy = this.native_energy_tables();
-            this.world.block_entities.set_mod_energy(energy);
-        }
+        this.ensure_block_entity_states();
         // Only lingering cooldowns are dropped; a hopper that ticks checks
         // its own block. Once a second is soon enough for the rest.
         if this.world.game_time % 20 == 0 {
@@ -348,6 +435,10 @@ impl Game<'_> {
         this.pass_mobs = Some(Default::default());
         let awake = this.world.awake_block_entity_tickers();
         let wake_epoch = this.world.block_entities.wake_epoch();
+        // The post notice of each ticked block entity: with no part listening, one
+        // check here and nothing per tick.
+        let tick_post_hooked =
+            mod_api::__private::has_part_hook(mod_api::HookId::BlockEntityTickPost);
         // Once something wakes mid-pass, the rest of the pass walks the full ticker list from
         // where it got to, skipping sleepers below: one switch, not a rebuild per wake.
         let mut all: Option<std::sync::Arc<Vec<(Pos, u32)>>> = None;
@@ -396,14 +487,38 @@ impl Game<'_> {
             {
                 continue;
             }
-            let Some((kind, mod_type)) = this
+            let ticked = this
                 .world
                 .block_entities
                 .get(&pos)
-                .and_then(TickedKind::with_type)
-            else {
+                .and_then(TickedKind::with_type);
+            let Some((kind, mod_type)) = ticked else {
+                // `BoundTickingBlockEntity.tick`: a block entity whose type
+                // is invalid for the block state at its position is skipped
+                // with one warning per ticker; a removed one (no entity
+                // here) stays silent, as vanilla's `isRemoved` check does.
+                if this.world.block_entities.get(&pos).is_some()
+                    && this.world.block_entities.warn_invalid_once(ticker)
+                {
+                    let kind_name = this.world.block_entities.get(&pos).map_or("?", ticker_name);
+                    let state = this.world.block(pos.0, pos.1, pos.2);
+                    let state_name = this
+                        .pack
+                        .assets
+                        .registry
+                        .state(state)
+                        .map_or("?", |definition| &*definition.name);
+                    log::warn!(
+                        "Horizon: Block entity {kind_name} @ ({}, {}, {}) state {state_name} invalid for ticking:",
+                        pos.0,
+                        pos.1,
+                        pos.2
+                    );
+                }
                 continue;
             };
+            // A valid tick resets the invalid-state warning.
+            this.world.block_entities.clear_invalid_warned(ticker);
             match slot.before(&mut BlockEntityTick {
                 game: this,
                 pos,
@@ -437,6 +552,42 @@ impl Game<'_> {
                     this.pack.assets.registry,
                     this.world.block(pos.0, pos.1, pos.2),
                 );
+            // The post notice is about the entity that ticks: its block and handle are
+            // taken before, so a tick that removes or replaces it still tells its listener
+            // (the handle then reads as gone). Nothing is built without a listening block.
+            let tick_post = if tick_post_hooked && !suppressed {
+                let state = this.world.block(pos.0, pos.1, pos.2);
+                let block = {
+                    let name = this
+                        .pack
+                        .assets
+                        .registry
+                        .state(state)
+                        .map(|definition| &*definition.name);
+                    match name {
+                        Some(name)
+                            if mod_api::__private::block_entity_listens(
+                                mod_api::HookId::BlockEntityTickPost,
+                                name,
+                            ) =>
+                        {
+                            Some(name.to_owned())
+                        }
+                        _ => None,
+                    }
+                };
+                block.and_then(|block| {
+                    let level = this.level(this.dim.id())?;
+                    Some((
+                        block,
+                        state,
+                        this.block_entity_identity(level, [pos.0, pos.1, pos.2])?,
+                    ))
+                })
+            } else {
+                None
+            };
+            let timer = crate::game::native_profile_session::block_entity_timer();
             match kind {
                 // A mod block's template ticker (a furnace burning its fuel and input) is the
                 // template's own: it waits while the block's mod is off. The slots still run.
@@ -463,13 +614,22 @@ impl Game<'_> {
                 TickedKind::Campfire => this.tick_campfire(pos)?,
                 TickedKind::Mod => this.tick_mod_block_entity(pos),
                 TickedKind::PotentSulfur => {
-                    this.tick_potent_sulfur(pos)?;
+                    this.tick_potent_sulfur(pos, ticker)?;
                     // A window that simulates the world itself is its own
                     // client; a server's clients tick it on their own.
                     if this.options.execution_role.is_client() {
                         this.client_tick_potent_sulfur(pos);
                     }
                 }
+            }
+            crate::game::native_profile_session::block_entity_done(
+                timer,
+                || this.world.block_entities.get(&pos).map_or("", ticker_name),
+                this.dim.id(),
+                chunk,
+            );
+            if let Some((block, state, entity)) = tick_post {
+                this.native_block_entity_tick_post(&block, state, entity);
             }
             slot.after(&mut BlockEntityTick {
                 game: this,
@@ -637,9 +797,15 @@ impl Game<'_> {
     /// `AbstractFurnaceBlockEntity.serverTick` of the furnace at `pos`, and
     /// its block's `lit` following it.
     pub(super) fn tick_furnace(&mut self, pos: Pos) -> Result<()> {
+        if matches!(self.world.block_entities.get(&pos), Some(BlockEntity::Furnace(f))
+            if f.items[..2].iter().flatten().any(|stack| self.quarantine_holds(stack)))
+        {
+            return Ok(());
+        }
         // What the hooks need from before the tick, without cloning stacks: the
         // fuel's id only while the furnace is out (it can light this tick), the
-        // input's id (a last item is gone after it smelts) and the result count.
+        // input's id (a last item is gone after it smelts), the fuel left and
+        // the output count (the provenance mint counts only what this smelt added).
         let before = match self.world.block_entities.get(&pos) {
             Some(BlockEntity::Furnace(f)) => (
                 f.cooking_timer,
@@ -658,46 +824,54 @@ impl Game<'_> {
                 && matches!(self.world.block_entities.get(&pos), Some(BlockEntity::Furnace(f))
                     if f.lit_remaining <= 1 && f.items[1].as_ref().is_some_and(|s|
                         mod_api::__private::item_listens(mod_api::HookId::CraftingRemainder, &s.item)));
-            let lit = if needs_part {
+            let (lit, cooked) = if needs_part {
                 let Some(BlockEntity::Furnace(original)) = self.world.block_entities.get(&pos)
                 else {
                     return Ok(());
                 };
                 let mut furnace = original.clone();
-                let lit = furnace.tick(
+                let ticked = furnace.tick_to_burn(
                     &self.loop_context,
                     world_recipes!(self),
                     world_items!(self),
-                    self.res.providers(),
+                    world_providers!(self),
                     &mut drops,
                     &|s| self.crafting_remainder(s),
                 );
                 self.world
                     .block_entities
                     .insert(pos, BlockEntity::Furnace(furnace));
-                lit
+                ticked
             } else {
                 let Some(BlockEntity::Furnace(furnace)) = self.world.block_entities.get_mut(&pos)
                 else {
                     return Ok(());
                 };
                 let items = world_items!(self);
-                furnace.tick(
+                furnace.tick_to_burn(
                     &self.loop_context,
                     world_recipes!(self),
                     items,
-                    self.res.providers(),
+                    world_providers!(self),
                     &mut drops,
                     &|s| crate::crafting::CraftingRemainder::crafting_remainder(items, s),
                 )
             };
+            // Whether `burn` made the result: a listener that edits the output slot
+            // can't fake or hide the smelt.
+            let made = cooked.is_some_and(|cooked| self.make_furnace_result(pos, cooked));
             let Some(BlockEntity::Furnace(f)) = self.world.block_entities.get(&pos) else {
+                // A mod's `prepare_block_craft` took the furnace away: what fell from it
+                // this tick still falls.
+                for stack in drops {
+                    self.campfire_drop(pos, stack);
+                }
                 return Ok(());
             };
             let burning = before.1.filter(|_| f.lit_remaining > 0);
             let smelted = f.items[2]
                 .as_ref()
-                .filter(|after| after.count > before.3)
+                .filter(|_| made)
                 .map(|after| (before.2.clone(), after.item.clone()));
             let started = before.0 == 0 && f.cooking_timer > 0;
             let smelting = started
@@ -722,6 +896,14 @@ impl Game<'_> {
         }
         if let Some((Some(item), result)) = smelted {
             self.native_furnace_smelt([pos.0, pos.1, pos.2], &item, &result);
+            if let Some(mint) = super::provenance_mint::MintHost::new(self.lan.as_ref(), self.dim)
+                && let Some(BlockEntity::Furnace(furnace)) = self.world.block_entities.get_mut(&pos)
+                && let Some(stack) = &mut furnace.items[2]
+                && stack.item == result
+                && stack.count > before.3
+            {
+                mint.furnace_result(world_items!(self), stack, [pos.0, pos.1, pos.2], before.3);
+            }
         }
         for stack in drops {
             self.campfire_drop(pos, stack);
@@ -743,6 +925,34 @@ impl Game<'_> {
             }
         }
         Ok(())
+    }
+    /// `AbstractFurnaceBlockEntity.burn` of the cook the furnace at `pos` finished this
+    /// tick, after the mods had their say on its result (`prepare_block_craft`). With no
+    /// result left, or one the output can't take, nothing is made: the input stays, as in
+    /// vanilla's tick when the recipe's result is empty, and the cook starts again.
+    /// Whether the result was made.
+    fn make_furnace_result(&mut self, pos: Pos, cooked: Cooked) -> bool {
+        let Cooked { recipe, result } = cooked;
+        let recipe_result = result.clone();
+        let mut result = Some(result);
+        if mod_api::__private::listened(mod_api::HookId::PrepareBlockCraft) {
+            let state = self.world.block(pos.0, pos.1, pos.2);
+            let kind = self.res.facts().get(state).name.clone();
+            self.native_prepare_block_craft(
+                [pos.0, pos.1, pos.2],
+                &kind,
+                Some(recipe.as_str()),
+                &mut result,
+            );
+        }
+        // Only a result a mod changed is turned away for passing the stack size
+        // into an empty output; the recipe's own follows vanilla `canBurn`.
+        let replaced = result.as_ref().is_some_and(|r| r != &recipe_result);
+        let items = world_items!(self);
+        match self.world.block_entities.get_mut(&pos) {
+            Some(BlockEntity::Furnace(furnace)) => furnace.burn(items, recipe, result, replaced),
+            _ => false,
+        }
     }
 }
 
@@ -1962,5 +2172,54 @@ mod own_block_entity_tests {
             assert_eq!(ticks_of(game, b), [1, 1, 1]);
             assert_eq!(ticks_of(game, c), [1]);
         });
+    }
+
+    /// A part on a vanilla block hears the tick of that block's existing block entity
+    /// (`block_entity_tick_post`) after it ticks, with a handle to it, and not another
+    /// block's.
+    #[test]
+    #[ignore = "daily"]
+    fn a_part_on_a_vanilla_block_hears_its_existing_block_entity_tick() {
+        if run_fresh_cases(
+            "game::block_entity_ticks::own_block_entity_tests::a_part_on_a_vanilla_block_hears_its_existing_block_entity_tick",
+            "HORIZON_OWN_BLOCK_ENTITIES_CHILD",
+            &["run"],
+        ) {
+            return;
+        }
+        static HEARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        struct Watch;
+        #[mod_api::horizon_part]
+        impl BlockPart for Watch {}
+        #[mod_api::horizon_part]
+        impl BlockEntityPart for Watch {
+            fn block_entity_tick_post(
+                &self,
+                host: &mut dyn ServerHost,
+                event: &mut BlockEntityTickPostEvent<'_>,
+            ) {
+                assert_eq!(event.block, "minecraft:hopper");
+                assert_eq!(event.entity.position(host), Some([1, 64, 1]));
+                HEARD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        struct Watcher;
+        #[mod_api::__subscriptions]
+        impl Hooks for Watcher {
+            fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+                let hopper = r.block_key("minecraft:hopper");
+                r.block_entity_part_on_block(hopper, Watch);
+            }
+        }
+        let mods: Mods = vec![ModEntry::new("tick_post", Box::new(Watcher))].into();
+        let (hopper, furnace) = ((1, 64, 1), (3, 64, 1));
+        with_machines(
+            mods,
+            &[(hopper, "minecraft:hopper"), (furnace, "minecraft:furnace")],
+            |game| {
+                game.tick_block_entities().unwrap();
+                assert_eq!(HEARD.load(std::sync::atomic::Ordering::SeqCst), 1);
+            },
+        );
     }
 }

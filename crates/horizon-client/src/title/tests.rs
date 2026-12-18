@@ -24,6 +24,7 @@ impl Fixture {
         }
     }
     pub(super) fn world(&self, folder: &str, name: &str) {
+        let settings = crate::save::new_world_gen_settings(123456, Default::default(), None, None);
         crate::save::write_dat(
             &self.title.saves.join(folder).join("level.dat"),
             Tag::compound([
@@ -31,13 +32,11 @@ impl Fixture {
                     "Data",
                     Tag::compound([
                         ("LevelName", Tag::String(name.into())),
+                        ("version", Tag::Int(19133)),
                         ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
                         ("GameType", Tag::Int(1)),
                         ("allowCommands", Tag::Byte(1)),
-                        (
-                            "WorldGenSettings",
-                            Tag::compound([("seed", Tag::Long(123456))]),
-                        ),
+                        ("WorldGenSettings", settings),
                         (
                             "Version",
                             Tag::compound([("Name", Tag::String("26.3".into()))]),
@@ -260,6 +259,7 @@ fn direct_connection_remembers_the_address_on_cancel_escape_and_join() {
             address: "localhost:25569".into(),
             lan: false,
             realm: false,
+            server_name: None,
         }
     );
     assert_eq!(f.title.last_server, "localhost:25569");
@@ -268,6 +268,25 @@ fn direct_connection_remembers_the_address_on_cancel_escape_and_join() {
     f.title.escape();
     f.click("Direct Connection");
     assert!(f.title.focused_field().unwrap().1.is_empty());
+}
+
+#[test]
+fn redirected_direct_connection_keeps_the_remembered_address_on_escape() {
+    let mut f = Fixture::new();
+    f.title.last_server = "localhost:25566".into();
+    assert!(f.title.open_by_id("direct_connect"));
+    assert_eq!(f.title.focused_field().unwrap().1, "localhost:25566");
+    f.title.escape();
+    assert_eq!(f.title.last_server, "localhost:25566");
+}
+
+#[test]
+fn open_by_id_world_create_resets_create_recreated() {
+    let mut f = Fixture::new();
+    f.title.create_recreated = true;
+    assert!(f.title.open_by_id("world_create"));
+    assert!(!f.title.create_recreated);
+    assert!(f.title.create_return_to_main);
 }
 
 /// While the game gates the title (a mod listens to the screen hooks), the
@@ -286,7 +305,7 @@ fn a_gated_title_asks_for_the_multiplayer_lists_steps() {
         f.title.mode,
         Mode::Multiplayer(Screen::List { .. })
     ));
-    let next = f
+    let (next, _) = f
         .title
         .take_requested()
         .expect("Direct Connection is asked for");
@@ -302,7 +321,33 @@ fn a_gated_title_asks_for_the_multiplayer_lists_steps() {
     ));
     assert!(matches!(
         f.title.take_requested(),
-        Some(Mode::Multiplayer(Screen::List { .. }))
+        Some((Mode::Multiplayer(Screen::List { .. }), _))
+    ));
+}
+
+/// A gated title asks for the Realms screen a Realm's disconnect screen goes back to, as for
+/// the multiplayer list's other steps: the disconnect screen stays until the game applies it.
+#[test]
+fn a_gated_title_asks_for_realms_after_a_realm_disconnect() {
+    let mut f = Fixture::new();
+    f.title.mode = Mode::Multiplayer(crate::multiplayer::Screen::Disconnected {
+        title: crate::multiplayer::DisconnectTitle::Lost,
+        reason: Text::empty(),
+        retry: None,
+        lines: std::cell::Cell::new(1),
+        back: crate::multiplayer::DisconnectBack::Realms,
+        report: None,
+        bug_report: None,
+    });
+    f.title.gated = true;
+    f.title.escape();
+    assert!(matches!(
+        f.title.mode,
+        Mode::Multiplayer(crate::multiplayer::Screen::Disconnected { .. })
+    ));
+    assert!(matches!(
+        f.title.take_requested(),
+        Some((Mode::Realms(_), _))
     ));
 }
 
@@ -759,6 +804,82 @@ fn a_world_folder_holding_a_link_is_not_opened() {
         world_management::symlinks(&f.title.saves, "Clean").unwrap(),
         Vec::<std::path::PathBuf>::new()
     );
+}
+
+/// The folder itself is a link to a save elsewhere: the list shows it (its
+/// `level.dat` reads through the link), but Play must refuse it as it refuses
+/// a link inside a folder, and must not write through it - `SessionLock`
+/// would create `session.lock` in the folder the link names, outside `saves`.
+#[cfg(unix)]
+#[test]
+fn a_world_folder_that_is_itself_a_link_is_not_opened_and_nothing_is_written_through_it() {
+    let mut f = Fixture::new();
+    f.world("Linked", "Linked");
+    let kept = fs::read(f.title.saves.join("Linked/level.dat")).unwrap();
+    fs::remove_dir_all(f.title.saves.join("Linked")).unwrap();
+    let outside = f.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("level.dat"), &kept).unwrap();
+    std::os::unix::fs::symlink(&outside, f.title.saves.join("Linked")).unwrap();
+    assert_eq!(
+        world_management::symlinks(&f.title.saves, "Linked").unwrap(),
+        vec![f.title.saves.join("Linked")]
+    );
+    f.select();
+    assert_eq!(
+        f.click("Play Selected World"),
+        Action::None,
+        "the world opened"
+    );
+    assert!(
+        matches!(
+            &f.title.mode,
+            Mode::Error {
+                alert: Some(Alert::Symlink),
+                ..
+            }
+        ),
+        "{:?} is not the symlink warning",
+        f.title.mode
+    );
+    assert!(
+        !outside.join("session.lock").exists(),
+        "session.lock was written through the link"
+    );
+    assert_eq!(fs::read(outside.join("level.dat")).unwrap(), kept);
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+}
+
+/// A folder that vanishes (or cannot be read) between listing and Play cannot
+/// be checked for links: still refused, but with the access-failure toast
+/// vanilla gives an io failure, not the symlink warning.
+#[test]
+fn a_world_whose_folder_cannot_be_checked_is_an_access_failure_not_a_symlink_warning() {
+    let mut f = Fixture::new();
+    f.world("Gone", "Gone");
+    f.select();
+    fs::remove_dir_all(f.title.saves.join("Gone")).unwrap();
+    assert_eq!(
+        f.click("Play Selected World"),
+        Action::None,
+        "the world opened"
+    );
+    assert!(
+        matches!(&f.title.pending_toast, Some(WorldToast::AccessFailure(folder)) if folder == "Gone"),
+        "the access-failure toast was not shown"
+    );
+    assert!(
+        !matches!(
+            &f.title.mode,
+            Mode::Error {
+                alert: Some(Alert::Symlink),
+                ..
+            }
+        ),
+        "{:?} is the symlink warning",
+        f.title.mode
+    );
+    assert!(!f.title.saves.join("Gone").exists());
 }
 
 #[cfg(unix)]
@@ -1261,9 +1382,9 @@ fn icon_buttons_show_their_tooltip_while_hovered() {
     // MenuTooltipPositioner puts the text 12 right of the pointer and at
     // 195 + 3 + round(lerp(13 / 20, 17, 5)) = 198 + 9 = 207.
     for (id, text, top_left) in [
-        (5, "Friends", (240.0, 207.0)),
-        (6, "Change Language", (264.0, 207.0)),
-        (7, "Accessibility Settings", (288.0, 207.0)),
+        (5, "Friends", (228.0, 207.0)),
+        (6, "Change Language", (252.0, 207.0)),
+        (7, "Accessibility Settings", (276.0, 207.0)),
     ] {
         let mouse = button_middle(&f.title, id);
         let (tooltip, drawn) = draw_hovered(&f.title, &atlas, mouse, &mut frame);
@@ -1768,6 +1889,8 @@ fn world_list_names_every_game_mode_and_hardcore_in_red() {
                 "Data",
                 Tag::compound([
                     ("LevelName", Tag::String(folder.into())),
+                    ("version", Tag::Int(19133)),
+                    ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
                     ("GameType", Tag::Int(game_type)),
                     (
                         "difficulty_settings",
@@ -1801,6 +1924,40 @@ fn world_list_names_every_game_mode_and_hardcore_in_red() {
     let creative = info("Creative");
     assert_eq!(creative.plain(), "Creative Mode, Commands, Version: 26.3");
     assert!(creative.spans.iter().all(|s| s.style.color.is_none()));
+}
+
+#[test]
+fn a_world_from_before_difficulty_settings_still_shows_hardcore() {
+    let f = Fixture::new();
+    // A 1.21 world: level.dat has the legacy Difficulty, hardcore and
+    // DifficultyLocked keys and no difficulty_settings yet (LevelDatDifficultyFix
+    // makes them, under the summary's LIGHTWEIGHT_LEVEL datafix).
+    crate::save::write_dat(
+        &f.title.saves.join("Legacy").join("level.dat"),
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("LevelName", Tag::String("Legacy".into())),
+                ("version", Tag::Int(19133)),
+                ("DataVersion", Tag::Int(3955)),
+                ("GameType", Tag::Int(0)),
+                ("Difficulty", Tag::Byte(3)),
+                ("DifficultyLocked", Tag::Byte(0)),
+                ("hardcore", Tag::Byte(1)),
+                (
+                    "Version",
+                    Tag::compound([("Name", Tag::String("1.21".into()))]),
+                ),
+            ]),
+        )]),
+    )
+    .unwrap();
+    let worlds = list_worlds(&f.title.saves);
+    let legacy = worlds.iter().find(|w| w.folder == "Legacy").unwrap();
+    let info = world_info(legacy);
+    assert_eq!(info.plain(), "Hardcore Mode, Version: 1.21");
+    assert_eq!(info.spans[0].style.color, Some(0xFF0000));
+    assert!(legacy.hardcore, "the legacy world is hardcore");
 }
 
 #[test]
@@ -2054,6 +2211,87 @@ pub(super) fn only_world(f: &Fixture) -> WorldEntry {
     worlds[0].clone()
 }
 
+fn storage_world(f: &Fixture, version: i32) {
+    crate::save::write_dat(
+        &f.title.saves.join("Old/level.dat"),
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("LevelName", Tag::String("Old".into())),
+                ("version", Tag::Int(version)),
+                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+            ]),
+        )]),
+    )
+    .unwrap();
+}
+
+#[test]
+fn mcregion_world_requires_conversion_before_play() {
+    for version in [19132, 19133] {
+        let mut f = Fixture::new();
+        storage_world(&f, version);
+        let world = only_world(&f);
+        assert!(!world.corrupted);
+        f.select();
+        let buttons = f.title.buttons(480.0, 262.0);
+        let enabled = |id| buttons.iter().find(|b| b.id == id).unwrap().enabled;
+        let actions = [10, 13, 15, 14].map(enabled);
+        let [play, edit, recreate, delete] = actions;
+        println!("storage-actions {version} {play} {edit} {recreate} {delete}");
+        let anvil = version == 19133;
+        assert_eq!(actions, [anvil, anvil, anvil, true]);
+        if !anvil {
+            let info = world_info(&world);
+            assert_eq!(info.plain(), "Must be converted!");
+            assert_eq!(info.spans[0].style.color, Some(crate::text::RED));
+            assert_eq!(f.title.play(world), Action::None);
+            assert!(matches!(f.title.mode, Mode::Select { .. }));
+        }
+    }
+}
+
+#[test]
+fn mcregion_restore_returns_to_the_selector_or_request_origin() {
+    for requested in [false, true] {
+        let mut f = Fixture::new();
+        storage_world(&f, 19132);
+        let dir = f.title.saves.join("Old");
+        let file = dir.join("level.dat");
+        let saved = fs::read(&file).unwrap();
+        fs::rename(&file, dir.join("level.dat_old")).unwrap();
+        fs::write(&file, b"truncated").unwrap();
+        if requested {
+            assert!(f.title.ask_world_request("Old", "Clock Mod".into()));
+            assert_eq!(f.click("Yes"), Action::None);
+        } else {
+            f.select();
+            assert_eq!(f.click("Attempt to Recover"), Action::None);
+        }
+        f.click("Attempt to Restore");
+        f.finish_backup();
+        assert!(matches!(
+            f.title.mode,
+            Mode::Recovered { success: true, .. }
+        ));
+        assert_eq!(f.click("Continue"), Action::None);
+        if requested {
+            assert!(matches!(f.title.mode, Mode::Main));
+        } else {
+            let Mode::Select {
+                worlds,
+                selected: Some(index),
+            } = &f.title.mode
+            else {
+                panic!("expected the refreshed world list");
+            };
+            assert!(worlds[*index].manual_conversion);
+            assert!(!worlds[*index].can_play());
+        }
+        assert_eq!(fs::read(file).unwrap(), saved);
+    }
+}
+
 #[test]
 fn a_stable_world_opens_at_once() {
     let mut f = Fixture::new();
@@ -2117,30 +2355,8 @@ fn an_experimental_world_is_backed_up_then_opened_without_asking_again() {
                 ]),
             ),
         ]);
-        let overworld = Tag::compound([("type", Tag::String("minecraft:overworld".into()))]);
-        let end = Tag::compound([
-            ("type", Tag::String("minecraft:the_end".into())),
-            (
-                "generator",
-                Tag::compound([
-                    ("type", Tag::String("minecraft:noise".into())),
-                    ("settings", Tag::String("minecraft:end".into())),
-                    (
-                        "biome_source",
-                        Tag::compound([("type", Tag::String("minecraft:the_end".into()))]),
-                    ),
-                ]),
-            ),
-        ]);
-        if let Tag::Compound(map) = settings {
-            map.insert(
-                "dimensions".into(),
-                Tag::compound([
-                    ("minecraft:overworld", overworld),
-                    ("minecraft:the_nether", nether),
-                    ("minecraft:the_end", end),
-                ]),
-            );
+        if let Some(Tag::Compound(dims)) = settings.get_mut("dimensions") {
+            dims.insert("minecraft:the_nether".into(), nether);
         }
     });
     let world = only_world(&f);
@@ -2184,6 +2400,188 @@ fn low_disk_space_asks_to_continue_or_go_back() {
             folder: "Tight".into()
         }
     );
+}
+
+/// `WorldOpenFlows.confirmWorldCreation`: Re-Create of a world with an experiment on asks
+/// before creating it (No goes back to Create New World, Yes creates it); a fresh world with
+/// the same experiment skips the question (`skipWarning`, stable registries).
+#[test]
+fn recreating_a_world_with_experiments_asks_before_creating_it() {
+    let mut f = Fixture::new();
+    let pack = f.root.join("data/minecraft/datapacks/trade_rebalance");
+    fs::create_dir_all(&pack).unwrap();
+    fs::write(
+        pack.join("pack.mcmeta"),
+        r#"{"pack":{"description":"t"},"features":{"enabled":["minecraft:trade_rebalance"]}}"#,
+    )
+    .unwrap();
+    let strings =
+        |ids: &[&str]| Tag::List(ids.iter().map(|id| Tag::String((*id).into())).collect());
+    crate::save::write_dat(
+        &f.title.saves.join("Exp").join("level.dat"),
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("LevelName", Tag::String("Exp".into())),
+                ("version", Tag::Int(19133)),
+                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                ("GameType", Tag::Int(1)),
+                (
+                    "WorldGenSettings",
+                    Tag::compound([("seed", Tag::Long(123456))]),
+                ),
+                (
+                    "enabled_features",
+                    strings(&["minecraft:vanilla", "minecraft:trade_rebalance"]),
+                ),
+                (
+                    "DataPacks",
+                    Tag::compound([
+                        ("Enabled", strings(&["vanilla", "trade_rebalance"])),
+                        ("Disabled", strings(&[])),
+                    ]),
+                ),
+            ]),
+        )]),
+    )
+    .unwrap();
+    f.select();
+    f.click("Re-Create");
+    assert!(matches!(f.title.mode, Mode::Create { .. }));
+    assert_eq!(f.click("Create New World"), Action::None);
+    assert!(matches!(f.title.mode, Mode::ConfirmCreation { .. }));
+    let labels: Vec<String> = (f.title.buttons(480.0, 262.0).into_iter())
+        .map(|b| b.label)
+        .collect();
+    assert_eq!(labels, ["Yes", "No"]);
+    assert_eq!(f.click("No"), Action::None);
+    assert!(matches!(f.title.mode, Mode::Create { .. }));
+    assert_eq!(f.click("Create New World"), Action::None);
+    let Action::Create { name, options, .. } = f.click("Yes") else {
+        panic!("Yes creates the world")
+    };
+    assert_eq!(name, "Exp");
+    assert!(options.data_packs.iter().any(|id| id == "trade_rebalance"));
+
+    // A fresh world with the same experiment is created without the question.
+    f.title.set_mode(Mode::Main);
+    f.title.enter_singleplayer();
+    f.title.create_recreated = false;
+    let mut fresh = f.title.new_world();
+    if let Mode::Create { options, .. } = &mut fresh {
+        options.data_packs = vec!["vanilla".into(), "trade_rebalance".into()];
+    }
+    f.title.set_mode(fresh);
+    assert!(matches!(f.click("Create New World"), Action::Create { .. }));
+}
+
+/// `lifecycleFromRegistries`: a fresh world whose data pack brings a world registry entry (a
+/// biome) is experimental and asks even though it was not re-created; a pack with only
+/// functions leaves the registries stable and the world is created at once.
+#[test]
+fn a_fresh_world_with_a_worldgen_data_pack_asks_before_creating_it() {
+    let mut f = Fixture::new();
+    let packs = f.root.join("new-world-packs");
+    let pack = |name: &str, file: &str| {
+        let dir = packs.join(name);
+        fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+        fs::write(dir.join("pack.mcmeta"), r#"{"pack":{"description":"t"}}"#).unwrap();
+        fs::write(dir.join(file), "{}").unwrap();
+    };
+    pack("biomes", "data/example/worldgen/biome/glade.json");
+    pack("functions", "data/example/function/hello.mcfunction");
+    let create_with = |f: &mut Fixture, pack: &str| {
+        f.title.set_mode(Mode::Main);
+        f.title.enter_singleplayer();
+        let mut fresh = f.title.new_world();
+        if let Mode::Create { options, .. } = &mut fresh {
+            options.pack_dir = Some(packs.clone());
+            options.data_packs = vec!["vanilla".into(), format!("file/{pack}")];
+        }
+        f.title.set_mode(fresh);
+        f.click("Create New World")
+    };
+    assert!(matches!(
+        create_with(&mut f, "functions"),
+        Action::Create { .. }
+    ));
+    assert_eq!(create_with(&mut f, "biomes"), Action::None);
+    assert!(matches!(f.title.mode, Mode::ConfirmCreation { .. }));
+    assert!(matches!(f.click("Yes"), Action::Create { .. }));
+}
+
+/// `WorldDimensions.bake`: creation judges the dimensions it will use, so a restored or edited
+/// preset with an extra dimension asks, while the stock Overworld, Nether and End do not.
+#[test]
+fn a_world_whose_preset_adds_a_dimension_asks_before_creating_it() {
+    let mut f = Fixture::new();
+    let create_with = |f: &mut Fixture, extra: bool| {
+        f.title.set_mode(Mode::Main);
+        f.title.enter_singleplayer();
+        let mut fresh = f.title.new_world();
+        if let Mode::Create { options, .. } = &mut fresh {
+            let mut dimensions = options.editor_dimensions().expect("default dimensions");
+            if extra {
+                let overworld = dimensions.get("minecraft:overworld").unwrap().clone();
+                let Tag::Compound(stems) = &mut dimensions else {
+                    panic!("dimensions are a compound")
+                };
+                stems.insert("example:moon".into(), overworld);
+            }
+            options.preset_dimensions = Some(dimensions);
+        }
+        f.title.set_mode(fresh);
+        f.click("Create New World")
+    };
+    assert!(matches!(create_with(&mut f, false), Action::Create { .. }));
+    assert_eq!(create_with(&mut f, true), Action::None);
+    assert!(matches!(f.title.mode, Mode::ConfirmCreation { .. }));
+}
+
+/// `REGISTRATION_INFO_CACHE`: a registry entry counts for the highest selected pack that has
+/// it, so a world pack's biome hidden under a vanilla feature pack's copy creates at once, and
+/// the same biome on top asks.
+#[test]
+fn the_highest_pack_decides_whether_a_registry_entry_is_experimental() {
+    let mut f = Fixture::new();
+    let biome = "data/example/worldgen/biome/glade.json";
+    let feature = f.root.join("data/minecraft/datapacks/trade_rebalance");
+    fs::create_dir_all(feature.join(biome).parent().unwrap()).unwrap();
+    fs::write(
+        feature.join("pack.mcmeta"),
+        r#"{"pack":{"description":"t"},"features":{"enabled":["minecraft:trade_rebalance"]}}"#,
+    )
+    .unwrap();
+    fs::write(feature.join(biome), "{}").unwrap();
+    let packs = f.root.join("new-world-packs");
+    let world_pack = packs.join("biomes");
+    fs::create_dir_all(world_pack.join(biome).parent().unwrap()).unwrap();
+    fs::write(
+        world_pack.join("pack.mcmeta"),
+        r#"{"pack":{"description":"t"}}"#,
+    )
+    .unwrap();
+    fs::write(world_pack.join(biome), "{}").unwrap();
+    let create_with = |f: &mut Fixture, order: [&str; 3]| {
+        f.title.set_mode(Mode::Main);
+        f.title.enter_singleplayer();
+        let mut fresh = f.title.new_world();
+        if let Mode::Create { options, .. } = &mut fresh {
+            options.pack_dir = Some(packs.clone());
+            options.data_packs = order.iter().map(|id| (*id).to_string()).collect();
+        }
+        f.title.set_mode(fresh);
+        f.click("Create New World")
+    };
+    assert!(matches!(
+        create_with(&mut f, ["vanilla", "file/biomes", "trade_rebalance"]),
+        Action::Create { .. }
+    ));
+    assert_eq!(
+        create_with(&mut f, ["vanilla", "trade_rebalance", "file/biomes"]),
+        Action::None
+    );
+    assert!(matches!(f.title.mode, Mode::ConfirmCreation { .. }));
 }
 
 #[test]
@@ -2342,19 +2740,62 @@ fn optimizing_without_a_backup_upgrades_chunks_and_returns_to_the_list() {
 }
 
 #[test]
+fn optimize_refuses_a_world_locked_after_selection() {
+    for action in ["Create Backup and Optimize", "I Know What I'm Doing!"] {
+        let mut f = Fixture::new();
+        f.world("World", "World");
+        let file = old_entity_chunk(&f, "World");
+        let before = fs::read(&file).unwrap();
+        f.select();
+        f.click("Edit");
+        f.click("Optimize World");
+        let _lock = crate::save::SessionLock::acquire(&f.title.saves.join("World")).unwrap();
+        f.click(action);
+        assert!(matches!(f.title.mode, Mode::Error { .. }));
+        assert!(f.title.backup.is_none());
+        assert!(f.title.optimize.is_none());
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+}
+
+#[test]
 fn optimizing_after_a_backup_starts_when_the_backup_is_done() {
     let mut f = Fixture::new();
     f.world("World", "World");
     let file = old_entity_chunk(&f, "World");
+    let before = fs::read(&file).unwrap();
     f.select();
     f.click("Edit");
     f.click("Optimize World");
     f.click("Create Backup and Optimize");
     assert!(matches!(f.title.mode, Mode::Backup { .. }));
+    let dir = f.title.saves.join("World");
+    assert!(crate::save::SessionLock::is_locked(&dir));
     f.finish_backup();
     assert!(matches!(f.title.mode, Mode::Optimize { .. }));
-    assert!(f.title.pending_toast.is_some());
+    assert!(crate::save::SessionLock::is_locked(&dir));
+    assert!(matches!(
+        f.title.pending_toast,
+        Some(WorldToast::Created { .. })
+    ));
+    let archive = fs::read_dir(f.root.join("backups"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut zip = zip::ZipArchive::new(fs::File::open(archive).unwrap()).unwrap();
+    let mut saved = Vec::new();
+    std::io::Read::read_to_end(
+        &mut zip
+            .by_name("World/dimensions/minecraft/overworld/entities/r.0.0.mca")
+            .unwrap(),
+        &mut saved,
+    )
+    .unwrap();
+    assert_eq!(saved, before);
     wait_while_optimizing(&mut f);
+    assert!(!crate::save::SessionLock::is_locked(&dir));
     assert_eq!(chunk_version(&file), horizon_world::DATA_VERSION);
 }
 
@@ -2371,6 +2812,9 @@ fn cancel_stops_the_optimization() {
     f.click("Cancel");
     assert!(matches!(f.title.mode, Mode::Select { .. }));
     assert!(f.title.optimize.is_none());
+    assert!(!crate::save::SessionLock::is_locked(
+        &f.title.saves.join("World")
+    ));
 }
 
 #[test]
@@ -2429,6 +2873,7 @@ fn a_button_label_wider_than_its_button_stays_inside_it() {
         y: 40.0,
         w: 100.0,
         label: "Create Backup and Load the World Anyway".into(),
+        label_key: None,
         enabled: true,
         id: 40,
         agent_id: None,
@@ -2646,6 +3091,7 @@ mod text_and_icon {
             y: 40.0,
             w: 150.0,
             label: label.into(),
+            label_key: None,
             enabled: true,
             id: 0,
             agent_id: None,
@@ -2852,7 +3298,9 @@ fn the_multiplayer_screens_have_their_own_ids() {
             reason: Text::empty(),
             retry: None,
             lines: std::cell::Cell::new(1),
-            to_title: false,
+            back: crate::multiplayer::DisconnectBack::ServerList,
+            report: None,
+            bug_report: None,
         }
         .id(),
         "disconnected"
@@ -3048,6 +3496,111 @@ fn cancelling_a_realms_new_world_returns_to_the_realm() {
     ));
     let _ = fs::remove_dir_all(&f.root);
 }
+
+fn realms_create_request() -> crate::realms::CreateWorldRequest {
+    crate::realms::CreateWorldRequest {
+        server: crate::realms::client::RealmServer::default(),
+        slot: 1,
+        kind: crate::realms::ResetKind::Empty,
+        creation: None,
+    }
+}
+
+/// A gated transition a mod vetoes (`Cancel`) keeps the screen asking: the
+/// settlement drops the requested Realms screen, so neither the request nor
+/// the Create form's temp pack folder may be consumed before admission.
+#[test]
+fn a_vetoed_realms_cancel_keeps_the_request_and_the_create_form() {
+    let mut f = Fixture::new();
+    let pack_dir = f.root.join("temp-data-packs");
+    fs::create_dir_all(&pack_dir).unwrap();
+    f.title.mode = Mode::Create {
+        name: "New World".into(),
+        seed: String::new(),
+        creative: false,
+        focus: 0,
+        options: WorldOptions {
+            pack_dir: Some(pack_dir.clone()),
+            ..WorldOptions::default()
+        },
+    };
+    f.title.realms_create = Some(realms_create_request());
+    f.title.gated = true;
+    f.title.cancel_create();
+    assert!(matches!(f.title.mode, Mode::Create { .. }));
+    let (_, pending) = f.title.take_requested().expect("cancel is asked for");
+    f.title.reject_requested(pending);
+    assert_eq!(f.title.realms_create.as_ref().unwrap().slot, 1);
+    assert!(
+        pack_dir.exists(),
+        "the form's temp folder survives the veto"
+    );
+    // Asked again and admitted, the cancel runs as before.
+    f.title.gated = false;
+    f.title.cancel_create();
+    assert!(f.title.realms_create.is_none());
+    assert!(!pack_dir.exists());
+    assert!(matches!(f.title.mode, Mode::Realms(_)));
+    let _ = fs::remove_dir_all(&f.root);
+}
+
+/// Same for the upload: no worker starts (no Realms screen, no error
+/// subscreen) until Realms opens, and the request survives the veto.
+#[test]
+fn a_vetoed_realms_upload_keeps_the_request_and_starts_no_worker() {
+    let mut f = Fixture::new();
+    f.title.mode = Mode::Create {
+        name: "New World".into(),
+        seed: String::new(),
+        creative: false,
+        focus: 0,
+        options: WorldOptions::default(),
+    };
+    f.title.realms_create = Some(realms_create_request());
+    f.title.gated = true;
+    assert!(matches!(f.title.create_or_upload(), Action::None));
+    assert!(matches!(f.title.mode, Mode::Create { .. }));
+    let (_, pending) = f.title.take_requested().expect("Realms is asked for");
+    f.title.reject_requested(pending);
+    assert_eq!(f.title.realms_create.as_ref().unwrap().slot, 1);
+    // Admitted, the upload runs (and fails without a session, as above).
+    f.title.gated = false;
+    assert!(matches!(f.title.create_or_upload(), Action::None));
+    assert!(f.title.realms_create.is_none());
+    assert!(matches!(f.title.mode, Mode::Realms(_)));
+    let _ = fs::remove_dir_all(&f.root);
+}
+
+/// The other direction: the tile's request is installed only once Create
+/// opens, so a vetoed Realms -> Create transition leaves a later local
+/// creation local.
+#[test]
+fn a_vetoed_realms_create_transition_installs_no_request() {
+    let mut f = Fixture::new();
+    f.title.create_return_to_main = true;
+    f.title.gated = true;
+    let world = f.title.new_world();
+    f.title.set_mode_with_pending(
+        world,
+        Some(PendingRealmsCreate::Install(realms_create_request())),
+    );
+    assert!(matches!(f.title.mode, Mode::Main));
+    let (_, pending) = f.title.take_requested().expect("Create is asked for");
+    f.title.reject_requested(pending);
+    assert!(f.title.realms_create.is_none());
+    assert!(f.title.create_return_to_main);
+    // Admitted (ungated), Create opens with the request installed.
+    f.title.gated = false;
+    let world = f.title.new_world();
+    f.title.set_mode_with_pending(
+        world,
+        Some(PendingRealmsCreate::Install(realms_create_request())),
+    );
+    assert!(matches!(f.title.mode, Mode::Create { .. }));
+    assert_eq!(f.title.realms_create.as_ref().unwrap().slot, 1);
+    assert!(!f.title.create_return_to_main);
+    let _ = fs::remove_dir_all(&f.root);
+}
 #[cfg(test)]
 mod hidden_features {
     use super::*;
@@ -3080,5 +3633,476 @@ mod hidden_features {
             f.title.creation_packs().map(|(_, ids)| ids),
             Some(vec!["vanilla".to_owned(), "hidden".to_owned()])
         );
+    }
+}
+
+#[test]
+fn create_world_reads_the_seed_as_java_does() {
+    let mut fixture = Fixture::new();
+    fixture.title.enter_singleplayer();
+    for (typed, expected) in [
+        // Long.parseLong takes any Unicode decimal digit.
+        ("\u{ff11}\u{ff12}\u{ff13}\u{ff14}\u{ff15}", 12345),
+        ("\u{0661}\u{0662}\u{0663}", 123),
+        // String.trim strips ASCII spaces but keeps U+3000 and U+00A0, so those hash as
+        // text: "\u{3000}123".hashCode() and "123\u{a0}".hashCode().
+        (" 123 ", 123),
+        ("\u{3000}123", 366_120_498),
+        ("123\u{a0}", 1_509_550),
+    ] {
+        let Mode::Create { seed, .. } = &mut fixture.title.mode else {
+            panic!("creation")
+        };
+        *seed = typed.into();
+        let Action::Create { seed, .. } = fixture.title.create_action() else {
+            panic!("create")
+        };
+        assert_eq!(seed, Some(expected), "{typed:?}");
+    }
+}
+
+#[test]
+fn native_world_list_and_rename_use_real_metadata() {
+    let saves = tempfile::tempdir().unwrap();
+    let world = saves.path().join("native");
+    let mut level = crate::save::Level {
+        name: "Native save".into(),
+        ..Default::default()
+    };
+    level.write_new_native(&world).unwrap();
+    let guard = std::fs::read(world.join("level.dat")).unwrap();
+    let worlds = super::list_worlds(saves.path());
+    assert_eq!(worlds.len(), 1);
+    assert_eq!(worlds[0].name, "Native save");
+    assert!(!worlds[0].corrupted);
+    assert!(worlds[0].can_play());
+    let mut title = Title::new(saves.path().to_path_buf(), saves.path(), "");
+    title.begin_optimize(worlds[0].clone(), false);
+    assert!(matches!(title.mode, Mode::Error { message, return_to, .. }
+        if message.contains("native Horizon chunk storage") && matches!(*return_to, Mode::Main)));
+    super::world_management::rename(saves.path(), "native", "Renamed").unwrap();
+    assert_eq!(super::list_worlds(saves.path())[0].name, "Renamed");
+    assert_eq!(std::fs::read(world.join("level.dat")).unwrap(), guard);
+    assert!(!world.join("level.dat_old").exists());
+}
+
+#[test]
+fn native_world_conversion_journal_refuses_title_open() {
+    let saves = tempfile::tempdir().unwrap();
+    let world = saves.path().join("converting");
+    let mut level = crate::save::Level {
+        name: "Converting world".into(),
+        ..Default::default()
+    };
+    level.write(&world).unwrap();
+    std::fs::write(world.join(crate::save::CONVERT_JOURNAL), b"native\n").unwrap();
+
+    let mut title = super::Title::new(saves.path().to_path_buf(), saves.path(), "");
+    assert!(title.open_recover("converting"));
+    assert!(matches!(
+        &title.mode,
+        super::Mode::Error { message, .. } if message.contains("re-run the conversion")
+    ));
+
+    let entry = super::list_worlds(saves.path()).pop().unwrap();
+    let action = title.play(entry);
+    assert!(matches!(action, super::Action::None));
+    assert!(matches!(
+        &title.mode,
+        super::Mode::Error { message, .. } if message.contains("re-run the conversion")
+    ));
+}
+
+#[test]
+fn conversion_journal_refuses_world_backup_rename_and_icon_reset() {
+    let saves = tempfile::tempdir().unwrap();
+    let world = saves.path().join("converting");
+    let mut level = crate::save::Level {
+        name: "Converting world".into(),
+        ..Default::default()
+    };
+    level.write(&world).unwrap();
+    let before_level = std::fs::read(world.join("level.dat")).unwrap();
+    std::fs::write(world.join("icon.png"), b"png").unwrap();
+    std::fs::write(world.join(crate::save::CONVERT_JOURNAL), b"native\n").unwrap();
+
+    let backup_err = super::world_management::backup(saves.path(), "converting")
+        .unwrap_err()
+        .to_string();
+    assert!(backup_err.contains("re-run the conversion"), "{backup_err}");
+    assert!(!super::world_management::backups_path(saves.path()).exists());
+
+    let rename_err = super::world_management::rename(saves.path(), "converting", "Renamed")
+        .unwrap_err()
+        .to_string();
+    assert!(rename_err.contains("re-run the conversion"), "{rename_err}");
+    assert_eq!(
+        std::fs::read(world.join("level.dat")).unwrap(),
+        before_level
+    );
+
+    let icon_err = super::world_management::reset_icon(saves.path(), "converting")
+        .unwrap_err()
+        .to_string();
+    assert!(icon_err.contains("re-run the conversion"), "{icon_err}");
+    assert_eq!(std::fs::read(world.join("icon.png")).unwrap(), b"png");
+
+    let _lock = crate::save::SessionLock::acquire(&world).unwrap();
+    for error in [
+        super::world_management::backup(saves.path(), "converting").unwrap_err(),
+        super::world_management::rename(saves.path(), "converting", "Renamed").unwrap_err(),
+        super::world_management::reset_icon(saves.path(), "converting").unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("already open"), "{error}");
+    }
+}
+
+#[test]
+fn native_world_optimize_is_refused_before_its_backup() {
+    let mut f = Fixture::new();
+    crate::save::Level {
+        name: "Native".into(),
+        ..Default::default()
+    }
+    .write_new_native(&f.title.saves.join("Native"))
+    .unwrap();
+    f.select();
+    f.click("Edit");
+    f.click("Optimize World");
+    f.click("Create Backup and Optimize");
+    assert!(matches!(&f.title.mode, Mode::Error { message, .. }
+        if message.contains("native Horizon chunk storage")));
+    assert!(f.title.backup.is_none());
+    assert!(f.title.optimize_after_backup.is_none());
+}
+
+#[test]
+fn direct_open_of_a_corrupted_native_world_shows_whole_world_backup_guidance() {
+    let saves = tempfile::tempdir().unwrap();
+    let world = saves.path().join("native");
+    crate::save::Level::default()
+        .write_new_native(&world)
+        .unwrap();
+    std::fs::write(world.join(crate::save::NATIVE_LEVEL), b"not gzip").unwrap();
+    let mut title = Title::new(saves.path().to_path_buf(), saves.path(), "");
+    assert!(title.open_recover("native"));
+    assert!(matches!(&title.mode, Mode::Error { message, .. }
+        if message.contains("Restore a whole-world backup")));
+}
+
+#[test]
+fn corrupted_native_world_shows_whole_world_backup_guidance() {
+    let saves = tempfile::tempdir().unwrap();
+    let world = saves.path().join("native");
+    crate::save::Level::default()
+        .write_new_native(&world)
+        .unwrap();
+    std::fs::write(world.join(crate::save::NATIVE_LEVEL), b"not gzip").unwrap();
+    let worlds = super::list_worlds(saves.path());
+    assert_eq!(worlds.len(), 1);
+    assert!(worlds[0].corrupted);
+    let mut title = Title::new(saves.path().to_path_buf(), saves.path(), "");
+    let _ = title.play_from(worlds[0].clone(), Mode::Main);
+    assert!(matches!(title.mode, Mode::Error { message, .. }
+        if message.contains("Restore a whole-world backup")));
+}
+
+#[test]
+fn open_refusal_names_refused_worlds_but_not_ones_the_recovery_screen_takes() {
+    let saves = tempfile::tempdir().unwrap();
+    let anvil = |name: &str| {
+        let mut level = crate::save::Level {
+            name: name.into(),
+            ..Default::default()
+        };
+        level.write(&saves.path().join(name)).unwrap();
+    };
+    anvil("fine");
+    anvil("broken");
+    std::fs::write(saves.path().join("broken/level.dat"), b"truncated").unwrap();
+    anvil("converting");
+    std::fs::write(
+        saves
+            .path()
+            .join("converting")
+            .join(crate::save::CONVERT_JOURNAL),
+        b"native\n",
+    )
+    .unwrap();
+    let native = saves.path().join("native");
+    crate::save::Level::default()
+        .write_new_native(&native)
+        .unwrap();
+    std::fs::write(native.join(crate::save::NATIVE_LEVEL), b"not gzip").unwrap();
+
+    let title = Title::new(saves.path().to_path_buf(), saves.path(), "");
+    assert_eq!(title.open_refusal("fine"), None);
+    assert_eq!(title.open_refusal("broken"), None);
+    assert!(
+        title
+            .open_refusal("converting")
+            .is_some_and(|why| why.contains("re-run the conversion"))
+    );
+    assert!(
+        title
+            .open_refusal("native")
+            .is_some_and(|why| why.contains("Restore a whole-world backup"))
+    );
+}
+
+/// A world opened by its path (a dedicated server's `level-name`, a world named on the command
+/// line) is refused when it holds a link, as one opened from the list is; as vanilla's
+/// `validateDirectory(levelPath, true)`, the world folder itself may be a link to a clean folder,
+/// and a world not made yet passes.
+#[cfg(unix)]
+#[test]
+fn a_world_opened_by_path_holding_a_link_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path().join("world");
+    fs::create_dir_all(world.join("region")).unwrap();
+    fs::write(dir.path().join("outside"), b"keep").unwrap();
+    assert!(world_management::validate_world_folder(&world).is_ok());
+    assert!(world_management::validate_world_folder(&dir.path().join("new")).is_ok());
+    std::os::unix::fs::symlink(&world, dir.path().join("linked")).unwrap();
+    assert!(world_management::validate_world_folder(&dir.path().join("linked")).is_ok());
+
+    std::os::unix::fs::symlink(dir.path().join("outside"), world.join("region/r.0.0.mca")).unwrap();
+    let why = world_management::validate_world_folder(&world)
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("Found forbidden symlinks"), "{why}");
+    assert!(world_management::validate_world_folder(&dir.path().join("linked")).is_err());
+}
+
+/// A world folder stamped `version` in its level.dat (`OptimizeWorldScreen.create` tests).
+fn optimize_world(f: &Fixture, folder: &str, version: i32) {
+    crate::save::write_dat(
+        &f.title.saves.join(folder).join("level.dat"),
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("LevelName", Tag::String(folder.into())),
+                ("version", Tag::Int(19133)),
+                ("DataVersion", Tag::Int(version)),
+                ("GameType", Tag::Int(1)),
+                (
+                    "WorldGenSettings",
+                    Tag::compound([("seed", Tag::Long(123456))]),
+                ),
+                (
+                    "Version",
+                    Tag::compound([("Name", Tag::String("26.3".into()))]),
+                ),
+            ]),
+        )]),
+    )
+    .unwrap();
+}
+fn optimize_entry(folder: &str) -> WorldEntry {
+    WorldEntry {
+        folder: folder.to_owned(),
+        name: folder.to_owned(),
+        game_mode: 1,
+        hardcore: false,
+        modified: std::time::SystemTime::now(),
+        commands: true,
+        version: String::new(),
+        locked: false,
+        corrupted: false,
+        incompatible: None,
+        file_fixing: false,
+        downgrade: false,
+        experimental: false,
+        manual_conversion: false,
+    }
+}
+fn saved_version(f: &Fixture, folder: &str) -> i32 {
+    let root = crate::save::read_dat(&f.title.saves.join(folder).join("level.dat")).unwrap();
+    horizon_world::datafix::files::data_version(root.get("Data").unwrap(), -1)
+}
+
+#[test]
+fn optimize_stamps_level_data_when_the_run_opens() {
+    let mut f = Fixture::new();
+    let old = horizon_world::DATA_VERSION - 1;
+    optimize_world(&f, "World", old);
+    f.title.begin_optimize(optimize_entry("World"), false);
+    assert!(matches!(f.title.mode, Mode::Optimize { .. }));
+    assert_eq!(
+        saved_version(&f, "World"),
+        horizon_world::DATA_VERSION,
+        "level.dat is stamped at create, before the upgrader finishes"
+    );
+    f.title.end_optimize(false);
+}
+
+#[test]
+fn optimize_refuses_a_world_whose_enabled_pack_stems_do_not_load() {
+    let mut f = Fixture::new();
+    let old = horizon_world::DATA_VERSION - 1;
+    optimize_world(&f, "World", old);
+    let pack = f.title.saves.join("World/datapacks/broken");
+    fs::create_dir_all(pack.join("data/minecraft/dimension")).unwrap();
+    fs::write(
+        pack.join("pack.mcmeta"),
+        format!(
+            r#"{{"pack":{{"pack_format":{},"description":"broken"}}}}"#,
+            horizon_core::version::DATA_PACK_FORMAT.0
+        ),
+    )
+    .unwrap();
+    fs::write(
+        pack.join("data/minecraft/dimension/broken.json"),
+        "{ not json",
+    )
+    .unwrap();
+    f.title.begin_optimize(optimize_entry("World"), false);
+    assert!(matches!(f.title.mode, Mode::Main));
+    assert_eq!(
+        saved_version(&f, "World"),
+        old,
+        "a refused optimize does not stamp"
+    );
+}
+
+#[test]
+fn init_children_lists_title_controls_in_order_and_removals_hide_them_until_reinit() {
+    let mut f = Fixture::new();
+    let atlas = HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
+        std::path::Path::new("/nonexistent/horizon-test-assets").to_owned(),
+    ))
+    .unwrap();
+    let probe = HudBatch::scratch([640, 480]);
+    let (w, h) = (probe.width, probe.height);
+
+    let children = f.title.init_children(w, h, &atlas);
+    let ids: Vec<&str> = children.iter().map(|c| c.id.as_str()).collect();
+    let labels: Vec<&str> = children.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "singleplayer",
+            "multiplayer",
+            "minecraft-realms",
+            "friends",
+            "language",
+            "accessibility-settings",
+            "options",
+            "quit-game",
+            "not-affiliated-with-mojang-or-microsoft",
+        ]
+    );
+    assert_eq!(
+        labels,
+        [
+            "menu.singleplayer",
+            "menu.multiplayer",
+            "menu.online",
+            "gui.friends.open",
+            "options.language",
+            "options.accessibility",
+            "menu.options",
+            "menu.quit",
+            "horizon.title.not_affiliated",
+        ]
+    );
+
+    let options_bounds = children.iter().find(|c| c.id == "options").unwrap().bounds;
+    let quit_bounds = children
+        .iter()
+        .find(|c| c.id == "quit-game")
+        .unwrap()
+        .bounds;
+    let notice_bounds = children
+        .iter()
+        .find(|c| c.id == Title::NOTICE_CHILD_ID)
+        .unwrap()
+        .bounds;
+
+    let draw_widgets = |title: &mut Title| {
+        let saved = crate::widgets::take();
+        let mut batch = HudBatch::scratch([640, 480]);
+        title.draw(&atlas, &mut batch, (0.0, 0.0), false, &mut |_, _| {});
+        crate::widgets::end_frame(1);
+        let drawn = crate::widgets::last();
+        crate::widgets::put(saved);
+        drawn
+    };
+
+    // Removing Options... and the bottom notice hides them from drawing and
+    // stops clicks on their bounds, while Quit Game remains drawn and clickable.
+    f.title.set_removed_children(
+        ["options".to_owned(), Title::NOTICE_CHILD_ID.to_owned()]
+            .into_iter()
+            .collect(),
+    );
+    let hidden = draw_widgets(&mut f.title);
+    assert!(!hidden.iter().any(|w| w.id == Some("options")));
+    assert!(!hidden.iter().any(|w| w.id == Some(Title::NOTICE_CHILD_ID)));
+    assert!(hidden.iter().any(|w| w.id == Some("quit-game")));
+
+    let center = |r: [f32; 4]| (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    let (ox, oy) = center(options_bounds);
+    let (qx, qy) = center(quit_bounds);
+    let (nx, ny) = center(notice_bounds);
+    assert!(matches!(f.title.click(ox, oy, (w, h)).0, Action::None));
+    assert!(matches!(f.title.click(nx, ny, (w, h)).0, Action::None));
+    assert!(matches!(f.title.click(qx, qy, (w, h)).0, Action::Quit));
+
+    f.title.set_mode(Mode::Main);
+    assert!(f.title.is_child_removed("options"));
+    f.title.clear_removed_children();
+    let restored = draw_widgets(&mut f.title);
+    assert!(restored.iter().any(|w| w.id == Some("options")));
+    assert!(
+        restored
+            .iter()
+            .any(|w| w.id == Some(Title::NOTICE_CHILD_ID))
+    );
+    assert!(matches!(f.title.click(ox, oy, (w, h)).0, Action::Options));
+    assert!(matches!(f.title.click(nx, ny, (w, h)).0, Action::Credits));
+}
+
+#[test]
+fn init_children_keeps_the_removed_play_button_hidden_after_selection() {
+    let mut f = Fixture::new();
+    let mut world = optimize_entry("Upgrade");
+    world.file_fixing = true;
+    f.title.set_mode(Mode::Select {
+        worlds: vec![world],
+        selected: None,
+    });
+    let play = f.title.buttons(640.0, 480.0).remove(0);
+    assert_eq!(play.agent_id, Some("play-selected-world"));
+    f.title
+        .set_removed_children([f.title.child_id(&play).into_owned()].into());
+    let Mode::Select { selected, .. } = &mut f.title.mode else {
+        unreachable!()
+    };
+    *selected = Some(0);
+    assert!(
+        f.title
+            .buttons(640.0, 480.0)
+            .iter()
+            .all(|b| b.id != play.id)
+    );
+}
+
+#[test]
+fn init_children_measures_the_notice_before_its_first_draw() {
+    let mut f = Fixture::new();
+    let atlas = HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
+        f.root.clone(),
+    ))
+    .unwrap();
+    f.title
+        .set_mode(Mode::BanNotice(crate::ban_notice::Notice::Skin));
+    let mut batch = HudBatch::scratch([640, 480]);
+    let children = f.title.init_children(batch.width, batch.height, &atlas);
+    assert!(children[0].bounds[0] < children[1].bounds[0]);
+    f.title
+        .draw(&atlas, &mut batch, (0.0, 0.0), false, &mut |_, _| {});
+    for (child, (x, y)) in children.iter().zip(f.title.ban_buttons.get()) {
+        assert_eq!(child.bounds, [x, y, 100.0, 20.0]);
     }
 }

@@ -7,7 +7,8 @@ use super::{Dim, Game};
 use horizon_core::geometry::Vec3;
 use horizon_core::random::RandomSource;
 pub(super) use horizon_gameplay::stats::{
-    Stats, locate_player_json, player_json, write_player_json,
+    Stats, locate_player_json, player_json, read_advancements_json, read_stats_json,
+    write_player_json,
 };
 use horizon_gameplay::stats::{namespaced, phantom_group_size};
 use std::path::PathBuf;
@@ -146,21 +147,57 @@ impl Game<'_> {
         } else {
             self.lan_acting_uuid.zip(self.lan_acting_name.clone())
         };
+        // The queued event only feeds the scoreboard's statistic criteria, which read nothing
+        // while the board has no objective: queue it only when the board has one (as
+        // `count_tick_stats`'s tick mask does), and the award's two strings are not allocated
+        // to be dropped at the turn's end. The board is read only after the listener (which
+        // may have created the first objective) and after its one-time load: an empty board
+        // before either could be an unloaded saved one (a frozen `HORIZON_STILL` start loads
+        // it on neither the guest nor the host award path), not a board without objectives.
         if let Some((player, name)) = acting {
             let award = namespaced(ty, |stat_type| {
                 self.edited_stat_award(player, &name, stat_type, key, n)
             });
             if let Some((ty, key, amount)) = award {
-                self.stats
-                    .add(ty.strip_prefix("minecraft:").unwrap_or(&ty), &key, amount);
+                self.load_scoreboard();
+                let record = !self.score.board.objectives.is_empty();
+                self.stats.add_recorded(
+                    ty.strip_prefix("minecraft:").unwrap_or(&ty),
+                    &key,
+                    amount,
+                    record,
+                );
             }
             return;
         }
-        self.stats.add(ty, key, n);
+        self.load_scoreboard();
+        let record = !self.score.board.objectives.is_empty();
+        self.stats.add_recorded(ty, key, n, record);
     }
     /// `Player.awardStat(Identifier)`: `n` more of the custom statistic `key`.
     pub(super) fn award_custom_stat(&mut self, key: &str, n: i32) {
         namespaced(key, |key| self.award_stat("custom", key, n));
+    }
+    /// `IntegratedServer.tickPaused`'s loop: while single player is paused,
+    /// every player still counts "Time with World Open" (`TOTAL_WORLD_TIME`),
+    /// through `awardStat`, so its objectives follow it. `Player.tick`'s other
+    /// counters stop with the players.
+    pub(in crate::game) fn award_paused_world_time(&mut self) {
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let conns: Vec<u32> = host
+            .hub
+            .guests
+            .iter()
+            .filter(|g| g.placed && g.participates_online())
+            .map(|g| g.conn)
+            .collect();
+        for conn in conns {
+            self.as_guest(conn, |game| {
+                game.award_custom_stat("total_world_time", 1);
+            });
+        }
     }
     /// The per-tick counters (`Player.tick`/`ServerPlayer.tick` awardStat).
     pub(super) fn tick_player_stat_counters(&mut self) {
@@ -174,19 +211,26 @@ impl Game<'_> {
             return;
         };
         let alive = !p.health.dead_or_dying();
-        let crouching = p.pose == horizon_client::pose::Pose::Crouching;
+        // ServerPlayer.doTick awards CROUCH_TIME while `isDiscrete()`, which is
+        // `isShiftKeyDown()`: the held sneak key, not the crouching pose. Sneaking
+        // to descend in flight, in water or while gliding counts; a pose forced
+        // to crouch under a low ceiling with the key up does not.
+        let discrete = p.shift_key_down;
         if !self.lan_acting_fake && !mod_api::__private::listened(mod_api::HookId::PlayerStatAward)
         {
             let mut mask = (1 << 0) | (1 << 1);
             if alive {
                 mask |= 1 << 2;
             }
-            if crouching {
+            if discrete {
                 mask |= 1 << 3;
             }
             if !sleeping {
                 mask |= 1 << 4;
             }
+            // As in `award_stat`: load the board before reading it, or a saved
+            // objective is missed until the tick's later scoreboard pass.
+            self.load_scoreboard();
             let record_events = !self.score.board.objectives.is_empty();
             self.stats.add_tick_mask(mask, record_events);
             return;
@@ -196,7 +240,7 @@ impl Game<'_> {
         if alive {
             self.award_custom_stat("time_since_death", 1);
         }
-        if crouching {
+        if discrete {
             self.award_custom_stat("sneak_time", 1);
         }
         // ServerPlayer.doTick: dead or alive, every tick out of bed.
@@ -326,12 +370,26 @@ impl Game<'_> {
         {
             return;
         }
+        // A region's game never counts the phantom spawner: its countdown is the level's, and the region is
+        // granted a pass over its players (game/runtime/global_tick.rs).
+        if self.region_id().is_some() {
+            return;
+        }
         if !self.stats.phantom_due() {
             return;
         }
         let r = &mut self.world.random;
         self.stats
             .phantom_delay((60 + r.next_int_bound(60).unwrap_or(0)) * 20);
+        if self.global_mode() {
+            self.grant_phantom_passes();
+        } else {
+            self.spawn_phantom_pass();
+        }
+    }
+    /// What `PhantomSpawner.tick` does once its countdown ran out: each player of this game who is tired under an
+    /// open night sky.
+    pub(super) fn spawn_phantom_pass(&mut self) {
         if self.sky_darken() < 5 {
             return;
         }
@@ -414,11 +472,19 @@ impl Game<'_> {
         let east = -10 + r.next_int_bound(21).unwrap_or(10);
         let south = -10 + r.next_int_bound(21).unwrap_or(10);
         let at = [pos[0] + east, pos[1] + up, pos[2] + south];
-        if !self
-            .res
-            .facts()
-            .is_air(self.world.block(at[0], at[1], at[2]))
-        {
+        // `NaturalSpawner.isValidEmptySpawnBlock(level, spawnPos, blockState,
+        // fluidState, EntityTypes.PHANTOM)`: only a full collision shape, a
+        // signal source, a non-empty fluid, `PREVENT_MOB_SPAWNING_INSIDE` or
+        // a block dangerous to a phantom refuses the cell; a torch, carpet
+        // or plant in it does not.
+        let level = self.mob_world_base(&[]);
+        if !horizon_client::mobs::spawn_rules::is_valid_empty_spawn(
+            horizon_client::mobs::Species::Phantom,
+            &level,
+            at[0],
+            at[1],
+            at[2],
+        ) {
             return;
         }
         let group =
@@ -442,6 +508,40 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// `IntegratedServer.tickPaused`: a paused tick counts Time with World
+    /// Open for every player, and its objective, but not Time Played.
+    #[test]
+    #[ignore = "daily"]
+    fn a_paused_tick_counts_world_time_for_every_player() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.load_scoreboard();
+            assert!(game.score.board.add_objective(
+                "w",
+                "minecraft.custom:minecraft.total_world_time",
+                serde_json::json!("w"),
+                horizon_client::scoreboard::RenderType::Integer,
+                false,
+                None,
+            ));
+            for conn in [12, 13] {
+                game.lan
+                    .as_mut()
+                    .unwrap()
+                    .play
+                    .insert(conn, Default::default());
+            }
+            game.award_paused_world_time();
+            game.award_paused_world_time();
+            for conn in [12, 13] {
+                let play = &game.lan.as_ref().unwrap().play[&conn];
+                assert_eq!(play.stats.get("custom", "minecraft:total_world_time"), 2);
+                assert_eq!(play.stats.get("custom", "minecraft:play_time"), 0);
+                let name = format!("guest{conn}");
+                assert_eq!(game.score.board.score(&name, "w").map(|s| s.value), Some(2));
+            }
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn fake_players_do_not_advance_phantom_rng() {

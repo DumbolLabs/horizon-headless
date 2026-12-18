@@ -2,7 +2,7 @@
 //! sitting, following and defending the owner, begging, anger and shaking
 //! off water (`Wolf`, `WolfModel`).
 use super::{
-    Mob, MobEvent, MobWorld, PlayerView, Species, Who,
+    HurtWho, Mob, MobEvent, MobWorld, PlayerView, Species, Who,
     anim::{Poses, State},
     goals::{
         Breed, Cx, Float, Goal, HurtByTarget, JUMP, LOOK, LeapAtTarget, LookAtPlayer, MOVE,
@@ -12,7 +12,7 @@ use super::{
 };
 use horizon_core::geometry::trig::Mth;
 use horizon_core::{
-    geometry::{Aabb, Axis, Vec3},
+    geometry::{Aabb, Vec3},
     random::RandomSource,
 };
 use std::f32::consts::PI;
@@ -74,11 +74,30 @@ pub fn register(m: &mut Mob) {
     g.add(6, FollowOwner::new(1.0, 10.0, 2.0));
     g.add(7, Breed::new(1.0));
     g.add(8, Stroll::avoiding_water(1.0));
-    g.add(9, Beg { food, ticks: 0 });
+    g.add(
+        9,
+        Beg {
+            food,
+            ticks: 0,
+            player: None,
+        },
+    );
     g.add(10, LookAtPlayer::new(8.0));
     g.add(10, RandomLookAround::default());
-    m.ai.targets.add(1, OwnerHurtBy { timestamp: 0 });
-    m.ai.targets.add(2, OwnerHurt { timestamp: 0 });
+    m.ai.targets.add(
+        1,
+        OwnerHurtBy {
+            timestamp: 0,
+            record: None,
+        },
+    );
+    m.ai.targets.add(
+        2,
+        OwnerHurt {
+            timestamp: 0,
+            record: None,
+        },
+    );
     m.ai.targets.add(3, HurtByTarget::new().alert());
     m.ai.targets
         .add(4, NearestTarget::player(true).when(angry_at_player));
@@ -168,6 +187,14 @@ impl NonTameTarget {
                 Who::Player => false,
                 Who::Mob(id) => w.seen(id).is_some_and(f),
             },
+            Prey::PlayerOrSpecies(list) => match who {
+                Who::Player => true,
+                Who::Mob(id) => w.seen(id).is_some_and(|s| list.contains(&s.species)),
+            },
+            Prey::InLevel(f) => match who {
+                Who::Player => false,
+                Who::Mob(id) => w.seen(id).is_some_and(|s| f(s, w)),
+            },
         }
     }
 }
@@ -199,7 +226,7 @@ impl Goal for NonTameTarget {
     }
 }
 /// `Turtle.BABY_ON_LAND_SELECTOR`: a baby turtle out of water.
-fn baby_turtle_on_land(s: &super::Seen) -> bool {
+pub(super) fn baby_turtle_on_land(s: &super::Seen) -> bool {
     s.species == Species::Turtle && s.baby && !s.in_water
 }
 /// `Wolf.PREY_SELECTOR`: sheep, rabbits and foxes.
@@ -231,14 +258,25 @@ pub fn set_tame(m: &mut Mob, tame: bool) {
         m.attrs.max_health = if tame { 40.0 } else { 8.0 };
     }
 }
-/// `TamableAnimal.getOwner`: the player the saved owner UUID names, when it
-/// is the one this mob sees; anyone else nearby is not its owner.
+/// `TamableAnimal.getOwner`: the player the saved owner UUID names, among
+/// every player this tick sees — a nearer bystander does not hide the
+/// owner. Without a tick selection (the ordinary one-player view) it is
+/// the selected player when the saved UUID names them.
 fn owner_view<'a>(m: &Mob, w: &'a MobWorld) -> Option<&'a PlayerView> {
     if !m.extra.tame {
         return None;
     }
-    let p = w.selected_player()?;
-    (m.extra.owner == Some(p.uuid)).then_some(p)
+    let owner = m.extra.owner?;
+    if let Some(selection) = w.player_selection
+        && let Some(p) = selection
+            .players()
+            .iter()
+            .find(|p| owned_by(Some(owner), p.view.uuid))
+    {
+        return Some(&p.view);
+    }
+    w.selected_player()
+        .filter(|p| owned_by(Some(owner), p.uuid))
 }
 /// The owner's position, eye height and spectator flag when tame.
 fn owner(m: &Mob, w: &MobWorld) -> Option<(Vec3, f64, bool)> {
@@ -260,67 +298,115 @@ pub fn owned_by(owner: Option<[i32; 4]>, uuid: [i32; 4]) -> bool {
 /// (`isPassenger`), on a lead or holding one's data until it is found after
 /// loading (`mayBeLeashed`), or an owner who is a spectator.
 fn unable_to_move_to_owner(m: &Mob, w: &MobWorld) -> bool {
+    movement_blocked(m) || owner_view(m, w).is_some_and(|p| p.spectator)
+}
+fn movement_blocked(m: &Mob) -> bool {
     m.extra.sitting
         || m.extra.passenger
         || m.extra.leash.is_some()
         || m.extra.leash_pending.is_some()
-        || owner_view(m, w).is_some_and(|p| p.spectator)
 }
 /// `TamableAnimal.tryToTeleportToOwner`: ten tries around the owner.
 fn teleport_to_owner(m: &mut Mob, w: &MobWorld) {
     let Some((at, _, _)) = owner(m, w) else {
         return;
     };
-    let base = [
-        at.x.floor() as i32,
-        at.y.floor() as i32,
-        at.z.floor() as i32,
-    ];
-    for _ in 0..10 {
+    let pet = PetTeleport::new(m);
+    if let Some(to) = pet.landing(w, at, teleport_offsets(m)) {
+        super::living::teleports::snap_to_with(m, to, w.section_writer.clone());
+        m.nav_stop();
+    }
+}
+
+/// Pets with a FollowOwnerGoal that can follow a player outside their local view.
+pub fn mobile_pet_owner(m: &Mob) -> Option<[i32; 4]> {
+    if !m.extra.tame
+        || m.removed
+        || !m.alive()
+        || m.no_ai
+        || movement_blocked(m)
+        || m.extra.mount.is_some()
+        || !matches!(m.species(), Species::Wolf | Species::Cat | Species::Parrot)
+    {
+        return None;
+    }
+    m.extra.owner
+}
+
+/// Draw lazily for a local owner. Across regions the pet sends the ten attempts
+/// together so only the owner's thread needs to read the destination blocks.
+pub fn teleport_offsets(m: &mut Mob) -> impl Iterator<Item = [i32; 3]> + '_ {
+    (0..10).filter_map(move |_| {
         let xd = m.random.next_int_bound(7).unwrap_or(0) - 3;
         let zd = m.random.next_int_bound(7).unwrap_or(0) - 3;
         if xd.abs() < 2 && zd.abs() < 2 {
-            continue;
+            return None;
         }
         let yd = m.random.next_int_bound(3).unwrap_or(0) - 1;
-        let p = [base[0] + xd, base[1] + yd, base[2] + zd];
-        if can_teleport_to(m, w, p) {
-            super::living::teleports::snap_to_with(
-                m,
+        Some([xd, yd, zd])
+    })
+}
+
+/// The part of a pet needed to check a landing in the owner's world.
+pub struct PetTeleport {
+    half: f64,
+    height: f64,
+    flies: bool,
+}
+
+impl PetTeleport {
+    pub fn new(m: &Mob) -> Self {
+        Self {
+            half: f64::from(m.width()) / 2.0,
+            height: f64::from(m.height()),
+            flies: m.species() == Species::Parrot,
+        }
+    }
+
+    pub fn landing(
+        &self,
+        w: &MobWorld,
+        at: Vec3,
+        offsets: impl IntoIterator<Item = [i32; 3]>,
+    ) -> Option<Vec3> {
+        let base = [
+            at.x.floor() as i32,
+            at.y.floor() as i32,
+            at.z.floor() as i32,
+        ];
+        offsets.into_iter().find_map(|[xd, yd, zd]| {
+            let p = [base[0] + xd, base[1] + yd, base[2] + zd];
+            self.can_teleport_to(w, p).then(|| {
                 Vec3::new(
                     f64::from(p[0]) + 0.5,
                     f64::from(p[1]),
                     f64::from(p[2]) + 0.5,
-                ),
-                w.section_writer.clone(),
-            );
-            m.nav_stop();
-            return;
+                )
+            })
+        })
+    }
+
+    /// `TamableAnimal.canTeleportTo`: walkable, not on leaves unless flying, no collision.
+    fn can_teleport_to(&self, w: &MobWorld, p: [i32; 3]) -> bool {
+        let below = w.facts.get(w.world.block(p[0], p[1] - 1, p[2]));
+        if !below.full_collision || (!self.flies && below.name.ends_with("_leaves")) {
+            return false;
         }
+        let here = w.facts.get(w.world.block(p[0], p[1], p[2]));
+        if here.fluid != crate::blocks::Fluid::None {
+            return false;
+        }
+        let half = self.half;
+        let (x, y, z) = (
+            f64::from(p[0]) + 0.5,
+            f64::from(p[1]),
+            f64::from(p[2]) + 0.5,
+        );
+        w.no_collision(Aabb::new(
+            Vec3::new(x - half, y, z - half),
+            Vec3::new(x + half, y + self.height, z + half),
+        ))
     }
-}
-/// `TamableAnimal.canTeleportTo`: walkable, not on leaves (unless it can
-/// fly, `Parrot.canFlyToOwner`), no collision.
-fn can_teleport_to(m: &Mob, w: &MobWorld, p: [i32; 3]) -> bool {
-    let below = w.facts.get(w.world.block(p[0], p[1] - 1, p[2]));
-    let flies = m.species() == Species::Parrot;
-    if !below.full_collision || (!flies && below.name.ends_with("_leaves")) {
-        return false;
-    }
-    let here = w.facts.get(w.world.block(p[0], p[1], p[2]));
-    if here.fluid != crate::blocks::Fluid::None {
-        return false;
-    }
-    let half = f64::from(m.width()) / 2.0;
-    let (x, y, z) = (
-        f64::from(p[0]) + 0.5,
-        f64::from(p[1]),
-        f64::from(p[2]) + 0.5,
-    );
-    w.no_collision(Aabb::new(
-        Vec3::new(x - half, y, z - half),
-        Vec3::new(x + half, y + f64::from(m.height()), z + half),
-    ))
 }
 fn owner_distance_sqr(m: &Mob, w: &MobWorld) -> Option<f64> {
     owner(m, w).map(|(at, _, _)| m.distance_sqr(at))
@@ -367,14 +453,14 @@ impl Goal for SitWhenOrdered {
         JUMP | MOVE
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if !m.extra.sitting && !m.extra.tame {
+        if !m.extra.tame {
             return false;
         }
         if m.fluids.in_water || !m.on_ground {
             return false;
         }
         match owner_distance_sqr(m, cx.w) {
-            None => true,
+            None => m.extra.sitting,
             Some(d) => {
                 let attacked = owner_view(m, cx.w).is_some_and(|p| p.hurt_by.is_some());
                 !(d < 144.0 && attacked) && m.extra.sitting
@@ -514,10 +600,41 @@ impl Goal for FollowOwner {
         }
     }
 }
+/// Whether an owner-defence goal's player or mob target is still there to
+/// attack: a player victim by the UUID the record named (the generic
+/// `Who::Player` target alone would read the selected player instead), a
+/// mob victim as before.
+fn owner_target_alive(m: &Mob, w: &MobWorld, record: Option<(HurtWho, i64)>) -> bool {
+    match record {
+        // `TargetGoal.canContinueToUse`: the target must still be attackable
+        // — alive, in survival or adventure, not on peaceful, and not an
+        // ally of the owner (the pet's team is its owner's).
+        Some((HurtWho::Player(uuid), _)) => {
+            m.ai.target == Some(Who::Player)
+                && w.difficulty.base != 0
+                && owner_view(m, w).is_some_and(|owner| {
+                    w.player_by_uuid(uuid).is_some_and(|p| {
+                        p.alive
+                            && !p.creative
+                            && !p.spectator
+                            && !p.hidden
+                            && !allied(&owner.team, &p.team)
+                    })
+                })
+        }
+        _ => {
+            m.ai.target
+                .and_then(|t| w.target_info(t))
+                .is_some_and(|t| t.alive)
+        }
+    }
+}
 /// `OwnerHurtByTargetGoal`: attack what hurt the owner.
 #[derive(Clone, Debug)]
 struct OwnerHurtBy {
     timestamp: i64,
+    /// The owner's hurt record `can_use` accepted, for `start`/`can_continue`.
+    record: Option<(HurtWho, i64)>,
 }
 impl Goal for OwnerHurtBy {
     goal_clone!();
@@ -528,23 +645,27 @@ impl Goal for OwnerHurtBy {
         if !m.extra.tame || m.extra.sitting {
             return false;
         }
-        let Some((who, at)) = owner_view(m, cx.w).and_then(|p| p.hurt_by) else {
+        let Some(record @ (who, at)) = owner_view(m, cx.w).and_then(|p| p.hurt_by) else {
             return false;
         };
-        at != self.timestamp && wants_to_attack(m, cx.w, who)
+        let accepted = at != self.timestamp && wants_to_attack(m, cx.w, who);
+        self.record = accepted.then_some(record);
+        accepted
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        m.ai.target
-            .and_then(|t| cx.w.target_info(t))
-            .is_some_and(|t| t.alive)
+        owner_target_alive(m, cx.w, self.record)
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        if let Some((who, at)) = owner_view(m, cx.w).and_then(|p| p.hurt_by) {
-            m.set_ai_target(cx.w, Some(who));
+        if let Some((who, at)) = self.record {
+            if let HurtWho::Player(uuid) = who {
+                select_hurt_player(cx.w.player_selection, uuid);
+            }
+            m.set_ai_target(cx.w, Some(who.who()));
             self.timestamp = at;
         }
     }
     fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
+        self.record = None;
         m.set_ai_target(cx.w, None);
     }
 }
@@ -552,6 +673,8 @@ impl Goal for OwnerHurtBy {
 #[derive(Clone, Debug)]
 struct OwnerHurt {
     timestamp: i64,
+    /// The owner's hurt record `can_use` accepted, for `start`/`can_continue`.
+    record: Option<(HurtWho, i64)>,
 }
 impl Goal for OwnerHurt {
     goal_clone!();
@@ -562,32 +685,116 @@ impl Goal for OwnerHurt {
         if !m.extra.tame || m.extra.sitting {
             return false;
         }
-        let Some((who, at)) = owner_view(m, cx.w).and_then(|p| p.last_hurt) else {
+        let Some(record @ (who, at)) = owner_view(m, cx.w).and_then(|p| p.last_hurt) else {
             return false;
         };
-        at != self.timestamp && wants_to_attack(m, cx.w, who)
+        let accepted = at != self.timestamp && wants_to_attack(m, cx.w, who);
+        self.record = accepted.then_some(record);
+        accepted
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        m.ai.target
-            .and_then(|t| cx.w.target_info(t))
-            .is_some_and(|t| t.alive)
+        owner_target_alive(m, cx.w, self.record)
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        if let Some((who, at)) = owner_view(m, cx.w).and_then(|p| p.last_hurt) {
-            m.set_ai_target(cx.w, Some(who));
+        if let Some((who, at)) = self.record {
+            if let HurtWho::Player(uuid) = who {
+                select_hurt_player(cx.w.player_selection, uuid);
+            }
+            m.set_ai_target(cx.w, Some(who.who()));
             self.timestamp = at;
         }
     }
     fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
+        self.record = None;
         m.set_ai_target(cx.w, None);
     }
 }
-/// `Wolf.wantsToAttack`: never creepers, ghasts, tame cats and parrots, or a
-/// tame wolf of the same owner.
-fn wants_to_attack(m: &Mob, w: &MobWorld, who: Who) -> bool {
-    let Who::Mob(id) = who else {
+/// Make the tick's selected player the victim the owner's record named, so
+/// everything downstream that acts on `Who::Player` (melee, leaps, the
+/// tick's player binding) reaches that player, not the owner or whoever
+/// was nearer. Without a tick selection there is no other player to
+/// switch to.
+fn select_hurt_player(
+    selection: Option<&super::player_selection::PlayerSelection>,
+    uuid: [i32; 4],
+) {
+    if let Some(selection) = selection
+        && let Some(player) = selection.by_uuid(uuid)
+    {
+        selection.select(player.entity_id);
+    }
+}
+/// `Wolf.wantsToAttack`, in vanilla's branch order: never creepers, ghasts
+/// or armor stands; a wolf only when untame or another owner's; a player
+/// only past the PvP/team test; a tamed `AbstractHorse` of any kind (horses,
+/// donkeys, mules, llamas and trader llamas, the undead horses, camels and
+/// camel husks); and any other tamed `TamableAnimal` (cats, parrots,
+/// nautili), whoever owns it.
+fn wants_to_attack(m: &Mob, w: &MobWorld, who: HurtWho) -> bool {
+    match who {
+        HurtWho::Mob(id) => wants_to_attack_mob(m, w, id),
+        HurtWho::Player(uuid) => wants_to_attack_player(m, w, uuid),
+    }
+}
+/// `Wolf.wantsToAttack`'s player branch: the named player, never the owner
+/// themself, alive and in survival or adventure, only past
+/// `owner.canHarmPlayer(victim)` — the `pvp` rule on and their teams
+/// allowing it (`ServerPlayer.canHarmPlayer`, `Player.canHarmPlayer`).
+/// A victim this tick does not see cannot be taken as a target here.
+fn wants_to_attack_player(m: &Mob, w: &MobWorld, uuid: [i32; 4]) -> bool {
+    let Some(owner) = owner_view(m, w) else {
         return false;
     };
+    player_victim_accepted(
+        owner,
+        w.player_by_uuid(uuid),
+        uuid,
+        w.pvp,
+        w.difficulty.base,
+    )
+}
+/// The player branch over the views alone: never the owner themself, a
+/// victim this tick sees, alive and in survival or adventure, off peaceful
+/// (`LivingEntity.canAttack` refuses a player target there), and only past
+/// `canHarmPlayer`.
+fn player_victim_accepted(
+    owner: &PlayerView,
+    victim: Option<&PlayerView>,
+    uuid: [i32; 4],
+    pvp: bool,
+    difficulty_base: u8,
+) -> bool {
+    if owner.uuid == uuid {
+        return false;
+    }
+    let Some(victim) = victim else {
+        return false;
+    };
+    difficulty_base != 0
+        && victim.alive
+        && !victim.creative
+        && !victim.spectator
+        && !victim.hidden
+        && can_harm_player(pvp, owner, victim)
+}
+/// Whether two players are on the same scoreboard team.
+fn allied(
+    a: &Option<(std::sync::Arc<str>, bool)>,
+    b: &Option<(std::sync::Arc<str>, bool)>,
+) -> bool {
+    matches!((a, b), (Some((na, _)), Some((nb, _))) if na == nb)
+}
+/// The goals ask `canAttack(target, TargetingConditions.DEFAULT)` before
+/// `wantsToAttack`, and DEFAULT refuses an allied target outright — the
+/// pet's team is its owner's (`TamableAnimal.considersEntityAsAlly`), so
+/// a player on the owner's team is never taken, friendly fire or not.
+/// Past that gate, `ServerPlayer.canHarmPlayer` asks the `pvp` rule (its
+/// team test can no longer refuse: non-allies always pass it).
+fn can_harm_player(pvp: bool, owner: &PlayerView, victim: &PlayerView) -> bool {
+    pvp && !allied(&owner.team, &victim.team)
+}
+/// `Wolf.wantsToAttack` for a mob target.
+fn wants_to_attack_mob(m: &Mob, w: &MobWorld, id: u32) -> bool {
     if id == m.id {
         return false;
     }
@@ -601,8 +808,16 @@ fn wants_to_attack(m: &Mob, w: &MobWorld, who: Who) -> bool {
     match s.species {
         Species::Creeper | Species::Ghast => false,
         Species::Wolf => !s.tame || s.owner != m.extra.owner,
-        Species::Cat | Species::Parrot => !s.tame,
-        Species::Horse | Species::Donkey | Species::Mule | Species::Llama => !s.tame,
+        Species::Cat | Species::Parrot | Species::Nautilus | Species::ZombieNautilus => !s.tame,
+        Species::Horse
+        | Species::Donkey
+        | Species::Mule
+        | Species::Llama
+        | Species::TraderLlama
+        | Species::SkeletonHorse
+        | Species::ZombieHorse
+        | Species::Camel
+        | Species::CamelHusk => !s.tame,
         _ => true,
     }
 }
@@ -611,10 +826,12 @@ fn wants_to_attack(m: &Mob, w: &MobWorld, who: Who) -> bool {
 struct Beg {
     food: std::sync::Arc<[String]>,
     ticks: i32,
+    /// `BegGoal.player`, among the level's.
+    player: Option<super::PlayerKey>,
 }
 impl Beg {
     fn interesting(&self, w: &MobWorld) -> bool {
-        let Some(p) = w.selected_player() else {
+        let Some(p) = self.player.and_then(|key| w.player_view(key)) else {
             return false;
         };
         let held = |i: &Option<std::sync::Arc<str>>| {
@@ -631,12 +848,18 @@ impl Goal for Beg {
         LOOK
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        cx.w.selected_player()
-            .is_some_and(|p| p.alive && !p.spectator && m.distance_sqr(p.position) <= 64.0)
-            && self.interesting(cx.w)
+        // `getNearestPlayer(begTargeting, wolf)`: the nearest of every player
+        // of the level (an owner or not), then whether they hold something.
+        let at = m.position;
+        self.player = cx.w.nearest_player(m, at, |m, w| {
+            w.selected_player()
+                .is_some_and(|p| p.alive && !p.spectator && m.distance_sqr(p.position) <= 64.0)
+        });
+        self.player.is_some() && self.interesting(cx.w)
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        cx.w.selected_player()
+        self.player
+            .and_then(|key| cx.w.player_view(key))
             .is_some_and(|p| p.alive && m.distance_sqr(p.position) <= 64.0)
             && self.ticks > 0
             && self.interesting(cx.w)
@@ -647,9 +870,10 @@ impl Goal for Beg {
     }
     fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
         m.extra.flag = false;
+        self.player = None;
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        if let Some(p) = cx.w.selected_player() {
+        if let Some(p) = self.player.and_then(|key| cx.w.player_view(key)) {
             let max = m.max_head_x_rot();
             m.look_at_speed([p.position.x, p.eye[1], p.position.z], 10.0, max);
         }
@@ -660,7 +884,7 @@ impl Goal for Beg {
 /// peaceful.
 fn valid_player_target(w: &MobWorld) -> bool {
     w.selected_player()
-        .is_some_and(|p| !p.creative && !p.spectator)
+        .is_some_and(|p| !p.creative && !p.spectator && !p.hidden)
         && w.difficulty.id != 0
 }
 /// `NeutralMob.stopBeingAngry`.
@@ -707,10 +931,11 @@ pub(super) fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
     let target = m.ai.target.filter(|t| {
         *t != Who::Player
             || w.selected_player()
-                .is_some_and(|p| !p.creative && !p.spectator)
+                .is_some_and(|p| !p.creative && !p.spectator && !p.hidden)
     });
     if let Some(target) = target {
         m.extra.angry_at = Some(target);
+        m.extra.angry_at_ref = None;
         // Wolf.startPersistentAngerTimer: TimeUtil.rangeOfSeconds(20, 39).
         m.extra.anger = 400 + m.random.next_int_bound(381).unwrap_or(0);
     } else if m.extra.anger > 0 {
@@ -727,7 +952,7 @@ pub(super) fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
     // joins) keeps the anger.
     if angry_at == Some(Who::Player)
         && w.selected_player()
-            .is_some_and(|p| p.creative || p.spectator || w.difficulty.id == 0)
+            .is_some_and(|p| p.creative || p.spectator || p.hidden || w.difficulty.id == 0)
     {
         stop_being_angry_with_world(m, Some(w));
     }
@@ -825,7 +1050,7 @@ fn shake_tick(m: &mut Mob, wet: bool, server: bool, events: &mut Vec<MobEvent>) 
         if m.anim.v[SHAKE] == 0.0 {
             let pitch = (m.random.next_float() - m.random.next_float()) * 0.2 + 1.0;
             if server {
-                events.push(MobEvent::Sound("entity.wolf.shake", m.center(), 0.4, pitch));
+                events.extend(m.play_sound("entity.wolf.shake", 0.4, pitch));
                 // Wolf.tick: `gameEvent(GameEvent.ENTITY_ACTION)` with the sound (a client's
                 // level hears no game events).
                 events.push(MobEvent::GameEvent {
@@ -1218,6 +1443,8 @@ impl Goal for OcelotAvoid {
     }
 }
 /// `TamableAnimal.readAdditionalSaveData`: the saved order sets the pose too.
+/// NoAI pets and retained-goal reloads keep it; goal start and stop maintain
+/// it after, and the owner standing the pet clears it explicitly.
 pub fn restore_sitting(m: &mut Mob, ordered: bool) {
     m.extra.sitting = ordered;
     m.extra.sitting_pose = ordered;
@@ -1245,7 +1472,11 @@ impl Goal for CatTempt {
             return false;
         }
         // CatTemptGoal.canScare: a selected player that is the tempter is not scared.
-        let picked = self.1.is_some() && self.1 == cx.w.selected_player().map(|p| p.uuid);
+        let tempter = self
+            .0
+            .tempting_player()
+            .and_then(|key| cx.w.player_view(key));
+        let picked = self.1.is_some() && self.1 == tempter.map(|p| p.uuid);
         let scare = self.0.can_scare;
         self.0.can_scare = scare && !picked;
         let go = self.0.can_continue(m, cx);
@@ -1262,21 +1493,24 @@ impl Goal for CatTempt {
         self.0.every_tick()
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        // Cat.tick: a wild cat being tempted begs every 100 ticks.
+        // Cat.tick: a wild cat being tempted begs every 100 ticks, through
+        // `playSound`: nothing from a silent cat.
         if m.age.is_multiple_of(100) {
-            cx.events.push(MobEvent::Sound(
-                super::finalize::variant_sound(m, "beg_for_food")
-                    .unwrap_or("entity.cat.beg_for_food"),
-                m.center(),
-                1.0,
-                1.0,
-            ));
+            let sound = super::finalize::variant_sound(m, "beg_for_food")
+                .unwrap_or("entity.cat.beg_for_food");
+            if !m.silent {
+                cx.events.push(MobEvent::Sound(sound, m.center(), 1.0, 1.0));
+            }
         }
         self.0.tick(m, cx);
         // CatTemptGoal.tick: pick the tempting player with a 1 in 600 chance a
         // tick while none is picked, else drop the pick with a 1 in 500 chance.
         if self.1.is_none() && m.random.next_int_bound(reduced(600)).unwrap_or(1) == 0 {
-            self.1 = cx.w.selected_player().map(|p| p.uuid);
+            self.1 = self
+                .0
+                .tempting_player()
+                .and_then(|key| cx.w.player_view(key))
+                .map(|p| p.uuid);
         } else if m.random.next_int_bound(reduced(500)).unwrap_or(1) == 0 {
             self.1 = None;
         }
@@ -1451,59 +1685,54 @@ impl Goal for CatRelaxOnOwner {
     }
 }
 /// `CatRelaxOnOwnerGoal.giveMorningGift`: hop to a spot within five blocks
-/// (`randomTeleport`, avoiding `#dangerous_for_teleportation`) and drop a
-/// `gameplay/cat_morning_gift` item at its feet.
+/// of the leash holder's block position while leashed, else its own
+/// (`randomTeleport`, avoiding `#cat_does_not_teleport_to`, no particles),
+/// and drop a `gameplay/cat_morning_gift` item at its feet.
 fn give_morning_gift(m: &mut Mob, cx: &mut Cx) {
     let w = cx.w;
-    let at = [
-        m.position.x.floor() as i32,
-        m.position.y.floor() as i32,
-        m.position.z.floor() as i32,
-    ];
+    // `cat.isLeashed() ? cat.getLeashHolder().blockPosition() : cat.blockPosition()`:
+    // a recorded player holder counts only as the player it was leashed to.
+    let at = m
+        .extra
+        .leash
+        .and_then(|holder| {
+            if holder == super::leash::Holder::Player
+                && !m
+                    .extra
+                    .leash_player
+                    .is_none_or(|uuid| w.selected_player().is_some_and(|p| p.uuid == uuid))
+            {
+                return None;
+            }
+            super::leash::holder_state(w, holder)
+        })
+        .map(|state| {
+            [
+                state.position.x.floor() as i32,
+                state.position.y.floor() as i32,
+                state.position.z.floor() as i32,
+            ]
+        })
+        .unwrap_or_else(|| {
+            [
+                m.position.x.floor() as i32,
+                m.position.y.floor() as i32,
+                m.position.z.floor() as i32,
+            ]
+        });
     let x = at[0] + m.random.next_int_bound(11).unwrap_or(5) - 5;
     let y = at[1] + m.random.next_int_bound(5).unwrap_or(2) - 2;
     let z = at[2] + m.random.next_int_bound(11).unwrap_or(5) - 5;
-    let tagged = |p: [i32; 3], tag| has_tag(w, p, tag);
-    let mut ground = y - 1;
-    while ground > w.world.bottom_y()
-        && !tagged([x, ground, z], "minecraft:entities_can_teleport_to")
-    {
-        ground -= 1;
-    }
-    if w.world.loaded(x, z) && ground > w.world.bottom_y() {
-        let feet = f64::from(ground + 1);
-        let half = f64::from(m.width()) / 2.0;
-        let b = Aabb::new(
-            Vec3::new(f64::from(x) - half, feet, f64::from(z) - half),
-            Vec3::new(
-                f64::from(x) + half,
-                feet + f64::from(m.height()),
-                f64::from(z) + half,
-            ),
-        );
-        let dangerous = |p| tagged(p, "minecraft:dangerous_for_teleportation");
-        let in_box = |f: &dyn Fn([i32; 3]) -> bool| {
-            (b.min(Axis::X).floor() as i32..=b.max(Axis::X).floor() as i32).any(|bx| {
-                (b.min(Axis::Y).floor() as i32..=b.max(Axis::Y).floor() as i32).any(|by| {
-                    (b.min(Axis::Z).floor() as i32..=b.max(Axis::Z).floor() as i32)
-                        .any(|bz| f([bx, by, bz]))
-                })
-            })
-        };
-        let fluids = w.fluids(b, feet);
-        if !dangerous([x, ground, z])
-            && w.no_collision(b)
-            && !(fluids.in_water || fluids.in_lava)
-            && !in_box(&dangerous)
-        {
-            super::living::teleports::snap_to_with(
-                m,
-                Vec3::new(f64::from(x), feet, f64::from(z)),
-                w.section_writer.clone(),
-            );
-            m.velocity = Vec3::ZERO;
-        }
-    }
+    // `randomTeleport` clamps the target into the world border and lands by
+    // `snapTo`, so the cat's motion stays.
+    super::living::random_teleport(
+        m,
+        w,
+        Vec3::new(f64::from(x), f64::from(y), f64::from(z)),
+        Some("minecraft:cat_does_not_teleport_to"),
+        false,
+        cx.events,
+    );
     let yaw = m.body_yaw * (PI / 180.0);
     let here = [
         m.position.x.floor() - f64::from(yaw.msin()),
@@ -1511,6 +1740,7 @@ fn give_morning_gift(m: &mut Mob, cx: &mut Cx) {
         m.position.z.floor() + f64::from(yaw.mcos()),
     ];
     cx.events.push(MobEvent::DropGift {
+        mob: m.id,
         table: "minecraft:gameplay/cat_morning_gift",
         at: here,
     });
@@ -1671,7 +1901,11 @@ pub fn cat_ai_step(m: &mut Mob, events: &mut Vec<MobEvent>) {
     if (m.extra.flag || m.extra.relax_one) && m.age.is_multiple_of(5) {
         let volume = 0.6 + 0.4 * (m.random.next_float() - m.random.next_float());
         let sound = super::finalize::variant_sound(m, "purr").unwrap_or("entity.cat.purr");
-        events.push(MobEvent::Sound(sound, m.center(), volume, 1.0));
+        // `Cat.handleLieDown`: `playSound(purr, volume, 1)`, drawn volume and
+        // all, but nothing from a silent cat.
+        if !m.silent {
+            events.push(MobEvent::Sound(sound, m.center(), volume, 1.0));
+        }
     }
 }
 /// The lying and relaxing amounts of `Cat.tick` (also a client's, from the
@@ -2038,6 +2272,154 @@ mod tests {
             eprintln!("skipped: no extracted vanilla data");
         }
     }
+    /// A stone slab thick enough that the morning-gift hop's target height
+    /// (the centre's block y plus -2..=2) always has teleportable ground
+    /// below it within the loaded chunks.
+    fn morning_gift_slab(
+        world: &mut crate::world::World,
+        registry: &horizon_world::registry::BlockRegistry,
+    ) {
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        for cx in -2..2 {
+            for cz in -2..2 {
+                world
+                    .chunks
+                    .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+            }
+        }
+        for x in -32..32 {
+            for z in -32..32 {
+                for y in 60..=63 {
+                    world.set(x, y, z, stone).unwrap();
+                }
+            }
+        }
+    }
+    fn morning_gift_events(w: &MobWorld, cat: &mut Mob) -> Vec<MobEvent> {
+        let mut fixture = crate::health::TestLevel::new(0);
+        let mut events = Vec::new();
+        let mut cx = Cx {
+            w,
+            level: &mut fixture.level(),
+            events: &mut events,
+        };
+        give_morning_gift(cat, &mut cx);
+        events
+    }
+    /// `CatRelaxOnOwnerGoal.giveMorningGift`: the hop centres on the leash
+    /// holder's block position while leashed (`getLeashHolder().blockPosition()`),
+    /// and on the cat's own block position while free. The gift drops at the
+    /// landed spot and no portal event plays (`showParticles` is false).
+    #[test]
+    #[ignore = "daily"]
+    fn a_leashed_cats_morning_gift_hop_centres_on_the_leash_holder() {
+        let ran = crate::mobs::world::with_built_test_world(&[], morning_gift_slab, |w, types| {
+            let mut held = w.clone();
+            held.player = Some(crate::mobs::world::test_player(Vec3::new(20.5, 64.0, 0.5)));
+            let holder_uuid = held.player.as_ref().unwrap().uuid;
+            let new_cat = || {
+                Mob::new(
+                    1,
+                    Arc::new(types.types["minecraft:cat"].clone()),
+                    Vec3::new(0.5, 64.0, 0.5),
+                    0.0,
+                )
+            };
+            let mut leashed = new_cat();
+            leashed.extra.leash = Some(super::super::leash::Holder::Player);
+            leashed.extra.leash_player = Some(holder_uuid);
+            let events = morning_gift_events(&held, &mut leashed);
+            assert!(
+                (15.0..=25.0).contains(&leashed.position.x)
+                    && (-5.0..=5.0).contains(&leashed.position.z),
+                "leashed hop lands within five of the holder at x=20: {:?}",
+                leashed.position
+            );
+            let gift = events.iter().find_map(|e| match e {
+                MobEvent::DropGift { mob, table, at } if *mob == 1 => Some((*table, *at)),
+                _ => None,
+            });
+            assert_eq!(
+                gift,
+                Some((
+                    "minecraft:gameplay/cat_morning_gift",
+                    [
+                        leashed.position.x.floor(),
+                        leashed.position.y.floor(),
+                        leashed.position.z.floor() + 1.0,
+                    ],
+                )),
+                "the gift drops a block ahead of the landed cat (yaw 0)"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, MobEvent::EntityEvent { event: 46, .. })),
+                "the hop shows no portal particles"
+            );
+
+            let mut free = new_cat();
+            let events = morning_gift_events(&held, &mut free);
+            assert!(
+                (-5.0..=5.0).contains(&free.position.x) && (-5.0..=5.0).contains(&free.position.z),
+                "a free cat hops within five of itself: {:?}",
+                free.position
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, MobEvent::DropGift { mob: 1, .. })),
+                "a free cat still drops its gift"
+            );
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+    /// `LivingEntity.randomTeleport` clamps the target into the world border
+    /// and `Entity.teleportTo`/`snapTo` keeps the motion, so a bordered
+    /// morning-gift hop lands at the border's edge with the cat's velocity
+    /// untouched.
+    #[test]
+    #[ignore = "daily"]
+    fn a_morning_gift_hop_keeps_the_cats_motion_inside_the_border() {
+        let border =
+            horizon_core::geometry::border::BorderGeometry::new([0.0, 0.0], 10.0, 29_999_984)
+                .unwrap();
+        let ran = crate::mobs::world::with_built_test_world(&[], morning_gift_slab, |w, types| {
+            let mut bounded = MobWorld {
+                border: Some(&border),
+                ..w.clone()
+            };
+            bounded.player = Some(crate::mobs::world::test_player(Vec3::new(20.5, 64.0, 0.5)));
+            let holder_uuid = bounded.player.as_ref().unwrap().uuid;
+            let mut cat = Mob::new(
+                1,
+                Arc::new(types.types["minecraft:cat"].clone()),
+                Vec3::new(0.5, 64.0, 0.5),
+                0.0,
+            );
+            cat.extra.leash = Some(super::super::leash::Holder::Player);
+            cat.extra.leash_player = Some(holder_uuid);
+            let motion = Vec3::new(0.3, -0.2, 0.1);
+            cat.velocity = motion;
+            let events = morning_gift_events(&bounded, &mut cat);
+            assert_eq!(cat.velocity, motion, "snapTo keeps the motion");
+            // Mth.clamp to [min, max - 1.0E-5F] on x and z.
+            let edge = 5.0 - f64::from(1.0e-5_f32);
+            assert_eq!(cat.position.x, edge, "the target clamped to the border");
+            assert!(
+                (-5.0..=5.0).contains(&cat.position.z),
+                "z stays inside the border: {:?}",
+                cat.position
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, MobEvent::EntityEvent { event: 46, .. })),
+                "the hop shows no portal particles"
+            );
+        });
+        assert!(ran, "vanilla data is missing");
+    }
     /// `SitWhenOrderedToGoal.start` only stops and sits: a wolf begging for the
     /// bone its owner holds keeps its head tilt (`BegGoal` owns it).
     #[test]
@@ -2326,6 +2708,57 @@ mod tests {
         }
     }
 
+    /// `BegGoal.canUse`: `getNearestPlayer` over every player of the level, so
+    /// a player holding a bone makes the wolf beg though the tick started
+    /// with another one, out of range.
+    #[test]
+    #[ignore = "daily"]
+    fn a_wolf_begs_at_any_player_holding_a_bone() {
+        use crate::mobs::goals::Cx;
+        use crate::mobs::player_selection::{PlayerSelection, TickPlayer};
+        use crate::mobs::world::{test_player, with_test_world};
+        let far = test_player(Vec3::new(20.5, 64.0, 0.5));
+        let mut near = test_player(Vec3::new(2.5, 64.0, 0.5));
+        near.main_hand = Some("minecraft:bone".into());
+        let selection = PlayerSelection::new(
+            vec![
+                TickPlayer {
+                    entity_id: 100,
+                    connection: None,
+                    view: far.clone(),
+                },
+                TickPlayer {
+                    entity_id: 200,
+                    connection: Some(7),
+                    view: near,
+                },
+            ],
+            Some(100),
+        )
+        .unwrap();
+        assert!(with_test_world(&[], |w, _| {
+            let mut world = w.clone();
+            world.player = Some(far);
+            world.player_selection = Some(&selection);
+            let mut kind = (*kind()).clone();
+            kind.species = Species::Wolf;
+            let mut m = Mob::new(1, Arc::new(kind), Vec3::new(0.5, 64.0, 0.5), 0.0);
+            let mut goal = super::Beg {
+                food: Arc::from(vec!["minecraft:bone".to_string()]),
+                ticks: 0,
+                player: None,
+            };
+            let mut lr = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: &world,
+                level: &mut lr.level(),
+                events: &mut events,
+            };
+            assert!(goal.can_use(&mut m, &mut cx));
+        }));
+    }
+
     /// `BegGoal` finds its player with `TargetingConditions.forNonCombat()`,
     /// which never picks a spectator or a dead player.
     #[test]
@@ -2349,6 +2782,7 @@ mod tests {
                     super::Beg {
                         food: Arc::from(vec!["minecraft:bone".to_string()]),
                         ticks: 0,
+                        player: None,
                     },
                 );
                 let mut lr = crate::health::TestLevel::new(0);
@@ -2405,12 +2839,18 @@ mod tests {
                     ..world
                 };
                 let mut p = p;
-                p.hurt_by = Some((Who::Mob(2), 5));
+                p.hurt_by = Some((HurtWho::Mob(2), 5));
                 let world = crate::mobs::MobWorld {
                     player: Some(p),
                     ..world
                 };
-                wolf.ai.targets.add(1, OwnerHurtBy { timestamp: 0 });
+                wolf.ai.targets.add(
+                    1,
+                    OwnerHurtBy {
+                        timestamp: 0,
+                        record: None,
+                    },
+                );
                 let mut lr = TestLevel::new(0);
                 let mut events = Vec::new();
                 let mut cx = Cx {
@@ -2430,6 +2870,84 @@ mod tests {
             outcomes,
             vec![true, false],
             "an alive attacker is avenged; a dead one is not"
+        );
+    }
+    /// `Wolf.wantsToAttack` refuses a tamed `AbstractHorse` of every kind
+    /// (undead horses, camels and trader llamas included) and any other
+    /// tamed `TamableAnimal` (nautili here), but not an untamed one.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pet_leaves_tamed_horses_and_tamable_animals_alone() {
+        use crate::health::TestLevel;
+        use crate::mobs::goals::Cx;
+        use crate::mobs::world::{test_player, with_test_world};
+        let cases = [
+            (Species::SkeletonHorse, true, false),
+            (Species::ZombieHorse, true, false),
+            (Species::SkeletonHorse, false, true),
+            (Species::Horse, true, false),
+            (Species::Camel, true, false),
+            (Species::CamelHusk, true, false),
+            (Species::TraderLlama, true, false),
+            (Species::Nautilus, true, false),
+            (Species::Nautilus, false, true),
+            (Species::ZombieNautilus, true, false),
+        ];
+        let mut outcomes = Vec::new();
+        if !with_test_world(&[], |w, _| {
+            for (species, tame, _) in cases {
+                let mut world = w.clone();
+                let p = test_player(Vec3::new(1.5, 64.0, 0.5));
+                world.player = Some(p.clone());
+                let mut wolf_kind = (*kind()).clone();
+                wolf_kind.species = Species::Wolf;
+                let mut wolf = Mob::new(1, Arc::new(wolf_kind), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                wolf.extra.tame = true;
+                wolf.extra.owner = Some(p.uuid);
+                let mut horse_kind = (*kind()).clone();
+                horse_kind.species = species;
+                let mut horse = Mob::new(2, Arc::new(horse_kind), Vec3::new(2.5, 64.0, 0.5), 0.0);
+                horse.extra.tame = tame;
+                let seen = [horse.seen(None, &crate::items::Items::empty())];
+                let world = crate::mobs::MobWorld {
+                    others: &seen,
+                    ..world
+                };
+                let mut p = p;
+                p.hurt_by = Some((HurtWho::Mob(2), 5));
+                let world = crate::mobs::MobWorld {
+                    player: Some(p),
+                    ..world
+                };
+                wolf.ai.targets.add(
+                    1,
+                    OwnerHurtBy {
+                        timestamp: 0,
+                        record: None,
+                    },
+                );
+                let mut lr = TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w: &world,
+                    level: &mut lr.level(),
+                    events: &mut events,
+                };
+                let mut goals = std::mem::take(&mut wolf.ai.targets);
+                goals.tick(&mut wolf, &mut cx);
+                outcomes.push(goals.is_running("OwnerHurtBy"));
+                wolf.ai.targets = goals;
+            }
+        }) {
+            return;
+        }
+        assert_eq!(
+            outcomes,
+            cases
+                .iter()
+                .map(|&(_, _, avenged)| avenged)
+                .collect::<Vec<_>>(),
+            "a tamed AbstractHorse or TamableAnimal is not avenged on; an untamed one is"
         );
     }
     /// `Cat.CatAvoidEntityGoal.canContinueToUse` is `!cat.isTame()
@@ -2601,6 +3119,82 @@ mod cat_tempt_tests {
             outcomes,
             Some((true, false)),
             "a wild cat is tempted; once tamed the same goal must stop"
+        );
+    }
+
+    /// `CatTemptGoal.canScare` asks whether the tempter (`this.player` of the
+    /// inner `TemptGoal`) is the picked player, not the tick's player: with A
+    /// selected and B holding the fish, a pick of B is not scared off when B
+    /// moves.
+    #[test]
+    #[ignore = "daily"]
+    fn a_cat_picked_tempter_is_not_scared_off_when_they_move() {
+        use crate::mobs::player_selection::{PlayerSelection, TickPlayer};
+        let mut outcomes = None;
+        let ran = with_test_world(&[], |w, types| {
+            let kind = Arc::new(types.types["minecraft:cat"].clone());
+            let food = kind.food.clone();
+            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            let mut a = test_player(Vec3::new(1.5, 64.0, 0.5));
+            a.uuid = [0, 0, 0, 1];
+            let make = |b_x: f64| {
+                let mut b = test_player(Vec3::new(b_x, 64.0, 0.5));
+                b.uuid = [0, 0, 0, 2];
+                b.main_hand = Some("minecraft:cod".into());
+                PlayerSelection::new(
+                    vec![
+                        TickPlayer {
+                            entity_id: 100,
+                            connection: None,
+                            view: a.clone(),
+                        },
+                        TickPlayer {
+                            entity_id: 200,
+                            connection: Some(7),
+                            view: b,
+                        },
+                    ],
+                    Some(100),
+                )
+                .unwrap()
+            };
+            let first = make(3.5);
+            let mut world = w.clone();
+            world.player = Some(a.clone());
+            world.player_identity = Some(([0, 0, 0, 1], 100));
+            world.player_selection = Some(&first);
+            let mut goal = CatTempt(
+                super::super::goals::Tempt::new(0.6, food, true),
+                Some([0, 0, 0, 2]),
+            );
+            let mut fixture = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: &world,
+                level: &mut fixture.level(),
+                events: &mut events,
+            };
+            assert!(goal.can_use(&mut m, &mut cx), "B tempts the cat");
+            goal.start(&mut m, &mut cx);
+            let second = make(4.5);
+            let mut world2 = w.clone();
+            world2.player = Some(a);
+            world2.player_identity = Some(([0, 0, 0, 1], 100));
+            world2.player_selection = Some(&second);
+            let mut cx2 = Cx {
+                w: &world2,
+                level: &mut fixture.level(),
+                events: &mut events,
+            };
+            outcomes = Some(goal.can_continue(&mut m, &mut cx2));
+        });
+        if !ran {
+            return;
+        }
+        assert_eq!(
+            outcomes,
+            Some(true),
+            "the picked tempter moving does not scare the cat off"
         );
     }
 }
@@ -2902,3 +3496,335 @@ mod texture_table_tests {
 #[cfg(test)]
 #[path = "wolf_whine_tests.rs"]
 mod wolf_whine_tests;
+
+#[cfg(test)]
+mod owner_hurt_player_tests {
+    use super::*;
+    use crate::mobs::player_selection::{PlayerSelection, TickPlayer};
+    use crate::mobs::world::{test_player, with_test_world};
+    use std::sync::Arc;
+
+    const OWNER: [i32; 4] = [1, 0, 0, 0];
+    const VICTIM: [i32; 4] = [2, 0, 0, 0];
+    const BYSTANDER: [i32; 4] = [3, 0, 0, 0];
+
+    fn view(uuid: [i32; 4], x: f64, team: Option<(&str, bool)>) -> PlayerView {
+        let mut p = test_player(Vec3::new(x, 64.0, 0.5));
+        p.uuid = uuid;
+        p.team = team.map(|(name, fire)| (Arc::from(name), fire));
+        p
+    }
+
+    /// The player branch itself, over views alone: `pvp` off, peaceful, an
+    /// ally (friendly fire or not — DEFAULT targeting refuses allies
+    /// before `canHarmPlayer` is asked), an unseen, creative, spectator or
+    /// dead victim, and the owner themself are all refused; anyone else
+    /// the owner may harm is accepted.
+    #[test]
+    fn only_a_player_the_owner_may_harm_is_accepted() {
+        let owner = view(OWNER, 0.0, Some(("red", false)));
+        let victim = view(VICTIM, 1.0, None);
+        let accepted = |owner: &PlayerView, victim: Option<&PlayerView>, uuid, pvp| {
+            player_victim_accepted(owner, victim, uuid, pvp, 2)
+        };
+        assert!(accepted(&owner, Some(&victim), VICTIM, true));
+        assert!(!accepted(&owner, Some(&victim), VICTIM, false), "pvp off");
+        assert!(
+            !player_victim_accepted(&owner, Some(&victim), VICTIM, true, 0),
+            "peaceful"
+        );
+        assert!(!accepted(&owner, None, VICTIM, true), "victim not seen");
+        assert!(!accepted(&owner, Some(&owner), OWNER, true), "the owner");
+        let ally = view(VICTIM, 1.0, Some(("red", false)));
+        assert!(
+            !accepted(&owner, Some(&ally), VICTIM, true),
+            "ally, no fire"
+        );
+        let ally_fire = view(VICTIM, 1.0, Some(("red", true)));
+        let owner_fire = view(OWNER, 0.0, Some(("red", true)));
+        assert!(
+            !accepted(&owner_fire, Some(&ally_fire), VICTIM, true),
+            "ally, fire: DEFAULT targeting still refuses allies"
+        );
+        let foe = view(VICTIM, 1.0, Some(("blue", false)));
+        assert!(accepted(&owner, Some(&foe), VICTIM, true), "other team");
+        let mut creative = victim.clone();
+        creative.creative = true;
+        assert!(!accepted(&owner, Some(&creative), VICTIM, true), "creative");
+        let mut spectator = victim.clone();
+        spectator.spectator = true;
+        assert!(
+            !accepted(&owner, Some(&spectator), VICTIM, true),
+            "spectator"
+        );
+        let mut dead = victim.clone();
+        dead.alive = false;
+        assert!(!accepted(&owner, Some(&dead), VICTIM, true), "dead");
+    }
+
+    /// Starting on a player victim switches the tick's selected player to
+    /// that victim, so the pet's attacks reach them, not the owner or a
+    /// nearer bystander.
+    #[test]
+    fn starting_on_a_player_victim_selects_them() {
+        let selection = PlayerSelection::new(
+            vec![
+                TickPlayer {
+                    entity_id: 10,
+                    connection: None,
+                    view: view(OWNER, 0.0, None),
+                },
+                TickPlayer {
+                    entity_id: 11,
+                    connection: Some(7),
+                    view: view(VICTIM, 1.0, None),
+                },
+                TickPlayer {
+                    entity_id: 12,
+                    connection: Some(8),
+                    view: view(BYSTANDER, 0.5, None),
+                },
+            ],
+            Some(12),
+        )
+        .unwrap();
+        select_hurt_player(Some(&selection), VICTIM);
+        assert_eq!(selection.selected().unwrap().view.uuid, VICTIM);
+        assert!(selection.has_switched());
+    }
+
+    /// `OwnerHurtByTargetGoal`/`OwnerHurtTargetGoal` against a player victim
+    /// the owner's record names by UUID: the pet takes that player only
+    /// while the `pvp` rule is on, the difficulty is not peaceful, and the
+    /// victim is not the owner's teammate (friendly fire or not), finds
+    /// its owner by UUID even when a bystander is the selected player,
+    /// switches the tick's selection to the victim, and never takes the
+    /// owner or an invalid (creative, dead) victim. Mob victims are
+    /// covered by `tests::a_pet_does_not_avenge_its_owner_on_a_dead_attacker`.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pet_targets_the_player_its_owner_hurt_only_when_pvp_and_teams_allow() {
+        // (record is hurt_by, pvp, owner team, victim team, victim named,
+        // victim creative, victim alive, bystander selected, peaceful,
+        // pet targets)
+        let cases: &[(
+            bool,
+            bool,
+            Option<(&str, bool)>,
+            Option<(&str, bool)>,
+            [i32; 4],
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+        )] = &[
+            (
+                true, true, None, None, VICTIM, false, true, false, false, true,
+            ),
+            (
+                true, false, None, None, VICTIM, false, true, false, false, false,
+            ),
+            (
+                true, true, None, None, VICTIM, false, true, false, true, false,
+            ),
+            (
+                true,
+                true,
+                Some(("red", false)),
+                Some(("red", false)),
+                VICTIM,
+                false,
+                true,
+                false,
+                false,
+                false,
+            ),
+            (
+                true,
+                true,
+                Some(("red", true)),
+                Some(("red", true)),
+                VICTIM,
+                false,
+                true,
+                false,
+                false,
+                false,
+            ),
+            (
+                true,
+                true,
+                Some(("red", false)),
+                Some(("blue", false)),
+                VICTIM,
+                false,
+                true,
+                false,
+                false,
+                true,
+            ),
+            (
+                false, true, None, None, VICTIM, false, true, true, false, true,
+            ),
+            (
+                true, true, None, None, VICTIM, true, true, false, false, false,
+            ),
+            (
+                true, true, None, None, VICTIM, false, false, false, false, false,
+            ),
+            (
+                true, true, None, None, OWNER, false, true, false, false, false,
+            ),
+        ];
+        let mut outcomes = Vec::new();
+        if !with_test_world(&[], |w, types| {
+            for &(
+                hurt_by,
+                pvp,
+                owner_team,
+                victim_team,
+                named,
+                creative,
+                alive,
+                hide,
+                peaceful,
+                _,
+            ) in cases
+            {
+                let mut owner = view(OWNER, 1.5, owner_team);
+                let record = Some((HurtWho::Player(named), 5));
+                if hurt_by {
+                    owner.hurt_by = record;
+                } else {
+                    owner.last_hurt = record;
+                }
+                let mut victim = view(VICTIM, 2.5, victim_team);
+                victim.creative = creative;
+                victim.alive = alive;
+                let bystander = view(BYSTANDER, 0.5, None);
+                let selection = PlayerSelection::new(
+                    vec![
+                        TickPlayer {
+                            entity_id: 10,
+                            connection: None,
+                            view: owner,
+                        },
+                        TickPlayer {
+                            entity_id: 11,
+                            connection: Some(7),
+                            view: victim,
+                        },
+                        TickPlayer {
+                            entity_id: 12,
+                            connection: Some(8),
+                            view: bystander,
+                        },
+                    ],
+                    Some(if hide { 12 } else { 10 }),
+                )
+                .unwrap();
+                let mut world = w.clone();
+                world.player_selection = Some(&selection);
+                world.pvp = pvp;
+                if peaceful {
+                    world.difficulty =
+                        crate::mobs::spawning::LocalDifficulty::new(0, 18000, 0, 0.0);
+                }
+                let kind = Arc::new(types.types["minecraft:wolf"].clone());
+                let mut wolf = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                wolf.extra.tame = true;
+                wolf.extra.owner = Some(OWNER);
+                if hurt_by {
+                    wolf.ai.targets.add(
+                        1,
+                        OwnerHurtBy {
+                            timestamp: 0,
+                            record: None,
+                        },
+                    );
+                } else {
+                    wolf.ai.targets.add(
+                        1,
+                        OwnerHurt {
+                            timestamp: 0,
+                            record: None,
+                        },
+                    );
+                }
+                let mut lr = crate::health::TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w: &world,
+                    level: &mut lr.level(),
+                    events: &mut events,
+                };
+                let mut goals = std::mem::take(&mut wolf.ai.targets);
+                goals.tick(&mut wolf, &mut cx);
+                let running = goals.is_running(if hurt_by { "OwnerHurtBy" } else { "OwnerHurt" });
+                outcomes.push((
+                    running,
+                    wolf.ai.target,
+                    selection.selected().map(|p| p.view.uuid),
+                ));
+                wolf.ai.targets = goals;
+            }
+        }) {
+            return;
+        }
+        let expected: Vec<(bool, Option<Who>, Option<[i32; 4]>)> = cases
+            .iter()
+            .map(|&(_, _, _, _, _, _, _, hide, _, targets)| {
+                (
+                    targets,
+                    targets.then_some(Who::Player),
+                    // Starting switches the selection to the victim; a
+                    // refused case leaves the initial selection in place.
+                    Some(if targets {
+                        VICTIM
+                    } else if hide {
+                        BYSTANDER
+                    } else {
+                        OWNER
+                    }),
+                )
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            expected,
+            "hurt_by/last_hurt = {:?} rows: pvp, peaceful and team rules gate the player \
+             victim, the owner is found by UUID behind a bystander, the selection switches \
+             to the victim, and the owner is never the target",
+            cases.iter().map(|c| c.0).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[cfg(test)]
+mod silent_sound_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// `Cat.handleLieDown` plays the purr through `playSound` (#20950): a
+    /// silent lying cat purrs silently, a non-silent one audibly.
+    #[test]
+    fn a_silent_cat_lies_without_the_purr_sound() {
+        for silent in [false, true] {
+            let mut kind = crate::mobs::sensor_scan_tests::kind();
+            let ty = Arc::make_mut(&mut kind);
+            ty.id = "minecraft:cat".into();
+            ty.species = Species::Cat;
+            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            m.silent = silent;
+            m.extra.flag = true;
+            let mut events = Vec::new();
+            cat_ai_step(&mut m, &mut events);
+            let purrs = events
+                .iter()
+                .filter(|e| matches!(e, MobEvent::Sound(s, ..) if s.contains("purr")))
+                .count();
+            assert_eq!(purrs, usize::from(!silent), "silent: {silent}");
+        }
+    }
+}

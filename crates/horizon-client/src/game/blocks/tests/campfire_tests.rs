@@ -60,6 +60,49 @@ fn campfire_game<'a>(pos: [i32; 3], resources: &'a mut Option<Arc<Resources>>) -
     game
 }
 
+/// `CampfireBlockEntity.cookTick`: a finished item whose result the level
+/// does not enable (`ItemStack.isItemEnabled`) is neither dropped nor
+/// cleared — it stays cooking. Enabling the result's required feature
+/// lets the next tick drop it.
+#[test]
+#[ignore = "daily"]
+fn a_result_its_level_does_not_enable_stays_cooking() {
+    const POS: [i32; 3] = [2, 4, 3];
+    let mut resources = None;
+    let mut game = campfire_game(POS, &mut resources);
+    let mut items = game.items().clone();
+    Arc::make_mut(&mut items.items)
+        .get_mut("minecraft:cooked_beef")
+        .unwrap()
+        .required_features = vec!["minecraft:redstone_experiments".into()];
+    game.server_items = Some(Arc::new(items));
+    game.level.enabled_features = ["minecraft:vanilla".to_string()].into();
+    if let Some(BlockEntity::Campfire(c)) =
+        game.world.block_entities.get_mut(&(POS[0], POS[1], POS[2]))
+    {
+        c.items[0] = Some(ItemStack::new("minecraft:beef", 1));
+        c.total[0] = 600;
+        c.progress[0] = 599;
+    } else {
+        panic!("no campfire block entity at {POS:?}");
+    }
+    game.tick_campfire((POS[0], POS[1], POS[2])).unwrap();
+    assert_eq!(slots(&game, POS), 1, "the beef is still cooking");
+    assert_eq!(game.dropped.len(), 0, "nothing dropped");
+    game.level.enabled_features = [
+        "minecraft:vanilla".to_string(),
+        "minecraft:redstone_experiments".to_string(),
+    ]
+    .into();
+    game.tick_campfire((POS[0], POS[1], POS[2])).unwrap();
+    assert_eq!(slots(&game, POS), 0, "the beef left the fire");
+    assert_eq!(game.dropped.len(), 1);
+    assert_eq!(
+        game.dropped[0].stack,
+        ItemStack::new("minecraft:cooked_beef", 1)
+    );
+}
+
 /// The campfire's four cooking slots.
 fn slots(game: &Game<'_>, pos: [i32; 3]) -> usize {
     match game.world.block_entities.get(&(pos[0], pos[1], pos[2])) {
@@ -124,4 +167,105 @@ fn a_sneak_keeps_the_food_and_placing_it_fires_item_used_on_block() {
         game.adv.progress.has("horizon:test/campfire", "food"),
         "the placed food fired item_used_on_block"
     );
+}
+
+/// Pouring a water bucket on a lit campfire puts it out
+/// (`CampfireBlock.placeLiquid`) and draws the twenty douse puffs of
+/// `CampfireBlock.douse` on this (the pouring player's) client:
+/// `makeParticles` with `smoking = true`, cosy smoke and plain smoke alike.
+#[test]
+#[ignore = "daily"]
+fn pouring_water_on_a_lit_campfire_draws_the_douse_puffs() {
+    use horizon_client::particles::ParticleType;
+    const POS: [i32; 3] = [2, 4, 3];
+    let mut resources = None;
+    let mut game = campfire_game(POS, &mut resources);
+    *game.held_mut() = Some(ItemStack::new("minecraft:water_bucket", 1));
+    game.particles.particle_level = 0;
+    game.particles.camera = [
+        f64::from(POS[0]) + 0.5,
+        f64::from(POS[1]) + 1.0,
+        f64::from(POS[2]) + 0.5,
+    ];
+    game.particles.created_requests = Some(Vec::new());
+    let hit = game.forced_hit.unwrap();
+    assert!(game.use_hand(Some(&hit)).unwrap(), "the bucket emptied");
+    let state = game
+        .pack
+        .assets
+        .registry
+        .state(game.world.block(POS[0], POS[1], POS[2]))
+        .unwrap();
+    assert_eq!(&*state.name, "minecraft:campfire");
+    assert_eq!(
+        state.properties.get("waterlogged").map(String::as_str),
+        Some("true"),
+        "waterlogged"
+    );
+    assert_eq!(
+        state.properties.get("lit").map(String::as_str),
+        Some("false"),
+        "put out"
+    );
+    let made = game.particles.created_requests.take().unwrap();
+    let count = |ty| made.iter().filter(|(o, ..)| o.ty == ty).count();
+    assert_eq!(count(ParticleType::CampfireCosySmoke), 20, "cosy puffs");
+    assert_eq!(count(ParticleType::Smoke), 20, "plain puffs");
+}
+
+/// A lit campfire that is already waterlogged (set by hand): vanilla's
+/// `placeLiquid` requires `!waterlogged`, so pouring water puts nothing
+/// out and draws no douse puffs; the campfire stays lit.
+#[test]
+#[ignore = "daily"]
+fn pouring_water_on_a_lit_waterlogged_campfire_draws_no_douse_puffs() {
+    use horizon_client::particles::ParticleType;
+    const POS: [i32; 3] = [2, 4, 3];
+    let mut resources = None;
+    let mut game = campfire_game(POS, &mut resources);
+    let registry = game.pack.assets.registry;
+    let mut variant = registry
+        .state(registry.default_state("minecraft:campfire").unwrap())
+        .unwrap()
+        .clone();
+    variant.properties.insert("waterlogged".into(), "true".into());
+    let waterlogged_lit = registry.resolve(&variant).unwrap();
+    game.world
+        .set(POS[0], POS[1], POS[2], waterlogged_lit)
+        .unwrap();
+    assert_eq!(
+        game.lit_campfire_signal(POS),
+        None,
+        "a waterlogged campfire is no douse target"
+    );
+    *game.held_mut() = Some(ItemStack::new("minecraft:water_bucket", 1));
+    game.particles.particle_level = 0;
+    game.particles.camera = [
+        f64::from(POS[0]) + 0.5,
+        f64::from(POS[1]) + 1.0,
+        f64::from(POS[2]) + 0.5,
+    ];
+    game.particles.created_requests = Some(Vec::new());
+    let hit = game.forced_hit.unwrap();
+    assert!(game.use_hand(Some(&hit)).unwrap(), "the bucket emptied");
+    let state = game
+        .pack
+        .assets
+        .registry
+        .state(game.world.block(POS[0], POS[1], POS[2]))
+        .unwrap();
+    assert_eq!(
+        state.properties.get("lit").map(String::as_str),
+        Some("true"),
+        "still lit"
+    );
+    assert_eq!(
+        state.properties.get("waterlogged").map(String::as_str),
+        Some("true"),
+        "still waterlogged"
+    );
+    let made = game.particles.created_requests.take().unwrap();
+    let count = |ty| made.iter().filter(|(o, ..)| o.ty == ty).count();
+    assert_eq!(count(ParticleType::CampfireCosySmoke), 0, "cosy puffs");
+    assert_eq!(count(ParticleType::Smoke), 0, "plain puffs");
 }

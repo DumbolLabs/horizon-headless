@@ -97,6 +97,7 @@ fn game_of<'a>(
     for &(conn, name, x) in guests {
         let (tx, rx) = mpsc::channel();
         received.push((conn, rx));
+        game.next_entity += 1;
         let mut guest = Guest::new(
             Joined {
                 conn,
@@ -110,7 +111,7 @@ fn game_of<'a>(
                 address: "127.0.0.1:25565".parse().unwrap(),
                 expected: false,
             },
-            conn as i32,
+            game.next_entity as i32,
             [x, 100.0, 8.5],
             0,
         );
@@ -242,10 +243,51 @@ fn walk(game: &mut Game<'_>, conn: u32, delta: [f64; 3], on_ground: bool) {
         for k in 0..3 {
             g.position[k] += delta[k];
         }
-        g.moves.push((delta, on_ground));
+        g.moves.push(horizon_client::lan::guest::GuestMove {
+            from: g.previous_position,
+            to: g.position,
+            on_ground,
+            horizontal_collision: false,
+            rests_on_ground: false,
+            boundary: None,
+        });
         g.moves_from_ground = g.on_ground;
         g.on_ground = on_ground;
     });
+}
+
+/// The packet's `horizontalCollision` claim, carried on the committed move, reaches the
+/// server body's `setOnGroundWithMovement`: it is observable on the body's ground state
+/// after the guest tick, so restoring the hardcoded `false` there fails here (the
+/// pending-move test alone only sees the queued move).
+#[test]
+#[ignore = "daily"]
+fn a_guests_horizontal_collision_claim_reaches_its_server_body() {
+    let mut resources = None;
+    let (mut game, _received) = game_of(&mut resources, &[(1, "Claimer", 4.5)]);
+    for want in [true, false] {
+        rec(&mut game, 1, |g| {
+            g.previous_position = g.position;
+            g.position[0] += 0.1;
+            g.moves.push(horizon_client::lan::guest::GuestMove {
+                from: g.previous_position,
+                to: g.position,
+                on_ground: true,
+                horizontal_collision: want,
+                rests_on_ground: true,
+                boundary: None,
+            });
+            g.moves_from_ground = g.on_ground;
+            g.on_ground = true;
+        });
+        game.tick_guests();
+        let guest = &game.lan.as_ref().unwrap().hub.guests[0];
+        assert_eq!(
+            guest.motion.as_ref().map(|m| m.ground.horizontal_collision),
+            Some(want),
+            "horizontal-collision claim {want} on the server body"
+        );
+    }
 }
 
 /// The level's random from a fixed seed: a sound's seed and what else the game draws are the

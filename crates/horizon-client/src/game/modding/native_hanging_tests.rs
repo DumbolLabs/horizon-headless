@@ -17,8 +17,8 @@ fn with_hanging(test: impl FnOnce(&mut super::Game<'_>)) {
     });
 }
 
-fn with_hanging_in(game: &mut super::Game<'_>) {
-    game.item_frames.push(ItemFrame {
+fn frame() -> ItemFrame {
+    ItemFrame {
         attachment_lifetime: Default::default(),
         join: Default::default(),
         id: FRAME,
@@ -33,7 +33,12 @@ fn with_hanging_in(game: &mut super::Game<'_>) {
         custom_name: None,
         random: horizon_core::random::EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
         check_interval: 0,
-    });
+        size_answer: None,
+    }
+}
+
+fn with_hanging_in(game: &mut super::Game<'_>) {
+    game.item_frames.push(frame());
     game.paintings.push(Painting {
         attachment_lifetime: Default::default(),
         join: Default::default(),
@@ -44,8 +49,24 @@ fn with_hanging_in(game: &mut super::Game<'_>) {
         width: 1,
         height: 1,
         check_interval: 0,
+        size_answer: None,
     });
     game.next_entity = game.next_entity.max(PAINTING);
+}
+
+#[test]
+fn framed_map_coverage_follows_the_frame_face_and_resets_on_removal() {
+    let mut frame = frame();
+    frame.facing = 1;
+    let mut map = horizon_client::items::ItemStack::new("minecraft:filled_map", 1);
+    map.data_mut().map_id = Some(7);
+    frame.set_item(Some(map));
+    assert_eq!(frame.bounds(), ([4.0, 70.0, 4.0], [5.0, 70.0625, 5.0]));
+    frame.set_item(None);
+    assert_eq!(
+        frame.bounds(),
+        ([4.125, 70.0, 4.125], [4.875, 70.0625, 4.875])
+    );
 }
 
 /// Which axes of a box are thin (a hanging entity's depth).
@@ -83,11 +104,18 @@ fn the_facing_is_read_back_and_other_kinds_answer_none() {
         let painting = game.entity(PAINTING).expect("the painting's handle");
         // Both start south (data value 3 for the frame, 0 for the painting).
         assert_eq!(game.entity_hanging_direction(frame), Some(Direction::South));
-        assert_eq!(game.entity_hanging_direction(painting), Some(Direction::South));
+        assert_eq!(
+            game.entity_hanging_direction(painting),
+            Some(Direction::South)
+        );
         assert!(game.entity_set_hanging_direction(painting, Direction::East));
-        assert_eq!(game.entity_hanging_direction(painting), Some(Direction::East));
+        assert_eq!(
+            game.entity_hanging_direction(painting),
+            Some(Direction::East)
+        );
         // A stale handle answers None, as a set does.
-        let stale = mod_api::EntityRef::new(mod_api::WorldEpoch::new(frame.epoch().get() + 1), FRAME);
+        let stale =
+            mod_api::EntityRef::new(mod_api::WorldEpoch::new(frame.epoch().get() + 1), FRAME);
         assert_eq!(game.entity_hanging_direction(stale), None);
     });
 }
@@ -137,7 +165,10 @@ fn a_hanging_entity_is_valid_until_it_is_gone() {
     with_hanging(|game| {
         let frame = game.entity(FRAME).expect("the frame's handle");
         assert!(game.entity_is_valid(frame));
-        let stale = mod_api::EntityRef::new(mod_api::WorldEpoch::new(frame.epoch().get().wrapping_add(1)), FRAME);
+        let stale = mod_api::EntityRef::new(
+            mod_api::WorldEpoch::new(frame.epoch().get().wrapping_add(1)),
+            FRAME,
+        );
         assert!(!game.entity_is_valid(stale));
         game.item_frames.clear();
         assert!(!game.entity_is_valid(frame));
@@ -238,5 +269,176 @@ fn hanging_break_names_the_nether_it_happens_in() {
             assert!(!game.break_frame_by(0, None), "the listener kept the frame");
             assert_eq!(*seen.lock().unwrap(), vec!["minecraft:the_nether"]);
         });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn level_entities_in_lists_item_frames_and_paintings_by_box() {
+    with_hanging(|game| {
+        let level = game.level(game.dim.id()).expect("active level");
+        let ids = |min, max| -> Vec<u32> {
+            game.level_entities_in(level, min, max)
+                .expect("area query")
+                .into_iter()
+                .map(|e| e.id())
+                .collect()
+        };
+        let frame_only = ids([3.0, 69.0, 3.0], [5.0, 71.0, 5.0]);
+        assert!(frame_only.contains(&FRAME));
+        assert!(!frame_only.contains(&PAINTING));
+
+        let painting_only = ids([3.0, 69.0, 5.5], [5.0, 71.0, 7.0]);
+        assert!(!painting_only.contains(&FRAME));
+        assert!(painting_only.contains(&PAINTING));
+
+        let both = game
+            .level_entities_in(level, [3.0, 69.0, 3.0], [5.0, 71.0, 7.0])
+            .expect("area query");
+        let frame_ref = both
+            .iter()
+            .copied()
+            .find(|e| e.id() == FRAME)
+            .expect("frame handle");
+        let painting_ref = both
+            .iter()
+            .copied()
+            .find(|e| e.id() == PAINTING)
+            .expect("painting handle");
+        assert_eq!(
+            game.entity_hanging_direction(frame_ref),
+            Some(Direction::South)
+        );
+        assert_eq!(
+            game.entity_hanging_direction(painting_ref),
+            Some(Direction::South)
+        );
+
+        let empty = ids([20.0, 70.0, 20.0], [22.0, 72.0, 22.0]);
+        assert!(!empty.contains(&FRAME));
+        assert!(!empty.contains(&PAINTING));
+        let edge = ([4.01, 70.4, 4.0], [4.1, 70.6, 4.05]);
+        assert!(!ids(edge.0, edge.1).contains(&FRAME));
+        let mut map = horizon_client::items::ItemStack::new("minecraft:filled_map", 1);
+        map.data_mut().map_id = Some(7);
+        game.item_frames[0].set_item(Some(map));
+        assert_eq!(
+            level.entities_in(game, edge.0, edge.1).unwrap(),
+            [frame_ref]
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn client_entities_in_resolves_tracked_hanging_entities() {
+    use horizon_protocol::{
+        connection::Pipe,
+        packets::play::{AddEntity, Clientbound as C},
+    };
+    super::native_entity_refs::tests::with_client_game(|game| {
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "HangingQueryTest").unwrap();
+        let remote = game.remote.as_mut().unwrap();
+        remote.logged_in = true;
+        remote.entity_id = 7;
+        let registries = remote.builtin.clone();
+        let kinds = registries.get("minecraft:entity_type").unwrap();
+        game.title = None;
+        game.player = Some(
+            horizon_client::motion::PlayerMotion::new(
+                game.motion,
+                horizon_core::geometry::Vec3::ZERO,
+            )
+            .unwrap(),
+        );
+        for (id, kind, z) in [
+            (FRAME, "minecraft:glow_item_frame", 4.0),
+            (PAINTING, "minecraft:painting", 6.0),
+        ] {
+            game.handle_packet(C::AddEntity(AddEntity {
+                id: id as i32,
+                uuid: u128::from(id),
+                kind: kinds.id(kind).unwrap(),
+                position: [4.0, 70.0, z],
+                velocity: [0.0; 3],
+                pitch: 0,
+                yaw: 0,
+                head_yaw: 0,
+                data: 3,
+            }))
+            .unwrap();
+        }
+        let level = game.level("minecraft:overworld").unwrap();
+        let found = level
+            .entities_in(game, [3.0, 69.0, 3.0], [5.0, 71.0, 7.0])
+            .unwrap();
+        assert_eq!(
+            found,
+            [game.entity(FRAME).unwrap(), game.entity(PAINTING).unwrap()]
+        );
+        assert_eq!(
+            found[0].kind(game).unwrap().id(game),
+            "minecraft:glow_item_frame"
+        );
+        assert_eq!(found[1].kind(game).unwrap().id(game), "minecraft:painting");
+    });
+}
+
+/// The shared flags byte (entry 0) the tracker holds for entity `id`.
+fn tracked_shared_flags(game: &mut super::Game<'_>, id: u32) -> Option<i8> {
+    use horizon_protocol::entity_data::Value;
+    let mut states = horizon_client::lan::entity::States::default();
+    game.lan_object_states(&mut states, false, 0);
+    let state = states
+        .as_slice()
+        .iter()
+        .find(|e| e.id == id as i32)
+        .expect("the hanging entity is tracked");
+    let entry = state
+        .meta
+        .iter()
+        .chain(&state.defaults)
+        .find(|m| m.0 == 0)?;
+    match entry.2 {
+        Value::Byte(flags) => Some(flags),
+        _ => None,
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_frame_is_hidden_and_shown_through_its_handle() {
+    super::native_guest_turn_tests::with_guests(|game| {
+        game.options.dedicated = Some(Vec::new());
+        with_hanging_in(game);
+        let frame = game.entity(FRAME).expect("the frame's handle");
+        let painting = game.entity(PAINTING).expect("the painting's handle");
+        let chunk = (
+            game.item_frames[0].pos[0] >> 4,
+            game.item_frames[0].pos[2] >> 4,
+        );
+        game.world.modified.clear();
+
+        assert_eq!(game.entity_is_invisible(frame), Some(false));
+        assert!(game.entity_set_invisible(frame, true));
+        assert_eq!(game.entity_is_invisible(frame), Some(true));
+        assert!(game.item_frames[0].invisible);
+        assert!(game.world.modified.contains(&chunk));
+        assert_eq!(
+            tracked_shared_flags(game, FRAME).map(|b| b & 0x20),
+            Some(0x20)
+        );
+
+        game.world.modified.clear();
+        assert!(game.entity_set_invisible(frame, false));
+        assert_eq!(game.entity_is_invisible(frame), Some(false));
+        assert!(!game.item_frames[0].invisible);
+        assert!(game.world.modified.contains(&chunk));
+        assert_eq!(tracked_shared_flags(game, FRAME).map(|b| b & 0x20), Some(0));
+
+        // Paintings do not store an invisibility flag.
+        assert_eq!(game.entity_is_invisible(painting), None);
+        assert!(!game.entity_set_invisible(painting, true));
     });
 }

@@ -242,25 +242,23 @@ impl Game<'_> {
         // LivingEntity.onEffectAdded: MobEffect.addAttributeModifiers.
         for effect in &m.extra.effects {
             let (effect, amplifier) = (effect.id, effect.amplifier);
-            let Some((attribute, id, amount, op)) =
-                effects::effect_modifier(effect.trim_start_matches("minecraft:"))
-            else {
-                continue;
-            };
-            let Some(a) = self.synced_attribute(kind, attribute) else {
-                continue;
-            };
-            let start = base(attribute).unwrap_or_else(|| self.attribute_default(kind, attribute));
-            add_modifier(
-                out,
-                a,
-                start,
-                AttributeModifier {
-                    id: id.to_owned(),
-                    amount: amount * f64::from(amplifier + 1),
-                    operation: operation_named(op),
-                },
-            );
+            for (attribute, id, amount, op) in effects::effect_modifiers(effect) {
+                let Some(a) = self.synced_attribute(kind, attribute) else {
+                    continue;
+                };
+                let start =
+                    base(attribute).unwrap_or_else(|| self.attribute_default(kind, attribute));
+                add_modifier(
+                    out,
+                    a,
+                    start,
+                    AttributeModifier {
+                        id: id.to_owned(),
+                        amount: amount * f64::from(amplifier + 1),
+                        operation: operation_named(op),
+                    },
+                );
+            }
         }
     }
 
@@ -313,32 +311,7 @@ impl Game<'_> {
         if let Some(key) = p.attributes.key("minecraft:movement_speed") {
             let _ = p.attributes.get_instance(Some(key));
         }
-        for (attribute, id, amount) in [
-            (
-                "minecraft:block_interaction_range",
-                "minecraft:creative_mode_block_range",
-                0.5,
-            ),
-            (
-                "minecraft:entity_interaction_range",
-                "minecraft:creative_mode_entity_range",
-                2.0,
-            ),
-        ] {
-            let Some(key) = p.attributes.key(attribute) else {
-                continue;
-            };
-            // getAttribute creates the instance, a creative player's or not.
-            if !matches!(p.attributes.get_instance(Some(key.clone())), Ok(Some(_))) {
-                continue;
-            }
-            // addOrUpdateTransientModifier with the same modifier and
-            // removeModifier of a missing one leave the instance clean.
-            let has = p.attributes.has_modifier(Some(key), id).unwrap_or(false);
-            if has != creative {
-                let _ = p.set_modifier(attribute, id, amount, "add_value", creative);
-            }
-        }
+        p.update_creative_reach(creative);
     }
 }
 

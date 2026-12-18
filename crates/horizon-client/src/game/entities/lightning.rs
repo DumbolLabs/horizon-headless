@@ -26,6 +26,10 @@ use horizon_world::level::Ticks;
 pub(super) struct Bolt {
     /// The entity id a server's players know it by (0 until it has one).
     pub id: u32,
+    /// The UUID an NBT summon gave it (`Entity.load`'s `UUID`): while the
+    /// bolt lives another summon carrying it is refused as a duplicate.
+    /// None for a bolt no compound named (weather, trident, channelled).
+    pub(super) uuid: Option<[i32; 4]>,
     pub at: [f64; 3],
     life: i32,
     flashes: i32,
@@ -67,11 +71,7 @@ fn thunder_strike_column(ticks: &mut Ticks, cx: i32, cz: i32) -> (i32, i32) {
 
 /// The block an entity's feet are in (`Entity.blockPosition`).
 fn block_position(p: Vec3) -> [i32; 3] {
-    [
-        p.x.floor() as i32,
-        p.y.floor() as i32,
-        p.z.floor() as i32,
-    ]
+    [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
 }
 
 /// `findLightningTargetAround`'s search box:
@@ -109,6 +109,7 @@ impl Bolt {
     pub(in crate::game) fn struck_at(id: u32, at: [f64; 3]) -> Self {
         Self {
             id,
+            uuid: None,
             at,
             life: 0,
             flashes: 0,
@@ -126,17 +127,24 @@ impl Bolt {
 }
 
 impl Game<'_> {
-    /// `ServerChunkCache.tickSpawningChunk`: one `tickThunder` roll per
-    /// spawning chunk (within 128 blocks of a player) that is in entity
-    /// ticking range.
-    pub(super) fn tick_thunder(&mut self) {
-        // isRaining (rain level > 0.2) and isThundering (> 0.9) both need
-        // Level.canHaveWeather: sky light, no ceiling and not the End.
+    /// `ServerLevel.isThundering` with `Level.canHaveWeather`: rain level
+    /// over 0.2 and thunder over 0.9, under open sky (sky light, no
+    /// ceiling, not the End), outside a debug world.
+    pub(super) fn thundering_now(&self) -> bool {
         let (rain, thunder) = self.world.weather.levels(1.0);
         let weather = self.world.shape.sky_light
             && !self.world.shape.has_ceiling
             && self.dim != super::Dim::End;
-        if rain <= 0.2 || thunder <= 0.9 || !weather || self.world_debug {
+        rain > 0.2 && thunder > 0.9 && weather && !self.world_debug
+    }
+    /// A region game's thunder rolls: its own spawning chunks (within 128
+    /// blocks of its players) in entity ticking range, as
+    /// [`Self::tick_thunder`] always did here. The server game's pass rolls
+    /// thunder inside its spawning pass ([`Self::thunder_pass`] there); a
+    /// region's chunks are not that pass's candidates, so the region still
+    /// rolls its own, over the same filtered candidates.
+    pub(super) fn tick_thunder(&mut self) {
+        if !self.thundering_now() {
             return;
         }
         let mut scratch = std::mem::take(&mut self.spawn_scratch);
@@ -145,7 +153,20 @@ impl Game<'_> {
         scratch
             .candidates
             .retain(|&(x, z)| levels.random_ticking(x, z));
-        for (cx, cz) in scratch.candidates.drain(..) {
+        let chunks = std::mem::take(&mut scratch.candidates);
+        self.spawn_scratch = scratch;
+        self.thunder_pass(&chunks);
+    }
+    /// `ServerChunkCache.tickSpawningChunk`'s thunder rolls over `chunks`
+    /// (the spawning pass's shuffled candidates, already filtered to
+    /// random-ticking chunks), drawing from the level random in chunk
+    /// order, so a strike and its trap draw take their vanilla place in
+    /// that stream and land before the pass's spawns. The per-chunk
+    /// interleave with spawning itself stays grouped: the pass's spawns
+    /// run as one loop after every chunk's roll here.
+    pub(super) fn thunder_pass(&mut self, chunks: &[(i32, i32)]) {
+        let spawned_from = self.bolts.len();
+        for &(cx, cz) in chunks {
             if self.world.random.next_int_bound(100_000).unwrap_or(1) != 0 {
                 continue;
             }
@@ -195,7 +216,16 @@ impl Game<'_> {
             ];
             self.spawn_bolt(at, trap);
         }
-        self.spawn_scratch = scratch;
+        // A weather bolt joins before this tick's entity ticks, so its
+        // first tick (sound, fire, rod) is this tick's, not the next:
+        // tick the bolts this pass spawned now, under the same lease
+        // `tick_bolts` takes.
+        if self.bolts.len() > spawned_from {
+            let _save_lease = horizon_client::join_seq::visibility::PassLease::enter();
+            let mut fresh: Vec<Bolt> = self.bolts.drain(spawned_from..).collect();
+            fresh.retain_mut(|b| self.tick_one_bolt(b));
+            self.bolts.extend(fresh);
+        }
     }
     /// `ServerLevel.findLightningRod`: `PoiManager.findClosest` over the
     /// lightning rod points of interest within 128 blocks of `center` whose
@@ -276,11 +306,9 @@ impl Game<'_> {
             .collect();
         // The players are living entities too: every one in the level, as a
         // server has no player of its own, only the ones it serves.
-        candidates.extend(players_to_strike(
-            self.level_players_iter(),
-            search,
-            |p| sees_sky(self, p),
-        ));
+        candidates.extend(players_to_strike(self.level_players_iter(), search, |p| {
+            sees_sky(self, p)
+        }));
         // `ArmorStand extends LivingEntity`: `getEntitiesOfClass` includes a
         // stand in the box like any other living entity.
         candidates.extend(
@@ -313,6 +341,7 @@ impl Game<'_> {
         let id = self.take_entity_id();
         self.bolts.push(Bolt {
             id,
+            uuid: None,
             at,
             life: 2,
             flashes,
@@ -348,6 +377,7 @@ impl Game<'_> {
         self.lightning_seen[0] += 1;
         self.bolts.push(Bolt {
             id,
+            uuid: None,
             at,
             life: 2,
             flashes,
@@ -411,7 +441,12 @@ impl Game<'_> {
     pub(super) fn tick_bolts(&mut self) {
         let _save_lease = horizon_client::join_seq::visibility::PassLease::enter();
         let mut bolts = std::mem::take(&mut self.bolts);
-        bolts.retain_mut(|b| {
+        bolts.retain_mut(|b| self.tick_one_bolt(b));
+        bolts.append(&mut self.bolts);
+        self.bolts = bolts;
+    }
+    /// One bolt's tick (`LightningBolt.tick`); false once it is done.
+    fn tick_one_bolt(&mut self, b: &mut Bolt) -> bool {
             if b.life == 2 {
                 // A client's bolt draws the pitches from its own random. Here one
                 // bolt stands for both copies, and both randoms are unseeded.
@@ -475,9 +510,6 @@ impl Game<'_> {
                 }
             }
             true
-        });
-        bolts.append(&mut self.bolts);
-        self.bolts = bolts;
     }
     /// `LightningRodBlock.onLightningStrike`: powered for 8 ticks.
     fn strike_rod(&mut self, at: [f64; 3]) {
@@ -624,6 +656,8 @@ impl Game<'_> {
             attacker: None,
             from: Some(b.at),
             attacker_species: None,
+            direct: false,
+            direct_on_fire: false,
         };
         let bolt = b.id;
         let mut struck = Vec::new();
@@ -708,7 +742,9 @@ impl Game<'_> {
                 m.ignite_for_ticks(160);
             }
 
+            let id = m.id;
             m.damage(crate::game::entity::damage_level_of!(self), 5.0, damage);
+            self.settle_creaking_hurt(id);
         }
         for entity in powered {
             self.native_creeper_power(entity, [at[0], at[1], at[2]]);
@@ -809,7 +845,7 @@ impl Game<'_> {
                     if p.fire_ticks == 0
                         && let Err(error) = p.ignite_for_ticks(160)
                     {
-                        g.error = Some(error);
+                        g.error = Some(error.into());
                     }
                 }
                 g.hurt_player_by("minecraft:lightning_bolt", 5.0);
@@ -907,8 +943,8 @@ mod tests {
     use horizon_client::entities::ArmorStand;
     use horizon_client::mobs::{Anim, Brain, Mob, MobType, Part, Species};
     use horizon_core::geometry::Vec3;
-    use mod_api::{self, ServerHost};
     use horizon_core::random::LegacyRandom;
+    use mod_api::{self, ServerHost};
     use std::sync::Arc;
 
     /// `LightningBolt.spawnFire` places nothing, and draws no extra sources,
@@ -1032,10 +1068,7 @@ mod tests {
                 position,
                 // A player's 0.6 x 1.8 box, so the test can tell a box from
                 // its centre.
-                bounds: Aabb::new(
-                    Vec3::new(x - 0.3, y, 0.2),
-                    Vec3::new(x + 0.3, y + 1.8, 0.8),
-                ),
+                bounds: Aabb::new(Vec3::new(x - 0.3, y, 0.2), Vec3::new(x + 0.3, y + 1.8, 0.8)),
                 alive,
                 creative: false,
                 spectator: false,
@@ -1235,6 +1268,7 @@ mod tests {
             game.ui.difficulty = 2;
             let mut bolt = Bolt {
                 id: 0,
+                uuid: None,
                 at: [0.0, 64.0, 0.0],
                 life: 0,
                 flashes: 0,
@@ -1350,6 +1384,102 @@ mod tests {
         }
     }
 
+    /// #11375: the thunder rolls draw from the spawning pass's level random
+    /// in chunk order (one roll per chunk, a strike column from the
+    /// `randValue` LCG only on a hit), never from the world's own stream.
+    #[test]
+    #[ignore = "daily"]
+    fn thunder_rolls_draw_from_the_pass_random_in_chunk_order() {
+        use horizon_core::random::{LegacyRandom, LevelRandom};
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        // A seed whose first roll hits (0 of 100000) and second misses.
+        let mut seed = 0;
+        loop {
+            let mut probe = LevelRandom::for_level(LegacyRandom::new(seed));
+            if probe.next_int_bound(100_000) == Ok(0)
+                && probe.next_int_bound(100_000) != Ok(0)
+            {
+                break;
+            }
+            seed += 1;
+        }
+        let mut reference = LevelRandom::for_level(LegacyRandom::new(seed));
+        assert_eq!(reference.next_int_bound(100_000), Ok(0));
+        assert_ne!(reference.next_int_bound(100_000), Ok(0));
+        game.world.random = LevelRandom::for_level(LegacyRandom::new(seed));
+        let before = game.block_ticks.random_tick_value;
+        game.thunder_pass(&[(0, 0), (1, 0)]);
+        assert_eq!(
+            game.block_ticks.random_tick_value,
+            before
+                .wrapping_mul(3)
+                .wrapping_add(1_013_904_223),
+            "one strike column drawn, for the hit chunk only"
+        );
+        assert_eq!(
+            game.world.random.next_int_bound(1 << 30),
+            reference.next_int_bound(1 << 30),
+            "the level random advanced by exactly the two rolls"
+        );
+    }
+
+    /// #11375 follow-up: a weather bolt spawned by the pass ticks in the
+    /// same server tick (life 2 -> 1: sound and fire), not the next one,
+    /// as it did when `tickThunder` ran just before the bolt ticks.
+    #[test]
+    #[ignore = "daily"]
+    fn a_weather_bolt_ticks_in_the_tick_it_spawned() {
+        use horizon_core::random::{LegacyRandom, LevelRandom};
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        let mut seed = 0;
+        loop {
+            let mut probe = LevelRandom::for_level(LegacyRandom::new(seed));
+            if probe.next_int_bound(100_000) == Ok(0) {
+                break;
+            }
+            seed += 1;
+        }
+        game.world.random = LevelRandom::for_level(LegacyRandom::new(seed));
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        for x in 0..16 {
+            for z in 0..16 {
+                game.world.set(x, 63, z, stone).unwrap();
+            }
+        }
+        game.world.weather = horizon_client::world::Weather {
+            clear_time: 0,
+            rain_time: 6000,
+            thunder_time: 6000,
+            raining: true,
+            thundering: true,
+            rain_level: (1.0, 1.0),
+            thunder_level: (1.0, 1.0),
+        };
+        // `is_raining_at` needs the worldgen features installed and a rain
+        // biome under the strike column, as in the rain tests' fixture.
+        game.install_live_features();
+        let plains = u32::from(game.res.biomes().id("minecraft:plains"));
+        let chunk = std::sync::Arc::make_mut(game.world.chunks.get_mut(&(0, 0)).unwrap());
+        for section in &mut chunk.sections {
+            let section = std::sync::Arc::make_mut(section);
+            for i in 0..64 {
+                section.biomes.set(i, plains);
+            }
+        }
+        game.thunder_pass(&[(0, 0)]);
+        assert_eq!(game.bolts.len(), 1, "the hit roll spawned a weather bolt");
+        assert_eq!(
+            game.bolts[0].life, 1,
+            "the bolt already took its first tick in the spawning tick"
+        );
+    }
     /// `Pig.thunderHit`: striking a pig with lightning converts it to a zombified
     /// piglin while preserving age (#7510).
     #[test]
@@ -1476,6 +1606,7 @@ mod tests {
                 }
                 let mut bolt = Bolt {
                     id: 77,
+                    uuid: None,
                     at: [0.5, 64.0, 0.5],
                     life: 0,
                     flashes: 0,

@@ -5,11 +5,13 @@
 //! vanilla resources (later packs win), so every loader sees one tree.
 mod cache;
 mod import;
+mod leaf_overrides;
 use crate::resource_source::stays_inside;
 use crate::text::Style;
 use crate::text::Text;
 pub use horizon_client_core::pattern;
-pub use import::copy_pack;
+pub use import::{DropOutcome, import_dropped};
+pub use leaf_overrides::packs_override_leaves;
 use pattern::Pattern;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -437,6 +439,140 @@ fn overlay_applies(entry: &serde_json::Value) -> bool {
         _ => false,
     }
 }
+/// `OverlayMetadataSection` for the pack type whose format is `current`, then
+/// `overlaysForVersion(current)`: the `overlays.entries` directories that apply,
+/// in the order the pack lists them. An error is a section the codec refuses,
+/// which makes `Pack.readPackMetadata` drop the whole pack.
+pub fn overlays_for(meta: &serde_json::Value, current: Format) -> Result<Vec<String>, String> {
+    let section = &meta["overlays"];
+    if section.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(entries) = section["entries"].as_array() else {
+        return Err("Overlay section field entries does not parse".into());
+    };
+    let last_pre_minor = last_pre_minor(current);
+    // `IntermediateEntry.CODEC`: `PackFormat.IntermediaryFormat.OVERLAY_CODEC`
+    // and a `directory` that `DIR_VALIDATOR` accepts.
+    let mut parsed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let bad = |field: &str| format!("Overlay field {field} does not parse");
+        let min = optional(&entry["min_format"], |v| format_codec(v, 0))
+            .map_err(|()| bad("min_format"))?;
+        let max = optional(&entry["max_format"], |v| {
+            format_codec(v, i64::from(i32::MAX))
+        })
+        .map_err(|()| bad("max_format"))?;
+        // `InclusiveRange.codec(Codec.INT)` also takes one int as `[n, n]`.
+        let supported = optional(&entry["formats"], |v| {
+            int_range_codec(v).or_else(|| {
+                codec_int(v)
+                    .filter(|n| i32::try_from(*n).is_ok())
+                    .map(|n| (n, n))
+            })
+        })
+        .map_err(|()| bad("formats"))?;
+        let directory = entry["directory"]
+            .as_str()
+            .filter(|d| {
+                !d.is_empty()
+                    && d.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+            .ok_or_else(|| bad("directory"))?;
+        parsed.push((min, max, supported, directory));
+    }
+    // `PackFormat.validateHolderList`.
+    let min_version = parsed
+        .iter()
+        .map(|(min, _, supported, _)| match (min, supported) {
+            (Some(min), Some(s)) => min.0.min(s.0),
+            (Some(min), None) => min.0,
+            (None, Some(s)) => s.0,
+            (None, None) => i64::from(i32::MAX),
+        })
+        .min()
+        .unwrap_or(i64::from(i32::MAX));
+    let require_old = min_version <= last_pre_minor;
+    let mut out = Vec::new();
+    for (min, max, supported, directory) in parsed {
+        let context = format!("Overlay \"{directory}\"");
+        let range = match (min, max, supported) {
+            (None, None, None) => {
+                log::warn!("Unknown or broken overlay entry {directory}");
+                continue;
+            }
+            (Some(_), None, _) | (None, Some(_), _) => {
+                return Err(format!(
+                    "{context} missing field, must declare both min_format and max_format"
+                ));
+            }
+            (_, _, None) if require_old => {
+                return Err(format!(
+                    "{context} missing required field formats, must be present in all overlays for any overlays to work across game versions"
+                ));
+            }
+            (Some(min), Some(max), supported) => {
+                if min > max {
+                    return Err(format!(
+                        "{context} min_format ({}) is greater than max_format ({})",
+                        format_text(min),
+                        format_text(max)
+                    ));
+                }
+                if min.0 > last_pre_minor && !require_old {
+                    if supported.is_some() {
+                        return Err(format!(
+                            "{context} key formats is deprecated starting from pack format {}. Remove formats from your pack.mcmeta.",
+                            last_pre_minor + 1
+                        ));
+                    }
+                } else {
+                    let Some((old_min, old_max)) = supported else {
+                        return Err(format!(
+                            "{context} declares support for format {}, but game versions supporting formats 15 to {last_pre_minor} require a formats field",
+                            min.0
+                        ));
+                    };
+                    if old_min != min.0 {
+                        return Err(format!(
+                            "{context} version declaration mismatch between formats (from {old_min}) and min_format ({})",
+                            format_text(min)
+                        ));
+                    }
+                    if old_max != max.0 && old_max != last_pre_minor {
+                        return Err(format!(
+                            "{context} version declaration mismatch between formats (up to {old_max}) and max_format ({})",
+                            format_text(max)
+                        ));
+                    }
+                }
+                (min, max)
+            }
+            // `validateOldFormat`, with no `pack_format` field.
+            (None, None, Some((old_min, old_max))) => {
+                if old_max > last_pre_minor {
+                    return Err(format!(
+                        "{context} declares support for version newer than {last_pre_minor}, but is missing mandatory fields min_format and max_format"
+                    ));
+                }
+                ((old_min, 0), (old_max, 0))
+            }
+        };
+        // `OverlayEntry.isApplicable`.
+        if range.0 <= current && current <= range.1 {
+            // `DIR_VALIDATOR` lets `.` and `..` through, and vanilla's
+            // `Path.resolve` then opens the pack or the folder holding it.
+            // Keep every overlay inside the pack.
+            if !stays_inside(directory) {
+                log::warn!("Ignoring overlay \"{directory}\": not a folder inside the pack");
+                continue;
+            }
+            out.push(directory.to_owned());
+        }
+    }
+    Ok(out)
+}
 fn overlays_of(meta: &serde_json::Value, configs: &horizon_polytone::pack::Configs) -> Vec<String> {
     meta["overlays"]["entries"]
         .as_array()
@@ -620,6 +756,13 @@ fn pack(id: String, title: Text, source: Source) -> Option<Pack> {
 /// A pack whose compatibility is against `format`.
 pub fn pack_for(id: String, title: Text, source: Source, format: (i64, i64)) -> Option<Pack> {
     let meta = read_meta(&source)?;
+    // `Pack.readPackMetadata`: even its fallback codec requires a pack
+    // section and description, so a pack without one is not a pack at all —
+    // neither listed here nor, through `folder`, offered or installed by
+    // the data-pack screen, matching the world-load gate in `datapack`.
+    if !crate::datapack::metadata_present(&meta) {
+        return None;
+    }
     let polytone_configs = polytone_configs(&source);
     let (raw_description, description_style) = component_root(&meta["pack"]["description"]);
     Some(Pack {
@@ -813,14 +956,16 @@ fn refused(entry: &Path, issues: &[(PathBuf, PathBuf)]) {
         list.join(", ")
     );
 }
-/// `PackDetector.detectPackResources`: the path a pack entry names, once the
-/// validator accepts the entry and every link inside it; `None` when it is
-/// missing or not a pack, `Err` when it cannot be read. A link is followed one
-/// level, to its target as written rather than resolved, as vanilla does.
-pub(crate) fn detected_pack_path(
+/// `PackDetector.detectPackResources` up to its pack test: the entry's path, or
+/// its link's target, with that target's kind. Links the validator refuses go to
+/// `issues` and give `None`, as does a missing entry; `Err` when it cannot be
+/// read. A link is followed one level, to its target as written rather than
+/// resolved, as vanilla does.
+pub(crate) fn validated_entry(
     path: &Path,
     validator: &DirectoryValidator,
-) -> io::Result<Option<PathBuf>> {
+    issues: &mut Vec<(PathBuf, PathBuf)>,
+) -> io::Result<Option<(PathBuf, fs::FileType)>> {
     let mut kind = match fs::symlink_metadata(path) {
         Ok(meta) => meta.file_type(),
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None), // `NoSuchFileException`
@@ -830,26 +975,38 @@ pub(crate) fn detected_pack_path(
     if kind.is_symlink() {
         let link = fs::read_link(path)?;
         if !validator.allows(&link) {
-            refused(path, &[(path.to_path_buf(), link)]);
+            issues.push((path.to_path_buf(), link));
             return Ok(None);
         }
         target = link;
         // One level only: the attributes read on the target do not follow a
         // second link, and such an entry is neither a directory nor a file.
         kind = fs::symlink_metadata(&target)?.file_type();
-        if kind.is_symlink() {
-            return Ok(None);
-        }
     }
     if kind.is_dir() {
-        let mut issues = Vec::new();
-        forbidden_links(&target, validator, &mut issues)?;
-        if !issues.is_empty() {
-            refused(path, &issues);
+        let before = issues.len();
+        forbidden_links(&target, validator, issues)?;
+        if issues.len() > before {
             return Ok(None);
         }
     }
-    Ok(Some(target))
+    Ok(Some((target, kind)))
+}
+/// `PackDetector.detectPackResources`: the path a pack entry names, once the
+/// validator accepts the entry and every link inside it; `None` when it is
+/// missing or not a pack, `Err` when it cannot be read.
+pub(crate) fn detected_pack_path(
+    path: &Path,
+    validator: &DirectoryValidator,
+) -> io::Result<Option<PathBuf>> {
+    let mut issues = Vec::new();
+    let found = validated_entry(path, validator, &mut issues)?;
+    if !issues.is_empty() {
+        refused(path, &issues);
+    }
+    Ok(found
+        .filter(|(_, kind)| !kind.is_symlink())
+        .map(|(target, _)| target))
 }
 /// A file a pack provides: its path (folder packs) and its name inside the pack.
 type Provided = (
@@ -916,6 +1073,7 @@ pub fn build_overlay(vanilla: &Path, packs: &[Pack], out: &Path) -> io::Result<(
 
 struct ResolvedPacks {
     files: BTreeMap<String, (usize, Provided)>,
+    shadowed: BTreeMap<String, Vec<crate::resource_source::Resource>>,
     stacks: BTreeMap<String, Vec<(usize, Provided)>>,
     hidden: BTreeSet<String>,
 }
@@ -927,11 +1085,14 @@ fn resolve(packs: &[Pack]) -> io::Result<ResolvedPacks> {
         .collect::<io::Result<_>>()?;
     // Final owner of every overridden file.
     let mut files: BTreeMap<String, (usize, Provided)> = BTreeMap::new();
+    // Lower-pack copies shadowed by a later pack in `packs`, lowest first.
+    let mut shadowed: BTreeMap<String, Vec<crate::resource_source::Resource>> = BTreeMap::new();
     // Every pack's copy of the files vanilla reads as a resource stack.
     let mut stacks: BTreeMap<String, Vec<(usize, Provided)>> = BTreeMap::new();
     for (i, (p, source)) in packs.iter().zip(&sources).enumerate() {
         // A pack's filter hides what the packs below it provide.
         files.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
+        shadowed.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
         stacks.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
         for (name, provided) in pack_files(p, source)? {
             if merge_kind(&name).is_some() {
@@ -940,7 +1101,17 @@ fn resolve(packs: &[Pack]) -> io::Result<ResolvedPacks> {
                     .or_default()
                     .push((i, provided.clone()));
             }
-            files.insert(name, (i, provided));
+            if let Some((_, (_, prev_source, prev_inner))) =
+                files.insert(name.clone(), (i, provided))
+            {
+                shadowed
+                    .entry(name)
+                    .or_default()
+                    .push(crate::resource_source::Resource::file(
+                        prev_source,
+                        prev_inner,
+                    ));
+            }
         }
     }
     // FallbackResourceManager: a file's `.mcmeta` counts only from the pack that
@@ -977,9 +1148,11 @@ fn resolve(packs: &[Pack]) -> io::Result<ResolvedPacks> {
     }
     for name in &hidden {
         files.remove(name);
+        shadowed.remove(name);
     }
     Ok(ResolvedPacks {
         files,
+        shadowed,
         stacks,
         hidden,
     })
@@ -998,6 +1171,7 @@ pub fn resources(
     }
     let ResolvedPacks {
         mut files,
+        shadowed,
         stacks,
         mut hidden,
     } = resolve(packs)?;
@@ -1014,16 +1188,91 @@ pub fn resources(
         })
         .map(|name| (name.clone(), Resource::file(base.clone(), name)))
         .collect();
+    let mut unmerged = BTreeMap::new();
     for (name, (_, (_, source, inner))) in files {
-        index.insert(name, Resource::file(source, inner));
+        let resource = Resource::file(source, inner);
+        if merged.contains_key(&name) {
+            unmerged.insert(name, resource);
+        } else {
+            index.insert(name, resource);
+        }
     }
     for (name, bytes) in merged {
         index.insert(name, Resource::bytes(bytes));
     }
+    // A pack's root `pack.mcmeta` is not an `assets/` file, so nothing above
+    // indexes it — but language discovery reads its declarations from the
+    // merged source's `pack.mcmeta`. Union them in (see `merged_pack_mcmeta`).
+    if let Some(bytes) = merged_pack_mcmeta(&base, packs) {
+        index.insert("pack.mcmeta".into(), Resource::bytes(bytes));
+    }
+    let blocks_underlay: BTreeSet<String> = index
+        .keys()
+        .filter(|name| filters.iter().any(|filter| filter.blocks(name)))
+        .cloned()
+        .collect();
     // The overlay remembers the layer it resolved over: what a file a pack
     // replaces shadows (the atlas falls back to it when a pack texture cannot
     // be decoded, #15523).
-    Ok(ResourceSource::layered(index, base))
+    Ok(ResourceSource::layered_with_raw_top(
+        index,
+        shadowed,
+        unmerged,
+        blocks_underlay,
+        base,
+    ))
+}
+
+/// The merged source's `pack.mcmeta`: the topmost readable pack document
+/// (the game's own base first, then the packs in load order, overlays after
+/// their pack's root) with every pack's `language` declarations unioned in,
+/// first declaration winning per code (matching vanilla's
+/// `LanguageManager.extractLanguages`, which uses `putIfAbsent` over
+/// `listPacks()`). Vanilla's LanguageManager collects the languages per pack;
+/// discovery here reads one document, and `pack_files` never indexes a pack's
+/// root `pack.mcmeta`, so without this a pack-only language is loadable but
+/// never offered. `None` when nothing declares a language (the base document
+/// already in the index then stands).
+fn merged_pack_mcmeta(
+    base: &crate::resource_source::ResourceSource,
+    packs: &[Pack],
+) -> Option<Vec<u8>> {
+    let mut languages = serde_json::Map::new();
+    let mut topmost: Option<serde_json::Map<String, serde_json::Value>> = None;
+    let mut visit = |bytes: &[u8]| {
+        let Some(serde_json::Value::Object(obj)) = parse_meta(bytes) else {
+            return;
+        };
+        if let Some(map) = obj.get("language").and_then(|l| l.as_object()) {
+            for (code, info) in map {
+                languages
+                    .entry(code.clone())
+                    .or_insert_with(|| info.clone());
+            }
+        }
+        topmost = Some(obj);
+    };
+    if let Ok(bytes) = base.read("pack.mcmeta") {
+        visit(&bytes);
+    }
+    for pack in packs {
+        let Ok(source) = pack.source.open() else {
+            continue;
+        };
+        for root in
+            std::iter::once(String::new()).chain(pack.overlays.iter().map(|o| format!("{o}/")))
+        {
+            if let Ok(bytes) = source.read(&format!("{root}pack.mcmeta")) {
+                visit(&bytes);
+            }
+        }
+    }
+    if languages.is_empty() {
+        return None;
+    }
+    let mut top = topmost?;
+    top.insert("language".into(), serde_json::Value::Object(languages));
+    serde_json::to_vec(&serde_json::Value::Object(top)).ok()
 }
 
 fn merged_resources(
@@ -1077,6 +1326,7 @@ fn build_overlay_uncached(
     fs::create_dir_all(out)?;
     let ResolvedPacks {
         mut files,
+        shadowed: _,
         stacks,
         mut hidden,
     } = resolve(packs)?;
@@ -1383,6 +1633,7 @@ fn unpack_budget(packs: &[Pack]) -> u64 {
 enum Merge {
     /// `ClientLanguage.appendFrom`: later packs override keys.
     Lang,
+    Deprecated,
     /// `SoundManager.Preparations.handleRegistration`: sounds add up unless
     /// an event says `replace`.
     Sounds,
@@ -1406,6 +1657,9 @@ pub fn merge_stacks(name: &str) -> bool {
 
 fn merge_kind(name: &str) -> Option<Merge> {
     let (_, rest) = name.strip_prefix("assets/")?.split_once('/')?;
+    if name == "assets/minecraft/lang/deprecated.json" {
+        return Some(Merge::Deprecated);
+    }
     if rest == "sounds.json" {
         return Some(Merge::Sounds);
     }
@@ -1421,29 +1675,17 @@ fn merge_kind(name: &str) -> Option<Merge> {
 /// One file with the effect of loading `layers` (bottom first) as vanilla
 /// does. Layers that do not parse are skipped, as vanilla logs and skips them.
 fn merge(kind: Merge, layers: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if kind == Merge::Lang {
+        return horizon_client_core::lang::merge_lang_file(layers);
+    }
     use serde_json::{Map, Value};
     let mut parsed: Vec<Map<String, Value>> = layers
         .iter()
         // SoundManager skips a sounds.json Gson rejects, whole.
         .filter(|b| kind != Merge::Sounds || crate::sound_events::is_valid_file(b))
-        .filter_map(|b| {
-            match serde_json::from_slice(b) {
-                Ok(Value::Object(m)) => Some(m),
-                // `Language.loadFromJson` reads with Gson's lenient reader, so
-                // a lang file with `#` comments still counts; a file that
-                // strict JSON accepts keeps its bytes as they are.
-                _ if kind == Merge::Lang => {
-                    let mut strings = std::collections::HashMap::new();
-                    horizon_client_core::lang::read_lang_file(b, &mut strings);
-                    Some(
-                        strings
-                            .into_iter()
-                            .map(|(k, v)| (k, Value::String(v)))
-                            .collect(),
-                    )
-                }
-                _ => None,
-            }
+        .filter_map(|b| match serde_json::from_slice(b) {
+            Ok(Value::Object(m)) => Some(m),
+            _ => None,
         })
         .collect();
     let list = |key: &str, layers: &mut dyn Iterator<Item = &Map<String, Value>>| {
@@ -1455,7 +1697,8 @@ fn merge(kind: Merge, layers: &[Vec<u8>]) -> Option<Vec<u8>> {
         Value::Object(Map::from_iter([(key.to_owned(), Value::Array(items))]))
     };
     let out = match kind {
-        Merge::Lang => Value::Object(parsed.into_iter().flatten().collect()),
+        Merge::Lang => unreachable!("handled above"),
+        Merge::Deprecated => Value::Object(parsed.into_iter().flatten().collect()),
         Merge::Sounds => {
             let mut events = Map::new();
             for (event, def) in parsed.into_iter().flatten() {
@@ -1492,13 +1735,21 @@ fn merge(kind: Merge, layers: &[Vec<u8>]) -> Option<Vec<u8>> {
             }),
         ),
         // SpriteSourceList: the bottom file whole, each layer's sources
-        // appended to its own, from the bottom up. A layer whose sources
-        // are not a list is skipped, as vanilla logs and skips the file.
+        // appended to its own, from the bottom up. A layer the codec refuses
+        // (sources not a list, a malformed source or one of a type nobody
+        // registered) is skipped, as vanilla logs and skips that pack's file;
+        // the other packs' sources stay. When every pack's file is refused
+        // (an atlas only mods define, such as 1.21's mob_effects), the list is
+        // empty rather than the top file as it was, which would fail whole.
         Merge::Atlas => {
-            let mut layers = parsed
-                .into_iter()
-                .filter(|l| l.get("sources").is_none_or(Value::is_array));
-            let mut doc = layers.next()?;
+            let mut layers = parsed.into_iter().filter(|l| {
+                let error = crate::atlas_sources::decode_file(l).err();
+                if let Some(error) = &error {
+                    log::error!("a pack's atlas file skipped: {error}");
+                }
+                error.is_none()
+            });
+            let mut doc = layers.next().unwrap_or_default();
             let added = layers
                 .filter_map(|l| l.get("sources").and_then(Value::as_array).cloned())
                 .flatten()
@@ -1804,6 +2055,19 @@ impl SelectionModel {
         let ids: Vec<String> = self.selected.iter().rev().map(|p| p.id.clone()).collect();
         player_pack_ids(self.rebuild(&ids).into_iter().map(|p| p.id))
     }
+    /// `Options.updateResourcePacks`' second list: the committed selection's
+    /// non-fixed packs that are not compatible, in the same order `commit`
+    /// writes them. Vanilla keeps a selected incompatible pack only while it
+    /// is listed here, and drops it from `resourcePacks` at startup otherwise.
+    pub fn incompatible_committed(&self) -> Vec<String> {
+        let ids: Vec<String> = self.selected.iter().rev().map(|p| p.id.clone()).collect();
+        player_pack_ids(
+            self.rebuild(&ids)
+                .into_iter()
+                .filter(|p| !p.fixed && !p.compatible)
+                .map(|p| p.id),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1939,6 +2203,68 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// The merged source's `pack.mcmeta` unions every pack's language
+    /// declarations (later packs win per code), so discovery offers pack-only
+    /// languages; the rest of the document is the topmost pack's.
+    #[test]
+    fn merged_pack_mcmeta_unions_the_packs_languages() {
+        use crate::resource_source::ResourceSource;
+        let root =
+            std::env::temp_dir().join(format!("horizon-packs-languages-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write = |base: &Path, name: &str, bytes: &[u8]| {
+            let path = base.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+        let vanilla = root.join("vanilla");
+        write(
+            &vanilla,
+            "pack.mcmeta",
+            br#"{"pack":{"pack_format":15},"language":{"en_us":{"name":"English","region":"US"}}}"#,
+        );
+        write(&vanilla, "assets/minecraft/lang/en_us.json", b"{}");
+        let low = root.join("low");
+        write(
+            &low,
+            "pack.mcmeta",
+            b"\xEF\xBB\xBF{\"pack\":{\"pack_format\":99},\"language\":{\"xx_yy\":{\"name\":\"Xh\",\"region\":\"Yland\"}}} // signed",
+        );
+        write(&low, "assets/minecraft/lang/xx_yy.json", b"{}");
+        let high = root.join("high");
+        write(
+            &high,
+            "pack.mcmeta",
+            br#"{"pack":{"pack_format":100},"language":{"zz_zz":{"name":"Zed","region":"Zland"},"xx_yy":{"name":"Xh2","region":"Yland"}}}"#,
+        );
+        write(&high, "bad_overlay/pack.mcmeta", b"[]");
+        write(&high, "assets/minecraft/lang/zz_zz.json", b"{}");
+        write(&high, "assets/minecraft/lang/xx_yy.json", b"{}");
+        let mut high_pack = Pack::mod_layer("high".into(), Source::Dir(high));
+        high_pack.overlays.push("bad_overlay".into());
+        let packs = [Pack::mod_layer("low".into(), Source::Dir(low)), high_pack];
+        let loaded = resources(ResourceSource::directory(vanilla), &packs).unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_slice(&loaded.read("pack.mcmeta").unwrap()).unwrap();
+        assert_eq!(
+            meta["pack"]["pack_format"], 100,
+            "the topmost object pack document"
+        );
+        let languages = meta["language"].as_object().unwrap();
+        assert_eq!(
+            languages["xx_yy"]["name"], "Xh",
+            "the first declaration wins per code (vanilla putIfAbsent)"
+        );
+        assert!(languages.contains_key("zz_zz") && languages.contains_key("en_us"));
+        let codes: Vec<String> = crate::lang::available(&[&loaded])
+            .into_iter()
+            .map(|info| info.code)
+            .collect();
+        assert!(codes.iter().any(|c| c == "xx_yy"), "{codes:?}");
+        assert!(codes.iter().any(|c| c == "zz_zz"), "{codes:?}");
+        let _ = fs::remove_dir_all(root);
+    }
+
     /// `FolderRepositorySource.discoverPacks` + `PackDetector.detectPackResources`:
     /// an entry that is a link, or holds one, is not a pack the game lists.
     #[cfg(unix)]
@@ -2051,6 +2377,38 @@ mod tests {
         );
         assert!(is_downloaded_pack_id(server));
         assert!(!is_downloaded_pack_id("file/Mine"));
+    }
+
+    /// `updateResourcePacks`: an incompatible pack the player confirmed stays
+    /// in `resourcePacks` and is also listed in `incompatibleResourcePacks`;
+    /// a fixed downloaded one is in neither.
+    #[test]
+    fn an_incompatible_selection_is_committed_beside_the_compatible_ones() {
+        let server = "server/00000000000000000000000000000001/hash.zip";
+        let available = vec![
+            Selectable::optional("file/Old", false),
+            Selectable::optional("file/New", true),
+            Selectable::downloaded(server, false),
+            Selectable::vanilla(),
+        ];
+        let model = SelectionModel::new(available, &["file/Old".into(), "file/New".into()]);
+        assert_eq!(
+            model.commit(),
+            vec![
+                "vanilla".to_owned(),
+                "file/Old".to_owned(),
+                "file/New".to_owned()
+            ]
+        );
+        assert_eq!(model.incompatible_committed(), ["file/Old"]);
+        // The saved file carries the list (and keeps it across a round-trip).
+        let mut s = crate::settings::Settings::default();
+        s.file.set(
+            "incompatibleResourcePacks",
+            crate::options_file::V::List(model.incompatible_committed()),
+        );
+        let back = crate::settings::Settings::parse(&s.serialize());
+        assert_eq!(back.file.list("incompatibleResourcePacks"), ["file/Old"]);
     }
 
     #[test]
@@ -2298,6 +2656,28 @@ mod tests {
         );
         let _ = fs::remove_dir_all(base);
     }
+    /// An atlas no vanilla file defines (1.21's mob_effects) whose only pack
+    /// file has a source of an unknown type (a type only a mod's code registers)
+    /// is an empty list, as SpriteSourceList.load skips that file: not the
+    /// file as it was, which would lose the whole atlas.
+    #[test]
+    fn an_atlas_whose_every_file_is_refused_has_no_sources() {
+        let atlas = merge(
+            Merge::Atlas,
+            &[
+                br#"{"sources":[{"type":"directory","source":"mob_effect","prefix":""},
+                {"type":"example:dynamic_effect"}]}"#
+                    .to_vec(),
+            ],
+        )
+        .unwrap();
+        let atlas = String::from_utf8(atlas).unwrap();
+        assert_eq!(
+            crate::atlas_sources::decode(&atlas).unwrap().len(),
+            0,
+            "{atlas}"
+        );
+    }
     #[test]
     fn stacked_resources_merge_like_vanilla() {
         let json = |v: &str| v.as_bytes().to_vec();
@@ -2325,6 +2705,18 @@ mod tests {
         assert_eq!(
             parse(lenient.unwrap()),
             serde_json::json!({"a":"pack a","b":"pack b"})
+        );
+        // Pack over mod: lenient values and `%d` -> `%s` rewriting are preserved.
+        let pack_over_mod = merge(
+            Merge::Lang,
+            &[
+                json("// mod lang\n{\"item.mod.gem\": \"Mod %d\", \"item.mod.rank\": 5}"),
+                json("# pack lang\n{\"item.mod.gem\": \"Pack %d\"}"),
+            ],
+        );
+        assert_eq!(
+            parse(pack_over_mod.unwrap()),
+            serde_json::json!({"item.mod.gem":"Pack %s","item.mod.rank":"5"})
         );
         // SoundManager: sounds add up; `replace` starts the event over.
         let sounds = merge(
@@ -2371,14 +2763,34 @@ mod tests {
         let atlas = merge(
             Merge::Atlas,
             &[
-                json(r#"{"sources":[1],"unseen":true}"#),
-                json(r#"{"sources":[2]}"#),
+                json(r#"{"sources":[{"type":"single","resource":"a:x"}],"unseen":true}"#),
+                json(r#"{"sources":[{"type":"single","resource":"b:y"}]}"#),
             ],
         );
         assert_eq!(
             parse(atlas.unwrap()),
-            serde_json::json!({"sources":[1,2],"unseen":true})
+            serde_json::json!({"sources":[
+                {"type":"single","resource":"a:x"},
+                {"type":"single","resource":"b:y"}
+            ],"unseen":true})
         );
+        // One pack's file with a source of an unknown type (a type only a
+        // mod's code registers, in blocks.json) loses only that file, as
+        // SpriteSourceList.load skips the file it can't parse.
+        let atlas = merge(
+            Merge::Atlas,
+            &[
+                json(r#"{"sources":[{"type":"directory","source":"block","prefix":"block/"}]}"#),
+                json(
+                    r#"{"sources":[{"type":"single","resource":"m:a"},{"type":"example:unknown_source"}]}"#,
+                ),
+                json(r#"{"sources":[{"type":"single","resource":"n:b"}]}"#),
+            ],
+        );
+        let atlas = String::from_utf8(atlas.unwrap()).unwrap();
+        let sources = crate::atlas_sources::decode(&atlas).unwrap();
+        assert_eq!(sources.len(), 2, "{atlas}");
+        assert!(!atlas.contains("m:a") && atlas.contains("n:b"), "{atlas}");
         // BlockStateModelLoader: every definition kept, bottom first, for the
         // catalog to bind one by one; one that does not parse is skipped.
         let gate = merge(
@@ -2404,6 +2816,12 @@ mod tests {
         assert_eq!(
             parse(alone.unwrap()),
             serde_json::json!({"variants":{"":{"model":"p"}}})
+        );
+        let metadata = json(r#"{"removed":["old"],"renamed":{"before":"after"}}"#);
+        let kind = merge_kind("assets/minecraft/lang/deprecated.json").unwrap();
+        assert_eq!(
+            parse(merge(kind, &[metadata, json("{}")]).unwrap()),
+            serde_json::json!({"removed":["old"],"renamed":{"before":"after"}})
         );
         assert_eq!(
             merge_kind("assets/minecraft/blockstates/oak_fence_gate.json"),

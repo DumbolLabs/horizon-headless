@@ -46,8 +46,17 @@ struct Globals {
     // mirrored (its screen runs right to left), else 1; y the clip-space depth its clip plane's
     // entities come forward (`fs_entity_clipped`), 0 without one; z 1 with a clip plane.
     world_view: vec4<f32>,
+    // The world warp (gfx/world_warp.rs `WorldWarp::uniform`): [0].x 1 with one, [1] its
+    // parameters.
+    world_warp: array<vec4<f32>, 2>,
 }
 @group(0) @binding(0) var<uniform> globals: Globals;
+// The world warp (gfx/world_warp.rs, `Globals.world_warp`): the bend a mod gives every
+// camera-relative world position before the projection. Without one the position comes
+// back as it is.
+fn world_warp_point(p: vec3<f32>) -> vec3<f32> {
+    return horizon_warp(p, globals.world_warp);
+}
 @group(0) @binding(1) var sprites: texture_2d_array<f32>;
 @group(0) @binding(2) var sprite_sampler: sampler;
 @group(0) @binding(3) var lightmap: texture_2d<f32>;
@@ -492,27 +501,41 @@ fn mul_div_255(g: u32, ch: u32) -> u32 {
 // `packed::packed_vertex`: corner `corner` of the record whose words are lo (0 to 2) and
 // hi (3 to 5).
 fn packed_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
+    let rect = (hi.z & 0x40000000u) != 0u;
     let orient = (hi.z >> 12u) & 0x3ffffu;
     let block = vec3(orient & 15u, (orient >> 4u) & 15u, (orient >> 8u) & 15u);
-    let axis = (orient >> 12u) & 3u;
+    let axis = select((orient >> 12u) & 3u, (hi.z >> 20u) & 3u, rect);
     let side = (orient >> 14u) & 1u;
-    let start = (orient >> 15u) & 3u;
-    let dir = (orient >> 17u) & 1u;
+    let start = select((orient >> 15u) & 3u, (hi.z >> 22u) & 3u, rect);
+    let dir = select((orient >> 17u) & 1u, (hi.z >> 24u) & 1u, rect);
     let step = (start + select(corner, 4u - corner, dir == 1u)) & 3u;
     let dw = step >> 1u;
     let du = (step ^ dw) & 1u;
+    var base = block;
+    var plane = side;
+    var along_u = du;
+    var along_w = dw;
+    var scale = 1.0;
+    if rect {
+        base = vec3(0u);
+        plane = lo.y & 511u;
+        along_u = ((lo.y >> 9u) & 511u) + du * (((lo.y >> 27u) & 15u) + 1u);
+        along_w = ((lo.y >> 18u) & 511u) + dw * (((hi.z >> 16u) & 15u) + 1u);
+        scale = 0.0625;
+    }
     // No dynamic component stores: FXC (DirectX 12) rejects them (X3500). Scalar selects only:
     // a vector select becomes GLSL's mix(uvec3, uvec3, bvec3), which old AMD OpenGL drivers
     // (Radeon HD 7400M, driver 15.301) resolve to the float overload and reject.
-    // axis 0 -> (side, du, dw), axis 1 -> (dw, side, du), axis 2 -> (du, dw, side).
+    // axis 0 -> (plane, along_u, along_w), axis 1 -> (along_w, plane, along_u),
+    // axis 2 -> (along_u, along_w, plane).
     let a0 = axis == 0u;
     let a1 = axis == 1u;
     let offset = vec3(
-        select(select(du, dw, a1), side, a0),
-        select(select(dw, side, a1), du, a0),
-        select(select(side, du, a1), dw, a0),
+        select(select(along_u, along_w, a1), plane, a0),
+        select(select(along_w, plane, a1), along_u, a0),
+        select(select(plane, along_u, a1), along_w, a0),
     );
-    let pos = block + offset;
+    let pos = vec3<f32>(base + offset) * scale;
     let sel = lo.z >> 24u;
     let us = (sel >> (2u * corner)) & 1u;
     let vs = (sel >> (2u * corner + 1u)) & 1u;
@@ -524,10 +547,10 @@ fn packed_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
     } else if corner == 1u {
         light = hi.y;
     } else if corner == 2u {
-        light = hi.y >> 12u;
+        light = hi.y >> select(12u, 16u, rect);
     }
-    light &= 0xfffu;
-    let packed_light = ((light & 63u) << 2u) | (((light >> 6u) & 63u) << 10u);
+    let cube_light = ((light & 63u) << 2u) | (((light >> 6u) & 63u) << 10u);
+    let packed_light = select(cube_light, light & 65535u, rect);
     let g = (lo.y >> (8u * corner)) & 255u;
     let t = lo.x;
     // Corners 1 to 3's own alpha (`packed::ALPHA_STEP` times the code; 0: word 0's).
@@ -540,11 +563,12 @@ fn packed_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
         code = (hi.y >> 27u) & 7u;
     }
     let alpha = select((code * 51u) << 24u, t & 0xff000000u, code == 0u);
-    let color = mul_div_255(g, (t >> 16u) & 255u)
+    let tinted = mul_div_255(g, (t >> 16u) & 255u)
         | (mul_div_255(g, (t >> 8u) & 255u) << 8u)
         | (mul_div_255(g, t & 255u) << 16u)
         | alpha;
-    return ArenaCorner(bitcast<vec3<u32>>(vec3<f32>(pos)),
+    let color = select(tinted, t, rect);
+    return ArenaCorner(bitcast<vec3<u32>>(pos),
         vec3((u << 10u) | (v << 26u), (hi.x & 0xffffu) | (packed_light << 16u), color));
 }
 // `lod::packed::Face::vertices`: corner `corner` of the far record whose words are lo (0 to
@@ -680,7 +704,7 @@ fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f3
     light: vec2<u32>, origin: vec3<f32>, w: f32) -> TerrainOut {
     let pos = position + origin;
     var out: TerrainOut;
-    out.clip = fade_depth(globals.view_proj * vec4(pos, 1.0), w);
+    out.clip = fade_depth(globals.view_proj * vec4(world_warp_point(pos), 1.0), w);
     out.local = position;
     out.uv = uv;
     out.layer = layer;
@@ -852,7 +876,11 @@ fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<
         if (in.emissive_layer & 0x80000000u) != 0u {
             mask.a = select(0.0, 1.0, mask.a >= 0.1);
         }
-        return apply_fog(vec4(mix(lit, mask.rgb, mask.a), mix(emissive, hdr_mark(3u, 1.0), mask.a)), in.spherical, in.cylindrical);
+        var emissive_mark = 1.0;
+        if HDR_WRITE_LIGHT {
+            emissive_mark = hdr_mark(3u, 1.0);
+        }
+        return apply_fog(vec4(mix(lit, mask.rgb, mask.a), mix(emissive, emissive_mark, mask.a)), in.spherical, in.cylindrical);
     }
     return apply_fog(vec4(lit, emissive), in.spherical, in.cylindrical);
 }
@@ -891,7 +919,7 @@ struct NativeFluidOut {
     if globals.colored_count.x > 0u {
         lit = vec4(min(lit.rgb + color.rgb * native_colored_light(position), vec3(1.0)), lit.a);
     }
-    return NativeFluidOut(globals.view_proj * vec4(position, 1.0), uv, lit, u32(sprite.x),
+    return NativeFluidOut(globals.view_proj * vec4(world_warp_point(position), 1.0), uv, lit, u32(sprite.x),
         length(position), max(length(position.xz), abs(position.y)));
 }
 @fragment fn fs_native_fluid(in: NativeFluidOut) -> @location(0) vec4<f32> {
@@ -905,6 +933,7 @@ struct NativeFluidOut {
 // Diffuse/normal policy: Flywheel 1.0.6, copyright2021-2024 Jozufozu (MIT);
 // full permission/warranty notice in THIRD_PARTY_NOTICES.md.
 override NATIVE_MODEL_ALPHA_CUTOFF: f32 = 0.0;
+override NATIVE_MODEL_TRANSLUCENT: bool = false;
 struct NativeModelOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -913,18 +942,24 @@ struct NativeModelOut {
     @location(3) spherical: f32,
     @location(4) cylindrical: f32,
     @location(5) normal: vec3<f32>,
+    @location(6) flash: vec3<f32>,
 }
 @vertex fn vs_native_model(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
     @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec4<u32>,
     @location(5) normal_z: u32, @location(6) normal_xy: vec2<f32>) -> NativeModelOut {
     let block = max(f32(light.y), dynamic_block_light(position));
-    var lit = color * sample_lightmap(f32(light.x) / 16.0, block / 16.0);
+    let lighting = sample_lightmap(f32(light.x) / 16.0, block / 16.0);
+    var lit = color * lighting;
     if globals.colored_count.x > 0u {
         lit = vec4(min(lit.rgb + color.rgb * native_colored_light(position), vec3(1.0)), lit.a);
     }
-    return NativeModelOut(globals.view_proj * vec4(position, 1.0), uv, lit, layer >> 16u,
+    // Light's two high bytes carry the overlay strength and red/white selector.
+    let amount = f32(light.z) / 255.0;
+    let flash = select(vec3(1.0, 0.0, 0.0), vec3(1.0), light.w != 0u);
+    return NativeModelOut(globals.view_proj * vec4(world_warp_point(position), 1.0), uv,
+        vec4(lit.rgb * (1.0 - amount), lit.a), layer >> 16u,
         length(position), max(length(position.xz), abs(position.y)),
-        vec3(normal_xy, bitcast<f32>(normal_z)));
+        vec3(normal_xy, bitcast<f32>(normal_z)), flash * amount * lighting.rgb);
 }
 @fragment fn fs_native_model(in: NativeModelOut) -> @location(0) vec4<f32> {
     var color = sprite_grad(in.uv, in.sprite, dpdx(in.uv), dpdy(in.uv)) * in.color;
@@ -936,8 +971,10 @@ struct NativeModelOut {
             + max(0.0, dot(light1, in.normal))) * 0.6 + 0.4);
         color = vec4(color.rgb * shade, color.a);
     }
+    color = vec4(color.rgb + in.flash, color.a);
     let finished = apply_fog(color, in.spherical, in.cylindrical);
-    return frame_stored(vec4(finished.rgb, select(finished.a, 1.0, HDR_WRITE_LIGHT)));
+    let alpha = select(finished.a, 1.0, HDR_WRITE_LIGHT && !NATIVE_MODEL_TRANSLUCENT);
+    return frame_stored(vec4(finished.rgb, alpha));
 }
 
 // Sky (SkyRenderer): the 10-vertex sky disc fan at y = 16 (radius 512) in
@@ -1121,8 +1158,10 @@ fn outline_clip(vertex: u32, start: vec3<f32>, end: vec3<f32>, width: f32) -> ve
     let position = select(start, end, vertex >= 2u);
     let normal = normalize(end - start);
     let view_shrink = 1.0 - 1.0 / 256.0;
-    let line_start = globals.view_proj * vec4((position * globals.outline_params.w) * view_shrink, 1.0);
-    let line_end = globals.view_proj * vec4(((position + normal) * globals.outline_params.w) * view_shrink, 1.0);
+    let line_start = globals.view_proj
+        * vec4(world_warp_point(position * globals.outline_params.w) * view_shrink, 1.0);
+    let line_end = globals.view_proj
+        * vec4(world_warp_point((position + normal) * globals.outline_params.w) * view_shrink, 1.0);
     let ndc1 = line_start.xyz / line_start.w;
     let ndc2 = line_end.xyz / line_end.w;
     let screen = globals.outline_params.xy;
@@ -1166,8 +1205,8 @@ struct DebugLineOut {
     @location(2) argb: vec4<f32>, @location(3) width: f32) -> DebugLineOut {
     let position = select(start, end, vertex >= 2u);
     let view_shrink = 1.0 - 1.0 / 256.0;
-    let line_start = globals.view_proj * vec4(position * view_shrink, 1.0);
-    let line_end = globals.view_proj * vec4((position + (end - start)) * view_shrink, 1.0);
+    let line_start = globals.view_proj * vec4(world_warp_point(position) * view_shrink, 1.0);
+    let line_end = globals.view_proj * vec4(world_warp_point(position + (end - start)) * view_shrink, 1.0);
     let ndc1 = line_start.xyz / line_start.w;
     let ndc2 = line_end.xyz / line_end.w;
     let screen = globals.outline_params.xy;

@@ -4,6 +4,7 @@ use super::*;
 /// Plan enabled native mods for an instance. Worker-only filesystem and release reads.
 pub fn routes(home: &Path, base: Option<&str>) -> Result<Routes, Failed> {
     require_consent()?;
+    let _lists = Operation::start();
     let _turn = check_turn()?;
     let Some(folder) = stage_installed(home, root().join(CHECKED))? else {
         return Ok(Routes::default());
@@ -60,9 +61,8 @@ pub(super) fn classify(folder: &Path, base: Option<&str>) -> Result<Routes, Fail
         }
         return Ok(result);
     }
-    let sdk_base = sdk_cache::Base::from_env();
-    let keys = horizon_release_sign::sdk_keys_for(backend::REPO);
-    let sdk = match sdk_cache::index(&sdk_base, &revision, &keys) {
+    let sdk_base = sdk_cache::reader();
+    let sdk = match sdk_cache::index(&sdk_base, &revision) {
         Ok(sdk) => sdk,
         Err(refusal) => {
             result.unavailable = Some(Refusal::Sdk(refusal));
@@ -89,7 +89,17 @@ pub(super) fn classify(folder: &Path, base: Option<&str>) -> Result<Routes, Fail
                     fit::Verdict::Fits { .. } => Route::Fits {
                         line: fit::line(&id, &verdict, &shown),
                     },
-                    _ => fit::unfit_route(&id, &verdict, &shown),
+                    _ => {
+                        let mut route = fit::unfit_route(&id, &verdict, &shown);
+                        // The preview never writes the build log, so the
+                        // changed items are named here instead (#24312).
+                        if let fit::Verdict::DoesNotFit { misfits, .. } = &verdict {
+                            if let Route::Unfit { line, .. } = &mut route {
+                                *line = format!("{line}\n{}", fit::changes(misfits));
+                            }
+                        }
+                        route
+                    }
                 };
                 said(id.as_str(), route);
             }
@@ -136,6 +146,7 @@ pub struct UpdateCheck {
 /// or Nightly `to`. Worker-only: it reads releases.
 pub fn update_check(home: &Path, to: &str) -> Result<UpdateCheck, Failed> {
     require_consent()?;
+    let _lists = Operation::start();
     let _turn = check_turn()?;
     let found = match stage_installed(home, root().join(CHECKED))? {
         Some(folder) => scan_bundles(&folder)?,
@@ -150,9 +161,8 @@ pub fn update_check(home: &Path, to: &str) -> Result<UpdateCheck, Failed> {
         .filter_map(|bundle| api::Project::read(bundle).ok())
         .collect();
     let revision = build_revision(to, None)?;
-    let sdk_base = sdk_cache::Base::from_env();
-    let keys = horizon_release_sign::sdk_keys_for(backend::REPO);
-    let sdk = sdk_cache::index(&sdk_base, &revision, &keys).map_err(|r| r.to_string())?;
+    let sdk_base = sdk_cache::reader();
+    let sdk = sdk_cache::index(&sdk_base, &revision).map_err(|r| r.to_string())?;
     let verdicts = judge_all(&projects, &sdk, &sdk_base).map_err(|r| r.to_string())?;
     let shown = sdk.shown();
     let unfit: Vec<LeftOut> = verdicts

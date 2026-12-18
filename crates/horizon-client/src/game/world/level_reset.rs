@@ -57,6 +57,9 @@ impl Game<'_> {
         let owner = owner
             .filter(|_| permitted)
             .ok_or(LevelResetError::NotPermitted)?;
+        if horizon_client::save::is_native_world(&self.world_root) {
+            return Err(LevelResetError::Unavailable);
+        }
         if VANILLA.iter().any(|dim| self.level_has_players(*dim)) {
             return Err(LevelResetError::PlayersInside);
         }
@@ -152,6 +155,9 @@ impl Game<'_> {
     fn discard_parked_level(&mut self, dim: Dim) -> horizon_client::Result<()> {
         let back = self.dim;
         self.enter_level(dim)?;
+        // Discarded without a save and reopened from a new seed: its failed
+        // entity reads go with the level.
+        self.save.clear_failed_entity_reads();
         // A border changed since the last save lives only in memory, and the border is kept.
         self.save_border();
         let chunks: Vec<_> = self.world.chunks.values().cloned().collect();
@@ -192,7 +198,11 @@ fn terrain_targets(root: &Path, id: &str) -> std::io::Result<Vec<Target>> {
         .iter()
         .map(|sub| inside(folder.join(sub), true))
         .collect();
-    targets.extend(TERRAIN_DATA.iter().map(|file| inside(folder.join(file), false)));
+    targets.extend(
+        TERRAIN_DATA
+            .iter()
+            .map(|file| inside(folder.join(file), false)),
+    );
     targets.push(Target {
         path: super::world_loading::structure_references_file(root, id),
         base: root.join("data"),
@@ -205,10 +215,14 @@ fn terrain_targets(root: &Path, id: &str) -> std::io::Result<Vec<Target>> {
 /// The refusals that can be known before anything changes: a link on the way to any path the reset would remove, in
 /// any of the three levels. A reset that passes this can still fail on the disk, but never on a link.
 fn check_terrain(root: &Path) -> std::io::Result<()> {
+    horizon_world::world_storage::require_anvil(root, "reset vanilla terrain")?;
     for dim in VANILLA {
         for target in terrain_targets(root, dim.id())? {
-            let checked =
-                super::runtime_levels::ensure_no_links(&target.path, &target.base, target.whole_folder);
+            let checked = super::runtime_levels::ensure_no_links(
+                &target.path,
+                &target.base,
+                target.whole_folder,
+            );
             super::runtime_levels::ignore_missing(checked)?;
         }
     }
@@ -292,7 +306,10 @@ mod tests {
         // A link under one level refuses the whole reset up front, so no other level is erased first.
         write(&root.join("dimensions/minecraft/the_nether/region/r.0.0.mca"));
         assert!(super::check_terrain(&root).is_err());
-        assert!(root.join("dimensions/minecraft/the_nether/region/r.0.0.mca").exists());
+        assert!(
+            root.join("dimensions/minecraft/the_nether/region/r.0.0.mca")
+                .exists()
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 }

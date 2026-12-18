@@ -50,6 +50,78 @@ fn reads_the_sample_and_keeps_unknown_kinds() {
 }
 
 #[test]
+fn companion_packages_group_under_their_primary() {
+    let mut index = sample();
+    let glow = index.projects.iter_mut().find(|p| p.id == "glow").unwrap();
+    glow.companion_of = Some("coords_hud".into());
+    index.check().unwrap();
+    fn ids<'a>(ps: &[&'a Project]) -> Vec<&'a str> {
+        ps.iter().map(|p| p.id.as_str()).collect()
+    }
+    let hud = index.project("coords_hud").unwrap();
+    assert_eq!(ids(&index.group_of(hud)), ["coords_hud", "glow"]);
+    assert_eq!(ids(&index.companions_of("coords_hud")), ["glow"]);
+    assert!(index.companions_of("glow").is_empty());
+    let glow = index.project("glow").unwrap();
+    assert_eq!(ids(&index.group_of(glow)), ["coords_hud", "glow"]);
+    assert_eq!(index.primary_project(glow).id, "coords_hud");
+    // Written only when set, and read back the same.
+    let text = serde_json::to_string(&index).unwrap();
+    assert!(text.contains("\"companion_of\":\"coords_hud\""), "{text}");
+    assert_eq!(Index::parse(&text).unwrap(), index);
+    assert!(
+        !serde_json::to_string(&sample())
+            .unwrap()
+            .contains("companion_of")
+    );
+
+    let broken = |edit: &dyn Fn(&mut Index)| {
+        let mut index = sample();
+        edit(&mut index);
+        index.check().unwrap_err()
+    };
+    fn set<'a>(id: &'a str, primary: &'a str) -> impl Fn(&mut Index) + 'a {
+        move |i: &mut Index| {
+            i.projects
+                .iter_mut()
+                .find(|p| p.id == id)
+                .unwrap()
+                .companion_of = Some(primary.to_string());
+        }
+    }
+    let e = broken(&set("glow", "glow"));
+    assert!(e.contains("its own id"), "{e}");
+    let e = broken(&set("glow", "missing"));
+    assert!(e.contains("not in the index"), "{e}");
+    let e = broken(&set("glow", "Coords"));
+    assert!(e.contains("is not a project id"), "{e}");
+    // No chains (and so no cycles): a companion cannot be a primary.
+    let e = broken(&|i| {
+        set("glow", "cozy")(i);
+        set("cozy", "coords_hud")(i);
+    });
+    assert!(e.contains("itself a companion"), "{e}");
+    // Group membership needs the same publisher on both entries.
+    let e = broken(&|i| {
+        set("glow", "coords_hud")(i);
+        i.projects
+            .iter_mut()
+            .find(|p| p.id == "glow")
+            .unwrap()
+            .owners = vec!["someone".into()];
+    });
+    assert!(e.contains("does not share an owner"), "{e}");
+
+    // A reader drops a link that no longer holds; the package itself stays.
+    let mut index = sample();
+    set("glow", "missing")(&mut index);
+    let parsed = Index::parse(&serde_json::to_string(&index).unwrap()).unwrap();
+    let glow = parsed.project("glow").unwrap();
+    assert_eq!(glow.companion_of, None);
+    assert!(parsed.installable(glow, &glow.versions[0].game).is_some());
+}
+
+#[test]
 fn a_capability_this_build_does_not_know_blocks_only_its_version() {
     // LF whatever the checkout made of it (Git for Windows' core.autocrlf), for the edit below.
     let text = std::fs::read_to_string(fixtures().join("index-v1.json"))
@@ -573,4 +645,159 @@ fn shader_packs_pass_the_game_s_own_check() {
     );
     assert_eq!(Kind::Shader.extension(), Some("hshader"));
     assert!(open(&Kind::Shader).is_ok());
+}
+
+/// A zip of `files` in `dir`, numbered like the pack helpers above.
+fn notice_bundle(dir: &Path, n: usize, files: &[(&str, &str)]) -> PathBuf {
+    use std::io::Write;
+    let path = dir.join(format!("notice-{n}.zip"));
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    for (name, text) in files {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    path
+}
+
+#[test]
+fn a_permissive_licence_without_its_notice_warns_and_with_it_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut n = 0;
+    let mut bundle = |files: &[(&str, &str)]| {
+        n += 1;
+        notice_bundle(dir.path(), n, files)
+    };
+    let plain = [("assets/x/lang/en_us.json", "{}")];
+    // Every licence that requires its notice warns when the bundle has none.
+    for licence in [
+        "MIT",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "Apache-2.0",
+        "ISC",
+        "zlib",
+    ] {
+        let warning = license_notice_warning(licence, &bundle(&plain)).unwrap();
+        assert!(warning.contains("warning"), "{warning}");
+        assert!(warning.contains(licence), "{warning}");
+    }
+    // A notice file silences it, under any of the three names.
+    for name in [
+        "LICENSE",
+        "LICENSE.md",
+        "COPYING",
+        "NOTICE.txt",
+        "LICENSE-MIT",
+        "LICENSE_MIT",
+    ] {
+        let files = [(name, "the text"), ("assets/x/lang/en_us.json", "{}")];
+        assert_eq!(
+            license_notice_warning("MIT", &bundle(&files)),
+            None,
+            "{name}"
+        );
+    }
+    // The licence's own text in a source or text file silences it too.
+    for (licence, name, text) in [
+        (
+            "MIT",
+            "src/lib.rs",
+            "// Copyright (c) 2026 Acme\n\
+             // Permission is hereby granted, free of charge, to any person obtaining a copy\n",
+        ),
+        (
+            "BSD-3-Clause",
+            "README.md",
+            "Redistribution and use in source and binary forms, with or without modification.\n",
+        ),
+        (
+            "Apache-2.0",
+            "src/main.rs",
+            "// Licensed under the Apache License, Version 2.0 (the \"License\").\n",
+        ),
+        (
+            "ISC",
+            "src/lib.rs",
+            "Permission to use, copy, modify, and/or distribute this software for any purpose \
+             with or without fee is hereby granted.\n",
+        ),
+        // The older ISC wording, without "and/or".
+        (
+            "ISC",
+            "src/lib.rs",
+            "Permission to use, copy, modify, and distribute this software for any purpose \
+             with or without fee is hereby granted, provided that the above copyright notice \
+             and this permission notice appear in all copies.\n",
+        ),
+        (
+            "zlib",
+            "src/lib.rs",
+            "This software is provided 'as-is', without any express or implied warranty.\n",
+        ),
+    ] {
+        assert_eq!(
+            license_notice_warning(licence, &bundle(&[(name, text)])),
+            None,
+            "{licence}"
+        );
+    }
+    // A licence name alone is not the notice: a manifest saying `license = "MIT"` warns.
+    let manifest = bundle(&[("horizon-mod.toml", "id = \"x\"\nlicense = \"MIT\"\n")]);
+    assert!(license_notice_warning("MIT", &manifest).is_some());
+    // Lookalike asset names are not notice files, binary or not.
+    for name in ["license_plate.png", "notice_board.json", "LICENSE.png"] {
+        let files = [(name, "{}")];
+        assert!(
+            license_notice_warning("MIT", &bundle(&files)).is_some(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn only_a_permissive_licence_in_the_expression_warns() {
+    let dir = tempfile::tempdir().unwrap();
+    let bare = notice_bundle(dir.path(), 1, &[("assets/x/lang/en_us.json", "{}")]);
+    // An expression naming a permissive licence warns, whichever side it is on.
+    for licence in [
+        "MIT OR Apache-2.0",
+        "(MIT OR GPL-3.0-only)",
+        "Apache-2.0 WITH LLVM-exception",
+    ] {
+        let warning = license_notice_warning(licence, &bare).unwrap();
+        assert!(warning.contains(licence), "{warning}");
+    }
+    // Copyleft, proprietary and undeclared licences never warn.
+    for licence in [
+        "GPL-3.0-only",
+        "LGPL-2.1-or-later",
+        "LicenseRef-Proprietary",
+        "",
+    ] {
+        assert_eq!(license_notice_warning(licence, &bare), None, "{licence}");
+    }
+    // The Apache text silences an `MIT OR Apache-2.0` bundle: either side's notice is in it.
+    let apache = notice_bundle(
+        dir.path(),
+        2,
+        &[(
+            "src/lib.rs",
+            "// Licensed under the Apache License, Version 2.0.\n",
+        )],
+    );
+    assert_eq!(license_notice_warning("MIT OR Apache-2.0", &apache), None);
+    // The MIT text opens its warranty like zlib's does, but it is not zlib's notice.
+    let mit = notice_bundle(
+        dir.path(),
+        3,
+        &[(
+            "src/lib.rs",
+            "// Permission is hereby granted, free of charge, to any person obtaining a copy\n\
+             // THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.\n",
+        )],
+    );
+    assert_eq!(license_notice_warning("MIT", &mit), None);
+    assert!(license_notice_warning("zlib", &mit).is_some());
 }

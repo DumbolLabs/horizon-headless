@@ -20,6 +20,9 @@ use std::{
 pub(super) struct LevelMaps {
     states: RefCell<HashMap<i32, (bool, u8)>>,
     next_id: Cell<i32>,
+    /// Shared atomic counter across concurrent regions: when present, `derive()` reserves
+    /// globally unique map ids atomically so concurrent regions can never alias or panic.
+    pool: Option<std::sync::Arc<std::sync::atomic::AtomicI32>>,
     /// (new id, source id, scaled) for each copy made.
     made: RefCell<Vec<(i32, i32, bool)>>,
 }
@@ -41,8 +44,14 @@ impl Maps for LevelMaps {
 
     fn derive(&self, id: i32, scale: bool) -> Option<i32> {
         let (_, s) = self.state(id)?;
-        let new = self.next_id.get();
-        self.next_id.set(new + 1);
+        let new = match &self.pool {
+            Some(pool) => pool.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+            None => {
+                let new = self.next_id.get();
+                self.next_id.set(new + 1);
+                new
+            }
+        };
         let made = if scale {
             (false, (s + 1).min(4))
         } else {
@@ -67,15 +76,19 @@ impl Game<'_> {
                 states.insert(id, (m.locked, m.scale));
             }
         }
+        let next_id = self.peek_map_id();
+        let pool = self.map_id_pool();
         LevelMaps {
             states: RefCell::new(states),
-            next_id: Cell::new(self.peek_map_id()),
+            next_id: Cell::new(next_id),
+            pool,
             made: RefCell::new(Vec::new()),
         }
     }
 
     /// The scaled and locked copies a menu made (`level.setMapData`).
     pub(super) fn register_made_maps(&mut self, maps: LevelMaps) {
+        let reserved = maps.pool.is_some();
         for (id, source, scale) in maps.made.into_inner() {
             let Some(data) = self
                 .map(source)
@@ -83,8 +96,12 @@ impl Game<'_> {
             else {
                 continue;
             };
-            let new = self.new_map_id(data);
-            debug_assert_eq!(new, id, "map ids follow peek_map_id");
+            if reserved {
+                self.register_reserved_map(id, data);
+            } else {
+                let new = self.new_map_id(data);
+                debug_assert_eq!(new, id, "map ids follow peek_map_id");
+            }
         }
     }
     /// `CartographyTableScreen.extractBackground` after the background.
@@ -104,6 +121,15 @@ impl Game<'_> {
         );
         let id = map.as_ref().and_then(map_id);
         let state = id.and_then(|id| self.map(id).map(|m| (m.locked, m.scale)));
+        // CartographyTableScreen: a map that is not in EXTENDABLE_MAPS gets
+        // the error sprite instead of the scaled preview (the menu already
+        // required the tag for the result).
+        let extendable = map.as_ref().is_some_and(|m| {
+            self.items()
+                .item_tags
+                .get("minecraft:extendable_maps")
+                .is_some_and(|t| t.contains(&*m.item))
+        });
         let mut locked = false;
         let error = "gui/sprites/container/cartography_table/error";
         if let Some((is_locked, scale)) = state {
@@ -113,7 +139,7 @@ impl Game<'_> {
                     batch.sprite(&self.gui.atlas, error, ox + 35.0, oy + 31.0);
                 }
             }
-            if scaling && scale >= 4 {
+            if scaling && (!extendable || scale >= 4) {
                 locked = true;
                 batch.sprite(&self.gui.atlas, error, ox + 35.0, oy + 31.0);
             }
@@ -160,11 +186,11 @@ impl Game<'_> {
     /// `renderOnFrame` (`MapDecorationType.showOnItemFrame`) are drawn: the
     /// screen's `map` skips the player arrows and the two markers.
     fn draw_map_decorations(&self, batch: &mut HudBatch, id: i32, x: f32, y: f32, scale: f32) {
-        let Some(map) = self.maps.data.get(&id) else {
+        let Some(map) = self.maps.data.get(id) else {
             return;
         };
         for d in map.decorations.iter().filter(|d| shown_on_frame(d.sprite)) {
-            let Some(s) = self.gui.atlas.sprites.get(d.sprite).copied() else {
+            let Some(s) = self.gui.atlas.gui_lookup(d.sprite) else {
                 continue;
             };
             batch.quad(
@@ -173,7 +199,7 @@ impl Game<'_> {
                 u32::MAX,
             );
             if let Some(name) = &d.name {
-                let text = horizon_client::text::Text::literal(name);
+                let text = horizon_client::component::name_text(name);
                 let f = self.gui.atlas.font.width_text(&text);
                 if f > 0.0 {
                     let f1 = (25.0 / f).clamp(0.0, 6.0 / 9.0);
@@ -198,7 +224,7 @@ impl Game<'_> {
         }
         // A native mod's own icons (`native_map_decorations`).
         for d in self.mod_map_decorations(id, true) {
-            let Some(s) = self.gui.atlas.sprites.get(d.sprite.as_str()).copied() else {
+            let Some(s) = self.gui.atlas.gui_lookup(&d.sprite) else {
                 continue;
             };
             batch.quad(
@@ -211,6 +237,30 @@ impl Game<'_> {
                 [[s.u0, s.v0], [s.u1, s.v0], [s.u1, s.v1], [s.u0, s.v1]],
                 u32::MAX,
             );
+            if let Some(name) = &d.name
+                && let Ok(text) = horizon_client::api_text::to_engine(name)
+            {
+                let f = self.gui.atlas.font.width_text(&text);
+                if f > 0.0 {
+                    let f1 = (25.0 / f).clamp(0.0, 6.0 / 9.0);
+                    let mut temp = HudBatch::scratch([1, 1]);
+                    temp.name_tag(&self.gui.atlas, &text, 0.0, 0xFFFF_FFFF, 0x8000_0000);
+                    batch.patches.extend(temp.patches);
+                    let tm = glam::Mat4::from_translation(glam::Vec3::new(
+                        x + (f32::from(d.x) / 2.0 + 64.0) * scale,
+                        y + (f32::from(d.y) / 2.0 + 64.0 + 4.0) * scale,
+                        0.0,
+                    )) * glam::Mat4::from_scale(glam::Vec3::splat(scale * f1));
+                    for quad in temp.vertices.as_chunks::<6>().0 {
+                        let corners = [quad[0], quad[1], quad[2], quad[5]].map(|v| {
+                            let p = tm.transform_point3(glam::Vec3::new(v.pos[0], v.pos[1], 0.0));
+                            [p.x, p.y]
+                        });
+                        let uvs = [quad[0].uv, quad[1].uv, quad[2].uv, quad[5].uv];
+                        batch.quad(corners, uvs, quad[0].color);
+                    }
+                }
+            }
         }
     }
 }
@@ -274,6 +324,7 @@ mod tests {
             let maps = LevelMaps {
                 states: RefCell::new(HashMap::from([(7, (false, 0))])),
                 next_id: Cell::new(42),
+                pool: None,
                 made: RefCell::new(Vec::new()),
             };
             assert_eq!(
@@ -291,6 +342,31 @@ mod tests {
                 if accepted { &[(42, 7, true)][..] } else { &[] }
             );
         }
+    }
+
+    #[test]
+    fn shared_pool_level_maps_never_alias_ids_across_concurrent_regions() {
+        use std::sync::{Arc, atomic::AtomicI32};
+        let pool = Arc::new(AtomicI32::new(10));
+        let region_a = LevelMaps {
+            states: RefCell::new(HashMap::from([(7, (false, 0))])),
+            next_id: Cell::new(11),
+            pool: Some(Arc::clone(&pool)),
+            made: RefCell::new(Vec::new()),
+        };
+        let region_b = LevelMaps {
+            states: RefCell::new(HashMap::from([(7, (false, 0))])),
+            next_id: Cell::new(11),
+            pool: Some(Arc::clone(&pool)),
+            made: RefCell::new(Vec::new()),
+        };
+        let id_a1 = region_a.derive(7, true).unwrap();
+        let id_b1 = region_b.derive(7, false).unwrap();
+        let id_a2 = region_a.derive(7, true).unwrap();
+        let id_b2 = region_b.derive(7, false).unwrap();
+        let mut ids = vec![id_a1, id_b1, id_a2, id_b2];
+        ids.sort_unstable();
+        assert_eq!(ids, vec![11, 12, 13, 14]);
     }
 
     #[test]
@@ -330,6 +406,7 @@ mod tests {
                 game.register_made_maps(maps);
                 let original = game.map(source).unwrap();
                 assert_eq!((original.scale, original.center), (0, [0, 0]));
+                drop(original);
                 let derived = game.map(source + 1).unwrap();
                 assert_eq!((derived.scale, derived.center), (1, [64, 64]));
             }
