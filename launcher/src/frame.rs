@@ -125,6 +125,9 @@ impl Rail {
 #[derive(Clone, Default)]
 pub struct RowMenu {
     pub open: Option<(String, bool)>,
+    /// Where a press outside the open menu went down and whose menu it closed, so the
+    /// row that press lands on can tell a toggle from a move to that row.
+    pub closed_at: Option<(Point<Pixels>, String)>,
     /// Where each row was drawn last, by instance id: the menu opens beside its row.
     pub rows: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 }
@@ -279,17 +282,18 @@ impl Launcher {
         let selected = self.selected_instance().map(|i| i.id.clone());
         let on_packs = self.page == Page::Mods && self.mods.on_modpacks();
         let mut out = Vec::new();
-        let mut group = None;
         let mut list = div().flex().flex_col().gap(px(4.));
         let flush = |list: Div, out: &mut Vec<AnyElement>| {
             out.push(list.into_any_element());
             div().flex().flex_col().gap(px(4.))
         };
+        let mut group_key: Option<String> = None;
         for (order, i) in self.instances.list.clone().into_iter().enumerate() {
-            if i.group != group {
+            let key = i.group.as_deref().map(str::to_lowercase);
+            if key != group_key {
                 list = flush(list, &mut out);
-                group = i.group.clone();
-                if let Some(g) = group.as_ref().filter(|_| open) {
+                group_key = key;
+                if let Some(g) = i.group.as_ref().filter(|_| open) {
                     out.push(
                         ui::text(12., FontWeight::MEDIUM, ink::DIM)
                             .px(px(8.))
@@ -353,11 +357,19 @@ impl Launcher {
                     )
                     .on_click(cx.listener(
                         move |this, event: &ClickEvent, _, cx| {
-                            if this.closed_by_this_press(event) {
-                                return;
-                            }
-                            this.row_menu.open =
-                                row_menu_after_press(this.row_menu.open.take(), &menu_id);
+                            // Consume the shared close record too, so this press cannot
+                            // swallow a later one at the same position.
+                            this.menu_closed_at = None;
+                            let press_at = match event {
+                                ClickEvent::Mouse(click) => Some(click.down.position),
+                                _ => None,
+                            };
+                            this.row_menu.open = row_menu_after_press_closed(
+                                this.row_menu.open.take(),
+                                this.row_menu.closed_at.take(),
+                                press_at,
+                                &menu_id,
+                            );
                             cx.notify();
                         },
                     )),
@@ -403,13 +415,15 @@ impl Launcher {
                             gpui::MouseButton::Right,
                             cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                                 // The open menu's mouse-down-out already closed it on this
-                                // press: reopening here would make the toggle a no-op.
-                                if this.menu_closed_at.take() == Some(event.position) {
-                                    cx.notify();
-                                    return;
-                                }
-                                this.row_menu.open =
-                                    row_menu_after_press(this.row_menu.open.take(), &right_id);
+                                // press: `closed_at` says whose it was, so this row's own
+                                // menu stays closed while another row's opens instead.
+                                this.menu_closed_at = None;
+                                this.row_menu.open = row_menu_after_press_closed(
+                                    this.row_menu.open.take(),
+                                    this.row_menu.closed_at.take(),
+                                    Some(event.position),
+                                    &right_id,
+                                );
                                 cx.notify();
                             }),
                         ),
@@ -751,12 +765,6 @@ impl Launcher {
             ));
         }
         let links = [
-            (
-                "sponsor",
-                tr("Sponsor"),
-                "favourite",
-                self.links.sponsor.clone(),
-            ),
             ("roadmap", tr("Roadmap"), "map", self.links.roadmap.clone()),
             ("docs", tr("Documentation"), "book", self.links.docs.clone()),
             (
@@ -890,9 +898,9 @@ impl Launcher {
                                 .min_w_0()
                                 .child(title),
                         )
-                        .children(
-                            right.map(|r| ui::text(12.5, FontWeight::NORMAL, ink::NOTE).child(r)),
-                        ),
+                        .children(right.map(|r| {
+                            ui::tabular(ui::text(12.5, FontWeight::NORMAL, ink::NOTE)).child(r)
+                        })),
                 )
         };
         match &self.self_update {
@@ -977,10 +985,17 @@ impl Launcher {
     /// Launcher settings live in the rail.
     pub(super) fn glass_topbar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
+        let has_smp = self.official_smp_address().is_some();
         let compact = self.window_width < crate::glass_home::COMPACT;
         // Near the window's smallest width (960) the page tabs need all the room: the player is
         // only a face and Sign in only its logo, each with a tooltip.
-        let tight = self.window_width < 1000.;
+        let tight = crate::glass_smp::topbar_tight(self.window_width, has_smp);
+        let search_compact = crate::glass_smp::topbar_search_compact(
+            self.window_width,
+            compact,
+            has_smp,
+            self.accounts.selected().is_none(),
+        );
         let mark = div()
             .flex()
             .flex_none()
@@ -1105,6 +1120,42 @@ impl Launcher {
                 &t,
             )
         });
+        // Subtle Sponsor link in the top bar so it stays accessible without cluttering Versions.
+        let sponsor = (!self.links.sponsor.is_empty()).then(|| {
+            let url = self.links.sponsor.clone();
+            let sp_id = SharedString::from("topbar-sponsor");
+            keyboard(
+                track_hover(
+                    div()
+                        .id(sp_id.clone())
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(7.))
+                        .h(px(38.))
+                        .when(compact, |d| d.w(px(38.)))
+                        .when(!compact, |d| d.px(px(12.)))
+                        .rounded(px(radius::CONTROL))
+                        .bg(white(fill::ROW_HOVER))
+                        .cursor_pointer()
+                        .child(ui::hover_edge(&sp_id, radius::CONTROL, fill::HOVER, false))
+                        .child(ui::icon("favourite", 15., white(ink::SOFT)).relative())
+                        .when(!compact, |d| {
+                            d.child(
+                                ui::text(13.5, FontWeight::MEDIUM, ink::STRONG)
+                                    .relative()
+                                    .child(tr("Sponsor")),
+                            )
+                        })
+                        .when(compact, |d| d.tooltip(ui::tip(tr("Sponsor"))))
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                    sp_id,
+                ),
+                &t,
+            )
+        });
         // Search: the palette (⌘K or Ctrl+K anywhere), as a field-shaped button.
         let sid = SharedString::from("topbar-search");
         let key: &str = if cfg!(target_os = "macos") {
@@ -1122,9 +1173,9 @@ impl Launcher {
                     .items_center()
                     .gap(px(10.))
                     .h(px(38.))
-                    .w(px(if compact { 38. } else { 230. }))
-                    .when(compact, |d| d.justify_center())
-                    .when(!compact, |d| d.px(px(12.)))
+                    .w(px(if search_compact { 38. } else { 230. }))
+                    .when(search_compact, |d| d.justify_center())
+                    .when(!search_compact, |d| d.px(px(12.)))
                     .rounded(px(radius::CONTROL))
                     .bg(white(fill::FIELD))
                     .border_1()
@@ -1132,7 +1183,7 @@ impl Launcher {
                     .cursor_pointer()
                     .child(ui::hover_edge(&sid, radius::CONTROL, fill::HOVER, true))
                     .child(ui::icon("search-01", 16., white(ink::QUIET)).relative())
-                    .when(!compact, |d| {
+                    .when(!search_compact, |d| {
                         d.child(
                             ui::text(13.5, FontWeight::NORMAL, ink::QUIET)
                                 .relative()
@@ -1155,7 +1206,7 @@ impl Launcher {
                                 .child(key.to_string()),
                         )
                     })
-                    .when(compact, |d| d.tooltip(ui::tip(tr("Search…"))))
+                    .when(search_compact, |d| d.tooltip(ui::tip(tr("Search…"))))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.palette_toggle(window, cx);
                         cx.notify();
@@ -1164,6 +1215,7 @@ impl Launcher {
             ),
             &t,
         );
+        let smp_pill = self.glass_smp_topbar_pill(cx);
         // The build log isn't a top-bar button: it pushed the pages off the bar during a build.
         // It opens from the build card and from each mod's menu.
         div()
@@ -1185,6 +1237,8 @@ impl Launcher {
                     .flex_none()
                     .items_center()
                     .gap(px(8.))
+                    .children(smp_pill)
+                    .children(sponsor)
                     .child(search)
                     .child(account)
                     .children(sign_in),
@@ -1207,8 +1261,9 @@ impl Launcher {
                 this.menu_closed_at = Some(event.position);
                 cx.notify();
             }));
-        for (i, (who, name, how)) in self.players().into_iter().enumerate() {
-            let chosen = Some(&who) == now.as_ref();
+        for (i, row) in self.players().into_iter().enumerate() {
+            let chosen = Some(&row.uuid) == now.as_ref();
+            let who = row.uuid;
             let id = SharedString::from(format!("account-pick-{i}"));
             menu = menu.child(keyboard(
                 track_hover(
@@ -1246,9 +1301,14 @@ impl Launcher {
                                 .child(
                                     ui::text(14., FontWeight::MEDIUM, ink::FULL)
                                         .truncate()
-                                        .child(name),
+                                        .child(row.name),
                                 )
-                                .child(ui::text(12., FontWeight::NORMAL, ink::FAINT).child(how)),
+                                .child(
+                                    ui::text(12., FontWeight::NORMAL, ink::FAINT)
+                                        .when(row.needs_sign_in, |d| d.text_color(ui::warn()))
+                                        .truncate()
+                                        .child(row.subtitle),
+                                ),
                         )
                         .when(chosen, |d| {
                             d.child(ui::icon("tick-02", 16., ui::color(soft)).relative())
@@ -1341,7 +1401,11 @@ impl Launcher {
             .id("row-menu")
             .occlude()
             .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                this.row_menu.open = None;
+                this.row_menu.closed_at = this
+                    .row_menu
+                    .open
+                    .take()
+                    .map(|(owner, _)| (event.position, owner));
                 this.menu_closed_at = Some(event.position);
                 cx.notify();
             }))

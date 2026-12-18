@@ -56,34 +56,33 @@ impl Game<'_> {
             Target::Cart(id) => self.carts.iter().find(|c| c.id == id).map(|c| c.position.y),
             _ => None,
         };
-        let passengers: Vec<_> = self
-            .entity_passengers(entity)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|passenger| {
-                vehicle_y.is_none()
-                    || !matches!(self.native_entity_target(*passenger), Some(Target::Mob(_)))
-            })
-            .collect();
-        // `Entity.setRemoved`: the reason first, so the hooks below see
-        // it removed; then the passengers get off and the level is told.
-        // Only players and mobs ride, so this kind has no vehicle to leave.
+        // `Entity.setRemoved`: mark the entity first. A reentrant sweep
+        // must not notify a second time or override a passenger's veto.
         self.persist.removals.push(t);
         self.retire_vehicle_registration(t);
-        if vehicle_y.is_some() {
+        if vehicle_y.is_some() || matches!(t, Target::General(_)) {
             self.persist.notified_vehicle_removals.insert(entity.id());
         }
-        for passenger in passengers {
-            self.entity_stop_riding(passenger);
+        if let Target::General(id) = t {
+            self.dismount_general_riders(id);
+        } else {
+            self.dismount_removed_passengers(entity.id(), vehicle_y);
         }
-        if let Some(y) = vehicle_y {
-            // Notify actual Mob edges here, including rejected objects.
-            // A reentrant physical sweep must not notify them again.
-            self.dismount_destroyed_vehicle_mobs(entity.id(), y);
+        if vehicle_y.is_some() {
             self.score_destroyed_vehicle_once(entity.id());
         }
         self.native_entity_left(entity.id());
     }
+    /// `Entity.setRemoved` on a loaded general tree: the indexed siblings
+    /// are already in passenger order. Snapshot their ids, not their slots,
+    /// before the first callback can dismount or discard a later sibling.
+    fn dismount_general_riders(&mut self, vehicle: u32) {
+        let riders: Vec<_> = self.general_riders(vehicle).map(|row| row.id).collect();
+        for rider in riders {
+            self.stop_general_riding(rider, vehicle);
+        }
+    }
+
     /// Drops `stack` at the entity's feet, `y_offset` above
     /// (`Entity.spawnAtLocation`), or 0.15 out along a frame or painting's
     /// horizontal facing (`HangingEntity.spawnAtLocation`), moving as a new item does, with the
@@ -139,6 +138,7 @@ impl Game<'_> {
         if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
             m.removed = true;
         }
+        self.dismount_removed_passengers(id, None);
         self.native_entity_left(id);
     }
     /// What a killed mob's effects do on removal (Oozing's slimes, Weaving's cobwebs, Wind
@@ -240,6 +240,39 @@ impl Game<'_> {
                         self.persist.destroying_vehicles.remove(&t);
                     }
                     self.native_entity_left(id);
+                }
+                // A sweep from inside the rows' own tick walk would shift the
+                // places the walk reads: the row stays queued until a later one.
+                Target::General(_) if self.resident_entities.general.walking => {
+                    self.persist.removals.push(t);
+                }
+                // `/kill` has nothing to do for a general row; a discard takes
+                // it out of its list and drops its UUID and saved compound so a
+                // later row with that UUID starts clean.
+                Target::General(id) => {
+                    if self.riding == Some(id) {
+                        self.stop_riding();
+                        if self.riding == Some(id) {
+                            // A mount hook canceled the dismount: keep the row
+                            // and its state queued until the player can get
+                            // off, instead of deleting the vehicle out from
+                            // under them. The next sweep tries again.
+                            self.persist.removals.push(t);
+                            continue;
+                        }
+                    }
+                    if !self.persist.notified_vehicle_removals.remove(&id) {
+                        self.dismount_general_riders(id);
+                    }
+                    let rows = &self.resident_entities.general.rows;
+                    if let Some(i) = rows.iter().position(|row| row.id == id) {
+                        let mount = rows[i].mount;
+                        self.discard_entity(super::entity::EntityHandle::General(i));
+                        self.forget_entity(id);
+                        if let Some(vehicle) = mount {
+                            self.release_removed_vehicle(vehicle);
+                        }
+                    }
                 }
                 Target::Player | Target::Guest(_) | Target::Mob(_) => {}
                 // The remaining kinds `/kill` already removes with no death.
@@ -545,7 +578,10 @@ mod tests {
                     invisible: false,
                     check_interval: 0,
                     custom_name: None,
-                    random: horizon_core::random::EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
+                    random: horizon_core::random::EntityRandom::own(
+                        horizon_core::random::LegacyRandom::new(0),
+                    ),
+                    size_answer: None,
                 });
             }
             game.paintings.push(Painting {
@@ -558,6 +594,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 check_interval: 0,
+                size_answer: None,
             });
             // East frame, west glow frame, north painting. Expected origins
             // are the hanging center plus 0.15 facing out and the 0.5 Y offset.

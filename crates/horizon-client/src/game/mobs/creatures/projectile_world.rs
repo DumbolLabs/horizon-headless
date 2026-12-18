@@ -15,6 +15,13 @@ impl ProjectileWorld for ProjWorld<'_, '_> {
         self.w.world.below_world_y()
     }
     fn clip(&self, from: Vec3, to: Vec3) -> Option<(Vec3, [i32; 3], [i32; 3])> {
+        self.clip_with_border_flag(from, to).0
+    }
+    fn clip_with_border_flag(
+        &self,
+        from: Vec3,
+        to: Vec3,
+    ) -> (Option<(Vec3, [i32; 3], [i32; 3])>, bool) {
         let mut scene = SceneCollisions {
             world: self.w.world,
             binding: self.w.collision,
@@ -42,9 +49,13 @@ impl ProjectileWorld for ProjWorld<'_, '_> {
                 hit.direction.normal(),
             )
         });
-        match self.border {
-            Some(bounds) => clip_including_border(hit, from, to, bounds),
-            None => hit,
+        let end = hit.map_or(to, |h| h.0);
+        match self
+            .border
+            .and_then(|bounds| border_stop(from, end, bounds))
+        {
+            Some(stop) => (Some(stop.hit()), true),
+            None => (hit, false),
         }
     }
     /// Entity.updateFluidInteraction over the projectile's box, not the
@@ -52,12 +63,19 @@ impl ProjectileWorld for ProjWorld<'_, '_> {
     fn in_water(&self, bounds: Aabb) -> bool {
         self.w.fluids(bounds, bounds.max_position().y).in_water
     }
+    fn in_lava(&self, bounds: Aabb) -> bool {
+        self.w.fluids(bounds, bounds.max_position().y).in_lava
+    }
     fn pushed_by_currents(&self, bounds: Aabb, velocity: Vec3) -> Vec3 {
         self.w.pushed_by_currents(bounds, velocity)
     }
     fn targets(&self) -> &[(Who, Aabb)] {
         self.targets
     }
+    fn has_chunk_at(&self, p: [i32; 3]) -> bool {
+        self.w.world.loaded(p[0], p[2])
+    }
+
     /// `BaseFireBlock.entityInside` for a thrown projectile: fire and soul
     /// fire set it alight for 160 ticks.
     fn ignites(&self, p: [i32; 3]) -> bool {
@@ -93,6 +111,9 @@ impl ProjectileWorld for ProjWorld<'_, '_> {
             &self.w.facts.get(self.w.world.block(p[0], p[1], p[2])).name,
         )
     }
+    fn honey(&self, p: [i32; 3]) -> bool {
+        &*self.w.facts.get(self.w.world.block(p[0], p[1], p[2])).name == "minecraft:honey_block"
+    }
     fn bubble_column(&self, p: [i32; 3]) -> Option<(bool, bool)> {
         horizon_client::motion::bubble_column_at(
             self.w.world,
@@ -123,7 +144,7 @@ impl Game<'_> {
             Who::Mob(id) => self
                 .lan
                 .as_ref()
-                .and_then(|h| h.hub.guests.iter().find(|g| g.entity_id as u32 == id))
+                .and_then(|h| h.hub.guests.find_entity(id as i32, |_| true))
                 .map(|g| self.score.board.players_team(&g.name)),
         }
     }

@@ -2,8 +2,8 @@
 //! empties the stack (`hurtBlockingItem` wears the stack before `hurtServer`
 //! reads its component again), a `bypassed_by` list, and a stack carrying both
 //! a `consumable` and `blocks_attacks` (`Item.use` reads the consumable first).
-use crate::game::*;
 use super::OFFHAND_SLOT;
+use crate::game::*;
 use horizon_client::{
     health::{BlockOutcome, HealthEvent, HurtSource},
     items::ItemStack,
@@ -13,9 +13,9 @@ use horizon_core::nbt::Tag;
 
 /// A server's game with the player standing at (0.5, 64, 0.5), or `None`
 /// without prepared resources.
-fn game() -> Option<Game<'static>> {
+fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Option<Game<'a>> {
     std::env::var_os("HORIZON_TEST_RESOURCES")?;
-    let mut game = crate::game::native_machines::tests::server_game();
+    let mut game = crate::game::native_machines::tests::server_game(resources);
     game.build_registries();
     game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
     Some(game)
@@ -47,7 +47,8 @@ fn a_breaking_hit_plays_no_block_sound_and_broadcasts_the_damage() {
     // `sound` is `onBlocked` having run (`blocked` with the component there, on
     // the fresh hurt path); the hits without it broadcast from
     // `finish_hurt_server`'s else branch already.
-    let Some(mut game) = game() else {
+    let mut resources = None;
+    let Some(mut game) = game(&mut resources) else {
         return;
     };
     for (count, sound, block_sound, broadcasts) in [
@@ -106,11 +107,36 @@ fn a_breaking_hit_plays_no_block_sound_and_broadcasts_the_damage() {
     }
 }
 
+#[test]
+#[ignore = "daily"]
+fn shield_edges_follow_the_float_table_and_vector_normalization_cutoff() {
+    let mut resources = None;
+    let mut game = game(&mut resources).expect("prepared game resources");
+    game.offhand = Some(ItemStack::new("minecraft:shield", 1));
+    game.using = Some((OFFHAND_SLOT, 20));
+    game.player.as_mut().unwrap().position = Vec3::ZERO;
+    let blocked = |game: &Game<'_>, source| {
+        game.player_blocking(source, "minecraft:mob_attack", false)
+            .unwrap()
+            .blocked(5.0)
+    };
+    game.yaw = 37.42;
+    // The first hit lies inside the unquantized arc but outside vanilla's.
+    assert_eq!(blocked(&game, Some([1.0, 0.0, 0.76515])), 0.0);
+    assert_eq!(blocked(&game, Some([1.0, 0.0, 0.7652])), 5.0);
+    game.yaw = 0.0;
+    let cutoff = f64::from(1e-5_f32);
+    assert_eq!(blocked(&game, Some([0.0, 1.0, -cutoff.next_down()])), 5.0);
+    assert_eq!(blocked(&game, Some([0.0, 1.0, -cutoff])), 0.0);
+    assert_eq!(blocked(&game, None), 0.0);
+}
+
 /// `RegistryCodecs.holderSet` takes a tag, one id or a list of them, so a
 /// `bypassed_by` in any of those forms lets that damage type through.
 #[test]
 fn a_bypassed_by_list_lets_the_hit_through() {
-    let Some(mut game) = game() else {
+    let mut resources = None;
+    let Some(mut game) = game(&mut resources) else {
         return;
     };
     let forms = [
@@ -148,7 +174,8 @@ fn a_bypassed_by_list_lets_the_hit_through() {
 /// both is eaten, and never raised as a shield.
 #[test]
 fn a_stack_with_a_consumable_is_eaten_not_raised() {
-    let Some(mut game) = game() else {
+    let mut resources = None;
+    let Some(mut game) = game(&mut resources) else {
         return;
     };
     let mut apple = ItemStack::new("minecraft:golden_apple", 1);

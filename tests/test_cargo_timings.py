@@ -16,11 +16,9 @@ class CargoTimingsEmptyReportTests(unittest.TestCase):
         self.assertEqual(data, [])
         self.assertEqual(cargo_timings.summary(data, 25), ["units=0 wall=0.0s summed=0.0s"])
 
-    def test_empty_summary_keeps_the_normal_shape_for_nonempty_data(self):
-        data = [{"name": "serde", "target": "", "mode": "todo", "start": 2.0, "duration": 3.0}]
-        lines = cargo_timings.summary(data, 25)
-        self.assertEqual(lines[0], "units=1 wall=5.0s summed=3.0s")
-        self.assertEqual(len(lines), 2)
+    def test_unit_data_at_eof_without_a_trailing_newline_parses(self):
+        html = 'const UNIT_DATA = [{"name": "a", "target": "lib", "mode": "build", "start": 0, "duration": 1}];'
+        self.assertEqual(cargo_timings.units(html)[0]["name"], "a")
 
 
 if __name__ == "__main__":

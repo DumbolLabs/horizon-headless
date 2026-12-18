@@ -159,8 +159,12 @@ impl Split<'_> {
             bumpers: [false; 2],
         });
         self.planned_window(i, seat);
-        if let Some(name) = name {
-            self.enter(i - 1, name)?;
+        if let Some(name) = name
+            && let Err(e) = self.enter(i - 1, name)
+        {
+            // Nobody is there to pick another: no seat stays taken.
+            self.remove_guest(i - 1);
+            return Err(e);
         }
         Ok(())
     }
@@ -168,7 +172,13 @@ impl Split<'_> {
     /// The names playing now: P1's and the joined players'.
     fn taken(&self) -> Vec<String> {
         std::iter::once(self.host.options.player_name())
-            .chain(self.guests.iter().filter_map(|g| g.name.clone()))
+            .chain(self.others_taken())
+            .collect()
+    }
+
+    /// The names playing now besides P1's, which may be a file's.
+    fn others_taken(&self) -> Vec<String> {
+        (self.guests.iter().filter_map(|g| g.name.clone()))
             // On a server: everyone in its player list.
             .chain(self.host.remote_online_names().unwrap_or_default())
             .collect()
@@ -179,7 +189,10 @@ impl Split<'_> {
     /// Microsoft accounts require a valid session.
     fn can_join(&self, name: &str) -> std::result::Result<(), String> {
         if self.taken().iter().any(|n| n.eq_ignore_ascii_case(name)) {
-            return Err(format!("{name} is already playing."));
+            return Err(horizon_client::lang::tr(
+                "horizon.splitscreen.already_playing",
+                &[&name],
+            ));
         }
         let Some(address) = self.p1_server() else {
             return Ok(());
@@ -223,7 +236,15 @@ impl Split<'_> {
 
     /// The profile pages just opened, filled: the list and who plays now.
     pub(super) fn sync_profiles(&mut self) {
-        let taken = self.taken();
+        if !self.guests.iter().any(|g| on_profiles(&g.game)) {
+            return;
+        }
+        let mut taken = self.others_taken();
+        let options = &self.host.options;
+        taken.insert(
+            0,
+            self.p1_name.get(Instant::now(), || options.player_name()),
+        );
         for g in self.guests.iter_mut().filter(|g| on_profiles(&g.game)) {
             g.game.ui.options.split_profiles.taken = taken.clone();
         }
@@ -242,7 +263,6 @@ impl Split<'_> {
             if let Some(me) = g.name.as_ref().filter(|me| !names.contains(me)) {
                 page.names.insert(0, me.clone());
             }
-            page.taken = taken.clone();
             page.accounts = accounts.clone();
             page.offline_accounts = launcher::unavailable();
             page.offline_accounts.extend(
@@ -288,7 +308,9 @@ impl Split<'_> {
         // The page's names are player names; a test seat's (P2) isn't one, but no name leaves
         // the profiles folder.
         if !folder_name(&name) {
-            return Err(format!("{name:?} can't be a profile.").into());
+            return Err(
+                horizon_client::lang::tr("horizon.splitscreen.not_a_profile", &[&name]).into(),
+            );
         }
         let profiles = Self::folder()?.join("profiles");
         // A Microsoft account signs in as itself (its own connections and skin).
@@ -332,10 +354,12 @@ impl Split<'_> {
         settings.controller.enabled |= self.guests[i].pad.is_some();
         // P1's own world through memory (`Ok`), else P1's server over the network (`Err`).
         let via = match &self.host.integrated {
-            Some(server) => Ok(server
-                .join_split(&name)
-                .ok_or("P1's world does not let players in")?),
-            None => Err(self.p1_server().ok_or("P1 is not in a world")?),
+            Some(server) => Ok(server.join_split(&name).ok_or_else(|| {
+                horizon_client::lang::tr("horizon.splitscreen.world_closed", &[])
+            })?),
+            None => Err(self
+                .p1_server()
+                .ok_or_else(|| horizon_client::lang::tr("horizon.splitscreen.no_world", &[]))?),
         };
         self.guests[i].options = options;
         self.turn(i + 1);
@@ -344,6 +368,12 @@ impl Split<'_> {
         guest.game.set_screen(crate::game::Screen::Playing);
         settings.extras.agent_control &= guest.game.options.control.is_some();
         guest.game.settings = settings;
+        // The profile's own touch layout, not the `.joining` scratch one the
+        // guest started with. Not `touch_settings_path()`: it reads the
+        // `OPTIONS` thread-local, which is set only around `start_guest`.
+        guest.game.touch_settings = horizon_client_render::touch::Settings::load(
+            &guest.options.with_file_name("horizon-touch.json"),
+        );
         guest.game.options.player_name = Some(name.clone());
         guest.game.apply_settings();
         let joined = match via {
@@ -389,7 +419,7 @@ impl Split<'_> {
                 let hidden = if signed_in
                     || self.taken().iter().any(|n| n.eq_ignore_ascii_case(&name))
                 {
-                    Err("This profile cannot be forgotten while it is playing or signed in.".into())
+                    Err(horizon_client::lang::tr("horizon.splitscreen.forget_in_use", &[]).into())
                 } else {
                     Self::folder().and_then(|f| {
                         Ok(horizon_client::split_profiles::store::hide(
@@ -409,17 +439,21 @@ impl Split<'_> {
             }
             let joining = self.guests[i].name.is_none();
             match self.guests[i].game.ui.options.split_profiles.take_choice() {
-                Some(Some(name)) => match (|| {
-                    self.can_join(&name)?;
-                    if joining {
-                        self.enter(i, name)
-                    } else {
-                        self.switch(i, name)
+                Some(Some(name)) => {
+                    let picked = match self.can_join(&name) {
+                        // The page's own answer: they pick again, nothing failed.
+                        Err(why) => Err(why.into()),
+                        Ok(()) if joining => {
+                            self.enter(i, name).inspect_err(|why| self.join_failed(why))
+                        }
+                        // Out of the world as its old profile, the switcher is joining again.
+                        Ok(()) => self.switch(i, name).inspect_err(|why| self.join_failed(why)),
+                    };
+                    match picked {
+                        Ok(()) => changed = true,
+                        Err(why) => self.refuse(i, why.to_string()),
                     }
-                })() {
-                    Ok(()) => changed = true,
-                    Err(why) => self.refuse(i, why.to_string()),
-                },
+                }
                 _ if joining && !on_profiles(&self.guests[i].game) => {
                     self.remove_guest(i);
                     changed = true;
@@ -506,7 +540,7 @@ impl Split<'_> {
                 None,
             )
         })?;
-        guest.renderer = Some(build_renderer(
+        let renderer = build_renderer(
             window.clone(),
             true,
             &guest.pack,
@@ -527,7 +561,11 @@ impl Split<'_> {
                 guest.settings.file.int("textureFiltering"),
                 guest.settings.file.int("maxAnisotropyBit"),
             ),
-        )?);
+        )?;
+        guest
+            .dynamic_textures
+            .set_max_side(renderer.max_texture_side());
+        guest.renderer = Some(renderer);
         guest.window = Some(window);
         guest.world_renderer_ready = true;
         guest.keyboard_mouse = false;
@@ -554,10 +592,8 @@ impl Split<'_> {
             let g = &mut self.guests[k];
             g.entered |= g.game.remote.is_some() && g.game.player.is_some();
             // In the world: a pad P1 gave up is this player's for good.
-            if g.entered
-                && let Some(id) = g.pad
-            {
-                self.p1_pad.joined(id);
+            if g.entered {
+                self.owners.entered(g.seat);
             }
             let g = &self.guests[k];
             // A player picking a profile has no connection yet.
@@ -569,7 +605,7 @@ impl Split<'_> {
                 self.host.split_hud.notice.raise(Notice::new(
                     NoticeId::PlayerLeft,
                     Priority::Attention,
-                    format!("{name} could not stay"),
+                    horizon_client::lang::tr("horizon.splitscreen.could_not_stay", &[&name]),
                     why.clone(),
                 ));
             } else if let Some(why) = why {
@@ -577,6 +613,7 @@ impl Split<'_> {
                 if let (Some(server), Some(old)) = (&self.host.integrated, &old) {
                     server.leave_split(old);
                 }
+                self.join_refused(&why);
                 self.refuse(k, why);
                 continue;
             }
@@ -597,12 +634,11 @@ impl Split<'_> {
             self.turn(0);
         }
         let guest = self.guests.remove(k);
+        // Its seat's look goes back to vanilla's, so the next player on the seat starts clean.
+        horizon_hooks::look::engine::reset(guest.seat - 1);
         // Gone before it got into the world: a pad P1 gave up goes back to P1.
-        if !guest.entered
-            && let Some(id) = guest.pad
-        {
-            self.restore_given_up_pad(id);
-        }
+        self.owners.left(guest.seat);
+        self.pad_effects();
         if self.focus > k + 1 {
             self.focus -= 1;
         }

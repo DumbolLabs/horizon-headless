@@ -158,14 +158,54 @@ impl Sides {
     /// `visible` for every eye from `eye` straight down to the height `low`: the camera and
     /// its water mirror's eye below the plane, which differ only in y. Only the quads of
     /// `part`, but every quad of a mesh whose parts are not split.
-    pub fn visible_from(&self, eye: [f32; 3], low: f32, part: Part, draw: impl FnMut(u32, u32)) {
-        let seen = |i: usize| match BUCKETS[i] {
-            Bucket::Side(axis, true) => eye[axis] > self.planes[i] - MARGIN,
-            Bucket::Side(1, false) => low < self.planes[i] + MARGIN,
-            Bucket::Side(axis, false) => eye[axis] < self.planes[i] + MARGIN,
-            Bucket::Other => true,
-        };
-        self.runs(seen, part, draw);
+    #[inline]
+    pub fn visible_from(
+        &self,
+        eye: [f32; 3],
+        low: f32,
+        part: Part,
+        mut draw: impl FnMut(u32, u32),
+    ) {
+        // BUCKETS order: 0:+X, 1:+Z, 2:Other, 3:+Y, 4:-Z, 5:-X, 6:-Y.
+        let seen_mask: u8 = u8::from(eye[0] > self.planes[0] - MARGIN)
+            | (u8::from(eye[2] > self.planes[1] - MARGIN) << 1)
+            | (1u8 << 2)
+            | (u8::from(eye[1] > self.planes[3] - MARGIN) << 3)
+            | (u8::from(eye[2] < self.planes[4] + MARGIN) << 4)
+            | (u8::from(eye[0] < self.planes[5] + MARGIN) << 5)
+            | (u8::from(low < self.planes[6] + MARGIN) << 6);
+
+        if !self.grouped && (matches!(part, Part::All) || !self.split) {
+            if seen_mask == 0x7f {
+                let total = self.ends[13];
+                if total > 0 {
+                    draw(0, total);
+                }
+                return;
+            }
+            let mut start = 0u32;
+            let mut run = u32::MAX;
+            for b in 0..7usize {
+                let end = self.ends[b * 2 + 1];
+                if end == start {
+                    continue;
+                }
+                if (seen_mask & (1u8 << b)) != 0 {
+                    if run == u32::MAX {
+                        run = start;
+                    }
+                } else if run != u32::MAX {
+                    draw(run, start - run);
+                    run = u32::MAX;
+                }
+                start = end;
+            }
+            if run != u32::MAX {
+                draw(run, start - run);
+            }
+            return;
+        }
+        self.runs_mask(seen_mask, part, draw);
     }
 
     /// For GPU culling's copy of `visible_from` with every part (`gfx::gpu_culling`),
@@ -189,12 +229,20 @@ impl Sides {
     }
 
     /// The runs of `part`'s quads facing every way.
-    pub fn every(&self, part: Part, draw: impl FnMut(u32, u32)) {
-        self.runs(|_| true, part, draw);
+    #[inline]
+    pub fn every(&self, part: Part, mut draw: impl FnMut(u32, u32)) {
+        if !self.grouped && (matches!(part, Part::All) || !self.split) {
+            let total = self.ends[13];
+            if total > 0 {
+                draw(0, total);
+            }
+            return;
+        }
+        self.runs_mask(0x7f, part, draw);
     }
 
-    /// Calls `draw` for each run of `part`'s quads in the buckets `seen` keeps.
-    fn runs(&self, seen: impl Fn(usize) -> bool, part: Part, mut draw: impl FnMut(u32, u32)) {
+    /// Calls `draw` for each run of `part`'s quads in the buckets `seen_mask` keeps.
+    fn runs_mask(&self, seen_mask: u8, part: Part, mut draw: impl FnMut(u32, u32)) {
         let mut start = 0;
         let mut run: Option<u32> = None;
         for (n, &end) in self.ends.iter().enumerate() {
@@ -208,7 +256,7 @@ impl Sides {
                 Part::Opaque => !cutout,
                 Part::Cutout => cutout,
             };
-            match (wanted && seen(bucket), run) {
+            match (wanted && (seen_mask & (1u8 << bucket)) != 0, run) {
                 (true, None) => run = Some(start),
                 (false, Some(first)) => {
                     draw(first, start - first);
@@ -279,20 +327,20 @@ fn bucket(quad: &[TerrainVertex; 4]) -> usize {
 /// across signed-zero planes) share a spatial key so their original index
 /// preserves model draw order.
 #[cfg(test)]
-fn sort(solid: &mut Vec<TerrainVertex>) -> Sides {
+fn sort(solid: &mut [TerrainVertex]) -> Sides {
     sort_tinted(solid, &mut Vec::new())
 }
 
 /// `sort`, moving each quad's tint in `tints` (one per quad, or none) with it.
 #[cfg(test)]
-pub fn sort_tinted(solid: &mut Vec<TerrainVertex>, tints: &mut Vec<u32>) -> Sides {
+pub fn sort_tinted(solid: &mut [TerrainVertex], tints: &mut [u32]) -> Sides {
     sort_sourced(solid, tints, &mut Vec::new(), &mut Vec::new())
 }
 
 /// `sort`, moving each quad's tint, source and look with it.
 pub(super) fn sort_sourced(
-    solid: &mut Vec<TerrainVertex>,
-    tints: &mut Vec<u32>,
+    solid: &mut [TerrainVertex],
+    tints: &mut [u32],
     sources: &mut Vec<TerrainSource>,
     looks: &mut Vec<QuadLook>,
 ) -> Sides {
@@ -309,7 +357,7 @@ pub(super) fn sort_sourced(
 
 /// `sort`, with all the opaque parts first when `grouped`.
 #[cfg(test)]
-pub(super) fn sort_parts(solid: &mut Vec<TerrainVertex>, grouped: bool) -> Sides {
+pub(super) fn sort_parts(solid: &mut [TerrainVertex], grouped: bool) -> Sides {
     SORT_SCRATCH.with_borrow_mut(|scratch| {
         sort_with(
             solid,
@@ -323,19 +371,21 @@ pub(super) fn sort_parts(solid: &mut Vec<TerrainVertex>, grouped: bool) -> Sides
 }
 
 /// `sort`'s buffers, kept by each meshing thread so sorting a mesh allocates
-/// nothing: each quad's part, its sort key, and the sorted quads, which are
-/// copied back into the mesh's own (recycled) buffer.
+/// nothing: each quad's part, its sort key, and the order the quads end in,
+/// which `sort_with_compact_limit` then applies to the mesh's own buffers in
+/// place, so no second copy of the quads is retained here.
 #[derive(Default)]
 struct SortScratch {
     slots: Vec<u8>,
+    /// Each quad's single-cell Morton key (2D for axis buckets, 3D for `Other`),
+    /// computed in `sort_with`'s first loop where `bucket` already loaded the
+    /// positions, so the scatter loop reuses it instead of recomputing bounds.
+    /// `256` (axis) / `4096` (`Other`) marks a quad crossing a cell boundary.
+    morton_keys: Vec<u16>,
     order: Vec<u32>,
     keys: Vec<u64>,
     crosser_keys: Vec<u64>,
     uf3d: Vec<u16>,
-    sorted: Vec<[TerrainVertex; 4]>,
-    tints: Vec<u32>,
-    sources: Vec<TerrainSource>,
-    looks: Vec<QuadLook>,
 }
 thread_local! {
     static SORT_SCRATCH: std::cell::RefCell<SortScratch> = Default::default();
@@ -837,10 +887,10 @@ fn sort_order_full_width(
 }
 
 fn sort_with(
-    solid: &mut Vec<TerrainVertex>,
-    tints: &mut Vec<u32>,
-    sources: &mut Vec<TerrainSource>,
-    looks: &mut Vec<QuadLook>,
+    solid: &mut [TerrainVertex],
+    tints: &mut [u32],
+    sources: &mut [TerrainSource],
+    looks: &mut [QuadLook],
     grouped: bool,
     scratch: &mut SortScratch,
 ) -> Sides {
@@ -856,24 +906,21 @@ fn sort_with(
 }
 
 fn sort_with_compact_limit(
-    solid: &mut Vec<TerrainVertex>,
-    tints: &mut Vec<u32>,
-    sources: &mut Vec<TerrainSource>,
-    looks: &mut Vec<QuadLook>,
+    solid: &mut [TerrainVertex],
+    tints: &mut [u32],
+    sources: &mut [TerrainSource],
+    looks: &mut [QuadLook],
     grouped: bool,
     scratch: &mut SortScratch,
     compact_limit: usize,
 ) -> Sides {
     let SortScratch {
         slots,
+        morton_keys,
         order,
         keys,
         crosser_keys,
         uf3d,
-        sorted,
-        tints: sorted_tints,
-        sources: sorted_sources,
-        looks: sorted_looks,
     } = scratch;
     let (quads, rest) = solid.as_chunks::<4>();
     debug_assert!(rest.is_empty(), "solid vertices come in quads");
@@ -887,6 +934,10 @@ fn sort_with_compact_limit(
     };
     slots.clear();
     slots.reserve(quads_len);
+    morton_keys.clear();
+    if use_compact {
+        morton_keys.reserve(quads_len);
+    }
     let mut counts = [0u32; 7];
     let mut slot_counts = [0u32; 14];
     let mut planes = [0f32; 7];
@@ -897,6 +948,13 @@ fn sort_with_compact_limit(
         let is_cutout = cutout(quad);
         let part = position(b, is_cutout);
         slots.push(part as u8);
+        if use_compact {
+            let key = match BUCKETS[b] {
+                Bucket::Side(axis, _) => single_cell_morton2d(quad, axis).map_or(256, u16::from),
+                Bucket::Other => single_cell_morton3d(quad).unwrap_or(4096),
+            };
+            morton_keys.push(key);
+        }
         slot_counts[part] += 1;
         if let Bucket::Side(axis, positive) = BUCKETS[b] {
             let p = canonical_plane(quad[0].pos[axis]);
@@ -983,12 +1041,12 @@ fn sort_with_compact_limit(
                 };
                 let plane_idx = canonical_plane(quad[0].pos[axis]) as usize;
                 let bin = if positive { 16 - plane_idx } else { plane_idx };
-                let m2 = match single_cell_morton2d(quad, axis) {
-                    Some(m) => m,
-                    None => {
-                        bin_has_crosser[p] |= 1u32 << bin;
-                        0
-                    }
+                let stored = morton_keys[i];
+                let m2 = if stored == 256 {
+                    bin_has_crosser[p] |= 1u32 << bin;
+                    0
+                } else {
+                    stored as u8
                 };
                 let dst = bin_write[p][bin] as usize;
                 order[dst] = (u32::from(m2) << 24) | (i as u32);
@@ -1001,22 +1059,22 @@ fn sort_with_compact_limit(
                     Bucket::Side(axis, positive) => {
                         let plane = total_order_key(canonical_plane(quad[0].pos[axis]));
                         let plane = if positive { !plane } else { plane };
-                        let m2 = match single_cell_morton2d(quad, axis) {
-                            Some(m) => m,
-                            None => {
-                                part_has_crosser[p] = true;
-                                0
-                            }
+                        let stored = morton_keys[i];
+                        let m2 = if stored == 256 {
+                            part_has_crosser[p] = true;
+                            0
+                        } else {
+                            stored as u8
                         };
                         (u64::from(plane) << 32) | (u64::from(m2) << 24) | (i as u64)
                     }
                     Bucket::Other => {
-                        let m3 = match single_cell_morton3d(quad) {
-                            Some(m) => m,
-                            None => {
-                                part_has_crosser[p] = true;
-                                0
-                            }
+                        let stored = morton_keys[i];
+                        let m3 = if stored == 4096 {
+                            part_has_crosser[p] = true;
+                            0
+                        } else {
+                            stored
                         };
                         (u64::from(m3) << 24) | (i as u64)
                     }
@@ -1130,27 +1188,54 @@ fn sort_with_compact_limit(
         .enumerate()
         .all(|(pos, &idx)| pos == idx as usize);
     if !already_sorted {
-        sorted.clear();
-        sorted.extend(order.iter().map(|&i| quads[i as usize]));
-        solid.clear();
-        solid.extend_from_slice(sorted.as_flattened());
-        if tints.len() == quads_len {
-            sorted_tints.clear();
-            sorted_tints.extend(order.iter().map(|&i| tints[i as usize]));
-            tints.clear();
-            tints.extend_from_slice(sorted_tints);
-        }
-        if sources.len() == quads_len {
-            sorted_sources.clear();
-            sorted_sources.extend(order.iter().map(|&i| sources[i as usize]));
-            sources.clear();
-            sources.extend_from_slice(sorted_sources);
-        }
-        if looks.len() == quads_len {
-            sorted_looks.clear();
-            sorted_looks.extend(order.iter().map(|&i| looks[i as usize]));
-            looks.clear();
-            looks.extend_from_slice(sorted_looks);
+        // Apply `order` in place, one cycle at a time: walking a cycle
+        // `i, order[i], order[order[i]], ...`, each slot takes the quad of
+        // the next slot and the first slot's quad, saved aside, lands in
+        // the last; `order[slot] = slot` marks slots done as they move.
+        // This is the same permutation a scratch copy produced, without
+        // retaining a duplicate of every quad (and tint/source/look, when
+        // present) on each meshing thread.
+        let tints_on = tints.len() == quads_len;
+        let sources_on = sources.len() == quads_len;
+        let looks_on = looks.len() == quads_len;
+        let solid_quads = solid.as_chunks_mut::<4>().0;
+        for i in 0..quads_len {
+            if order[i] as usize == i {
+                continue;
+            }
+            let quad_tmp = solid_quads[i];
+            let tint_tmp = tints_on.then(|| tints[i]);
+            let source_tmp = sources_on.then(|| sources[i]);
+            let look_tmp = looks_on.then(|| looks[i]);
+            let mut slot = i;
+            loop {
+                let src = order[slot] as usize;
+                order[slot] = slot as u32;
+                if src == i {
+                    solid_quads[slot] = quad_tmp;
+                    if let Some(v) = tint_tmp {
+                        tints[slot] = v;
+                    }
+                    if let Some(v) = source_tmp {
+                        sources[slot] = v;
+                    }
+                    if let Some(v) = look_tmp {
+                        looks[slot] = v;
+                    }
+                    break;
+                }
+                solid_quads[slot] = solid_quads[src];
+                if tints_on {
+                    tints[slot] = tints[src];
+                }
+                if sources_on {
+                    sources[slot] = sources[src];
+                }
+                if looks_on {
+                    looks[slot] = looks[src];
+                }
+                slot = src;
+            }
         }
     }
     Sides {

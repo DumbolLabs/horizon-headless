@@ -77,8 +77,8 @@ space the pack's colours are in, and `frame.luminance` holds that space's lumina
 `fog = "engine"` (the default): Horizon mixes vanilla's fog over what the material and entity stages return. With
 `fog = "pack"` the pack fogs what its stages draw: Horizon skips its fog there, and scales the enchantment glint it
 adds after `entity` by `1 - vanilla_fog(position)`, as vanilla's fog over it would. What Horizon draws itself keeps
-vanilla's fog: items, particles, clouds, the sun and moon, the hand, block outlines, beams, the water mirror's terrain,
-and the fade of newly loaded terrain toward `frame.fog_color`. The sky, weather and post stages get no fog from Horizon
+vanilla's fog: clouds, the sun and moon, block outlines, beams, the water mirror's terrain, the fade of newly loaded
+terrain toward `frame.fog_color`, and, without an `[entity]` stage, items, particles and the hand. The sky, weather and post stages get no fog from Horizon
 either way. Every pack has `frame.fog_environment` and `frame.fog_render` (below) in every stage; a pack with the key
 also has, in every stage:
 
@@ -273,7 +273,7 @@ Resources (bind group 3):
 | Binding | Declaration | Meaning |
 | --- | --- | --- |
 | 0 | `var<uniform> frame: Frame` | The frame (`Frame`). |
-| 1 | `var reflection: texture_2d<f32>` | The water mirror: the world as a camera mirrored about the horizontal water plane around the camera (`frame.water_plane`) sees it, at half resolution, mapped like the world's picture, so water samples it at `input.screen`. Solid terrain, cut away below the plane, over the vanilla sky gradient: not the pack's `sky` stage, nor the sun, moon and stars. Drawn only for a pack whose material reads it, while `frame.has_reflection` is 1; else a 1×1 blank. |
+| 1 | `var reflection: texture_2d<f32>` | The water mirror: the world as a camera mirrored about the horizontal water plane around the camera (`frame.water_plane`) sees it, at half resolution, mapped like the world's picture, so water samples it at `input.screen`. Solid terrain, cut away below the plane, over the vanilla sky gradient: not the pack's `sky` stage, nor the sun, moon and stars. Alpha is 1 where terrain shows and 0 where only sky shows, so a pack may put its own sky there; the colour is the same either way. Drawn only for a pack whose material reads it, while `frame.has_reflection` is 1; else a 1×1 blank. |
 | 2 | `var reflection_sampler: sampler` | Bilinear filtering, clamped to the edges. |
 | 3 | `var shadow_map: texture_depth_2d` | This frame's shadow map: the depth of the solid terrain and entities the light sees, 0 at the light, 1 away from it (and where nothing is), stored at `shadow_position`'s mapping. Valid while `frame.has_shadow` is 1 (the pack asks for it with `[shadow]`), else a 1×1 map that lights everything. |
 | 4 | `var shadow_sampler: sampler_comparison` | Depth comparison, bilinear (2×2 percentage-closer filtering): `textureSampleCompareLevel(shadow_map, shadow_sampler, p.xy, p.z)` is 1 where the point is lit, 0 in shadow. |
@@ -579,6 +579,11 @@ These bindings are Horizon's, as their `horizon_` names say, and change with the
   `output` may name a kept texture, which it draws at that texture's size.
 - An option's `resets = "view"` clears the view's kept resources when the player changes it, `"world"` all
   of them.
+- `option = "<option>"` on `[[post]]`, `[[before_world]]` and `[[resource]]`: the entry runs only while that
+  option is not 0. A raster `[[post]]` pass left out is omitted from the chain and its `output` stays zeroed; a
+  compute or `[[before_world]]` pass left out is skipped before pipeline creation. A disabled resource
+  has no GPU allocation. Passes that read, write or use a gated resource as their output must use the
+  same option. The last `[[post]]` entry cannot have `option`. The option needs no WGSL `override`.
 
 A pass lists every resource it uses: in `reads` this frame's `x` or last frame's `x_previous`, in `writes` (a
 compute pass's) `x`, once. An `output` is its pass's write. Its prelude declares only what it lists, so a name
@@ -619,8 +624,8 @@ One invocation of a dispatch, for `fn compute(input: ComputeInput)`.
 | `size` | `vec3<u32>` | The dispatch's cells: its `dispatch`, or the render size and 1 for `"pixels"`. |
 | `in_bounds` | `bool` | Whether `cell` is within `size`. Every invocation of every workgroup runs: one beyond `size` touches no resource, but still reaches every `workgroupBarrier()`. |
 
-A pass's prelude declares the resources it lists, the pack's resource i at binding 64 + 2i of group
-3 and its `_previous` at 65 + 2i: a buffer `var<storage, read_write> x: array<element>` where written,
+A pass's prelude declares the resources it lists, the pack's resource i at binding 96 + 2i of group
+3 and its `_previous` at 97 + 2i: a buffer `var<storage, read_write> x: array<element>` where written,
 `var<storage, read>` where only read (an `atomic<u32>` buffer then reads as `array<u32>`); a texture
 `texture_storage_2d<format, write>` where written, else `texture_2d<f32>` (`texture_2d<u32>` for
 `rgba32uint` and `r32uint`, which only a compute pass writes). An `r32float`, `rgba32float`, `rgba32uint` or
@@ -656,7 +661,7 @@ says the world changed, not the camera's distance or `frame_index`.
 | `REASON_DISPLAY` | 64 | view | The output turned HDR or SDR. |
 | `REASON_OPTION` | 128 | its `resets` | The player changed an option marked `resets`. |
 
-Limits: 8 resources, 4 `[[before_world]]` entries, 8 compute
+Limits: 16 resources, 4 `[[before_world]]` entries, 8 compute
 `[[post]]` entries; 32 MiB of buffers and 32 MiB of fixed-size textures, both versions counted; each R-relative
 kept texture takes its two versions' size of the post targets' budget (Limits); a workgroup of up to [256, 256, 64] and
 256 invocations; 33554432 invocations a dispatch and 67108864 a frame over every
@@ -689,7 +694,7 @@ other stage does. `horizon-shader check` takes it; **the game doesn't draw it ye
   - `MOTION_NO_HISTORY` (3): every pixel on the first frame and after a gap (`frame.delta_time` 0), and a point last
     frame's camera had behind it. `delta` is 0.
 - The vectors come from the unjittered projections, so they line up with `scene_depth`.
-- Not covered: the first-person hand (drawn after the pack's tone map), translucent surfaces that write no depth
+- Not covered: the first-person hand (no vectors of its own), translucent surfaces that write no depth
   (translucent items, most particles, weather), and terrain moved by a `[vertex]` stage, whose last place Horizon
   doesn't know.
 
@@ -744,12 +749,13 @@ One point of the surface of an entity, a block entity, an item or a particle, fo
 | `position` | `vec3<f32>` | The point, camera-relative, in blocks. |
 | `full_light` | `bool` | The surface's light is full, block and sky light both 15 as the vertices carry them (before dynamic light): so are the layers vanilla draws at full brightness (spider and enderman eyes, the warden's glow), and any surface standing in full block and sky light (a blaze in daylight). There `lightmap` is full light; `shade` stays vanilla's, which shades the warden's glow and not the eyes. Ender chests and other block entities have no terrain `emission`. |
 | `normal` | `vec3<f32>` | The surface's geometric normal, a unit vector in world axes, facing the camera, from the position's screen derivatives (as `MaterialInput.normal`, without its snap to the axes). |
-| `kind` | `u32` | What is drawn: 0 an entity (mobs, players, armour, vehicles), 1 a block entity (chests, banners, bells, shulker boxes), 2 a dropped or framed item, 3 reserved for the first-person hand, 4 a particle. |
+| `kind` | `u32` | What is drawn: 0 an entity (mobs, players, armour, vehicles), 1 a block entity (chests, banners, bells, shulker boxes), 2 a dropped or framed item, 3 the first-person hand and what it holds, 4 a particle. |
 | `colored_light` | `vec3<f32>` | As `MaterialInput.colored_light`: the frame's coloured lights at this point, 0..1; 0 where none reaches. |
 | `translucent` | `bool` | Drawn with blending. |
 | `light` | `vec2<f32>` | Block and sky light, 0..1. |
 | `uv` | `vec2<f32>` | The texture coordinate. |
 | `screen` | `vec2<f32>` | Where the point is on the screen, 0..1 from the top left (as `MaterialInput.screen`). |
+| `entity_material` | `u32` | Only in a pack whose files name `entity_material`: the `id` of the pack's first `[[entity_materials]]` entry naming what is drawn (an entity by its type, a block entity by its block, or an item by its id), 1..65535; 0 where none does. |
 | `light_source_tier` | `u32` | Only in a pack whose files name `light_source_tier`, `light_source_whole` or `light_source_threshold`: how Horizon's own HDR look ranks the surface as a light source, 0..4 as `MaterialInput.light_source_tier` (a blaze, spider and enderman eyes 3; a magma cube, a glow squid, glowing sign text 1). Horizon's look has no threshold or whole sprite for these: every texel shines by its own brightness, `albedo * tint`. |
 
 `entity` lights what is no block terrain: `input.kind` says which. It returns the same `Surface` as `material` (rgb
@@ -759,16 +765,26 @@ texture and the layer's opacity, or under `"pack"` on the returned alpha), then 
 then fog (the pack's own under `[frame] fog = "pack"`). A pack without `[entity]` is drawn as before, and sees
 none of this stage's names; the rule for new names holds for the stage as for the others.
 
-**What the game draws through the stage so far: entities and block entities** (`kind` 0 and 1). Until a later
-release brings them in, Horizon lights the rest itself, exactly as without the stage: dropped and framed items and
-what a block or a display entity shows of one (`kind` 2), what flies as its item (a snowball, a potion, a fireball,
-an eye of ender), firework rockets, particles (`kind` 4), the fire on a burning entity, a guardian's beam, a lead's
-rope, name tags and text, and the first-person hand. Some draws stay Horizon's for good: beacon beams, the beams of
-End crystals, End portals and gateways, breaking cracks, energy swirls, lightning and other additive glows.
+**What the game draws through the stage so far: entities, block entities, items, the hand and particles**
+(`kind` 0 to 4): dropped items and those in item frames and item displays, the first-person hand and what it holds
+(`kind` 3), particles, and translucent ones (stained glass, ice, a slime block; spell and cloud particles) blended as
+Horizon blends them (Improved Transparency doesn't run under a Horizon pack). Under `[entity] surface = true` the
+translucent ones and the hand write the colour alone, not the surface. Until a later release brings them in, Horizon
+lights the rest itself, exactly as without the stage: what a block shows of an item (a campfire's food, a shelf's
+items), what flies as its item (a snowball, a potion, a fireball, an eye of ender), firework rockets, the fire on a
+burning entity, a guardian's beam, a lead's rope, name tags and text. Some draws stay Horizon's for good: beacon
+beams, the beams of End crystals, End portals and gateways, breaking cracks, energy swirls, lightning and other
+additive glows (a resource pack's glowing particles, the dragon's death rays).
+
+The first-person hand is drawn where Horizon draws it, over the finished frame after the post stages, with its own
+projection and a depth of its own: `scene_depth` and the post stages don't see it, and temporal passes and upscaling
+leave it alone. What it holds has its item's `entity_material`, the arm 0. Where that frame isn't in the world's
+format and gamma (`[frame] blend = "linear"`), and with HDR output or frame generation, Horizon lights the hand
+itself, as without the stage.
 
 An item an entity holds or wears as its model (a sword in a hand, a block on a head) reaches the stage with the
 entity, unless its texture has see-through pixels (stained glass, ice, a slime block): that one is drawn with the
-translucent items, and stays Horizon's until items draw through the stage. A block drawn as an entity (a falling
+translucent items, still with the entity's `kind` and `entity_material`. A block drawn as an entity (a falling
 block, primed TNT, a block display) or as a block entity (a block a piston moves) reaches the stage too. These have
 vanilla's shade already in `tint`, and `shade` 1: their vertices carry the two as one colour so far. A sign's board
 and a bed are block terrain, the material stage's.
@@ -807,6 +823,7 @@ Helpers:
 
 - `fn block_light_color(position: vec3<f32>) -> vec4<f32>`: the colour of the block light at the camera-relative `position` (rgb) and how strongly it reaches it (a), as the material stage's.
 - `fn set_surface(normal: vec3<f32>, smoothness: f32, data: f32)`, under `[entity] surface = true` only: what the post stage's `surface_at` reads for this point of an entity, as the material stage's (`data` the pack's own; the normal the triangle faces and 0, 0 unset). Its translucent entities store their frontmost point; the quads Horizon draws itself (beacon beams, End portals) store none.
+- `fn entity_normal_map(uv: vec2<f32>) -> vec4<f32>`, `fn entity_specular_map(uv: vec2<f32>) -> vec4<f32>`, under `[entity] entity_maps = true` only: the resource packs' LabPBR maps (`_n`, `_s`) beside the texture at `input.uv`, one texel, nearest, laid out as `block_normal_map` and `block_specular_map` read terrain's; (0.5, 0.5, 1, 1) and (0, 0, 0, 0) where the texture has none. A pack with the key binds the maps at bindings 82 and 83, two more sampled textures in every stage.
 - `fn shadow_position(position: vec3<f32>) -> vec3<f32>`: where the camera-relative point `position` is
   stored in the shadow map, for `textureSampleCompareLevel`.
 - `fn shadow_distort(xy: vec2<f32>) -> vec2<f32>`: the map's distortion of a point at shadow clip `xy`.
@@ -827,7 +844,7 @@ The frame, as `frame` in every stage. Positions and directions are in world axes
 | `time` | `f32` | 268 | Seconds since the pack was loaded, wrapping to 0 every hour. |
 | `sun_direction` | `vec3<f32>` | 272 | Unit vector toward the sun (below the horizon at night). |
 | `day_time` | `f32` | 284 | The time of day, 0..1: 0 sunrise, 0.25 noon, 0.5 sunset, 0.75 midnight. |
-| `moon_direction` | `vec3<f32>` | 288 | Unit vector toward the moon. |
+| `moon_direction` | `vec3<f32>` | 288 | Unit vector toward the moon: Minecraft's, opposite the sun, or the pack's own on `[sky] moon_period`. |
 | `game_time` | `f32` | 300 | Vanilla's GameTime: (game time % 24000 + partial tick) / 24000, 0..1. |
 | `sky_color` | `vec3<f32>` | 304 | Vanilla's sky colour this frame, 0..1. |
 | `rain` | `f32` | 316 | Rain strength, 0..1. |
@@ -857,11 +874,11 @@ The frame, as `frame` in every stage. Positions and directions are in world axes
 | `in_lava` | `f32` | 508 | The same for lava (`eye_in` 2). |
 | `water_plane` | `f32` | 512 | The y of the horizontal water plane `reflection` mirrors the world about, in world blocks, while `has_reflection` is 1. |
 | `has_reflection` | `u32` | 516 | 1 while the material stage's `reflection` holds this frame's water mirror, else 0. |
-| `reflection_resolution` | `vec2<f32>` | 520 | The size of `reflection`, in pixels: half the world's picture. |
+| `reflection_resolution` | `vec2<f32>` | 520 | The size of `reflection`, in pixels: half the world's picture, its longer side at most 1920. |
 | `mods` | `array<vec4<f32>, 8>` | 528 | Eight values a native mod hands its own pack each frame (`native_shader_params`, docs/modding/src/how-to/native-mods.md): what they mean is that mod's, such as where and when something happened in the world. All 0 when no mod sets them. |
-| `light_direction` | `vec3<f32>` | 656 | Unit vector toward the body casting this frame's shadows: the sun by day, the moon by night, as `sun_direction` and `moon_direction` have them, also without a `[shadow]` stage. |
+| `light_direction` | `vec3<f32>` | 656 | Unit vector toward the body casting this frame's shadows: the sun by day, the moon by night, as `sun_direction` and `moon_direction` have them, also without a `[shadow]` stage. With the Shadow Cache option on, a pack with `[shadow]` and neither `[vertex]` nor `[displacement]` sees it move in steps of 0.25° of the sky's angle. |
 | `has_shadow` | `u32` | 668 | 1 while `shadow_map` holds this frame's shadow map, else 0. |
-| `shadow_view_proj` | `mat4x4<f32>` | 672 | Camera-relative world to the shadow camera's clip space, before the distortion (orthographic, looking along `-light_direction`; z 0 at the light, 1 away from it). |
+| `shadow_view_proj` | `mat4x4<f32>` | 672 | Camera-relative world to the shadow camera's clip space, before the distortion (orthographic, looking along `-light_direction`; z 0 at the light, 1 away from it). It steps with `light_direction` under the Shadow Cache. |
 | `shadow_distance` | `f32` | 736 | Half the side of the square the shadow map covers, in blocks (the manifest's `[shadow] distance`); 0 without a shadow map. |
 | `shadow_distortion` | `f32` | 740 | How strongly the shadow map is distorted toward its centre, 0..1: a point at shadow clip `xy` is stored at `xy / (length(xy) * k + 1 - k)`, so texels near the camera cover less ground (`shadow_position` applies it). |
 | `shadow_resolution` | `f32` | 744 | The shadow map's side, in texels; 0 without a shadow map. |
@@ -880,10 +897,46 @@ The frame, as `frame` in every stage. Positions and directions are in world axes
 | `reset_reasons` | `u32` | 804 | Why an epoch changed this frame: the prelude's `REASON_*` bits ("Kept resources"); 0 when neither did. Only a pack with `[[resource]]` has this field. |
 | `fog_environment` | `vec2<f32>` | 808 | Where the fog of where the camera is starts and where it is full (x, y), in blocks along the straight line from the camera: the dimension's and the biome's, thickened by rain, or that of water, lava, powder snow, blindness, darkness or a boss. |
 | `fog_render` | `vec2<f32>` | 816 | Where the render distance's fog starts and where it is full (x, y), in blocks along the larger of the horizontal distance and the height difference from the camera. Vanilla's fog is the larger of the two (`vanilla_fog`, under `[frame] fog = "pack"`). |
-| `moon_phase` | `u32` | 824 | The moon's phase, as Horizon draws the moon: 0 full, 1 waning gibbous, 2 third quarter, 3 waning crescent, 4 new, 5 waxing crescent, 6 first quarter, 7 waxing gibbous. It moves on by one each day. Only a pack whose files name `moon_phase` has this field. |
-| `full_lightmap` | `vec3<f32>` | 832 | Vanilla's light colour at full block and sky light (15 and 15) this frame, linear: what `MaterialInput.lightmap` and `EntityInput.lightmap` are where light is full. Its brightest channel is 1 unless something dims all light (the Darkness effect, a wither's bar). Only a pack whose files name `full_lightmap` has this field. |
+| `moon_phase` | `u32` | 824 | The moon's phase, as Horizon draws the moon: 0 full, 1 waning gibbous, 2 third quarter, 3 waning crescent, 4 new, 5 waxing crescent, 6 first quarter, 7 waxing gibbous. It moves on by one each day. Only a pack whose files name `moon_phase` or `day_count` has this field. |
+| `day_count` | `u32` | 828 | Whole days since the world began: its day time over 24000, as vanilla's day count (0 before day time 0). It saturates at `u32::MAX` (4294967295) instead of wrapping. Only a pack whose files name `moon_phase` or `day_count` has this field. |
+| `full_lightmap` | `vec3<f32>` | 832 | Vanilla's light colour at full block and sky light (15 and 15) this frame, linear: what `MaterialInput.lightmap` and `EntityInput.lightmap` are where light is full. Its brightest channel is 1 unless a boss's bar darkens the world (a wither's). The Darkness effect leaves it at 1: vanilla takes its pulse off the light and clamps, so full light stays full; `darkness` has the pulse. Only a pack whose files name `full_lightmap` or `darkness_factor` has this field. |
+| `darkness_factor` | `f32` | 844 | The Darkness effect's own strength, 0..1, without its pulse: it fades in and out with the effect and holds while the effect lasts, as vanilla's fog does, times the Darkness Effect accessibility option (`darkness` is the pulsing light factor, which is 0 for half of each beat). Only a pack whose files name `full_lightmap` or `darkness_factor` has this field. |
 | `jitter` | `vec2<f32>` | 848 | This frame's sub-pixel offset of the world, added to clip `xy / w` (y up): the offset `projection` leaves out. Rebuilding a point from the depth subtracts it before `projection_inverse` (`vec4<f32>(ndc.xy - frame.jitter, depth, 1.0)`); projecting a point to sample what the world drew this frame adds it to `xy / w` after `projection`. `(0, 0)` while the world isn't jittered. Only a pack whose files name `jitter` or `previous_jitter` has this field. |
 | `previous_jitter` | `vec2<f32>` | 856 | Last frame's `jitter`: reprojecting a `keep = "view"` resource adds it to `xy / w` after `previous_view_projection`. `(0, 0)` where `previous_view_projection` is this frame's (the first frame, after a pause or a reset) and while the world isn't jittered. Only a pack whose files name `jitter` or `previous_jitter` has this field. |
+| `camera_block` | `vec3<i32>` | 864 | The block the camera is in: `floor(camera_position)` as integers, exact at any distance from the origin. World-anchored noise takes `camera_block` and `camera_fraction` apart (wrapping the block by the noise's period first) instead of `camera_position`, whose float loses steps far out. Only a pack whose files name one of `camera_block`, `camera_fraction`, `has_skylight`, `has_ceiling`, `min_y`, `world_height` or `logical_height` has them. |
+| `has_skylight` | `u32` | 876 | 1 when the dimension has sky light (the Overworld's), else 0 (the Nether's or the End's). |
+| `camera_fraction` | `vec3<f32>` | 880 | The camera's place in its block, 0..1 each (`camera_position - floor(camera_position)`). |
+| `has_ceiling` | `u32` | 892 | 1 when the dimension has a bedrock ceiling (the Nether's), else 0. |
+| `min_y` | `i32` | 896 | The dimension's lowest block y. |
+| `world_height` | `i32` | 900 | How many blocks tall the dimension is, from `min_y`. |
+| `logical_height` | `i32` | 904 | How tall the dimension is for portals and chorus fruit (vanilla's `logical_height`). |
+| `end_flash_direction` | `vec3<f32>` | 912 | Unit world-space direction toward the End flash, or zero while there is no flash. |
+| `end_flash` | `f32` | 924 | The End flash's strength, from 0 to 1. Zero while there is no flash. |
+| `lightning` | `vec4<f32>` | 928 | The nearest active lightning bolt's foot relative to the camera, in world axes. `w` is 1 while a bolt is present. All four components are zero without a bolt. |
+| `dynamic_lights` | `array<vec4<f32>, 16>` | 944 | The light-giving items held or dropped and the burning entities nearest the camera while Horizon's dynamic lights are on: xyz the light's camera-relative position in blocks, w its level 1..15 (the light falls off one level per block), nearest first. Entries from `dynamic_light_count` on are zero; all are zero while dynamic lights are off. Only a pack whose files name `dynamic_lights` or `dynamic_light_count` has this field. |
+| `dynamic_light_count` | `u32` | 1200 | How many entries of `dynamic_lights` are set, 0..16. Only a pack whose files name `dynamic_lights` or `dynamic_light_count` has this field. |
+| `boss_battle` | `u32` | 1216 | Which boss bar shows: 0 none, 1 the ender dragon, 2 the Wither, 3 a raid, 4 another. Mapped from Horizon's boss bar classification (`BossOverlay::boss_battle`: dragon over wither over raid over other). Only a pack whose files name `boss_battle` has this field. |
+| `health` | `f32` | 1232 | The player's health over `max_health`, 0..1; -1 in creative and spectator. Only a pack whose files name one of the player state fields (`PLAYER_FIELDS`) has them. |
+| `max_health` | `f32` | 1236 | The player's maximum health (vanilla's `minecraft:max_health` attribute); -1 in creative and spectator. |
+| `food` | `f32` | 1240 | The player's food level over 20, 0..1; -1 in creative and spectator. |
+| `air` | `f32` | 1244 | The player's air supply over 300 ticks, 0..1; -1 in creative and spectator. |
+| `armor` | `f32` | 1248 | The player's armor over 50 points, 0..1; -1 in creative and spectator. |
+| `mood` | `f32` | 1252 | The player's cave mood, 0..1 (`BiomeAmbientSoundsHandler`'s moodiness). |
+| `is_hurt` | `u32` | 1256 | 1 while the player's hurt animation is playing, else 0. |
+| `is_burning` | `u32` | 1260 | 1 while the player is on fire (and not a spectator), else 0. |
+| `is_sneaking` | `u32` | 1264 | 1 while the player is crouching, else 0. |
+| `is_sprinting` | `u32` | 1268 | 1 while the player is sprinting, else 0. |
+| `is_swimming` | `u32` | 1272 | 1 while the player is in the swimming animation, else 0. |
+| `is_gliding` | `u32` | 1276 | 1 while the player is gliding with elytra, else 0. |
+| `is_spectator` | `u32` | 1280 | 1 while the player is in spectator mode, else 0. |
+| `is_invisible` | `u32` | 1284 | 1 while the player is invisible (spectators count as invisible), else 0. |
+| `is_riding` | `u32` | 1288 | 1 while the player is riding an entity, else 0. |
+| `is_on_ground` | `u32` | 1292 | 1 while the player is on the ground, else 0. |
+| `right_handed` | `u32` | 1296 | 1 when the Main Hand option is right, else 0. |
+| `first_person` | `u32` | 1300 | 1 in the first-person camera view, else 0. |
+| `held_item` | `vec2<u32>` | 1312 | The `[[entity_materials]]` ids of the items held in the main hand (x) and off hand (y), 1..65535, from the pack's first entry whose `items` name them; 0 where a hand is empty or no entry names its item. Only a pack whose files name `held_item` has this field. |
+| `selected_block` | `vec4<f32>` | 1328 | The selected block's corner relative to the camera, in world axes. `w` is 1 when a block is selected, and the entire vector is zero otherwise. |
+| `selected_block_material` | `u32` | 1344 | The pack's material ID for the selected block's particle sprite, or 0 if unassigned or no block is selected. |
 
 ## Anti-aliasing
 
@@ -926,13 +979,16 @@ Each `[[options]]` entry sets the WGSL `override` of the same name when the pipe
 
 ## Limits
 
-- 12 post passes, 64 options, `budget.gpu_ms` up to 16.
+- 40 post passes, 128 options, `budget.gpu_ms` up to 16.
 - Post targets: 16 `output`s, and 6 render-size `rgba16float` textures of memory with the
   R-relative kept textures: an `output` takes its `scale`² (1, 0.25 or 0.0625), an R-relative kept texture its two
   versions at their size, `2 × scale² × bytes a texel / 8` (`rgba16float` at scale 0.5 takes 0.5, `r32uint` at
   scale 1 takes 1, `rgba32float` at scale 1 takes 4).
+- The device: each pass binds the earlier `output`s beside the frame's textures, so a device's sampled textures a
+  stage can refuse a chain the check passes (sixteen `output`s and the final pass take 23 where a device may give
+  16); the game then refuses the pack with the device's error.
 - 256 KiB per WGSL file, 8 MiB per pack.
-- Per stage: 20000 naga expressions over all its functions, 64 texture reads (samples,
+- Per stage: 24000 naga expressions over all its functions, 64 texture reads (samples,
   gathers and loads, the prelude's included).
 
 ## The check
@@ -940,8 +996,10 @@ Each `[[options]]` entry sets the WGSL `override` of the same name when the pipe
 A pack runs only after it passes `horizon_shader_api::check` (the game when it loads a pack, the launcher before it
 installs one, the registry's CI): each stage is parsed and validated by naga, checked against its signature and
 the rules above, and translated for Vulkan (SPIR-V), Metal and DirectX 12 (HLSL) with its options at their
-defaults, minimums and maximums. Every option must be an `override` of its type in some stage; an `override`
-that is no option needs a default.
+defaults, minimums and maximums. Every option must be an `override` of its type in some stage unless it is read by
+`[shadow]`'s `resolution_option`, `distance_option` or `entities_option`, `[sky]`'s `moon_period_option` or
+`sun_path_rotation_option`, or the `option` of a `[[post]]`, `[[before_world]]` or `[[resource]]` entry.
+An `override` without a matching option needs a default.
 
 ## Tables and constants
 

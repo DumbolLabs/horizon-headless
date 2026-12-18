@@ -285,6 +285,43 @@ impl Game<'_> {
         }
         Some(result)
     }
+
+    /// The plain lines of `stack`'s normal creative tooltip, mod edits
+    /// included (`ItemTooltipEvent` while building, then
+    /// `RenderTooltipEvent.GatherComponents`): what the creative search
+    /// indexes when a mod reshapes tooltips. Empty when a mod cancels
+    /// the tooltip - nothing of it is searchable then.
+    pub(in crate::game) fn creative_search_tooltip_lines(
+        &self,
+        stack: &ItemStack,
+    ) -> Vec<String> {
+        let lines = self.stack_tooltip_lines(stack, false, true);
+        match self.gather_tooltip_components(stack, lines, Vec::new(), (0.0, 0.0)) {
+            Some(elements) => elements
+                .into_iter()
+                .filter_map(|e| match e {
+                    Element::Text(text, _) => Some(text.plain()),
+                    Element::Image(_) => None,
+                })
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether a mod reshapes tooltip text, so the creative search must
+    /// index the normal tooltip above rather than the exported lines.
+    pub(in crate::game) fn tooltip_text_hooks_listened(&self) -> bool {
+        use mod_api::HookId;
+        [
+            HookId::ItemTooltip,
+            HookId::RenderTooltipGatherComponents,
+            HookId::AddAttributeTooltips,
+            HookId::GatherSkippedAttributeTooltips,
+            HookId::FluidTooltip,
+        ]
+        .iter()
+        .any(|h| mod_api::__private::listened(*h))
+    }
 }
 
 pub(super) enum Element {
@@ -435,6 +472,65 @@ mod tests {
     }
 }
 
+pub(super) fn draw_tooltip_box(
+    batch: &mut HudBatch,
+    atlas: &horizon_client::hud::HudAtlas,
+    items: &horizon_client::items::Items,
+    stack: Option<&ItemStack>,
+    texture: Option<&Identifier>,
+    [background, border_top, border_bottom]: [u32; 3],
+    [x, y, w, h]: [f32; 4],
+) {
+    // `AbstractContainerScreen`: without a mod's style, the stack's own
+    // `minecraft:tooltip_style` component (or its item definition's default)
+    // names it.
+    let component_style = stack
+        .and_then(|stack| stack.tooltip_style(items.get(&stack.item)))
+        .and_then(|style| Identifier::parse(&style).ok());
+    if let Some(style) = texture.or(component_style.as_ref()) {
+        let [background, frame] =
+            horizon_client::ui::tooltip_style_sprites(style.namespace(), style.path());
+        let sprites = [background.as_str(), frame.as_str()];
+        if horizon_client::ui::tooltip_sprites(batch, atlas, sprites, [x, y, w, h]) {
+            return;
+        }
+    }
+    let convert = |color: u32| {
+        let [a, r, g, b] = color.to_be_bytes();
+        rgba(r, g, b, a)
+    };
+    let (background, border_top, border_bottom) = (
+        convert(background),
+        convert(border_top),
+        convert(border_bottom),
+    );
+    batch.fill(atlas, x - 3.0, y - 4.0, w + 6.0, 1.0, background);
+    batch.fill(atlas, x - 3.0, y + h + 3.0, w + 6.0, 1.0, background);
+    batch.fill(atlas, x - 4.0, y - 3.0, w + 8.0, h + 6.0, background);
+    batch.fill(atlas, x - 3.0, y - 3.0, w + 6.0, 1.0, border_top);
+    batch.fill(atlas, x - 3.0, y + h + 2.0, w + 6.0, 1.0, border_bottom);
+    batch.fill_gradient(
+        atlas,
+        (x - 3.0, y - 2.0, 1.0, h + 4.0),
+        border_top,
+        border_bottom,
+    );
+    batch.fill_gradient(
+        atlas,
+        (x + w + 2.0, y - 2.0, 1.0, h + 4.0),
+        border_top,
+        border_bottom,
+    );
+}
+
 #[cfg(test)]
 #[path = "tooltip_bundle_tests.rs"]
 mod bundle_tests;
+
+#[cfg(test)]
+#[path = "tooltip_event_tests.rs"]
+mod event_tests;
+
+#[cfg(test)]
+#[path = "tooltip_style_tests.rs"]
+mod tooltip_style_tests;

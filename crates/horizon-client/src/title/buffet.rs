@@ -210,6 +210,7 @@ pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
         y: h.ceil() - 27.0,
         w: 150.0,
         label: lang::get_or(key, fallback),
+        label_key: None,
         enabled,
         id,
         agent_id: None,
@@ -250,13 +251,15 @@ pub(super) fn draw(
     );
     let field = search_box(w);
     let focused = state.query_focused;
-    title.caret.borrow_mut().draw(
+    let hovered = ui::hovered(cursor, field[0], field[1], field[2], field[3]);
+    title.caret.borrow_mut().draw_hovered(
         batch,
         atlas,
         (SEARCH, &state.query, 50),
         field,
         focused,
         title.started,
+        hovered,
     );
     crate::widgets::name_last_edit_box(|| {
         lang::get_or("createWorld.customize.buffet.search", "Search...")

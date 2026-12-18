@@ -503,6 +503,10 @@ impl FixedStep {
     pub fn set_frozen_ticks_to_run(&mut self, ticks: i32) {
         self.manager.base.set_frozen_ticks_to_run(ticks);
     }
+    /// `TickRateManager.frozenTicksToRun`: steps still left to run while frozen.
+    pub fn frozen_ticks_to_run(&self) -> i32 {
+        self.manager.base.frozen_ticks_to_run()
+    }
     pub fn sprinting(&self) -> bool {
         self.manager.is_sprinting()
     }
@@ -565,6 +569,11 @@ impl FixedStep {
     pub fn average_nanos(&self) -> u64 {
         (self.aggregated / SAMPLES.min(self.tick_count.max(1) as usize) as i64).max(0) as u64
     }
+    /// Total number of samples in this clock, including ticks overwritten in the ring.
+    pub fn tick_samples_taken(&self) -> u64 {
+        self.tick_count as u64
+    }
+
     /// `getTickTimesNanos`: the last 100 ticks' durations in nanoseconds, the tick numbered
     /// `n` at index `n % 100` (0 where none was recorded yet).
     pub fn tick_times(&self) -> Vec<u64> {
@@ -790,5 +799,57 @@ mod tests {
             10,
             "the integrated loop runs at the rate"
         );
+    }
+
+    /// `DeltaTracker.Timer.getGameTimeDeltaTicks`: the frame's elapsed
+    /// milliseconds over the tick target in force. At `/tick rate 10` the
+    /// target is 100 ms, so a 500 ms frame is 5 game ticks, not the 10 a
+    /// fixed 20 a second gives; frozen, the target falls back to the
+    /// default 50 ms, and sprinting keeps the timer at that default.
+    #[test]
+    fn game_time_delta_ticks_follow_the_tick_target() {
+        let mut clock = FixedStep::client();
+        clock.set_rate(10.0);
+        let target = clock.tick_target_millis();
+        clock.advance(std::time::Duration::from_millis(500), target);
+        assert_eq!(clock.game_time_delta_ticks(), 5.0, "500 ms at 10 a second");
+
+        clock.set_frozen(true);
+        clock.world_runs();
+        let target = clock.tick_target_millis();
+        clock.advance(std::time::Duration::from_millis(500), target);
+        assert_eq!(
+            clock.game_time_delta_ticks(),
+            10.0,
+            "frozen: the default 50 ms"
+        );
+
+        let mut sprint = FixedStep::default();
+        assert!(!sprint.start_sprint(5));
+        sprint.advance(std::time::Duration::from_millis(500), 999.0);
+        assert_eq!(
+            sprint.game_time_delta_ticks(),
+            10.0,
+            "sprinting: the timer keeps the default 50 ms"
+        );
+    }
+
+    /// While a window is hidden, the loop's own frames keep coming at the
+    /// limiter's pace (`FramerateLimitTracker`'s 10 when minimised): the ticks
+    /// stay even, and returning to the window has no backlog to burst into one
+    /// frame's move packets (#16735's kick for running too fast).
+    #[test]
+    fn paced_frames_while_hidden_keep_the_tick_stream_even() {
+        let mut clock = FixedStep::default();
+        let mut total = 0u32;
+        let mut widest = 0u32;
+        // Five seconds of minimised play: a 10 FPS frame every 100 ms.
+        for _ in 0..50 {
+            let got = clock.advance(std::time::Duration::from_millis(100), 50.0);
+            widest = widest.max(got);
+            total += got;
+        }
+        assert_eq!(total, 100, "five seconds at 20 ticks a second");
+        assert_eq!(widest, 2, "a paced frame never bursts the backlog");
     }
 }

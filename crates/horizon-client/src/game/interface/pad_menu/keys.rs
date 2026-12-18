@@ -8,6 +8,7 @@ use super::super::{
 };
 use horizon_client::{
     gamepad::Rect,
+    keybinds,
     screen_narrator::InputType,
     widgets::{self, Kind, Target},
 };
@@ -35,7 +36,7 @@ impl Game<'_> {
     /// button being bound, the credits, the on-screen keyboard.
     fn key_focus_blocked(&self) -> bool {
         if self.active_editor_overlay().is_some() {
-            return self.pad_keyboard_captures() || self.pad_typing();
+            return self.pad_keyboard_captures();
         }
         let playing_screen = |screen| self.title.is_none() && self.screen == screen;
         self.pad_keyboard_captures()
@@ -110,16 +111,33 @@ impl Game<'_> {
             focus = Some(clicked);
             slider_edit = true;
         }
+        let editor = self.active_editor_overlay();
+        let editor_editing = match editor {
+            Some(super::EditorOverlay::Sign) => true,
+            Some(super::EditorOverlay::Book) => {
+                matches!(self.book, Some(super::BookScreen::Edit { .. }))
+            }
+            None => false,
+        };
         let ctx = key_focus::Context {
             slider_edit,
-            typing: self.edit_box_focused(),
+            typing: self.edit_box_focused()
+                || (editor_editing && focus.is_none_or(|f| f.kind == Kind::Field)),
             rows_take_enter: self.title.as_ref().is_some_and(|t| t.list_focused()),
             gui: self.gui_size(),
+            editor: editor.is_some(),
+            editor_editing,
         };
         let act = key_focus::act(nav, focus, &targets, ctx);
         if act == Act::Pass {
             return false;
         }
+        // Vanilla moves keyboard focus without changing the hovered slot.
+        // A Tab bound to Drop still throws from the slot under the pointer.
+        let drop_with_tab = self.title.is_none()
+            && self.screen == Screen::Inventory
+            && key == KeyCode::Tab
+            && keybinds::key_name(key) == Some(self.settings.keys.get("key.drop"));
         if !self.pad.menu.keyboard {
             self.pad.menu.key_screen = self.key_screen();
             self.pad.menu.key_restart = None;
@@ -130,28 +148,34 @@ impl Game<'_> {
         menu.focus = focus;
         menu.slider_edit = slider_edit;
         if menu.pos.is_none() {
-            menu.pos = Some(self.cursor);
+            menu.pos = Some(self.cursor.input());
         }
-        match (act, focus) {
+        self.key_focus_sends(|game| match (act, focus) {
             (Act::Focus(i), _) => {
-                self.pad_focus_on(event_loop, targets[i]);
-                self.pad.menu.slider_edit = key_focus::slider_edit_on_focus(nav);
+                let hovered = game.cursor.input();
+                game.focus_on(event_loop, targets[i], !drop_with_tab);
+                // Focusing a text field may synthesize a click at its caret.
+                if drop_with_tab && game.cursor.input() != hovered {
+                    game.pad_pointer_to(event_loop, hovered);
+                }
+                game.pad.menu.slider_edit = key_focus::slider_edit_on_focus(nav);
             }
             (Act::Step(button), Some(focus)) => {
-                if !self.pad_step_value(event_loop, button, focus) {
-                    self.pad_focus_move(event_loop, button, focus, &targets);
+                if !game.pad_step_value(event_loop, button, focus) {
+                    game.pad_focus_move(event_loop, button, focus, &targets);
                 }
             }
             (Act::Press, Some(focus)) => {
-                let focus = self.pad_reveal(focus);
-                self.pad.menu.focus = Some(focus);
+                let focus = game.pad_reveal(focus);
+                game.pad.menu.focus = Some(focus);
                 // AbstractButton.keyPressed: onPress, with its click sound.
-                self.pad_click_at(event_loop, focus.center(), false);
+                game.pad_click_at(event_loop, focus.center(), false);
             }
-            (Act::ToggleSlider, _) => self.pad.menu.slider_edit = !slider_edit,
-            (Act::Nudge(sign), Some(focus)) => self.pad_nudge(event_loop, focus, sign),
+            (Act::ClearFocus, _) => game.pad.menu.clear_keyboard_focus(),
+            (Act::ToggleSlider, _) => game.pad.menu.slider_edit = !slider_edit,
+            (Act::Nudge(sign), Some(focus)) => game.pad_nudge(event_loop, focus, sign),
             _ => {}
-        }
+        });
         // The narration reads a focused slider's `canChangeValue` from the
         // input type (Tab: it can, an arrow: it can't); keep them in step
         // after Enter flipped it or a click let it.
@@ -185,7 +209,9 @@ impl Game<'_> {
             .map(|t| t.screen_key())
             .hash(&mut hasher);
         match self.active_editor_overlay() {
-            Some(super::EditorOverlay::Book) => self.book.as_ref().map(super::BookScreen::editor_id),
+            Some(super::EditorOverlay::Book) => {
+                self.book.as_ref().map(super::BookScreen::editor_id)
+            }
             Some(super::EditorOverlay::Sign) => self.sign_overlay_id(),
             None => None,
         }
@@ -220,7 +246,7 @@ impl Game<'_> {
             self.pad.menu.key_restart = None;
             self.pad.menu.focus = None;
             if let Some(first) = self.pad_first_target(targets) {
-                self.pad_focus_on(event_loop, first);
+                self.key_focus_sends(|game| game.pad_focus_on(event_loop, first));
             }
         }
         true
@@ -229,8 +255,8 @@ impl Game<'_> {
     /// The keyboard's focus moved from `left` to `target`
     /// (`ComponentPath.applyFocus`): a slider's arrows don't change it yet,
     /// a text field takes the typing (a click at its end, where Tab leaves
-    /// the caret) and the one left behind lets go of it, and a world row is
-    /// selected (`AbstractSelectionList.setFocused`).
+    /// the caret) and the one left behind lets go of it, and a world or mod row
+    /// is selected (`AbstractSelectionList.setFocused`).
     pub(super) fn key_focus_landed(
         &mut self,
         event_loop: &dyn EventLoopCtl,
@@ -248,10 +274,10 @@ impl Game<'_> {
             title.blur_field();
         }
         match target.kind {
-            Kind::Field => {
-                self.pad_click_at(event_loop, key_focus::field_click(target.rect), false);
-            }
-            Kind::Row => {
+            Kind::Field => self.key_focus_sends(|game| {
+                game.pad_click_at(event_loop, key_focus::field_click(target.rect), false);
+            }),
+            Kind::Row if !self.pad_focus_selects_mod(target) => {
                 let size = self.gui_size();
                 if let Some(title) = self.title.as_mut() {
                     title.focus_world_row(target.center(), size);
@@ -312,7 +338,7 @@ impl Game<'_> {
                 }
             )
         {
-            let (cx, cy) = self.cursor;
+            let (cx, cy) = self.cursor.input();
             self.pad.menu.origin = self
                 .key_targets()
                 .into_iter()
@@ -336,15 +362,20 @@ impl Game<'_> {
         menu.nudge = None;
         let real = menu.real_pointer;
         if let (Some(position), Some(id)) = (real, self.window.as_ref().map(|w| w.id())) {
-            self.pad_synthetic_event(
-                event_loop,
-                id,
-                WindowEvent::CursorMoved {
-                    device_id: DeviceId::dummy(),
-                    position,
-                },
-            );
+            let moved = WindowEvent::CursorMoved {
+                device_id: DeviceId::dummy(),
+                position,
+            };
+            self.key_focus_sends(|game| game.pad_synthetic_event(event_loop, id, moved));
         }
+    }
+
+    /// The pointer events `send` makes are the keyboard focus's, whoever drives the focus when
+    /// they're handled: the mods' mouse hooks skip them (`pad_synthetic_event`).
+    pub(super) fn key_focus_sends(&mut self, send: impl FnOnce(&mut Self)) {
+        let was = std::mem::replace(&mut self.pad.menu.key_sends, true);
+        send(self);
+        self.pad.menu.key_sends = was;
     }
 
     /// Each poll: what a click focused is forgotten once it is gone (the
@@ -373,6 +404,6 @@ impl Game<'_> {
         menu.keyboard = true;
         menu.focus = Some(focus);
         menu.slider_edit = slider_edit;
-        menu.pos = Some(self.cursor);
+        menu.pos = Some(self.cursor.input());
     }
 }

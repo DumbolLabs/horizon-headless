@@ -7,12 +7,14 @@ use super::*;
 fn a_pearl_feels_the_water_its_box_touches() {
     // The throwable air drag is the float 0.99 widened to a double.
     let air = f64::from(0.99f32);
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/horizon-client")
-        .join(horizon_core::VANILLA_VERSION);
-    if !root.join("entity-types.json").exists()
-        || !root.join("movement-properties.nbt").exists()
-    {
+    let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.local/horizon-client")
+                .join(horizon_core::VANILLA_VERSION)
+        });
+    if !root.join("entity-types.json").exists() || !root.join("movement-properties.nbt").exists() {
         return;
     }
     let assets = horizon_client::assets::Assets::load(&root).unwrap();
@@ -41,8 +43,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         &defaults,
     )
     .unwrap();
-    let collision =
-        std::sync::Arc::new(horizon_client::collisions::load(&root, registry).unwrap());
+    let collision = std::sync::Arc::new(horizon_client::collisions::load(&root, registry).unwrap());
     let suffocation =
         horizon_client::mobs::suffocation::bind(collision.clone(), &motion.causes_suffocation)
             .unwrap();
@@ -56,6 +57,16 @@ fn a_pearl_feels_the_water_its_box_touches() {
             world.set(x, 4, z, water).unwrap();
         }
     }
+    // One rising column away from the water-drag checks, with air above.
+    let column = registry.default_state("minecraft:bubble_column").unwrap();
+    let mut rising = registry.state(column).unwrap().clone();
+    rising.properties.insert("drag".into(), "false".into());
+    world
+        .set(35, 4, 1, registry.resolve(&rising).unwrap())
+        .unwrap();
+    world
+        .set(35, 5, 1, registry.default_state("minecraft:air").unwrap())
+        .unwrap();
     let lid_openers = std::collections::HashMap::new();
     let w = MobWorld {
         mob_maps: horizon_client::neoforge_mob_maps::NeoForgeMobMaps::vanilla(),
@@ -71,6 +82,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         fluid_tables: &motion.fluids,
         attributes: &motion.attributes,
         movement: &motion.blocks,
+        climbing: &motion.climbing,
         collision: &collision,
         suffocation: &suffocation,
         data: &data,
@@ -81,6 +93,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         nearest_player: None,
         others: &[],
         dragon: None,
+        armor_stands: &[],
         leash_boats: &[],
         who_lookup: None,
         foreign: None,
@@ -93,6 +106,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         others_solid: None,
         daylight: true,
         monsters_burn: false,
+        entity_tags: None,
         game_time: 1000,
         day_time: 1000,
         raining: false,
@@ -101,8 +115,13 @@ fn a_pearl_feels_the_water_its_box_touches() {
         block_tags: &items.block_tags,
         landing: &motion.landing,
         biomes: &biomes,
+        behaviours: None,
+        block_registries: None,
+        enabled_features: None,
+        api_level: None,
         mob_griefing: true,
         universal_anger: false,
+        pvp: false,
         mob_drops: true,
         max_entity_cramming: 24,
         difficulty: spawning::LocalDifficulty::new(2, 1000, 0, 0.0),
@@ -116,6 +135,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         asks_animal_tame: false,
         asks_living_destroy_block: false,
         asks_baby_spawn: false,
+        asks_is_ladder: false,
         border: None,
         section_writer: None,
     };
@@ -166,4 +186,15 @@ fn a_pearl_feels_the_water_its_box_touches() {
         (p.velocity.y - (-0.03 * air - 0.03) * 0.8).abs() < 1e-9,
         "the second tick under water has the water drag: {p:?}"
     );
+
+    // The server follows Projectile::tick with its particle pass. Only the
+    // former pushes the pearl, even when the latter finds a surface.
+    let mut p = pearl(35.5, 4.2, Vec3::ZERO);
+    p.age = 5;
+    p.touching_water = true;
+    let (keep, hit) = p.tick(&pw);
+    let mut bubble_tops = Vec::new();
+    collect_pearl_bubble_tops(&w, &p, keep, hit, &mut bubble_tops);
+    assert_eq!(p.velocity.y, -0.03 * f64::from(0.8_f32) + 0.1);
+    assert_eq!(bubble_tops, [BlockPos::new(35, 4, 1)]);
 }

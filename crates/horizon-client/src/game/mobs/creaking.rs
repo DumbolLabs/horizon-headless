@@ -38,9 +38,15 @@ struct Host<'a> {
     creaking: Option<Arc<MobType>>,
     next_entity: &'a mut u32,
     spawning: bool,
+    /// Every player in the level: its own, and the guests or server players
+    /// in it (a server has no player of its own).
+    players: Vec<(Vec3, bool)>,
     /// The game's index of `mobs` by id: a heart asks for its creaking a
     /// few times a tick.
     index: std::cell::RefCell<super::mob_index::MobIndex>,
+    /// The eyes of the level's players that are not spectators: its own,
+    /// and the guests or server players in it.
+    player_eyes: Vec<[f64; 3]>,
 }
 impl Host<'_> {
     /// The slot of the live mob `id` in `mobs`, as a scan for the first
@@ -53,6 +59,9 @@ impl Host<'_> {
     }
 }
 impl HeartHost for Host<'_> {
+    fn players(&self) -> &[(Vec3, bool)] {
+        &self.players
+    }
     fn mob(&self, id: u32) -> Option<&Mob> {
         match self.slot(id) {
             Some(slot) => Some(&self.mobs[slot]),
@@ -91,6 +100,9 @@ impl HeartHost for Host<'_> {
     }
     fn spawning_monsters(&self) -> bool {
         self.spawning
+    }
+    fn player_eyes(&self) -> &[[f64; 3]] {
+        &self.player_eyes
     }
 }
 
@@ -137,6 +149,22 @@ impl Game<'_> {
         } else {
             Vec::new()
         };
+        // Only the update looks for a player near the heart.
+        let players: Vec<_> = if others {
+            self.level_players_iter()
+                .map(|p| (p.position, p.spectator))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // And for a player stuck in its creaking (`playerIsStuckInYou`).
+        let player_eyes: Vec<[f64; 3]> = if others {
+            let local = self.player_view().filter(|p| !p.spectator).map(|p| p.eye);
+            let guests = self.lan_present().into_iter().filter(|g| !g.spectator);
+            local.into_iter().chain(guests.map(|g| g.eye)).collect()
+        } else {
+            Vec::new()
+        };
         let mut events = Vec::new();
         let index = std::cell::RefCell::new(std::mem::take(&mut self.mob_index));
         let (added, index) = {
@@ -148,7 +176,9 @@ impl Game<'_> {
                 creaking,
                 next_entity: &mut next_entity,
                 spawning,
+                players,
                 index,
+                player_eyes,
             };
             f(heart, w.as_ref(), &mut random, &mut host, &mut events);
             (host.added, host.index.into_inner())
@@ -209,6 +239,39 @@ impl Game<'_> {
         self.world
             .block_entities
             .put(lease, BlockEntity::CreakingHeart(heart));
+    }
+    /// Completes `Creaking.hurtServer` for a heart-bound creaking right inside
+    /// the hurt call, before any caller aftermath (hit sounds, bounce, post-attack
+    /// effects, or blast destruction): broadcasts entity event 66 and
+    /// `ENTITY_ACTION`, runs `creaking_hurt` when a player is to blame, and plays
+    /// `sway`, clearing the pending flags so `creaking::update` never repeats it.
+    pub(in crate::game) fn settle_creaking_hurt(&mut self, id: u32) {
+        let Some(index) = self.mobs.iter().position(|m| m.id == id) else {
+            return;
+        };
+        if !horizon_client::mobs::creaking::hurt_pending(&self.mobs[index]) {
+            return;
+        }
+        // Keep the resident in place: reinstallation changes admission order.
+        let mut events = Vec::new();
+        let heart = horizon_client::mobs::creaking::take_hurt(
+            &mut self.mobs[index],
+            &self.world,
+            &mut events,
+        );
+        if !events.is_empty() {
+            let _ = self.handle_mob_events(events);
+        }
+        if let Some((home, by_player)) = heart {
+            self.creaking_hurt(home, id, by_player);
+            let mut sway = Vec::new();
+            if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
+                horizon_client::mobs::creaking::sway(m, &mut sway);
+            }
+            if !sway.is_empty() {
+                let _ = self.handle_mob_events(sway);
+            }
+        }
     }
     /// `Creaking.tearDown`: the crumble particles.
     pub(super) fn creaking_tear_down(&mut self, center: [f64; 3], spread: [f64; 3]) {
@@ -333,12 +396,13 @@ impl Game<'_> {
         // getTicker: none once uprooted.
         if self.heart_state_name(state) != "uprooted" {
             let pos = [key.0, key.1, key.2];
+            let active = self.creaking_active_at(BlockPos::new(pos[0], pos[1], pos[2]));
             let others = creaking_heart::tick_updates(&heart);
             self.with_heart(key, &mut heart, others, |h, w, lr, host, out| {
                 if creaking_heart::server_tick_start(h, pos, lr, host, out) {
                     debug_assert!(w.is_some(), "tick_updates said no update");
                     if let Some(w) = w {
-                        creaking_heart::server_tick_update(h, pos, w, lr, host, out);
+                        creaking_heart::server_tick_update(h, pos, w, lr, host, out, active);
                     }
                 }
             })?;
@@ -440,6 +504,47 @@ pub(super) struct CreakingState {
 }
 
 impl CreakingState {
+    /// The chunks scanned for hearts that region `r` of `regions` owns, moved out for its game.
+    pub(super) fn split_scanned(
+        &mut self,
+        regions: usize,
+        region_of: impl Fn((i32, i32)) -> Option<usize>,
+        scope: Option<&[(i32, i32)]>,
+    ) -> Vec<horizon_client::fast_hash::FxHashSet<(i32, i32)>> {
+        let mut out: Vec<horizon_client::fast_hash::FxHashSet<(i32, i32)>> =
+            (0..regions).map(|_| Default::default()).collect();
+        match scope {
+            // Only the chunks of `scope` can go: each is looked up, the set is not walked.
+            Some(keys) => {
+                for &k in keys {
+                    if let Some(r) = region_of(k).filter(|&r| r < regions)
+                        && self.scanned.remove(&k)
+                    {
+                        out[r].insert(k);
+                    }
+                }
+            }
+            None => self.scanned.retain(|&k| match region_of(k) {
+                Some(r) if r < regions => {
+                    out[r].insert(k);
+                    false
+                }
+                _ => true,
+            }),
+        }
+        out
+    }
+    /// A region's scanned chunks, for its game's tick.
+    pub(super) fn lend_scanned(
+        &mut self,
+        scanned: horizon_client::fast_hash::FxHashSet<(i32, i32)>,
+    ) {
+        self.scanned = scanned;
+    }
+    /// A region game's scanned chunks back.
+    pub(super) fn take_scanned_back(&mut self, region: &mut Self) {
+        self.scanned.extend(region.scanned.drain());
+    }
     /// Exchange the chunks scanned for creaking hearts with another level's
     /// (game/world/levels.rs).
     pub(super) fn swap_level(&mut self, other: &mut Self) {
@@ -461,7 +566,7 @@ impl CreakingState {
             Some(deltas) => {
                 for (_, delta) in deltas {
                     match delta {
-                        ChunkMembershipDelta::Added(key) => {
+                        ChunkMembershipDelta::Added(key) | ChunkMembershipDelta::Returned(key) => {
                             if chunks.contains_key(&key) && !self.scanned.contains(&key) {
                                 self.unscanned.insert(key);
                             }

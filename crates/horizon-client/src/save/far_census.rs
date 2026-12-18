@@ -160,6 +160,8 @@ fn far_floating_cells_per_level() {
     let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
     let root = PathBuf::from(var("HORIZON_TEST_RESOURCES"));
     let world = PathBuf::from(var("HORIZON_FAR_SAVE"));
+    horizon_world::world_storage::require_anvil(&world, "run the far census")
+        .unwrap_or_else(|error| panic!("{error}"));
     let seed: i64 = var("HORIZON_FAR_SEED").parse().unwrap();
     let at: Vec<i32> = var("HORIZON_FAR_AT")
         .split(',')
@@ -235,10 +237,12 @@ fn far_floating_cells_per_level() {
         for &(tx, tz) in tiles.iter().step_by(step) {
             let (x, z) = (tx * size - width, tz * size - width);
             let columns = sampler.grid(x, z, width, 18);
-            let all_saved = width <= SAVED_LOD_STRIDE
+            let all_saved = width <= far_lod::SAVED_LOD_STRIDE
                 && (x.div_euclid(16)..=(x + 18 * width - 1).div_euclid(16)).all(|cx| {
-                    (z.div_euclid(16)..=(z + 18 * width - 1).div_euclid(16))
-                        .all(|cz| save.lod_surfaces_shared(cx, cz, &assets, &biomes).is_some())
+                    (z.div_euclid(16)..=(z + 18 * width - 1).div_euclid(16)).all(|cz| {
+                        save.lod_saved_shared(cx, cz, false, &assets, &biomes)
+                            .is_some()
+                    })
                 });
             let out = if all_saved { &mut saved } else { &mut seeded };
             out.tiles += 1;

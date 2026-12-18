@@ -37,6 +37,7 @@ use horizon_core::nbt::Tag;
 use schema::{Key, Ty, key, walk};
 pub use single::{
     MAX_DEPTH, UpgradeError, upgrade_block_entity, upgrade_block_state, upgrade_entity,
+    upgrade_item_stack,
 };
 pub use tables::{available as tables_available, set_resources};
 
@@ -45,6 +46,11 @@ pub const CURRENT: i32 = crate::DATA_VERSION;
 /// Data saved before this DataVersion needs fixes that are not ported. Every
 /// server fix is, down to the saves of 1.8, which have no DataVersion (read as -1).
 pub const OLDEST_SUPPORTED: i32 = -1;
+
+/// Whether the chunk biome fixer recognizes this numeric id without falling back to plains.
+pub fn is_legacy_biome_id(id: i32) -> bool {
+    fixes_cliffs::biome_by_id(id).is_some()
+}
 
 /// `Identifier.tryParse` validity, as `NamespacedSchema.ensureNamespaced` uses it.
 pub fn identifier(id: &str) -> Option<(String, String)> {
@@ -59,6 +65,14 @@ pub fn identifier(id: &str) -> Option<(String, String)> {
         .bytes()
         .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'/'));
     (ns_ok && path_ok).then(|| (ns.to_owned(), path.to_owned()))
+}
+
+/// `UUID.fromString` as `(getMostSignificantBits, getLeastSignificantBits)`: the
+/// conversion `AbstractUUIDFix.createUUIDFromString` and `EntityStringUuidFix`
+/// share, so both fixes split a UUID string identically.
+fn uuid_from_string(s: &str) -> Option<(i64, i64)> {
+    let uuid = horizon_core::text::parse_java_uuid(s)?;
+    Some(((uuid >> 64) as u64 as i64, uuid as u64 as i64))
 }
 
 /// What a fix works on: the root value, its type and the fix's key.
@@ -128,7 +142,29 @@ pub fn mark_read(e: &mut Tag) {
     if let Tag::Compound(_) = e {
         let mut raw = e.clone();
         strip_last_read(&mut raw);
+        strip_passenger_snapshots(&mut raw);
         dynamic::set(e, LAST_READ, raw);
+    }
+}
+
+/// A passenger subtree in a snapshot would be cloned once per ancestor,
+/// retaining every descendant's payload at every depth: a long `Passengers`
+/// chain in a crafted template (or chunk) amplifies its largest payload by
+/// the chain length. No fix drops the `Passengers` field itself through
+/// [`drop_typed`] (each passenger keeps its own snapshot for its fields), so
+/// the snapshot keeps the field but not the passenger payloads.
+fn strip_passenger_snapshots(v: &mut Tag) {
+    match v {
+        Tag::Compound(c) => {
+            if let Some(Tag::List(passengers)) = c.get_mut(&dynamic::key("Passengers")) {
+                passengers.clear();
+            }
+            for value in c.values_mut() {
+                strip_passenger_snapshots(value);
+            }
+        }
+        Tag::List(items) => items.iter_mut().for_each(strip_passenger_snapshots),
+        _ => {}
     }
 }
 
@@ -354,6 +390,22 @@ pub fn update_region_tag_to(root: Ty, tag: &mut Tag, to: i32) {
     dynamic::set(tag, "DataVersion", Tag::Int(to));
 }
 
+/// `DataFixTypes.LEVEL_SUMMARY.updateToCurrentVersion` over a level.dat root: the world
+/// list reads the summary from the tag its datafix made, so a world from before
+/// `difficulty_settings` gets it from its legacy `Difficulty`, `hardcore` and
+/// `DifficultyLocked` keys (`LevelDatDifficultyFix`).
+pub fn summary(mut root: Tag) -> Tag {
+    if let Some(data) = root.get_mut("Data") {
+        let version = dynamic::as_int(data.get("DataVersion"), -1);
+        // Data from before 1.13 needs the data fixers' tables of the prepared resources;
+        // without them it stays as it is, as everywhere else.
+        if version >= FLATTENING || tables_available() {
+            update(Ty::LightweightLevel, data, version, CURRENT);
+        }
+    }
+    root
+}
+
 /// `PlayerDataStorage.load`: the DataVersion field stays as loaded.
 pub fn update_player(tag: &mut Tag) {
     let version = dynamic::as_int(tag.get("DataVersion"), -1);
@@ -374,15 +426,39 @@ pub fn update_hotbar(tag: &mut Tag) {
     update(Ty::Hotbar, tag, version, CURRENT);
 }
 
+/// `TemplateSource.readStructure`: a structure template (`DataFixTypes.STRUCTURE`,
+/// default `DataVersion` 500 when missing) brought to the current version.
+/// Current-version templates return untouched.
+pub fn update_structure(tag: &mut Tag) {
+    update_structure_to(tag, CURRENT);
+}
+
+/// [`update_structure`] up to a target DataVersion.
+pub fn update_structure_to(tag: &mut Tag, to: i32) {
+    let version = dynamic::as_int(tag.get("DataVersion"), 500);
+    if version >= to {
+        return;
+    }
+    // Data from before 1.13 needs the data fixers' tables of the prepared resources;
+    // without them it stays as it is, as everywhere else.
+    if version < FLATTENING && !tables_available() {
+        return;
+    }
+    update(Ty::Structure, tag, version, to);
+    dynamic::set(tag, "DataVersion", Tag::Int(to));
+}
+
 /// The saved data type of a file below a `data` folder (`namespace/path.dat`).
 pub fn saved_data_type(relative: &str) -> Option<Ty> {
     let name = relative.strip_suffix(".dat").unwrap_or(relative);
     if name.ends_with("/command_storage") {
         return Some(Ty::SavedCommandStorage);
     }
+    // `MapId.key()` is `"maps/" + id` for any int, negative ids included.
     if let Some(n) = name.strip_prefix("minecraft/maps/")
-        && !n.is_empty()
-        && n.bytes().all(|b| b.is_ascii_digit())
+        && let Some(digits) = n.strip_prefix('-').or(Some(n))
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
     {
         return Some(Ty::SavedMapData);
     }

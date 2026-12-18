@@ -23,53 +23,127 @@ impl Game<'_> {
         let helmet = self.armor[0]
             .as_ref()
             .is_some_and(|s| s.count > 0 && &*s.item != "minecraft:air");
-        let mut hit = self
-            .player
-            .as_mut()
-            .ok_or("missing damage target")?
-            .start_hurt(
-                crate::game::entity::damage_level_of!(self, attack),
-                &self.health_resources,
-                rules,
-                source,
-                amount,
-                blocking,
-                living_cause,
-                causing,
-                creative_source,
-                helmet,
-                !self.combat.refuse_player_hit,
-                armor_weapon,
-            )?;
+        macro_rules! player_hit_level {
+            () => {{
+                let extra = horizon_client::health::PlayerHitExtra {
+                    uuid: self.lan_acting_uuid,
+                    effects: Some(&self.potions.effects),
+                    main_hand: self.inventory.get(self.selected).and_then(|s| s.as_ref()),
+                    off_hand: self.offhand.as_ref(),
+                    attachments: Some(&self.player_state.attachments),
+                };
+                let causer =
+                    (causing != 0)
+                        .then(|| {
+                            self.mobs
+                                .iter()
+                                .find(|m| m.id as i32 == causing && !m.removed)
+                                .map(horizon_client::health::LivingBody::Mob)
+                                .or_else(|| {
+                                    let guest =
+                                        self.lan.as_ref()?.hub.guests.iter().find(|guest| {
+                                            guest.placed && guest.entity_id == causing
+                                        })?;
+                                    let motion = guest.motion.as_ref()?;
+                                    Some(horizon_client::health::LivingBody::Player(
+                                        horizon_client::health::PlayerBody {
+                                            entity_id: causing,
+                                            uuid: Some(guest.uuid),
+                                            health: motion.health.health(),
+                                            absorption: motion.health.absorption(),
+                                            attributes: Some(&motion.attributes),
+                                            effects: Some(&guest.effects),
+                                            main_hand: guest
+                                                .inventory
+                                                .get(guest.selected)
+                                                .and_then(Option::as_ref),
+                                            off_hand: guest.offhand.as_ref(),
+                                            attachments: Some(&guest.attachments),
+                                        },
+                                    ))
+                                })
+                        })
+                        .flatten();
+                horizon_client::health::DamageLevel::of(
+                    &mut self.world,
+                    self.pack.assets.registry,
+                    Some(world_items!(self)),
+                    Some(&self.pack.block_registries),
+                    &self.damage_hooks,
+                )
+                .with_attributes(&self.motion.attributes)
+                .with_epoch(self.native_lifecycle.epoch())
+                .with_entity_attachments(&self.entity_attachments)
+                .with_player_extra(extra)
+                .with_causing(causer)
+                .attacked_by(attack)
+            }};
+        }
+        let mut hit = {
+            let mut level = player_hit_level!();
+            self.player
+                .as_mut()
+                .ok_or("missing damage target")?
+                .start_hurt(
+                    &mut level,
+                    &self.health_resources,
+                    rules,
+                    source,
+                    amount,
+                    blocking,
+                    living_cause,
+                    causing,
+                    creative_source,
+                    helmet,
+                    !self.combat.refuse_player_hit,
+                    armor_weapon,
+                )?
+        };
+        // `Player.hurtServer` offset 48, before difficulty scaling and
+        // `super.hurtServer`: the shoulder parrots come off inside the hit,
+        // before the helmet/armour wear and the finish that broadcasts the
+        // damage, even when the hit is refused later or scaled to zero.
+        if hit.shoulders_to_remove() {
+            self.remove_entities_on_shoulder();
+        }
         if let Some(damage) = hit.helmet_damage() {
             let hit_source = hit.source(attack);
             self.hurt_helmet(&hit_source, damage);
             self.refresh_armor_protection();
         }
-        let armor_damage = self
-            .player
-            .as_mut()
-            .ok_or("missing damage target")?
-            .select_equipment_hurt(
-                crate::game::entity::damage_level_of!(self, attack),
-                &self.health_resources,
-                rules,
-                &mut hit,
-            )?;
+        let armor_damage = {
+            let mut level = player_hit_level!();
+            self.player
+                .as_mut()
+                .ok_or("missing damage target")?
+                .select_equipment_hurt(&mut level, &self.health_resources, rules, &mut hit)?
+        };
         if let Some(damage) = armor_damage {
             let hit_source = hit.source(attack);
             self.hurt_armor(&hit_source, damage);
             self.refresh_armor_protection();
         }
-        self.player
+        let mut level = player_hit_level!();
+        let outcome = self
+            .player
             .as_mut()
             .ok_or("missing damage target")?
-            .finish_hurt(
-                crate::game::entity::damage_level_of!(self, attack),
-                &self.health_resources,
-                rules,
-                hit,
-            )
+            .finish_hurt(&mut level, &self.health_resources, rules, hit)?;
+        // The parrots already came off above, inside the hit: `finish_hurt`
+        // recorded the same step on the body, so clear it — a later drain
+        // must not take a parrot that lands after this hit.
+        if outcome.shoulders_to_remove && let Some(p) = self.player.as_mut() {
+            p.shoulder_removal_pending = false;
+        }
+        // Tell the local player's active input device at the accepted-damage point. Polling
+        // health later can miss a complete simulation step, and a guest's damage belongs to that
+        // guest rather than the host's controller.
+        if self.lan_acting.is_none() && outcome.dealt > 0.0 {
+            self.input_feedback(horizon_client::input_source::Feedback::Hurt(
+                outcome.dealt,
+            ));
+        }
+        Ok(outcome)
     }
     /// The armor hits among a tick's motion events (`Player.hurtArmor` from
     /// `getDamageAfterArmorAbsorb`), whatever the damage: a mob, an explosion,
@@ -143,18 +217,23 @@ impl Game<'_> {
         let amount = amount as u32;
         let name = source.damage_type;
         // The pieces that may wear (`doHurtEquipment`'s checks).
+        // A piece is cloned only when it may wear (a hit on a player in full armour used to clone all four before
+        // the first check).
         let mut eligible: [Option<ItemStack>; 4] = std::array::from_fn(|i| {
-            let stack = self.armor[i].clone().filter(|_| slots.contains(&i))?;
+            if !slots.contains(&i) {
+                return None;
+            }
+            let stack = self.armor[i].as_ref()?;
             let info = world_items!(self).get(&stack.item)?;
             let component = |id| stack.data().and_then(|data| data.other(id));
             // ItemStack.isDamageableItem: component removal and
             // unbreakable are checked before enchantment RNG or hooks.
             if stack.count == 0
-                || !horizon_client::item_sync::damage_on_hurt(&stack, info.equip_damage_on_hurt)
+                || !horizon_client::item_sync::damage_on_hurt(stack, info.equip_damage_on_hurt)
                 || component("minecraft:unbreakable").is_some()
                 || component("!minecraft:max_damage").is_some()
                 || component("!minecraft:damage").is_some()
-                || !self.stack_can_be_hurt_by(&stack, name).unwrap_or(true)
+                || !self.stack_can_be_hurt_by(stack, name).unwrap_or(true)
             {
                 return None;
             }
@@ -165,7 +244,7 @@ impl Game<'_> {
             if max == 0 {
                 return None;
             }
-            Some(stack)
+            Some(stack.clone())
         });
         // No equipment can wear: there is no armor damage event to dispatch.
         if eligible.iter().all(Option::is_none) {
@@ -223,11 +302,11 @@ impl Game<'_> {
             }
         }
     }
+    /// `ItemStack.hurtAndBreak(amount, player, hand.asEquipmentSlot())` of the
+    /// acting hand, whose stack `damage_held_in_slot` wears.
     pub(super) fn damage_held(&mut self, amount: u32) {
-        self.damage_held_in_slot(
-            amount,
-            horizon_core::equipment_slot::EquipmentSlot::MainHand,
-        );
+        let slot = self.acting_hand_slot();
+        self.damage_held_in_slot(amount, slot);
     }
     /// `InteractionHand.asEquipmentSlot`: the slot of the hand that acts, whose
     /// break (`LivingEntity.onEquippedItemBroken`) the caller reports.
@@ -270,6 +349,16 @@ impl Game<'_> {
             }
         });
         if let Some(broken) = broken {
+            if broken.stack_id.is_tracked()
+                && self.provenance_player_destruction_on()
+                && break_slot != self.acting_hand_slot()
+            {
+                self.provenance_record_gone(
+                    self.provenance_hand_slot(),
+                    broken.clone(),
+                    horizon_core::provenance::Destroy::Broke,
+                );
+            }
             self.player_equipment_broke(break_slot, &broken);
         }
     }

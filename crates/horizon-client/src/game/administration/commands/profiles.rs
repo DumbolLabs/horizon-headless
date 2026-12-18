@@ -3,11 +3,13 @@
 //! BanPlayerCommands, PardonCommand, BanIpCommands, PardonIpCommand,
 //! BanListCommands, SetPlayerIdleTimeoutCommand, TransferCommand,
 //! WhitelistCommand): commands of a dedicated server, run on its lists by an
-//! operator in game (the console has its own handlers in game/interface/dedicated/mod.rs).
+//! operator in game, the console or RCON (`Game::console_command` sends them here).
 //! Also `/stop`, `/save-all`, `/save-off` and `/save-on` (StopCommand,
 //! SaveAllCommand, SaveOffCommand, SaveOnCommand), on the switches the lists
 //! share.
-use super::{Arg, Context, DeferredSaveAll, Game, R, Target, command_host::profiles::ListsTarget, err};
+use super::{
+    Arg, Context, DeferredSaveAll, Game, R, Target, command_host::profiles::ListsTarget, err,
+};
 use horizon_client::{
     server::user_lists::{BanEntry, NameAndId, OpEntry},
     text::Text,
@@ -152,12 +154,32 @@ impl Game<'_> {
         }
     }
 
-    /// `CommandSourceStack.getTextName`.
+    /// `CommandSourceStack.getTextName`: the names provider's text name. An
+    /// entity source's is the entity's plain text name (`execute as` swaps
+    /// the provider, `withEntity`); a constant source's is its own name:
+    /// "Server" for the server's stack, "Rcon" for an RCON client's, and a
+    /// command block's `getName()` ("@" or its custom name) for a block's.
+    /// A command minecart's stack is the entity one (`MinecartCommandBase`
+    /// passes the cart itself), so it names the cart as an entity does.
     fn source_text_name(&self) -> String {
-        if self.console_broadcast.is_some() {
-            "Server".to_owned()
-        } else {
-            self.acting_player_name().to_owned()
+        match self.command_source {
+            Some(source) => match source.entity {
+                Some(entity) => self.target_plain_name(entity),
+                None => self
+                    .source_block_name(&source)
+                    .or_else(|| {
+                        source.cart.and_then(|id| {
+                            self.carts
+                                .iter()
+                                .find(|cart| cart.id == id)
+                                .map(|cart| cart.command.name())
+                        })
+                    })
+                    .map(|name| name.plain())
+                    .unwrap_or_else(|| self.server_name().plain()),
+            },
+            None if self.console_broadcast.is_some() => self.server_name().plain(),
+            None => self.acting_player_name().to_owned(),
         }
     }
 
@@ -232,16 +254,9 @@ impl Game<'_> {
                 };
                 let source = self.source_text_name();
                 for player in &players {
-                    let banned = lists.lock().unwrap().bans.contains(player);
-                    if banned {
+                    if !lists.lock().unwrap().ban(player, &source, reason.clone()) {
                         continue;
                     }
-                    lists.lock().unwrap().bans.add(BanEntry::new(
-                        player.clone(),
-                        Some(source.clone()),
-                        None,
-                        reason.clone(),
-                    ));
                     count += 1;
                     // BanListEntry.getReasonMessage.
                     let shown = reason.as_deref().map_or_else(
@@ -313,34 +328,14 @@ impl Game<'_> {
             return Ok(1);
         }
         // PlayerList.getPlayerByName, then ServerPlayer.getIpAddress.
-        let address = |name: &str| {
-            let hub = &self.lan.as_ref()?.hub;
-            hub.online_players()
-                .find(|g| g.name.eq_ignore_ascii_case(name))
-                .map(|g| g.address.ip().to_string())
-        };
-        let ip = if is_ip {
-            Some(target)
-        } else {
-            address(&target)
-        };
+        let ip = self.ban_ip_target(&target);
         let Some(ip) = ip else {
             return Err(err("commands.banip.invalid", &[]));
         };
         if lists.lock().unwrap().ip_bans.contains(&ip) {
             return Err(err("commands.banip.failed", &[]));
         }
-        let players: Vec<(u128, String)> = self
-            .lan
-            .as_ref()
-            .map(|h| {
-                h.hub
-                    .online_players()
-                    .filter(|g| g.address.ip().to_string() == ip)
-                    .map(|g| (g.uuid, g.name.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let players = self.ip_ban_player_names(&ip);
         let reason = match ctx.get("reason") {
             Some(Arg::Str(raw)) => {
                 let raw = raw.clone();
@@ -355,6 +350,8 @@ impl Game<'_> {
             None,
             reason.clone(),
         ));
+        // The players from that address in other regions are sent away by their regions.
+        self.server_lists_changed();
         self.feedback(Text::translate(
             "commands.banip.success",
             &[lit(&ip), Self::reason_message(reason.as_deref())],
@@ -480,4 +477,4 @@ mod kick_ban_names_tests;
 
 #[cfg(test)]
 #[path = "save_all_command_tests.rs"]
-mod save_all_command_tests;
+pub(in crate::game) mod save_all_command_tests;

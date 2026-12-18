@@ -487,6 +487,7 @@ impl Hiz {
                 format: wgpu::TextureFormat::R32Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         let fallback_read_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -612,6 +613,7 @@ impl Hiz {
                     usage: wgpu::TextureUsages::STORAGE_BINDING
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 let all_view = pyramid_tex.create_view(&Default::default());
                 let level_views: Vec<wgpu::TextureView> = (0..mip_sizes.len() as u32)
@@ -820,6 +822,48 @@ pub(super) fn compute_hiz_supported(adapter: &wgpu::Adapter, device: &wgpu::Devi
             .contains(wgpu::TextureUsages::TEXTURE_BINDING)
 }
 
+/// Decodes one mapped occlusion readback buffer in a single zero-allocation pass, updating
+/// `seen` / `seen_tiles` and returning `([hidden_count, total_results], hidden_index_share)`.
+///
+/// The mapped byte range is not guaranteed to be 4-byte aligned (a Vega 11 on Windows panicked in
+/// `bytemuck::cast_slice`), so words are decoded via `u32::from_ne_bytes` from `as_chunks::<4>()`.
+fn apply_readback(
+    data: &[u8],
+    slots: &[u32],
+    indices: &[u32],
+    stamp: u32,
+    total: u64,
+    seen: &mut Vec<bool>,
+    seen_tiles: &mut Vec<bool>,
+) -> ([usize; 2], f32) {
+    let chunks = data.as_chunks::<4>().0;
+    let results_len = chunks.len();
+    let (mut hidden, mut hidden_indices) = (0usize, 0u64);
+    for (i, &chunk) in chunks.iter().enumerate() {
+        let result = u32::from_ne_bytes(chunk);
+        let visible = result == stamp;
+        if let Some(&n) = indices.get(i)
+            && !visible
+        {
+            hidden += 1;
+            hidden_indices += u64::from(n);
+        }
+        if let Some(&slot) = slots.get(i) {
+            let (seen_vec, idx) = if slot & TILE != 0 {
+                (&mut *seen_tiles, (slot & !TILE) as usize)
+            } else {
+                (&mut *seen, slot as usize)
+            };
+            if idx >= seen_vec.len() {
+                seen_vec.resize(idx + 1, false);
+            }
+            seen_vec[idx] = visible;
+        }
+    }
+    let share = hidden_indices as f32 / total.max(1) as f32;
+    ([hidden, results_len], share)
+}
+
 impl Cull {
     /// The device feature culling needs, where the adapter has it.
     pub fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
@@ -869,7 +913,9 @@ impl Cull {
     /// Metal and DirectX 12 when compute + `R32Float` storage + depth texture
     /// reads are supported; otherwise raster fallback (`Early` on Vulkan/GL with
     /// early depth tests, `InShader` on Metal/DX12/Adreno). All paths require
-    /// `INDIRECT_FIRST_INSTANCE` for phase 2's indirect draws.
+    /// `INDIRECT_FIRST_INSTANCE` for phase 2's indirect draws. Compute stays the
+    /// default where it runs: `Early`'s conservative triangle can cover no pixel
+    /// centre on a tiny split-screen target, losing visible terrain there.
     pub fn supported(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Option<DepthTest> {
         if !device
             .features()
@@ -1183,29 +1229,15 @@ impl Cull {
             }
             let mapped = r.buffer.slice(..r.slots.len() as u64 * 4);
             if let Ok(data) = mapped.get_mapped_range() {
-                // The mapping isn't guaranteed to be 4-byte aligned (a Vega 11
-                // on Windows panicked in cast_slice), so copy the words out.
-                let results: Vec<u32> = bytemuck::pod_collect_to_vec(&data);
-                let (mut hidden, mut indices) = (0, 0u64);
-                for (&result, &n) in results.iter().zip(&r.indices) {
-                    if result != r.stamp {
-                        hidden += 1;
-                        indices += u64::from(n);
-                    }
-                }
-                let share = indices as f32 / r.total.max(1) as f32;
-                self.hidden = ([hidden, results.len()], share);
-                for (&slot, &result) in r.slots.iter().zip(&results) {
-                    let (seen, slot) = if slot & TILE != 0 {
-                        (&mut self.seen_tiles, (slot & !TILE) as usize)
-                    } else {
-                        (&mut self.seen, slot as usize)
-                    };
-                    if slot >= seen.len() {
-                        seen.resize(slot + 1, false);
-                    }
-                    seen[slot] = result == r.stamp;
-                }
+                self.hidden = apply_readback(
+                    &data,
+                    &r.slots,
+                    &r.indices,
+                    r.stamp,
+                    r.total,
+                    &mut self.seen,
+                    &mut self.seen_tiles,
+                );
             }
             r.buffer.unmap();
             r.state.store(FREE, Ordering::Release);
@@ -1369,6 +1401,49 @@ impl Cull {
         if let Some(hiz) = &mut self.hiz {
             hiz.forget_depth();
         }
+    }
+
+    /// A world left (`Renderer::release_world_memory`): as `forget_depth`, and the buffer
+    /// group the world filled gives its room back (#19332): the bind group that held its
+    /// origins, the phase 2 and test buffers and their lists. The next world's frame makes
+    /// and grows them again; where there is no room for the smaller buffers, the grown ones
+    /// stay, as `reset_world_buffers` leaves the buffers it cannot replace.
+    pub fn release(&mut self, device: &wgpu::Device) {
+        self.forget_depth();
+        self.group = None;
+        if self.phase2_capacity > 1
+            && let Some(phase2) =
+                super::frame_targets::buffer(device, "Section draws, phase 2", WORDS, PHASE2_USAGE)
+        {
+            self.phase2 = phase2;
+            self.phase2_capacity = 1;
+        }
+        if self.tests_capacity > 1
+            && let (Some(tests), Some(results)) = (
+                super::frame_targets::buffer(device, "Section tests", TEST_BYTES, TESTS_USAGE),
+                super::frame_targets::buffer(device, "Section test results", 4, RESULTS_USAGE),
+            )
+        {
+            self.tests = tests;
+            self.results = results;
+            self.tests_capacity = 1;
+        }
+        self.test_data.clear();
+        self.test_data.shrink_to_fit();
+        self.test_slots.clear();
+        self.test_slots.shrink_to_fit();
+        self.test_indices.clear();
+        self.test_indices.shrink_to_fit();
+        // The world's seen slots and hidden share go, so the next world starts as a fresh
+        // `Cull` does. A readback still in flight from the world that left is not dropped:
+        // the next `begin` may still apply it, putting its old slots into `seen` and its old
+        // share into `hidden`; the frame's output is the same either way, only its culling
+        // choice may carry over.
+        self.seen.clear();
+        self.seen.shrink_to_fit();
+        self.seen_tiles.clear();
+        self.seen_tiles.shrink_to_fit();
+        self.hidden = ([0; 2], 1.0);
     }
 
     /// Before the world pass (`Compute` and `InShader`): the binding of the depth
@@ -1588,6 +1663,7 @@ mod tests {
             &naga::back::hlsl::Options::default(),
             &naga::back::hlsl::PipelineOptions {
                 entry_point: Some((stage, entry_name.to_owned())),
+                multisampled: false,
             },
         )
         .write(&module, &info, None)
@@ -1893,7 +1969,11 @@ mod tests {
         // refusal below is the shortfall and not something else on this machine.
         // An adapter that refuses the pass with its own limits (the r600 case)
         // leaves that half unproven instead of failing the test.
-        let (device, _queue) = crate::gfx::test_gpu::device(&adapter);
+        let Some((device, _queue)) =
+            crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+        else {
+            return;
+        };
         if Cull::new(
             &device,
             wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -1901,7 +1981,7 @@ mod tests {
         )
         .is_none()
         {
-            eprintln!("skipped: the adapter does not make the pass with its own limits");
+            super::super::test_gpu::skip_or_fail("adapter does not make the pass with own limits");
             return;
         }
         drop(device);
@@ -1910,14 +1990,19 @@ mod tests {
         // cannot be made.
         let limits = wgpu::Limits {
             max_storage_buffers_per_shader_stage: 2,
+            max_storage_buffers_in_vertex_stage: 2,
+            max_storage_buffers_in_fragment_stage: 2,
             ..Default::default()
         };
-        let (device, _queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let Some((device, _queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
                 required_limits: limits,
                 ..Default::default()
-            }))
-            .expect("the device with two storage buffers per stage");
+            },
+        ) else {
+            return;
+        };
         assert!(
             Cull::new(
                 &device,
@@ -1996,11 +2081,16 @@ struct Rect {
             return;
         };
         if !crate::gfx::test_gpu::supports_depth_load(&adapter) {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks depth textureLoad");
             return;
         }
-        let (device, queue) = crate::gfx::test_gpu::device(&adapter);
+        let Some((device, queue)) =
+            crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+        else {
+            return;
+        };
         if !compute_hiz_supported(&adapter, &device) {
-            eprintln!("skipped: adapter lacks compute Hi-Z support");
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks compute Hi-Z support");
             return;
         }
         let mut cull = Cull::try_new(&device, wgpu::TextureFormat::Rgba8Unorm, DepthTest::Compute)
@@ -2084,6 +2174,7 @@ struct Rect {
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                             | wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     })
                     .create_view(&Default::default());
                 if let Some(rect) = draw {
@@ -2370,21 +2461,24 @@ struct Rect {
         let features = (adapter.features() & wgpu::Features::INDIRECT_FIRST_INSTANCE)
             | Cull::features(&adapter);
         if !features.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) {
-            eprintln!("skipped: adapter lacks INDIRECT_FIRST_INSTANCE");
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks INDIRECT_FIRST_INSTANCE");
             return;
         }
-        let (device, _queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let Some((device, _queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
                 required_features: features,
                 ..Default::default()
-            }))
-            .expect("GPU test device creation failed");
+            },
+        ) else {
+            return;
+        };
         if !compute_hiz_supported(&adapter, &device) {
-            eprintln!("skipped: adapter lacks compute Hi-Z support");
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks compute Hi-Z support");
             return;
         }
         let Some(raster) = Cull::supported_raster(&adapter, &device) else {
-            eprintln!("skipped: adapter lacks raster occlusion fallback");
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks raster occlusion fallback");
             return;
         };
 
@@ -2413,5 +2507,194 @@ struct Rect {
         .expect("Cull::pick(Compute) must succeed on qualifying adapter");
         assert_eq!(compute.depth_test, DepthTest::Compute);
         assert!(compute.hiz_read_layout().is_some());
+    }
+
+    #[test]
+    fn apply_readback_matches_pod_collect_aligned_and_unaligned() {
+        let stamp = 42u32;
+        let words: [u32; 6] = [stamp, 0, stamp, 7, 41, stamp];
+        let slots: [u32; 6] = [0, 3, TILE | 1, 5, TILE | 4, 2];
+        let indices: [u32; 6] = [120, 60, 240, 180, 90, 30];
+        let total = 720u64;
+
+        let raw_aligned: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        // Reference calculation using `bytemuck::pod_collect_to_vec`.
+        let ref_results: Vec<u32> = bytemuck::pod_collect_to_vec(&raw_aligned);
+        let (mut ref_hidden, mut ref_indices) = (0usize, 0u64);
+        for (&r, &n) in ref_results.iter().zip(&indices) {
+            if r != stamp {
+                ref_hidden += 1;
+                ref_indices += u64::from(n);
+            }
+        }
+        let ref_share = ref_indices as f32 / total.max(1) as f32;
+        let mut ref_seen = Vec::new();
+        let mut ref_tiles = Vec::new();
+        for (&slot, &r) in slots.iter().zip(&ref_results) {
+            let (v, idx) = if slot & TILE != 0 {
+                (&mut ref_tiles, (slot & !TILE) as usize)
+            } else {
+                (&mut ref_seen, slot as usize)
+            };
+            if idx >= v.len() {
+                v.resize(idx + 1, false);
+            }
+            v[idx] = r == stamp;
+        }
+
+        // Test aligned (offset 0) and every unaligned offset (1, 2, 3).
+        let mut padded = vec![0xAAu8; 3 + raw_aligned.len()];
+        let mut seen = Vec::new();
+        let mut seen_tiles = Vec::new();
+        for offset in 0..4 {
+            padded[offset..offset + raw_aligned.len()].copy_from_slice(&raw_aligned);
+            let slice = &padded[offset..offset + raw_aligned.len()];
+            let (counts, share) = apply_readback(
+                slice,
+                &slots,
+                &indices,
+                stamp,
+                total,
+                &mut seen,
+                &mut seen_tiles,
+            );
+            assert_eq!(counts, [ref_hidden, ref_results.len()]);
+            assert_eq!(share.to_bits(), ref_share.to_bits());
+            assert_eq!(seen, ref_seen);
+            assert_eq!(seen_tiles, ref_tiles);
+        }
+
+        // Steady-state capacity/pointer stability after warmup.
+        let (seen_cap, seen_ptr) = (seen.capacity(), seen.as_ptr());
+        let (tile_cap, tile_ptr) = (seen_tiles.capacity(), seen_tiles.as_ptr());
+        let _ = apply_readback(
+            &raw_aligned,
+            &slots,
+            &indices,
+            stamp,
+            total,
+            &mut seen,
+            &mut seen_tiles,
+        );
+        assert_eq!((seen.capacity(), seen.as_ptr()), (seen_cap, seen_ptr));
+        assert_eq!(
+            (seen_tiles.capacity(), seen_tiles.as_ptr()),
+            (tile_cap, tile_ptr)
+        );
+    }
+
+    #[test]
+    fn supported_prefers_compute_hiz_over_hardware_early_depth() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
+        let features = (adapter.features() & wgpu::Features::INDIRECT_FIRST_INSTANCE)
+            | Cull::features(&adapter);
+        if !features.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks INDIRECT_FIRST_INSTANCE");
+            return;
+        }
+        let Some((device, _queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_features: features,
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
+        // Compute stays the default wherever it runs, even on an adapter whose
+        // raster path would be `Early`: that path can miss every pixel centre of
+        // a tiny split-screen target and lose visible terrain.
+        if compute_hiz_supported(&adapter, &device) {
+            assert_eq!(Cull::supported(&adapter, &device), Some(DepthTest::Compute));
+        } else if Cull::supported_raster(&adapter, &device) == Some(DepthTest::Early) {
+            assert_eq!(Cull::supported(&adapter, &device), Some(DepthTest::Early));
+        }
+    }
+
+    /// A world that left gives its cull buffers back (#19332): `release` returns the
+    /// phase 2, test and result buffers the world grew to the sizes `new` made and drops
+    /// the bind group and seen slots it held; the next world's upload grows them again.
+    #[test]
+    fn a_world_that_left_gives_its_cull_buffers_back() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
+        let features = (adapter.features() & wgpu::Features::INDIRECT_FIRST_INSTANCE)
+            | Cull::features(&adapter);
+        if !features.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) {
+            eprintln!("skipped: adapter lacks INDIRECT_FIRST_INSTANCE");
+            return;
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: features,
+            ..Default::default()
+        }))
+        .expect("GPU test device creation failed");
+        let Some(mut cull) = Cull::pick(
+            &adapter,
+            &device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            DepthTest::Compute,
+        ) else {
+            eprintln!("skipped: occlusion culling unavailable");
+            return;
+        };
+        let (phase2_start, tests_start, results_start) =
+            (cull.phase2.size(), cull.tests.size(), cull.results.size());
+        let origins = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test origins"),
+            size: 16 * 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test globals"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut uploads = super::super::upload::Uploads::new(&device);
+        let frame = |cull: &mut Cull, uploads: &mut super::super::upload::Uploads, count: usize| {
+            let _ = cull.begin(&device);
+            for i in 0..count {
+                assert!(
+                    cull.deferred(i, i as u32, 1, 6, [[-0.5, 0.0, 0.25], [0.5, 1.0, 0.5]])
+                        .is_some()
+                );
+            }
+            let phase2 = vec![[6u32, 1, 0, 0, 0]; count];
+            let mut encoder = device.create_command_encoder(&Default::default());
+            cull.upload(&device, uploads, &mut encoder, &phase2, &origins, &globals);
+            uploads.finish(&encoder);
+            queue.submit([encoder.finish()]);
+        };
+        // A world at its peak: more tests and phase 2 draws than the start buffers hold.
+        frame(&mut cull, &mut uploads, 8);
+        assert_eq!((cull.phase2_capacity, cull.tests_capacity), (8, 8));
+        assert_eq!(cull.phase2.size(), 8 * WORDS);
+        assert_eq!(cull.tests.size(), 8 * TEST_BYTES);
+        assert_eq!(cull.results.size(), 8 * 4);
+        assert!(cull.group.is_some());
+        cull.release(&device);
+        assert!(cull.group.is_none(), "the bind group that held the origins");
+        assert_eq!((cull.phase2_capacity, cull.tests_capacity), (1, 1));
+        assert_eq!(cull.phase2.size(), phase2_start);
+        assert_eq!(cull.tests.size(), tests_start);
+        assert_eq!(cull.results.size(), results_start);
+        assert!(
+            cull.test_data.is_empty() && cull.test_slots.is_empty() && cull.test_indices.is_empty(),
+            "the frame's test lists are empty"
+        );
+        // The next world's frame grows them again from the start.
+        frame(&mut cull, &mut uploads, 2);
+        assert_eq!((cull.phase2_capacity, cull.tests_capacity), (2, 2));
+        assert_eq!(cull.phase2.size(), 2 * WORDS);
+        assert_eq!(cull.tests.size(), 2 * TEST_BYTES);
+        assert_eq!(cull.results.size(), 2 * 4);
+        assert!(cull.group.is_some(), "the next world binds its origins");
     }
 }

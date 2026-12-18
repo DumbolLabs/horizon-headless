@@ -7,7 +7,6 @@
 //! their chat.
 use super::{Game, Target};
 use horizon_client::{command::args::Selector, lan::guest::Guest, text::Text};
-use horizon_protocol::packets::play::{self, Clientbound as C};
 
 impl Target {
     /// A player, in place or not (`instanceof ServerPlayer`).
@@ -97,6 +96,36 @@ impl Game<'_> {
         Text::literal(if self.rcon_source { "Rcon" } else { "Server" })
     }
 
+    /// The `source` command block's own name (`BaseCommandBlock.getName`):
+    /// the name captured when its source was created, so a command that
+    /// destroys or renames the block before acting (a function whose first
+    /// line is `setblock ~ ~ ~ minecraft:air` at its own position) still
+    /// names the issuer. A source built without a capture falls back to a
+    /// lookup in the level the block issued the command from
+    /// (`origin_dimension`): `execute in` puts another level in place
+    /// (`with_source`) while keeping the block and its origin, so the block
+    /// at those coordinates in the level now in place is not the issuer.
+    pub(in crate::game) fn source_block_name(
+        &self,
+        source: &super::execute::Source,
+    ) -> Option<Text> {
+        if let Some(id) = source.block_name {
+            return super::execute::captured_block_name(id);
+        }
+        let pos = source.block?;
+        let world = if source.origin_dimension == self.dim {
+            Some(&self.world)
+        } else {
+            self.levels.parked_world(source.origin_dimension)
+        }?;
+        match world.block_entities.get(&pos) {
+            Some(horizon_client::containers::BlockEntity::CommandBlock(block)) => {
+                Some(block.name())
+            }
+            _ => None,
+        }
+    }
+
     /// `CommandSourceStack.getDisplayName`: the executing entity's name, the
     /// command block's or minecart's own name when the source has no entity,
     /// or the server's.
@@ -104,14 +133,12 @@ impl Game<'_> {
         match self.command_source {
             Some(source) => match source.entity {
                 Some(target) => self.target_name(target),
-                None => source
-                    .block
-                    .and_then(|pos| match self.world.block_entities.get(&pos) {
-                        Some(horizon_client::containers::BlockEntity::CommandBlock(block)) => {
-                            Some(block.name())
-                        }
-                        _ => None,
-                    })
+                // A command another region sent is from the player who typed it there.
+                None if self.regions.remote_source.is_some() => self
+                    .remote_source_name()
+                    .unwrap_or_else(|| self.server_name()),
+                None => self
+                    .source_block_name(&source)
                     .or_else(|| {
                         source.cart.and_then(|id| {
                             self.carts
@@ -138,8 +165,13 @@ impl Game<'_> {
         {
             return Some(Target::Player);
         }
-        self.command_players()
-            .find(|g| g.name.eq_ignore_ascii_case(name))
+        // `command_players().find(name)`: the players of that name come from the guests' name index, so a
+        // lookup no longer compares every player's name.
+        let acting = self.lan_acting;
+        self.lan
+            .iter()
+            .flat_map(|h| h.hub.online_players_named(name))
+            .find(|g| Some(g.conn) != acting && self.native_command_player_available(g))
             .map(|g| Target::Guest(g.conn))
             .or_else(|| self.player_nicknamed(name))
     }
@@ -187,7 +219,7 @@ impl Game<'_> {
         let limited = s.distance.is_some()
             || s.pos.iter().any(Option::is_some)
             || s.delta.iter().any(Option::is_some);
-        let alive = matches!(s.kind, 'e' | 'n');
+        let alive = matches!(s.kind, 'e' | 'n') && s.token.is_none();
         let here = self.dim.id();
         let in_place = self.lan_acting.filter(|_| self.player.is_some());
         self.lan
@@ -231,6 +263,28 @@ impl Game<'_> {
     /// `Player.getDisplayName`: the name as its team shows it, suggesting a
     /// `/tell`, showing the player on hover, inserting the name.
     pub(in crate::game) fn player_text(&self, name: &str, uuid: u128) -> Text {
+        // A hit names its attacker this way (the death message's killer), so a fight built the same component
+        // for the same few thousand players again and again. Without a name-format listener the text is a
+        // function of the name, the UUID and the team's look, which the memo compares.
+        if !name_memo::usable() {
+            return self.player_text_built(name, uuid);
+        }
+        let team = self.score.board.players_team(name);
+        if let Some(kept) = name_memo::kept(name, uuid, team) {
+            debug_assert!(
+                kept == self.player_text_built(name, uuid)
+                    && kept.component() == self.player_text_built(name, uuid).component(),
+                "the kept chat name of {name} differs from a built one"
+            );
+            return kept;
+        }
+        let built = self.player_text_built(name, uuid);
+        name_memo::keep(name, uuid, team, &built);
+        built
+    }
+
+    /// [`Self::player_text`], built now.
+    fn player_text_built(&self, name: &str, uuid: u128) -> Text {
         let shown = match self.score.board.players_team(name) {
             Some(team) => team.formatted_name(Text::literal(name)),
             None => Text::literal(name),
@@ -270,45 +324,148 @@ impl Game<'_> {
             Target::Guest(conn) => conn,
             _ => return None,
         };
-        let back = self.dim;
-        let theirs = self
-            .lan
-            .as_ref()?
-            .hub
-            .guest(conn)
-            .map(|g| super::super::Dim::from_id(&g.dimension));
-        if let Some(dim) = theirs.filter(|d| *d != back)
-            && let Err(e) = self.enter_level(dim)
-        {
-            log::error!("could not open {}: {e}", dim.id());
+        let dimension = self.lan.as_ref()?.hub.guest(conn)?.dimension;
+        self.in_guest_level(dimension, |game, back| {
+            game.as_guest_messaged_from(conn, back, f)
+        })
+    }
+}
+
+/// The chat names `Game::player_text` built, one per player UUID, each with what it was
+/// built from: the name and the team's colour, prefix and suffix (`Team::formatted_name` reads nothing else). An
+/// answer is given back only for the same name, UUID and look, and only while no mod listens to the name-format
+/// hook (a listener may answer differently each time, so every ask goes to it). The table is cleared when it holds
+/// more players than a big server has.
+mod name_memo {
+    use horizon_client::{fast_hash::FxHashMap, scoreboard::Team, text::Text};
+    use std::cell::RefCell;
+
+    /// The most players kept before the table starts again.
+    const KEPT_MAX: usize = 16_384;
+
+    /// What a team adds to a member's name.
+    struct Look {
+        color: Option<String>,
+        prefix: serde_json::Value,
+        suffix: serde_json::Value,
+    }
+
+    impl Look {
+        fn of(team: Option<&Team>) -> Option<Self> {
+            team.map(|t| Self {
+                color: t.color.clone(),
+                prefix: t.prefix.clone(),
+                suffix: t.suffix.clone(),
+            })
         }
-        let Some(swap) = self.enter_guest_in_dimension(conn, back) else {
-            if self.dim != back
-                && let Err(e) = self.enter_level(back)
-            {
-                log::error!("could not reopen {}: {e}", back.id());
+        fn is(this: Option<&Self>, team: Option<&Team>) -> bool {
+            match (this, team) {
+                (None, None) => true,
+                (Some(look), Some(t)) => {
+                    look.color == t.color && look.prefix == t.prefix && look.suffix == t.suffix
+                }
+                _ => false,
             }
-            return None;
-        };
-        let source = self.chat_capture.replace(Vec::new());
-        let out = f(self);
-        let told = std::mem::replace(&mut self.chat_capture, source).unwrap_or_default();
-        self.leave_guest(swap);
-        for line in told {
-            self.lan.as_ref()?.hub.send_to(
-                conn,
-                &C::SystemChat(play::SystemChat {
-                    content: horizon_client::lan::data::component_nbt(&line.component()),
-                    overlay: false,
-                }),
+        }
+    }
+
+    struct Kept {
+        name: String,
+        look: Option<Look>,
+        text: Text,
+    }
+
+    thread_local! {
+        static KEPT: RefCell<FxHashMap<u128, Kept>> = RefCell::new(FxHashMap::default());
+    }
+
+    /// Whether the memo may answer: no mod listens to the name-format hook.
+    pub(super) fn usable() -> bool {
+        !mod_api::__private::listened(mod_api::HookId::PlayerNameFormat)
+    }
+
+    /// The text kept for this name, UUID and team look.
+    pub(super) fn kept(name: &str, uuid: u128, team: Option<&Team>) -> Option<Text> {
+        KEPT.with_borrow(|kept| {
+            let k = kept.get(&uuid)?;
+            (k.name == name && Look::is(k.look.as_ref(), team)).then(|| k.text.clone())
+        })
+    }
+
+    /// Keeps `text` as the chat name of this name, UUID and team look.
+    pub(super) fn keep(name: &str, uuid: u128, team: Option<&Team>, text: &Text) {
+        KEPT.with_borrow_mut(|kept| {
+            if kept.len() >= KEPT_MAX && !kept.contains_key(&uuid) {
+                kept.clear();
+            }
+            kept.insert(
+                uuid,
+                Kept {
+                    name: name.to_owned(),
+                    look: Look::of(team),
+                    text: text.clone(),
+                },
+            );
+        });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn text(s: &str) -> Text {
+            Text::literal(s)
+        }
+
+        /// The memo answers only for the same name, UUID and team look, and a newer text replaces an older one.
+        #[test]
+        fn the_kept_name_needs_the_same_name_uuid_and_look() {
+            let mut board = horizon_client::scoreboard::Scoreboard::default();
+            board.add_team("red").color = Some("red".into());
+            board.add_team("blue").color = Some("blue".into());
+            board.add_team("prefixed").color = Some("red".into());
+            board.team_mut("prefixed").unwrap().prefix = serde_json::json!({"text": "[A] "});
+            board.add_team("suffixed").color = Some("red".into());
+            board.team_mut("suffixed").unwrap().suffix = serde_json::json!({"text": " *"});
+            keep("Ann", 1, None, &text("Ann plain"));
+            assert_eq!(
+                kept("Ann", 1, None).map(|t| t.plain()),
+                Some("Ann plain".into())
+            );
+            assert!(kept("Ann", 2, None).is_none(), "another UUID");
+            assert!(kept("Bob", 1, None).is_none(), "another name");
+            assert!(kept("Ann", 1, board.team("red")).is_none(), "now in a team");
+            keep("Ann", 1, board.team("red"), &text("Ann red"));
+            assert_eq!(
+                kept("Ann", 1, board.team("red")).map(|t| t.plain()),
+                Some("Ann red".into())
+            );
+            assert!(
+                kept("Ann", 1, board.team("blue")).is_none(),
+                "the team's colour changed"
+            );
+            assert!(
+                kept("Ann", 1, board.team("prefixed")).is_none(),
+                "the team's prefix changed"
+            );
+            assert!(
+                kept("Ann", 1, board.team("suffixed")).is_none(),
+                "the team's suffix changed"
+            );
+            assert!(
+                kept("Ann", 1, None).is_none(),
+                "left the team: the newer text replaced the plain one"
             );
         }
-        if self.dim != back
-            && let Err(e) = self.enter_level(back)
-        {
-            log::error!("could not reopen {}: {e}", back.id());
+
+        /// The table never holds more than its cap.
+        #[test]
+        fn the_table_starts_again_when_full() {
+            for uuid in 0..(KEPT_MAX as u128 + 10) {
+                keep("P", uuid, None, &text("P"));
+            }
+            KEPT.with_borrow(|kept| assert!(kept.len() <= KEPT_MAX));
         }
-        Some(out)
     }
 }
 
@@ -424,6 +581,36 @@ mod game_tests {
             assert!(
                 !ok && said.contains("permissions.requires.player"),
                 "{said}"
+            );
+        });
+    }
+
+    /// #20506: `LivingEntity.kill` runs `die` inside the command, so the
+    /// death is applied (and its message sent) before `/kill` reports its
+    /// feedback, not on the guest's next tick.
+    #[test]
+    #[ignore = "daily"]
+    fn killing_a_guest_applies_its_death_inside_the_command() {
+        use crate::game::native_player_death::tests::add_guest;
+        with_game(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            add_guest(game);
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |g| g.loaded = true);
+            let (ok, said) = run(game, "kill guest");
+            assert!(ok, "{said}");
+            assert!(
+                game.lan.as_ref().unwrap().hub.guests[0].dead,
+                "the death applied inside the command"
+            );
+            assert!(
+                said.contains("commands.kill.success.single"),
+                "the kill feedback: {said}"
             );
         });
     }

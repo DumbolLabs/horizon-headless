@@ -37,6 +37,17 @@ impl Blend {
         }
     }
 }
+/// One corner of a coloured GUI triangle: a position in GUI pixels and a straight-alpha ARGB
+/// colour (`0xAARRGGBB`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+// exhaustive: plain value of two public fields
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct GuiVertex {
+    /// Corner position `[x, y]` in GUI pixels.
+    pub pos: [f32; 2],
+    /// Corner colour as straight-alpha ARGB (`0xAARRGGBB`).
+    pub argb: u32,
+}
 /// One `GuiGraphicsExtractor` call.
 /// Text deeper than 512 nodes refuses the whole command buffer at the game boundary.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +81,21 @@ pub enum GuiDraw {
     Blit {
         texture: Cow<'static, str>,
         blend: Blend,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        uv: [f32; 2],
+        src: [i32; 2],
+        tex: [i32; 2],
+        color: u32,
+    },
+    /// `blit(RenderPipelines.GUI_TEXTURED, id, x, y, uv[0], uv[1], w, h, src[0], src[1], tex[0], tex[1], color)`
+    /// for a standalone texture outside the GUI atlas. `id` is the exact resource path
+    /// (`assets/<namespace>/<path>`) from the active resource stack, never rewritten;
+    /// a missing or undecodable image draws vanilla's missing texture in place.
+    Texture {
+        id: Identifier,
         x: i32,
         y: i32,
         w: i32,
@@ -121,6 +147,57 @@ pub enum GuiDraw {
     Push(Vec<PoseOp>),
     /// `pose().popMatrix()`.
     Pop,
+    /// `PlayerFaceExtractor.extractRenderState`: a player's skin face by UUID,
+    /// with optional hat layer, vertical flip, and ARGB tint.
+    PlayerFace {
+        uuid: u128,
+        x: i32,
+        y: i32,
+        size: i32,
+        hat: bool,
+        flip: bool,
+        color: u32,
+    },
+    /// Untextured triangles with a straight-alpha ARGB colour per corner, in the current pose
+    /// and clip. Either winding draws. If any corner is non-finite (before or after the pose),
+    /// nothing from this command is drawn.
+    Triangles(Vec<[GuiVertex; 3]>),
+}
+
+/// Why [`DrawContext::gui_paint_checked`](crate::DrawContext::gui_paint_checked) refused a
+/// command buffer before applying any draw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum GuiPaintError {
+    /// A [`GuiDraw::Text`] failed text form validation.
+    Text(TextFormError),
+    /// A [`GuiDraw::Texture`] had a zero texture dimension (`tex[0] == 0` or `tex[1] == 0`)
+    /// or a non-finite `uv` coordinate, so its UVs would not be finite.
+    TextureSize,
+}
+impl std::fmt::Display for GuiPaintError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(err) => err.fmt(f),
+            Self::TextureSize => {
+                f.write_str("texture draw has a zero texture size or non-finite UV")
+            }
+        }
+    }
+}
+impl std::error::Error for GuiPaintError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Text(err) => Some(err),
+            Self::TextureSize => None,
+        }
+    }
+}
+impl From<TextFormError> for GuiPaintError {
+    fn from(err: TextFormError) -> Self {
+        Self::Text(err)
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 // exhaustive: a closed set the game matches without a wildcard
@@ -130,6 +207,93 @@ pub enum HeartKind {
     Poisoned,
     Withered,
     Frozen,
+}
+pub use super::contextual_bar::ContextualBar;
+/// Read-only facts about the local player's HUD for one frame.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+pub struct HudStatusFacts {
+    /// Whether the current game mode lets the player take damage.
+    pub can_hurt_player: bool,
+    /// Whether the local player is riding a vehicle.
+    pub riding: bool,
+    /// Vehicle health capacity in heart containers, or zero when there is no vehicle health row.
+    pub vehicle_health_hearts: i32,
+    /// Whether the ridden vehicle can use the jump bar.
+    pub jumpable_vehicle: bool,
+    /// Whether the jump action is held (combined across keyboard, controller, and any active input source).
+    pub jump_key_down: bool,
+    /// Whether the ridden vehicle is charging a jump (positive jump scale).
+    pub jump_charging: bool,
+    /// Whether the current game mode has experience.
+    pub has_experience: bool,
+    /// Whether experience changed recently enough to prioritize its bar.
+    pub experience_recent: bool,
+    /// Whether an enabled mod's experience-bar pin (`set_experience_bar_pinned`) is in force.
+    pub experience_pinned: bool,
+    /// Whether the player has tracked waypoints.
+    pub has_waypoints: bool,
+    /// The contextual bar vanilla would choose from these facts (including any experience-bar pin).
+    pub vanilla_contextual_bar: ContextualBar,
+}
+impl HudStatusFacts {
+    /// Build the frame facts at the game boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        can_hurt_player: bool,
+        riding: bool,
+        vehicle_health_hearts: i32,
+        jumpable_vehicle: bool,
+        jump_key_down: bool,
+        jump_charging: bool,
+        has_experience: bool,
+        experience_recent: bool,
+        experience_pinned: bool,
+        has_waypoints: bool,
+        vanilla_contextual_bar: ContextualBar,
+    ) -> Self {
+        Self {
+            can_hurt_player,
+            riding,
+            vehicle_health_hearts,
+            jumpable_vehicle,
+            jump_key_down,
+            jump_charging,
+            has_experience,
+            experience_recent,
+            experience_pinned,
+            has_waypoints,
+            vanilla_contextual_bar,
+        }
+    }
+}
+/// Mutable vanilla HUD row and contextual-bar decisions for one frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// exhaustive: the game builds it with a literal; mods edit its fields
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct HudStatusLayout {
+    /// Pixel offset added to the vehicle health rows; a negative value moves them up.
+    pub vehicle_health_offset: i32,
+    /// Whether to draw food while riding a vehicle that has a health row.
+    pub show_food_while_riding: bool,
+    /// Vehicle heart capacity used to position air bubbles; negative values are treated as zero.
+    pub air_vehicle_health_hearts: i32,
+    /// Which contextual bar to draw above the hotbar.
+    pub contextual_bar: ContextualBar,
+    /// Whether to draw the numeric experience level (the bar itself is controlled separately).
+    pub show_experience_level: bool,
+}
+impl HudStatusLayout {
+    /// The vanilla row and bar decisions for the supplied frame facts.
+    pub fn vanilla(facts: &HudStatusFacts) -> Self {
+        Self {
+            vehicle_health_offset: 0,
+            show_food_while_riding: false,
+            air_vehicle_health_hearts: facts.vehicle_health_hearts,
+            contextual_bar: facts.vanilla_contextual_bar,
+            show_experience_level: true,
+        }
+    }
 }
 // exhaustive: the game builds it with a literal; mods only read it
 #[derive(horizon_mod_api_macros::Wire)]

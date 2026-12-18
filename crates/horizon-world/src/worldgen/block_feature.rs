@@ -55,6 +55,13 @@ impl BoundTags {
             )
         }))
     }
+    /// The block identifiers in tag `name` in tag order.
+    pub fn keys<Q: Ord + ?Sized>(&self, name: &Q) -> Option<&[String]>
+    where
+        String: std::borrow::Borrow<Q>,
+    {
+        self.tags.get(name).map(|(blocks, _)| blocks.as_slice())
+    }
 }
 /// The registry-derived integer property classification used by feature block-state codecs.
 /// Shared by generator loading and bounded startup leaf validation.
@@ -79,6 +86,62 @@ pub(super) fn integer_properties(registry: &BlockRegistry) -> BTreeSet<(String, 
         .collect()
 }
 
+/// Vanilla's block-class answers for the `minecraft:multiface_growth` codec:
+/// the blocks whose class chain makes them a `MultifaceSpreadeableBlock`, and
+/// the `SculkVeinBlock` ones among them (their spreader is the sculk one).
+pub(crate) struct MultifaceClasses {
+    spreadeable: BTreeSet<String>,
+    sculk: BTreeSet<String>,
+}
+impl MultifaceClasses {
+    /// The class chain of every block of the behaviour table.
+    pub(crate) fn new(behaviours: &crate::level::Behaviours) -> Self {
+        use crate::level::{BlockId, classes::Class};
+        let mut spreadeable = BTreeSet::new();
+        let mut sculk = BTreeSet::new();
+        for index in 0..behaviours.table.block_count() {
+            let block = BlockId(index as u16);
+            let data = behaviours.block_data(block);
+            let (is_spreadeable, is_sculk) = (
+                data.is(Class::MultifaceSpreadeable),
+                data.is(Class::SculkVein),
+            );
+            if !is_spreadeable && !is_sculk {
+                continue;
+            }
+            let name = behaviours.table.info(block).name.to_string();
+            // SculkVeinBlock overrides getSpreader with the sculk config; the
+            // rest of the family keeps DefaultSpreaderConfig.
+            if is_sculk {
+                sculk.insert(name.clone());
+            }
+            if is_spreadeable {
+                spreadeable.insert(name);
+            }
+        }
+        Self { spreadeable, sculk }
+    }
+    /// `Some(true)` for the sculk spreader, `Some(false)` for the default one,
+    /// `None` for a block that is no `MultifaceSpreadeableBlock`.
+    pub(crate) fn sculk(&self, name: &str) -> Option<bool> {
+        if !self.spreadeable.contains(name) {
+            None
+        } else if self.sculk.contains(name) {
+            Some(true)
+        } else {
+            Some(false)
+        }
+    }
+    /// The answers a class chain would give, without a behaviour table.
+    #[cfg(test)]
+    pub(crate) fn from_names(spreadeable: &[&str], sculk: &[&str]) -> Self {
+        Self {
+            spreadeable: spreadeable.iter().map(|name| (*name).to_owned()).collect(),
+            sculk: sculk.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+}
+
 pub struct FeatureBlockBindings<'r> {
     registry: &'r BlockRegistry,
     pub(crate) simple_blocks: Option<(
@@ -97,6 +160,8 @@ pub struct FeatureBlockBindings<'r> {
     pub(crate) air: [BlockStateId; 3],
     tree_blocks: std::sync::OnceLock<Arc<super::tree_blocks::TreeBlocks>>,
     pub(crate) structures: Option<Arc<super::structure::StructureResources>>,
+    /// Block classes for the `minecraft:multiface_growth` codec ([`MultifaceClasses`]).
+    pub(crate) multiface_classes: Option<MultifaceClasses>,
 }
 impl<'r> FeatureBlockBindings<'r> {
     /// Shared tree/vegetation classifications, built on first use. Requires
@@ -107,6 +172,11 @@ impl<'r> FeatureBlockBindings<'r> {
         structures: Arc<super::structure::StructureResources>,
     ) -> Self {
         self.structures = Some(structures);
+        self
+    }
+    /// Bind the block classes the `minecraft:multiface_growth` codec checks.
+    pub(crate) fn with_multiface_classes(mut self, classes: MultifaceClasses) -> Self {
+        self.multiface_classes = Some(classes);
         self
     }
     pub(crate) fn tree_blocks(&self) -> Result<Arc<super::tree_blocks::TreeBlocks>, DecodeError> {
@@ -269,6 +339,7 @@ impl<'r> FeatureBlockBindings<'r> {
             tags,
             tree_blocks: std::sync::OnceLock::new(),
             structures: None,
+            multiface_classes: None,
             air: [
                 get("minecraft:air")?,
                 get("minecraft:cave_air")?,
@@ -345,6 +416,9 @@ impl crate::holder_set::HolderLookup for BlockSetLookup<'_, '_> {
     fn what(&self) -> &str {
         "block"
     }
+    fn registry_key(&self) -> String {
+        "minecraft:block".to_owned()
+    }
     fn entry(&self, id: &str) -> Result<Vec<BlockStateId>, String> {
         let name = identifier(id).map_err(|e| e.to_string())?;
         self.bindings
@@ -368,6 +442,19 @@ impl crate::holder_set::HolderLookup for BlockSetLookup<'_, '_> {
             .values()
             .flat_map(|states| states.iter().copied())
             .collect())
+    }
+    fn all_keys(&self) -> Result<Vec<String>, String> {
+        let mut blocks: Vec<_> = self.bindings.blocks.iter().collect();
+        blocks.sort_unstable_by_key(|(_, states)| states.first());
+        Ok(blocks.into_iter().map(|(name, _)| name.clone()).collect())
+    }
+    fn tag_keys(&self, tag: &str) -> Result<Vec<String>, String> {
+        let name = super::tags::identifier(tag).map_err(|e| e.to_string())?;
+        match self.bindings.tags.keys(&name) {
+            Some(keys) => Ok(keys.to_vec()),
+            None if self.unknown_tags_empty => Ok(Vec::new()),
+            None => Err(format!("Missing tag: '{name}' in 'minecraft:block'")),
+        }
     }
 }
 #[derive(Clone, Debug)]
@@ -614,6 +701,21 @@ mod bound_tag_tests {
         assert_eq!(ids(bound.get("minecraft:base").unwrap()), [1, 2, 3, 4]);
         assert!(bound.get("minecraft:empty").unwrap().is_empty());
         assert!(bound.get("minecraft:leaves").is_none());
+        use crate::holder_set::HolderLookup;
+        let bindings =
+            FeatureBlockBindings::with_bound_tags(&registry, BTreeSet::new(), (blocks, bound))
+                .unwrap();
+        let mut lookup = BlockSetLookup {
+            bindings: &bindings,
+            unknown_tags_empty: false,
+        };
+        assert_eq!(
+            &lookup.all_keys().unwrap()[..3],
+            ["minecraft:air", "minecraft:stone", "minecraft:oak_log"]
+        );
+        assert!(lookup.tag_keys("leaves").is_err());
+        lookup.unknown_tags_empty = true;
+        assert!(lookup.tag_keys("leaves").unwrap().is_empty());
         let unknown = FeatureBlockBindings::bind_tags(
             &registry,
             &tags(&[("minecraft:logs", &["minecraft:birch_log"])]),

@@ -11,8 +11,15 @@ else (videos, Discord and other community material) lives elsewhere.
 
 **Where to start: [playhorizon.dev/hub](https://playhorizon.dev/hub).** It shows what is being done now and next
 ([ROADMAP.md](ROADMAP.md) in the repository), the work board, good first tasks, and the forms to report a bug or
-suggest something. A pull request for a roadmap item carries its `roadmap:<id>` label; ideas go to the suggestion
-queue (the hub, or `/suggest` on Discord) rather than to issues, which are for bugs.
+suggest something. A pull request for a roadmap item carries its `roadmap:<id>` label.
+
+Where to report and suggest:
+
+- **A bug:** a GitHub issue.
+- **A hook or call your mod needs that the mod API lacks:** a GitHub issue titled `mod API: ...`, naming the call or
+  hook and what your mod does with it.
+- **Any other idea:** the suggestion queue (the hub, or `/suggest` and #suggestions on Discord), where others can vote
+  on it. A GitHub issue labelled `suggestion` works too.
 
 **Mod-related pull requests are opened here, like every other.** That covers the mod API, native hooks and events
 for mods, native mods, content mods (`.hmod`), mixins, wasm mods, `cargo horizon-mod`, `horizon-mods`, mod builds and
@@ -105,8 +112,9 @@ you contribute is under the same licence. Code merged before the move from MIT s
 
 Code taken from another project must be under a licence the LGPL-3.0 accepts, such as MIT, BSD, ISC, zlib,
 Apache-2.0, MPL-2.0, LGPL-3.0 or LGPL-2.1-or-later. It keeps its copyright line and licence notice, and gets an entry
-in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Code under the GPL or the AGPL can't go in: it would put all of
-Horizon under that licence. If you aren't sure, ask on Discord first.
+in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (noting `LGPL-3.0-only` where derived from `LGPL-3.0-only` code).
+Code under the GPL, the AGPL, or proprietary/All-Rights-Reserved/non-LGPL-compatible licences (such as OptiFine or
+PolyForm-Shield Sodium 0.6+) can't go in. If you aren't sure, ask on Discord first.
 
 ## Before asking for review
 
@@ -231,6 +239,6 @@ new pushes, we add it again.
 ## Talk to us
 
 [Discord](https://discord.gg/playhorizon) for questions and ideas, [issues](https://github.com/horizon-rust/horizon/issues)
-for bugs. To take something on, `/claim` its issue ([above](#claim-before-you-start)).
+for bugs, mod API gaps and suggestions. To take something on, `/claim` its issue ([above](#claim-before-you-start)).
 
 How Horizon is run, and how people join the Team or lead a group: [GOVERNANCE.md](GOVERNANCE.md).

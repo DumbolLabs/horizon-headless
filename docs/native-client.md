@@ -310,7 +310,11 @@ selects a separately prepared pin. `--only VERSION...` selects releases while
 still checking pinned constants. `--check` writes no tracked files and fails if
 any output differs; regeneration itself downloads nothing. This checks
 report-derived IDs; gameplay still needs its parity harnesses. When bumping the
-pin, regenerate these files and review the mappings with its reports.
+pin, regenerate these files and review the mappings with its reports. That
+regeneration also rewrites the data component table: `item::component` is the
+generated `data_component_type` module of `pinned_ids.rs` (every component in
+report order, with its `NAMES` table), so a bump that registers, renames or
+renumbers components shows up there rather than in a hand-typed list.
 
 ### Agent control (`horizon-ctl` and MCP)
 
@@ -321,7 +325,7 @@ local socket; under control, losing window focus does not pause the game or
 release held keys, so a script can play while you use other windows.
 
 ```sh
-cargo build --release -p horizon-game -p horizon-client-lib --bins
+cargo build --release -p horizon-game -p horizon-ctl --bins
 C=target/release/horizon-ctl
 $C launch --world Survival --seed 5 --wait   # start the game, open or create the world, wait for it
 $C state                                     # player, world, screen, crosshair target
@@ -380,8 +384,8 @@ client language; use `ui` to discover IDs for other widgets
   `dimension`, `world` (opened, closed). Take `last` from `events` before an
   action whose event you then `wait-for --since` it, so a fast one isn't missed.
 - **Screens:** `open-inventory`, `click-slot SLOT [right] [shift]` (0-8 hotbar,
-  9-35 inventory, 100+ crafting grid, 200 result, 300+ containers, 500-503
-  armor, 504 offhand, 600+ stations), `close`, `click-button LABEL` (any
+  9-35 inventory, 100+ crafting grid, 200 result, 300+ containers, 560-563
+  armor, 564 offhand, 600+ stations), `close`, `click-button LABEL` (any
   button of any screen or title menu, by its label),
   `click-at X Y`, `type TEXT` (on the create-world screen `--field name|seed
   --replace`), `chat`, `command`, `respawn`, `pause`, `resume`.
@@ -431,7 +435,10 @@ argument `mcp` (`--socket PATH` before `mcp` to pick a socket).
 `$HORIZON_CONTROL`, else `$XDG_RUNTIME_DIR/horizon-control.sock` (without a runtime
 directory and with a temporary directory every user shares, as `/tmp`,
 `horizon-<uid>/horizon-control.sock` in it, a folder only that user may open), or
-`--control-socket PATH` (`horizon-ctl --socket PATH`). Windows has no Unix
+`--control-socket PATH` (`horizon-ctl --socket PATH`). The socket file is made owner-only
+(0600) whatever the umask, and its folder must be this user's (or root's) and not
+world-writable without the sticky bit, so neither a permissive umask nor a shared
+folder exposes the console it carries. Windows has no Unix
 sockets: there the game listens on a random `127.0.0.1` port and writes
 `{"transport":"tcp","port":N,"token":"..."}` to the endpoint path
 (`%TEMP%\horizon-control.json` by default), readable only by its user; the
@@ -499,5 +506,5 @@ private.
 ## How it fits together
 
 Where each subsystem lives (game loop, rendering, streaming, light, meshing, saves) is in
-[AGENTS.md](../AGENTS.md#horizon-client-where-things-live) and [architecture.md](architecture.md). Every vanilla
+[architecture.md](architecture.md#horizon-client-where-things-live). Every vanilla
 comparison is a harness in `tools/` ([parity-workflow.md](parity-workflow.md)).

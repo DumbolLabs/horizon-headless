@@ -1541,6 +1541,8 @@ impl Def {
             climber: matches!(s, S::Spider | S::CaveSpider),
             lava_walker: s == S::Strider,
             powder_snow_walkable: false,
+            no_anger_from_wind_charge: false,
+            cannot_be_dismounted_by_item_usage: false,
             omnidirectional: matches!(s, S::Bee | S::Parrot),
             fire_immune: fire_immune
                 || matches!(
@@ -1554,22 +1556,10 @@ impl Def {
                         | S::Zoglin
                         | S::Wither
                 ),
-            // The `burn_in_daylight` entity type tag.
-            burns_in_day: matches!(
-                s,
-                S::Zombie
-                    | S::ZombieHorse
-                    | S::Drowned
-                    | S::ZombieVillager
-                    | S::Skeleton
-                    | S::Stray
-                    | S::Bogged
-                    | S::WitherSkeleton
-                    | S::Phantom
-                    | S::ZombieNautilus
-            ),
             undead,
-            // `#can_breathe_under_water`. Not the dolphin: it holds its breath
+            // `#can_breathe_under_water` as the game ships it, for resources
+            // without the tag file: the loaded tag decides
+            // (`ai::type_breathes_under_water`). Not the dolphin: it holds its breath
             // (4800 ticks) and surfaces for air; nor the iron golem, which keeps
             // its air through its own `decreaseAirSupply` (`ai.rs`).
             breathes_water: (aquatic && s != S::Dolphin)
@@ -1584,9 +1574,7 @@ impl Def {
                         | S::CopperGolem
                         | S::Nautilus
                 ),
-            // WaterAnimal.handleAirSupply: it dries out on land; Nautilus's
-            // does the same. Dolphin.handleAirSupply is empty, so a dolphin
-            // takes LivingEntity.baseTick's air like a land mob.
+            // WaterAnimal.handleAirSupply; Dolphin.handleAirSupply is empty.
             needs_water: (aquatic && s != S::Dolphin) || s == S::Nautilus,
             water_sensitive: matches!(s, S::Enderman | S::Blaze | S::SnowGolem | S::Strider),
             animal: !matches!(s, S::Bat | S::SulfurCube | S::Mannequin)
@@ -1596,6 +1584,7 @@ impl Def {
                     s,
                     S::Villager | S::WanderingTrader | S::IronGolem | S::SnowGolem | S::CopperGolem
                 ),
+            not_allowed_in_peaceful: !super::spawn_rules::allowed_in_peaceful(s),
         }
     }
     fn hostile_class(&self) -> bool {

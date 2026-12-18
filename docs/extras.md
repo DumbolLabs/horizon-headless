@@ -14,7 +14,7 @@ again restores vanilla's behaviour completely.
 | Dynamic lights: item glow, nearest sources | `crates/horizon-client-render/src/dynamic_light.rs` (unit tested), `game/interface/dynamic_lights.rs`, `terrain.wgsl` and `entity.wgsl` (`dynamic_block_light`) |
 | HUD drawing (a native mod's minimap, corner stacking) | `crates/horizon-client/src/extras_hud.rs` |
 | Minimap colours, tiles and image (for the Minimap native mod) | `crates/horizon-client-render/src/minimap.rs` |
-| Reconnect policy and backoff | `crates/horizon-client/src/reconnect.rs`; its game glue (connect, join, leave, the countdown) in `game/interface/extras/reconnect.rs` |
+| Reconnect policy and backoff | `crates/horizon-client/src/reconnect.rs`, a hook on the engine's connection lifecycle (`horizon_hooks`: `connecting`, `joined`, `left`, `ended`), registered in `game/interface/player_hooks.rs`; the engine shows and runs the attempt it plans (`last_server.rs`, `game/world/world_session.rs`); `game/interface/extras/reconnect.rs` hands it the setting |
 | Game glue (input hooks, per-frame update) | `crates/horizon-client/src/game/interface/extras.rs`; each extra's own glue in a child module, `game/interface/extras/` |
 | Mouse Tweaks-style controls, sort buttons | `crates/horizon-client/src/game/interface/extras/mouse_tweaks.rs`, `game/interface/extras/sorting.rs` |
 | Sort order and its clicks | `crates/horizon-client/src/inv_sort.rs` (pure, unit tested) |
@@ -66,6 +66,10 @@ in Controls, and adding one would put a non-vanilla mapping into `options.txt`.
   needed. `--pregen` still enables it for the whole run. Dedicated servers use their own property.
 - Turning it off hides the command without cancelling an existing task; turn it on again to manage
   that task, or cancel it first. See [pregeneration](pregeneration.md).
+- A Horizon crate, `horizon-pregen`, registered by `horizon-official`: its switch per splitscreen
+  player, its line in `horizon-extras.txt` (same key) and its row in the Extras page's World group.
+  The engine keeps the command and asks `horizon_hooks::Hooks::pregen_command` when a world opens
+  and after a setting changes; the plain executable offers `/pregen` only with `--pregen`.
 
 ### Fullbright (`fullbright`, default off)
 - Displays blocks and entities with a fully bright lightmap, including in dark caves.
@@ -163,6 +167,17 @@ The game still draws the minimap, for the native mod (`native_minimap` in `nativ
   changes either way. Streaming sounds (music, records) are untouched
   (`sound_engine.rs`, `listener_reserve`). Client-only.
 
+### macOS Shift hotbar scroll fix (`macosShiftHotbarScrollFix`, default off, macOS only)
+- On macOS, holding Shift turns a vertical wheel scroll into a horizontal one
+  with the same sign, and vanilla negates a horizontal-only scroll for the
+  hotbar, so Shift plus the wheel runs backwards (MC-266429).
+- On, while Shift is held on macOS, a horizontal-only wheel scroll keeps its
+  sign for the hotbar and for the spectator menu, which reads the same wheel
+  value in vanilla, so the slot changes in the direction scrolled.
+- Off, the default, the wheel is vanilla's in every case. The switch is on
+  Options, Controls, below vanilla's rows, and the choice is saved in
+  `horizon-extras.txt`.
+
 ### Mouse Tweaks controls (`mouseTweaks`, default off; `mouseTweaksWheel`, default on)
 In the player inventory, chest-like containers (chests, barrels, ender chests,
 shulker boxes, hoppers, dispensers and droppers), furnaces (also blast furnaces
@@ -232,7 +247,9 @@ and the container screen tests are unchanged).
 
 **Options → Horizon Settings... → Splitscreen...** turns local joining on or off at once.
 In P1's single-player world, a controller P1 isn't using can press a button, then A to join
-(or Y to play as P1, while P1 has no controller). Each
+(or Y to play as P1, while P1 has no controller). The controller P1 plays with as the switch
+changes stays P1's: **Give Up Pad** below hands it to a friend. With P1 on the keyboard and mouse
+(the last press while playing, menus aside), one P1 used before asks to join like any other. Each
 player picks an instance-local profile with its own options and saved progress. LB/RB on
 the profile page move the view between shared positions, a new window or another monitor.
 A joined player's **Splitscreen Settings** in the pause menu switches profiles in place;
@@ -264,9 +281,12 @@ window it is in.
 With a controller, A on a player's tile picks it up: left and right (or LB and RB) cycle where
 it goes, the map showing it there, A drops it, B puts it back. **Give Up Pad** (top, while P1
 has a controller in a world) frees P1's controller and offers it to join, for a friend to
-press A; if nobody joins, the offer runs out, or it's declined, it drives P1 again. A player
-whose controller disconnected shows "(no controller)" on its tile. Other players' pause menus
-say **Leave** for disconnecting. `HORIZON_SPLIT_STATS=1` logs every 5 s where a frame's time
+press A; if nobody joins, the offer runs out, or it's declined, it drives P1 again. Disconnected
+meanwhile, it is offered again if it comes back before the offer runs out, and drives P1 after (where
+its id doesn't say it is that one, its first press does). With
+P1's controllers turned off, a press on P1's own offers it the same way. A player whose controller
+disconnected shows "(no controller)" on its tile; on Linux, when two of one model are away, neither
+is known back by itself: A on one takes the player waiting longest. Other players' pause menus say **Leave** for disconnecting. `HORIZON_SPLIT_STATS=1` logs every 5 s where a frame's time
 goes (each player's turn and render, the presents, the GPU wait) and each player's frame rate.
 On a server P1 joined on this computer or its local network (a dedicated server, another
 computer's LAN world: a loopback, private or link-local address, after the SRV redirect) the
@@ -304,12 +324,25 @@ of P1: the others follow P1's answer.
   `texts/splashes.txt` joins it (`crates/horizon-client/src/splashes.rs`). Read
   on each resource reload.
 
+### Shader pack key (`shaderPackKey`, default `K`; `lastShaderPack`)
+- Turns the currently picked shader pack off during play, or restores the last non-empty pick when pressed again.
+- Rebound click-then-press on the Extras page (Escape unbinds it), and stored in `horizon-extras.txt` beside `lastShaderPack` so the toggled-off state and remembered pack survive restarting.
+- Shared with the Shader Packs screen via `Settings::set_shader_pick`; `HORIZON_SHADER_PACK` overrides the pick and leaves the key a no-op.
+
 ### Finer far terrain while zoomed (`lodZoomDetail`, default off)
 - No Extras page entry yet: set `lodZoomDetail:true` in `horizon-extras.txt` with
   the game closed. While a zoom magnifies far terrain (LOD Distance on), its tiles
   are planned finer, at the cost of more tiles while the zoom is held
   (`lod::ZoomAim`, `fov.rs`). Off until a measurement shows those tiles arrive
   while the zoom is still held.
+
+### 3D title banner parallax (`titleBannerParallax`, default off)
+- Off — the default — the title screen's 3D `"RUST EDITION"` banner stays at neutral
+  perspective (matching vanilla's static placement and silhouette).
+- On (`titleBannerParallax:true` under Extras → Menus), after a minute idle on the
+  main title screen (`60 s → 240 s`, excluding time spent in sub-screens), the
+  banner smoothly wakes into cursor-following 3D parallax (`±3.2°` yaw, `±2.5°`
+  pitch). Custom resource-pack `edition.png` textures remain untouched.
 
 ## Shared rules
 

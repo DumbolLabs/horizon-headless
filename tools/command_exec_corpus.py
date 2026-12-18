@@ -30,6 +30,18 @@ def setup(*commands):
     return [cmd(c, False) for c in commands]
 
 
+def gone(target):
+    """The guard that a chunk's unload saved and dropped `target`, read while the chunk is out (#16772).
+
+    `/execute unless loaded` alone doesn't prove it: `ExecuteCommand.isChunkLoaded` wants ENTITY_TICKING, and the
+    entities stay loaded while any ticket keeps the chunk FULL (`PersistentEntitySectionManager.processUnloads`
+    unloads only HIDDEN chunks). A command that reaches the chunk (`ServerChunkCache.getChunkFutureMainThread`)
+    adds a `TicketType.UNKNOWN` ticket at FULL, and `ServerChunkCache.tick` purges none while `/tick freeze`
+    holds: unloaded frozen, the second read is of the same live entity. So these groups unload unfrozen and
+    freeze only before the chunk comes back."""
+    return cmd(f'/execute unless entity {target}', expect_result=1)
+
+
 # Feedback names: an item summoned with no item reads as air; a named ominous
 # item spawner is called by its CustomName.
 SUMMON_NAME_CASES = [
@@ -541,6 +553,9 @@ def player_state():
         cmd('/setworldspawn 0 20000000 0'),
         cmd('/spawnpoint @s 30000000 64 0'),
         cmd('/spawnpoint @s 29999999 64 29999999'),
+        # Mth.wrapDegrees keeps a yaw inside [-180, 180) as typed (#20738).
+        cmd('/spawnpoint @s 8 230 8 37.3 0'),
+        cmd('/spawnpoint @s 8 230 8 200.2 -12.5'),
         cmd('/setworldspawn 8 230 8'),
         cmd('/spawnpoint @s 8 230 8'),
         cmd('/tp @s 8.5 230 8.5'),
@@ -680,6 +695,10 @@ def entities():
         cmd('/waypoint modify @e[tag=h,type=minecraft:pig,limit=1] color red'),
         cmd('/waypoint modify @e[type=minecraft:armor_stand,limit=1] color red'),
         cmd('/fetchprofile entity @e[tag=h,type=minecraft:pig,limit=1]'),
+        # A mannequin is an Avatar: printForEntity reports the profile it was given (#20671).
+        cmd('/summon minecraft:mannequin 4.5 210 8.5 {UUID:[I;20671,0,0,1],Tags:["fp"],NoGravity:1b,profile:{name:"Notch"}}'),
+        cmd('/fetchprofile entity @e[tag=fp,limit=1]'),
+        cmd('/kill @e[tag=fp]'),
         cmd('/kill @e[tag=h,type=minecraft:pig]'),
         cmd('/kill @e[tag=h,type=minecraft:pig]'),
         cmd('/execute as @e[tag=h] run say mob'),
@@ -1251,6 +1270,78 @@ def minecart_numeric_fields():
                        '/tick unfreeze', '/forceload remove 0 0 15 15')
 
 
+def projectile_honey_slide():
+    """#14469: a projectile beside a honey block slides down it. `Entity.applyEffectsFromBlocks` runs
+    `HoneyBlock.entityInside` for every honey block the move's box went through: off the ground, below
+    its top (y + 0.9375), falling faster than -0.08 by `getOldDeltaY` and outside its inset collision shape
+    (`isSlidingDown`), `doSlideMovement` sets the motion to `getNewDeltaY(-0.05)`, scaling the horizontal by
+    `-0.05 / getOldDeltaY` when that is below -0.13, and resets the fall. Its sound and entity event are for
+    living entities, minecarts, TNT and boats only. Snowballs and ender pearls (`ThrowableProjectile`), a
+    small fireball and a dragon fireball (`AbstractHurtingProjectile`), an arrow and a trident
+    (`AbstractArrow`) and a slow
+    snowball that does not slide; frozen, then read tick by tick.
+    """
+    x0, y0, z0 = 5440, 200, 5440
+    # Entities tick once every chunk within 2 columns is loaded (ChunkMap.prepareEntityTickingChunk).
+    chunk = [[(x0 >> 4) + dx, (z0 >> 4) + dz] for dx in range(-2, 3) for dz in range(-2, 3)]
+    ops = [cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk},
+           cmd('/tick freeze', False),
+           cmd(f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} stone', expect_result=256)]
+    # (name, entity, NBT); each beside its own honey column, 0.6 east of its centre (0.72 for the arrows,
+    # 0.5 wide, 0.96 for the dragon fireball, 1 wide): inside the block's cell, outside its shape
+    # (0.4375 + half the width).
+    cases = [('snowball', 'snowball', 'Motion:[0d,-0.5d,0d],fall_distance:5d'),
+             ('sideways', 'snowball', 'Motion:[0.1d,-0.6d,0.05d]'),
+             ('pearl', 'ender_pearl', 'Motion:[0d,-0.4d,0d],fall_distance:3d'),
+             ('fireball', 'small_fireball', 'Motion:[0d,-0.5d,0d],acceleration_power:0d'),
+             ('slow', 'snowball', 'Motion:[0d,0d,0d]'),
+             ('arrow', 'arrow', 'Motion:[0d,-0.5d,0d],fall_distance:4d,pickup:0b'),
+             ('trident', 'trident', 'Motion:[0.05d,-0.6d,0d],fall_distance:6d,pickup:0b'),
+             ('dragon', 'dragon_fireball', 'Motion:[0d,-0.5d,0d],acceleration_power:0d')]
+    for n, (name, entity, nbt) in enumerate(cases, 1):
+        z = z0 + 1 + (n - 1) * 2  # all in the forced chunk
+        ops.append(cmd(f'/fill {x0 + 2} {y0} {z} {x0 + 2} {y0 + 9} {z} honey_block', expect_result=10))
+        east = {'arrow': 3.22, 'trident': 3.22, 'dragon_fireball': 3.46}.get(entity, 3.1)
+        ops.append(cmd(f'/summon {entity} {x0 + east} {y0 + 9} {z}.5 {{UUID:[I;21000,0,{n},1],{nbt}}}',
+                       expect_result=1))
+    # A trident that slides and hits a chicken in the same move: `stepMoveAndHit` stops it where the
+    # move met the chicken's top (halfway, y0 + 8.7), though honey slows the motion before `onHit`.
+    impale = len(cases) + 1
+    ops += [cmd(f'/fill {x0 + 8} {y0} {z0 + 1} {x0 + 8} {y0 + 9} {z0 + 1} honey_block', expect_result=10),
+            cmd(f'/summon chicken {x0 + 9.22} {y0 + 8} {z0 + 1}.5 '
+                '{NoAI:1b,NoGravity:1b,Invulnerable:1b,UUID:[I;21000,0,99,1]}', expect_result=1),
+            cmd(f'/summon trident {x0 + 9.22} {y0 + 9} {z0 + 1}.5 {{UUID:[I;21000,0,{impale},1],'
+                'Motion:[0.05d,-0.6d,0d],pickup:0b}', expect_result=1)]
+    # A piston pushes a falling arrow south along an upward bubble column (x = xs) into the honey beside it
+    # (xs + 1, one block south). `moveEntityByPiston`'s `applyEffectsFromBlocks` visits each block the push
+    # crossed once, in the sweep's order: the column's push and the honey's slide each act once.
+    # The arrow's box reaches 0.03 into the honey's cell, outside its inset shape (it slides).
+    xs, yb, zb = x0 + 12, y0, z0 + 6
+    pushed = impale + 1
+    ops += [cmd(f'/setblock {xs} {yb - 1} {zb} soul_sand', expect_result=1),
+            cmd(f'/setblock {xs} {yb - 1} {zb + 1} soul_sand', expect_result=1),
+            cmd(f'/fill {xs} {yb} {zb} {xs} {yb + 3} {zb + 1} bubble_column[drag=false]', expect_result=8),
+            cmd(f'/fill {xs + 1} {yb} {zb + 1} {xs + 1} {yb + 3} {zb + 1} honey_block', expect_result=4),
+            cmd(f'/setblock {xs + 1} {yb + 2} {zb - 2} piston[facing=south]', expect_result=1),
+            cmd(f'/setblock {xs + 1} {yb + 2} {zb - 1} stone', expect_result=1),
+            cmd(f'/summon arrow {xs + 0.78} {yb + 2.6} {zb}.5 {{UUID:[I;21000,0,{pushed},1],'
+                'Motion:[0d,-0.5d,0d],NoGravity:1b,fall_distance:4d,pickup:0b}', expect_result=1),
+            cmd(f'/setblock {xs + 1} {yb + 3} {zb - 2} redstone_block', expect_result=1)]
+
+    def reads():
+        for n in range(1, pushed + 1):
+            for key in ('Motion', 'Pos', 'fall_distance'):
+                ops.append(cmd(f'/data get entity 00005208-0000-0000-0000-{n:04x}00000001 {key}'))
+
+    reads()
+    for _ in range(6):
+        ops += [cmd('/tick unfreeze', False), {'op': 'tick', 'n': 1}, cmd('/tick freeze', False)]
+        reads()
+    return ops + setup('/tick unfreeze',
+                       f'/kill @e[type=!player,x={x0},y={y0 - 8},z={z0},dx=16,dy=32,dz=16]',
+                       f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 + 12} {z0 + 15} air',
+                       f'/forceload remove {x0} {z0}')
+
 def tnt_minecart_explosion_power():
     """MinecartTNT reads explosion_power / explosion_speed_factor with getFloatOr (4 and 1), clamped
     to 0..128, and writes each only when it is not the default. explode() blows with
@@ -1361,7 +1452,8 @@ def vehicle_saved_ground_and_fall():
 
     AbstractBoat.checkFallDamage resets the fall on the ground and adds the drop off it; a cart that loads on
     the ground slows as one on the ground does. Read after summoning, after one and five ticks, after an
-    unload and reload (frozen, so only the save and the load count), and three ticks later.
+    unload and reload (frozen from before the load, so only the save and the load count), and three ticks
+    later.
     """
     x0, y0, z0 = 3264, 300, 3264
     chunk = [[x0 >> 4, z0 >> 4]]
@@ -1389,8 +1481,9 @@ def vehicle_saved_ground_and_fall():
     reads()
     ops.append({'op': 'tick', 'n': 4})
     reads()
-    ops += [cmd('/tick freeze', False), cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
+    ops += [cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1),
+            gone('000030e5-0000-0000-0000-000100000001'), cmd('/tick freeze', False),
             cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk}]
     reads()
     ops += [cmd('/tick unfreeze', False), {'op': 'tick', 'n': 3}]
@@ -1404,7 +1497,8 @@ def ravager_saved_movement_speed():
     """Ravager.aiStep sets the movement_speed base to 0.0 while biting, stunned or roaring, then lerps it back
     toward 0.3. The instance exists only from that first aiStep (AttributeMap.getInstance makes it lazily), and
     AttributeMap.pack saves it with the current base, so a reloaded ravager keeps its speed. Read after
-    summoning, after one and five ticks, after an unload and reload (frozen), and two ticks later.
+    summoning, after one and five ticks, after an unload and reload (frozen from before the load), and two
+    ticks later.
     """
     x0, y0, z0 = 3904, 300, 3904
     chunk = [[x0 >> 4, z0 >> 4]]
@@ -1424,8 +1518,9 @@ def ravager_saved_movement_speed():
     reads()
     ops.append({'op': 'tick', 'n': 4})
     reads()
-    ops += [cmd('/tick freeze', False), cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
+    ops += [cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1),
+            gone('@e[tag=rav_speed_0,limit=1]'), cmd('/tick freeze', False),
             cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk}]
     reads()
     ops += [cmd('/tick unfreeze', False), {'op': 'tick', 'n': 2}]
@@ -1909,6 +2004,44 @@ def loot_set_name_and_components():
             {'type': 'minecraft:set_name', 'name': {'text': 'Potion of Escape', 'italic': False}}]),
         # A removal patch drops a component the item has by default.
         ('minecraft:apple', {'type': 'minecraft:set_components', 'components': {'!minecraft:food': {}}}),
+        # Strict-invalid rollback: a count of 64 over a lowered max stack
+        # size fails validateStrict, so the whole patch (custom_data
+        # included) reverts; the raised-limit control instead lands.
+        ('minecraft:ender_pearl', [
+            {'type': 'minecraft:set_count', 'count': 64, 'add': False},
+            {'type': 'minecraft:set_components', 'components': {
+                'minecraft:max_stack_size': 16,
+                'minecraft:custom_data': {'kept': 1}}}]),
+        ('minecraft:ender_pearl', [
+            {'type': 'minecraft:set_count', 'count': 64, 'add': False},
+            {'type': 'minecraft:set_components', 'components': {
+                'minecraft:max_stack_size': 99,
+                'minecraft:custom_data': {'kept': 1}}}]),
+        # SetEnchantmentsFunction through /loot: replace clamps to the 255
+        # Mutable.set cap, add sums clamped, zero removes, and a negative
+        # provider counts down (or clamps to removal without add).
+        ('minecraft:diamond_sword', {'type': 'minecraft:set_enchantments',
+         'enchantments': {'minecraft:sharpness': 300}}),
+        ('minecraft:diamond_sword', [
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': 250}},
+            {'type': 'minecraft:set_enchantments', 'add': True,
+             'enchantments': {'minecraft:sharpness': 10}}]),
+        ('minecraft:diamond_sword', [
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': 3, 'minecraft:mending': 1}},
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': 0}}]),
+        ('minecraft:diamond_sword', [
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': 3}},
+            {'type': 'minecraft:set_enchantments', 'add': True,
+             'enchantments': {'minecraft:sharpness': -1}}]),
+        ('minecraft:diamond_sword', [
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': 3}},
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': -3}}]),
     ]
     ops = setup('/setblock 2 220 2 minecraft:chest')
     for item, modifier in cases:
@@ -1988,6 +2121,7 @@ def items_and_loot():
         cmd('/give @s minecraft:potion[minecraft:potion_contents={potion:"minecraft:swiftness"}] 2'),
         cmd('/give @s minecraft:air'),
         cmd('/give @s minecraft:stone 6401'),
+        cmd('/give @s minecraft:stone[minecraft:custom_name="Shiny"] 6401'),
         cmd('/clear @s #minecraft:logs'),
         cmd('/clear @s *[minecraft:custom_data]'),
         cmd('/clear @s'),
@@ -2144,6 +2278,7 @@ def dispensed_spawn_egg_persistence():
     # Unload the chunk (saving its mobs), then load it again.
     ops += [*setup(f'/forceload remove {x} {z} {x + 15} {z + 15}'), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x} {y} {z}', expect_result=1),
+            gone(f'@e[type=minecraft:pig,x={x},y={y - 8},z={z},dx=16,dy=24,dz=16,limit=1]'),
             *setup(f'/forceload add {x} {z} {x + 15} {z + 15}'),
             {'op': 'wait_chunks', 'chunks': [[x >> 4, z >> 4]]}]
     ops += reads()
@@ -2541,6 +2676,24 @@ def world_misc():
         cmd('/fill 0 210 0 2 212 2 minecraft:glass keep'),
         cmd('/fill 0 210 0 2 212 2 minecraft:dirt replace #minecraft:base_stone_overworld'),
         cmd('/fill 0 210 0 2 212 2 minecraft:air strict'),
+        # CloneCommands' final neighbour pass (not its placement order)
+        # primes a cloned TNT beside a cloned powered wire: the destination
+        # torch and wire are in place, the TNT block is gone and its primed
+        # entity is there.
+        cmd('/setblock 0 212 0 minecraft:stone strict'),
+        cmd('/setblock 1 212 0 minecraft:stone strict'),
+        cmd('/setblock 2 212 0 minecraft:stone strict'),
+        cmd('/setblock 0 213 0 minecraft:redstone_torch strict'),
+        cmd('/setblock 1 213 0 minecraft:redstone_wire[power=15] strict'),
+        cmd('/setblock 2 213 0 minecraft:tnt strict'),
+        cmd('/clone 0 212 0 2 213 0 10 212 0'),
+        cmd('/execute if block 10 213 0 minecraft:redstone_torch', expect_result=1),
+        cmd('/execute if block 11 213 0 minecraft:redstone_wire[power=15]', expect_result=1),
+        cmd('/execute if block 12 213 0 minecraft:air', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:tnt,x=12,y=213,z=0,distance=..2.0,limit=1]', expect_result=1),
+        *setup('/kill @e[type=minecraft:tnt]',
+               '/fill 0 212 0 2 213 0 minecraft:air',
+               '/fill 10 212 0 12 213 0 minecraft:air'),
         # A connected server loads more terrain than the oracle's 5x5 core.
         # Keep the far corner unambiguously unloaded in both executions.
         cmd('/fill 0 210 0 1000 300 1000 minecraft:stone'),
@@ -2692,6 +2845,27 @@ def world_misc():
         cmd('/data get entity @s Rotation'),
         cmd('/execute rotated 30 10 run rotate @s 5 ~-5'),
         cmd('/data get entity @s Rotation'),
+        # /rotate on a stand keeps pitch, on an item keeps yaw and pitch, and facing pitch keeps vanilla float digits (#23783)
+        cmd('/summon minecraft:armor_stand 8.5 230 12.5 {NoGravity:1b,Tags:[\"rotstand\"]}'),
+        cmd('/rotate @e[type=minecraft:armor_stand,tag=rotstand,limit=1] -180 90'),
+        cmd('/data get entity @e[type=minecraft:armor_stand,tag=rotstand,limit=1] Rotation'),
+        cmd('/summon minecraft:item 10.5 230 12.5 {NoGravity:1b,PickupDelay:32767,Tags:[\"rotitem\"],Item:{id:\"minecraft:stone\",count:1}}'),
+        cmd('/rotate @e[type=minecraft:item,tag=rotitem,limit=1] facing 12.5 231 13.5'),
+        cmd('/data get entity @e[type=minecraft:item,tag=rotitem,limit=1] Rotation'),
+        cmd('/summon minecraft:pig 8.5 230 16.5 {NoAI:1b,NoGravity:1b,Tags:[\"rotpig\"]}'),
+        cmd('/rotate @e[type=minecraft:pig,tag=rotpig,limit=1] facing 12.5 231 16.5'),
+        cmd('/data get entity @e[type=minecraft:pig,tag=rotpig,limit=1] Rotation'),
+        cmd('/summon minecraft:experience_orb 14.5 230 12.5 {NoGravity:1b,Tags:[\"rotororb\"]}'),
+        cmd('/rotate @e[type=minecraft:experience_orb,tag=rotororb,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:experience_orb,tag=rotororb,limit=1] Rotation'),
+        cmd('/summon minecraft:arrow 16.5 230 12.5 {NoGravity:1b,inGround:1b,Motion:[0.0d,0.0d,0.0d],Tags:[\"rotarrow\"]}'),
+        cmd('/rotate @e[type=minecraft:arrow,tag=rotarrow,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:arrow,tag=rotarrow,limit=1] Rotation'),
+        cmd('/kill @e[tag=rotstand]'),
+        cmd('/kill @e[tag=rotitem]'),
+        cmd('/kill @e[tag=rotpig]'),
+        cmd('/kill @e[tag=rotororb]'),
+        cmd('/kill @e[tag=rotarrow]'),
         cmd('/tp @s 8.5 230 8.5 0 0'),
         cmd('/locate biome minecraft:plains'),
         cmd('/locate biome #minecraft:is_ocean'),
@@ -3031,6 +3205,15 @@ def compute():
         cmd('/compute default integer {type:"minecraft:from_float",input:{type:"minecraft:div",left:1,right:0}}'),
         cmd('/compute default integer {type:"minecraft:uniform",min:3,max:3}'),
         cmd('/compute default integer {type:"minecraft:conditional",condition:{type:"minecraft:inverted",term:{type:"minecraft:match_block",blocks:"minecraft:stone"}},on_true:5}'),
+        # The condition's `random_chance` chance is a ContextFloatProvider, and
+        # a non-finite value reads as 0 there (ContextFloatProvider.getFloat).
+        cmd('/compute default integer {type:"minecraft:conditional",condition:{type:"minecraft:random_chance",chance:{type:"minecraft:constant",value:1.0}},on_true:5,on_false:7}'),
+        cmd('/compute default integer {type:"minecraft:conditional",condition:{type:"minecraft:random_chance",chance:{type:"minecraft:constant",value:0.0}},on_true:5,on_false:7}'),
+        cmd('/compute default integer {type:"minecraft:conditional",condition:{type:"minecraft:random_chance",chance:{type:"minecraft:div",left:1,right:0}},on_true:5,on_false:7}'),
+        # `binomial` asks for p with getFloatOrThrow: a non-finite one throws.
+        cmd('/compute default integer {type:"minecraft:binomial",n:3,p:{type:"minecraft:constant",value:1.0}}'),
+        cmd('/compute default integer {type:"minecraft:binomial",n:3,p:{type:"minecraft:constant",value:0.0}}'),
+        cmd('/compute default integer {type:"minecraft:binomial",n:3,p:{type:"minecraft:div",left:1,right:0}}'),
         cmd('/compute default integer {type:"minecraft:nope"}'),
         cmd('/compute default integer minecraft:brewing/uses_default'),
         cmd('/compute default integer minecraft:cooking/time_coal'),
@@ -3744,6 +3927,7 @@ def experience_orb_saved_value():
     # Unload the chunk (saving its entities), then load it again.
     ops += [*setup(f'/forceload remove {x} {z}'), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x} {y} {z}', expect_result=1),
+            gone('0000c0de-0000-0000-0000-000000000001'),
             *setup(f'/forceload add {x} {z}'), {'op': 'wait_chunks', 'chunks': [[x >> 4, z >> 4]]},
             {'op': 'tick', 'n': 2}]
     ops += reads()
@@ -3869,6 +4053,7 @@ def ominous_spawner_saved_motion():
     # Unload the chunk (saving its entities), then load it again.
     ops += [*setup(f'/forceload remove {x} {z}'), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x} {y} {z}', expect_result=1),
+            gone('0000c0df-0000-0000-0000-000000000001'),
             *setup(f'/forceload add {x} {z}'), {'op': 'wait_chunks', 'chunks': [[x >> 4, z >> 4]]}]
     ops += reads()
     return ops + setup(f'/kill @e[type=minecraft:ominous_item_spawner,x={x},y={y - 8},z={z},dx=16,dy=24,dz=16]',
@@ -5407,6 +5592,7 @@ def entity_ticking_gate():
     # The chunk stays loaded for a while after it stops ticking entities.
     ops += [cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1),
+            gone('000031e1-0000-0000-0000-000100000001'),
             cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk}]
     reads()
     ops.append({'op': 'tick', 'n': 3})
@@ -5448,6 +5634,7 @@ def summoned_eye_of_ender():
     ops.append({'op': 'tick', 'n': 50})
     ops += [cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1),
+            gone(last),
             cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk}]
     ops.append(cmd(f'/data get entity {last} Pos'))
     ops.append({'op': 'tick', 'n': 80})
@@ -5540,6 +5727,7 @@ def sulfur_cube_size_attributes():
             ops += setup(f'/forceload remove {x} {z}')
             ops.append({'op': 'tick', 'n': 60})
             ops.append(cmd(f'/execute unless loaded {x} 300 {z}', expect_result=1))
+            ops.append(gone('00000000-0000-0000-0000-031500000001'))
             ops += setup(f'/forceload add {x} {z}')
             ops.append({'op': 'wait_chunks', 'chunks': chunk})
         for uuid in uuids:
@@ -5557,6 +5745,51 @@ def sulfur_cube_size_attributes():
     ops += setup(SHRINK_SULFUR_CUBES.format('@e[type=sulfur_cube]'), '/kill @e[type=sulfur_cube]',
                  '/fill 0 199 0 12 199 12 air', '/gamemode creative', '/clear @s',
                  '/tp @s 8.5 230 8.5', '/forceload remove 0 0 15 15')
+    return ops
+
+
+def sulfur_cube_pickup_reach():
+    """Mob.aiStep queries item boxes, including a wool item whose centre is outside."""
+    ops = setup(
+        '/gamerule mob_griefing true',
+        '/forceload add 0 0 15 15',
+        '/fill 0 209 0 15 209 15 minecraft:stone',
+    )
+    cases = [
+        ('edge', 2.5, 3.5, 1.55, True),
+        ('outside', 8.5, 3.5, 1.75, False),
+        ('near', 2.5, 10.5, 0.75, True),
+    ]
+    for tag, x, z, gap, _ in cases:
+        ops.extend(setup(
+            f'/summon minecraft:sulfur_cube {x:.2f} 210 {z:.2f} '
+            f'{{NoAI:1b,NoGravity:1b,Size:1,PersistenceRequired:1b,Tags:["pickup_cube_{tag}"]}}',
+            f'/summon minecraft:item {x + gap:.2f} 210 {z:.2f} '
+            f'{{NoGravity:1b,PickupDelay:0s,Item:{{id:"minecraft:white_wool",count:1}},Tags:["pickup_wool_{tag}"]}}',
+        ))
+    # The edge cube has a closer item above its pickup box. The near
+    # cube has a second, closer item that comes later in the query.
+    ops += setup(
+        '/summon minecraft:item 2.5 211.25 3.5 '
+        '{NoGravity:1b,PickupDelay:0s,Item:{id:"minecraft:red_wool",count:1},Tags:["pickup_above"]}',
+        '/summon minecraft:item 2.75 210 10.5 '
+        '{NoGravity:1b,PickupDelay:0s,Item:{id:"minecraft:red_wool",count:1},Tags:["pickup_later"]}',
+    )
+    ops.append({'op': 'tick', 'n': 5})
+    for tag, _, _, _, swallowed in cases:
+        body = 'if' if swallowed else 'unless'
+        item = 'unless' if swallowed else 'if'
+        ops += [
+            cmd(f'/execute {body} data entity @e[tag=pickup_cube_{tag},limit=1] equipment.body',
+                expect_result=1),
+            cmd(f'/execute {item} entity @e[type=minecraft:item,tag=pickup_wool_{tag}]',
+                expect_result=1),
+        ]
+    ops += [
+        cmd('/execute if entity @e[type=minecraft:item,tag=pickup_above]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:item,tag=pickup_later]', expect_result=1),
+    ]
+    ops += setup('/fill 0 209 0 15 209 15 minecraft:air', '/forceload remove 0 0 15 15')
     return ops
 
 
@@ -7379,6 +7612,7 @@ def end_crystal_saved_fall():
     # The chunk saves and drops its entities, then loads them back.
     ops += [cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
             {**cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1), 'guard': True},
+            gone('0000394f-0000-0000-0000-000100000001'),
             cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': ring}]
     reads()
     # A new crystal where the third (OnGround:3b, fall_distance:4.0d) was.
@@ -7442,7 +7676,8 @@ def loaded_health_above_max():
     to the max health the saved `attributes` leave. A saved Health Boost doesn't raise that bound: its
     modifier comes back after the read. A slime's saved attributes replace its size's
     (`AbstractCubeMob.readAdditionalSaveData` sets the size first). Read after summoning, after a tick,
-    after an unload and reload (frozen, so only the save and the load count), and two ticks later."""
+    after an unload and reload (frozen from before the load, so only the save and the load count), and two
+    ticks later."""
     x0, y0, z0 = 3840, 260, 3776
     chunk = [[x0 >> 4, z0 >> 4]]
     leader = '{id:"minecraft:leader_zombie_bonus",amount:50.0d,operation:"add_value"}'
@@ -7478,8 +7713,9 @@ def loaded_health_above_max():
     reads()
     ops.append({'op': 'tick', 'n': 1})
     reads()
-    ops += [cmd('/tick freeze', False), cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
+    ops += [cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1),
+            gone('0000410e-0000-0000-0000-000100000001'), cmd('/tick freeze', False),
             cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk}]
     reads()
     ops += [cmd('/tick unfreeze', False), {'op': 'tick', 'n': 2}]
@@ -7818,6 +8054,7 @@ def ominous_spawner_loaded_entity_fields():
     ops += reads() + [{'op': 'tick', 'n': 1}] + reads()
     ops += [*setup(f'/forceload remove {x0} {z0}'), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1),
+            gone('0000396c-0000-0000-0000-000100000001'),
             *setup(f'/forceload add {x0} {z0}'), {'op': 'wait_chunks', 'chunks': [[x0 >> 4, z0 >> 4]]}]
     return ops + reads() + setup(f'/kill @e[type=!player,x={x0},y={y0 - 8},z={z0},dx=16,dy=24,dz=16]',
                                  f'/forceload remove {x0} {z0}')
@@ -8247,6 +8484,7 @@ ISOLATED_ITEM_COUNT = frozenset({'item count predicate'})
 ISOLATED_SHULKER_LOCK = frozenset({'shulker external lock drop'})
 ISOLATED_POT_HOPPER = frozenset({'hopper pot saved slot'})
 ISOLATED_GROUPS = ISOLATED_REINFORCEMENTS | ISOLATED_RECIPES | ISOLATED_WOLF_ANGER | ISOLATED_FRAME_MAPS | ISOLATED_SPECTRAL_DURATION | ISOLATED_PICKUP_SAVE | ISOLATED_ORB_UUID | ISOLATED_STAND_FALL | ISOLATED_MAP_CRAFTING | ISOLATED_MACRO_TYPE | ISOLATED_ITEM_HEALTH | ISOLATED_POTION_ICONS | ISOLATED_JUKEBOX_CLOCK | ISOLATED_FUNCTION_FEEDBACK | ISOLATED_SEED_SYNC | ISOLATED_EFFECTIVE_PRESENCE | ISOLATED_BOAT_TREE | ISOLATED_GUEST_CLOSE | ISOLATED_POT_HOPPER | ISOLATED_ITEM_COUNT | ISOLATED_SHULKER_LOCK
+ISOLATED_GROUPS |= frozenset({'template sources'})
 
 
 def vehicle_fall_clip():
@@ -9074,6 +9312,7 @@ def groups():
         ('sulfur cube loaded health', sulfur_cube_loaded_health()),
         ('sulfur cube size attributes', sulfur_cube_size_attributes()),
         ('sulfur cube size ticks', sulfur_cube_size_ticks()),
+        ('sulfur cube pickup reach', sulfur_cube_pickup_reach()),
         ('function return feedback', function_return_feedback()),
         ('fork function feedback', fork_function_feedback_cases()),
         ('function condition fallthrough', function_condition_fallthrough()),
@@ -9116,6 +9355,7 @@ def groups():
         ('vehicle saved ground and fall', vehicle_saved_ground_and_fall()),
         ('ravager saved movement speed', ravager_saved_movement_speed()),
         ('text component key order', text_component_key_order()),
+        ('projectile honey slide', projectile_honey_slide()),
         ('primed tnt base fields', primed_tnt_base_fields()),
         # Last: it leaves the player in other food than it found.
         (player_food.GROUP, player_food.cases(cmd, setup)),

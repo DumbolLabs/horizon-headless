@@ -395,10 +395,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     pub(crate) fn comparator_refresh(&mut self, pos: BlockPos, state: BlockStateId) {
         let b = self.b;
         let output = self.comparator_calculate_output(pos, state);
+        let key = self.ticks.stored(pos);
         let old = self
             .ticks
             .comparator_outputs
-            .insert(pos, output)
+            .insert(key, output)
             .unwrap_or(0);
         if old != output || b.table.text(state, b.props.mode) == "compare" {
             let should = self.diode_should_turn_on(pos, state);
@@ -1114,12 +1115,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             self.set_block_and_update(pos, b.table.set_bool(state, b.props.powered, signal));
         }
     }
-    /// `TntBlock.prime` then `removeBlock`.
+    /// `TntBlock.onPlace` / `neighborChanged`: `removeBlock` only once
+    /// `TntBlock.prime` lit the fuse. It refuses on a client (a piston replay
+    /// leaves priming and removal to the server) and with `tnt_explodes` off,
+    /// and the TNT stays.
     pub(crate) fn tnt_check(&mut self, pos: BlockPos) {
-        // TntBlock.prime succeeds only on a ServerLevel. A client's piston
-        // replay must leave priming and block removal to the server.
-        if !self.level.is_client_side() && self.has_neighbor_signal(pos) {
-            self.prime_tnt(pos);
+        if !self.level.is_client_side() && self.has_neighbor_signal(pos) && self.prime_tnt(pos) {
             self.remove_block(pos, false);
         }
     }
@@ -1367,7 +1368,7 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
     pub(crate) fn comparator_output(&self, pos: BlockPos) -> i32 {
         self.ticks
             .comparator_outputs
-            .get(&pos)
+            .get(&self.ticks.stored(pos))
             .copied()
             .unwrap_or(0)
     }
@@ -1495,7 +1496,7 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
             if placeable_above
                 && self.should_wire_connect_to(above_pos, self.state(above_pos), None, has_hook)
             {
-                return if b.is_face_sturdy(relative, direction.opposite()) {
+                return if self.sturdy(relative_pos, direction.opposite()) {
                     "up"
                 } else {
                     "side"

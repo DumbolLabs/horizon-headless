@@ -218,6 +218,8 @@ impl Game<'_> {
                     attacker: live_owner,
                     from: skull.from,
                     attacker_species: owner_species,
+                    direct: true,
+                    direct_on_fire: false,
                 };
                 let mut survived_hit = false;
                 let killed = match self.mobs.iter_mut().find(|m| m.id == id) {
@@ -232,6 +234,7 @@ impl Game<'_> {
                     }
                     None => false,
                 };
+                self.settle_creaking_hurt(id);
                 if survived_hit && live_owner.is_some() {
                     self.mob_post_attack(
                         id,
@@ -268,6 +271,7 @@ impl Game<'_> {
             self.combat.blast_resistance_cap = Some(0.8);
         }
         self.combat.explosion_direct = Some(p.id);
+        let event = self.projectile_blast_event(p.id, live_owner, p.guest);
         let result = self.with_impacting_projectile(p, |g| {
             g.with_hive_emptying_blast(|g| {
                 g.explode(
@@ -275,7 +279,8 @@ impl Game<'_> {
                     at,
                     1.0,
                     super::explosion::ExplosionSource::default()
-                        .with_silence(g.entity_silent(p.id)),
+                        .with_silence(g.entity_silent(p.id))
+                        .with_event(event),
                 )
             })
         });

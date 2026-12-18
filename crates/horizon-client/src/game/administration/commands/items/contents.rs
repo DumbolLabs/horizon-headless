@@ -139,11 +139,11 @@ impl Game<'_> {
         match component {
             Component::Container => slots.len() < 256,
             Component::Charged => slots.len() < 1024,
-            Component::Bundle => !horizon_client::bundle::Contents::from_items(
+            Component::Bundle => horizon_client::bundle::Contents::from_items(
                 self.res.items(),
                 slots.iter().flatten().cloned().collect(),
             )
-            .is_full(),
+            .is_some_and(|contents| !contents.is_full()),
         }
     }
     fn contents_accepts(
@@ -167,8 +167,7 @@ impl Game<'_> {
             .filter_map(|(_, s)| s.clone())
             .collect();
         horizon_client::bundle::Contents::from_items(self.res.items(), rest)
-            .room_for(self.res.items(), item)
-            >= item.count
+            .is_some_and(|contents| contents.room_for(self.res.items(), item) >= item.count)
     }
     /// ComponentSlotCollection.modifySlots: visit occupied slots only, then
     /// commit the component through the same live parent slot.
@@ -185,6 +184,7 @@ impl Game<'_> {
         };
         let mut slots = component.items(&stack);
         let mut changed = 0;
+        let mut mints = Vec::new();
         for i in 0..slots.len() {
             if !self.select_contents_item(candidate, selected, slots[i].as_ref(), true) {
                 continue;
@@ -192,15 +192,22 @@ impl Game<'_> {
             let Some(current) = slots[i].clone() else {
                 continue;
             };
-            let next =
+            let original = self.provenance_on().then(|| current.clone());
+            let mut next =
                 modifier(self, current).filter(|s| s.count > 0 && &*s.item != "minecraft:air");
             if self.contents_accepts(component, &slots, i, next.as_ref()) {
+                if let Some(stack) = &mut next
+                    && let Some(mint) =
+                        self.prepare_command_slot_mint(parent, stack, original.as_ref())
+                {
+                    mints.push(mint);
+                }
                 slots[i] = next;
                 changed += 1;
             }
         }
         component.store(&mut stack, slots);
-        if self.slot_set(parent, Some(stack)) {
+        if self.with_command_mints(parent, mints, |game| game.slot_set(parent, Some(stack))) {
             changed
         } else {
             0
@@ -225,6 +232,7 @@ impl Game<'_> {
             .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
         let mut slots = component.items(&stack);
         let mut changed = 0;
+        let mut mints = Vec::new();
         for i in 0..slots.len() {
             if !has_next(items, *position, mode) {
                 break;
@@ -232,8 +240,13 @@ impl Game<'_> {
             if !self.select_contents_item(candidate, selected, slots[i].as_ref(), false) {
                 continue;
             }
-            let next = next_item(items, position, mode);
+            let mut next = next_item(items, position, mode);
             if self.contents_accepts(component, &slots, i, next.as_ref()) {
+                if let Some(stack) = &mut next
+                    && let Some(mint) = self.prepare_command_slot_mint(parent, stack, None)
+                {
+                    mints.push(mint);
+                }
                 slots[i] = next;
                 changed += 1;
             }
@@ -249,7 +262,13 @@ impl Game<'_> {
             if !self.contents_accepts(component, &slots, slots.len(), next.as_ref()) {
                 break;
             }
-            slots.push(next_item(items, position, mode));
+            let mut next = next_item(items, position, mode);
+            if let Some(stack) = &mut next
+                && let Some(mint) = self.prepare_command_slot_mint(parent, stack, None)
+            {
+                mints.push(mint);
+            }
+            slots.push(next);
             changed += 1;
         }
         // ItemStack.EMPTY cannot gain components, though its virtual mutable
@@ -258,7 +277,7 @@ impl Game<'_> {
             return changed;
         }
         component.store(&mut stack, slots);
-        if self.slot_set(parent, Some(stack)) {
+        if self.with_command_mints(parent, mints, |game| game.slot_set(parent, Some(stack))) {
             changed
         } else {
             0

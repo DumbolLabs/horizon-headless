@@ -10,6 +10,17 @@ impl ClientSession for Game<'_> {
         );
         self.native_client_server()
     }
+    fn client_level(&self) -> Option<LevelRef> {
+        mod_api::__private::check_access("client_level", mod_api::__private::LoadAccess::WorldOnly);
+        self.native_client_level()
+    }
+    fn client_command_invocation(&self, line: &str) -> Option<CommandInvocation> {
+        mod_api::__private::check_access(
+            "client_command_invocation",
+            mod_api::__private::LoadAccess::WorldOnly,
+        );
+        self.native_client_command_invocation(line)
+    }
     fn client_language(&self) -> Option<String> {
         mod_api::__private::check_access(
             "client_language",
@@ -23,6 +34,13 @@ impl ClientSession for Game<'_> {
             mod_api::__private::LoadAccess::ClientSetup,
         );
         self.native_client_latency()
+    }
+    fn client_server_brand(&self) -> Option<String> {
+        mod_api::__private::check_access(
+            "client_server_brand",
+            mod_api::__private::LoadAccess::ClientSetup,
+        );
+        self.native_client_server_brand()
     }
     fn client_tab_list(&self) -> Option<ClientTabList> {
         mod_api::__private::check_access(
@@ -52,6 +70,27 @@ impl ClientSession for Game<'_> {
         );
         self.native_client_boss_bars()
     }
+    fn client_fishing_hook(&self) -> Option<ClientFishingHook> {
+        mod_api::__private::check_access(
+            "client_fishing_hook",
+            mod_api::__private::LoadAccess::ClientSetup,
+        );
+        self.native_client_fishing_hook()
+    }
+    fn client_lectern(&self, pos: BlockPos) -> Option<ClientLectern> {
+        mod_api::__private::check_access(
+            "client_lectern",
+            mod_api::__private::LoadAccess::ClientSetup,
+        );
+        self.native_client_lectern(pos)
+    }
+    fn client_dialog_view(&self) -> Option<ClientDialogView> {
+        mod_api::__private::check_access(
+            "client_dialog_view",
+            mod_api::__private::LoadAccess::ClientSetup,
+        );
+        self.native_client_dialog_view()
+    }
     fn client_frame_stats(&self) -> Option<ClientFrameStats> {
         mod_api::__private::check_access(
             "client_frame_stats",
@@ -73,6 +112,34 @@ impl Commands for Game<'_> {
         self.native_feedback(line.try_into_engine(&())?);
         Ok(())
     }
+    fn feedback_broadcast(&mut self, line: Text) -> Result<(), mod_api::text::TextFormError> {
+        mod_api::__private::check_access(
+            "feedback_broadcast",
+            mod_api::__private::LoadAccess::WorldOnly,
+        );
+        self.native_feedback_broadcast(line.try_into_engine(&())?);
+        Ok(())
+    }
+    fn failure(&mut self, line: Text) -> Result<(), mod_api::text::TextFormError> {
+        mod_api::__private::check_access("failure", mod_api::__private::LoadAccess::WorldOnly);
+        self.native_failure(line.try_into_engine(&())?);
+        Ok(())
+    }
+    fn detach_reply(&mut self) -> Option<mod_api::CommandReplyHandle> {
+        mod_api::__private::check_access("detach_reply", mod_api::__private::LoadAccess::WorldOnly);
+        self.native_detach_reply()
+    }
+    fn reply_later(
+        &mut self,
+        handle: mod_api::CommandReplyHandle,
+        line: Text,
+    ) -> Result<(), mod_api::CommandReplyRefusal> {
+        mod_api::__private::check_access("reply_later", mod_api::__private::LoadAccess::WorldOnly);
+        let line = line
+            .try_into_engine(&())
+            .map_err(|_| mod_api::CommandReplyRefusal::BadText)?;
+        self.native_reply_later(handle, line)
+    }
     fn run_command(&mut self, line: &str) -> bool {
         mod_api::__private::check_access("run_command", mod_api::__private::LoadAccess::WorldOnly);
         self.native_run_command(line)
@@ -83,6 +150,13 @@ impl Commands for Game<'_> {
             mod_api::__private::LoadAccess::WorldOnly,
         );
         self.native_run_command_with_output(line)
+    }
+    fn run_console_command(&mut self, line: &str) -> mod_api::CommandResult {
+        mod_api::__private::check_access(
+            "run_console_command",
+            mod_api::__private::LoadAccess::WorldOnly,
+        );
+        self.native_run_console_command(line)
     }
     fn command_info(&mut self, label: &str) -> Option<mod_api::CommandInfo> {
         mod_api::__private::check_access("command_info", mod_api::__private::LoadAccess::WorldOnly);
@@ -143,6 +217,13 @@ impl Players for Game<'_> {
             mod_api::__private::LoadAccess::WorldOnly,
         );
         self.native_acting_player()
+    }
+    fn singleplayer_profile(&self) -> Option<GameProfile> {
+        mod_api::__private::check_access(
+            "singleplayer_profile",
+            mod_api::__private::LoadAccess::WorldOnly,
+        );
+        self.native_singleplayer_profile()
     }
 }
 impl Profiles for Game<'_> {
@@ -219,6 +300,13 @@ impl RenderAssets for Game<'_> {
         );
         self.native_model(id)
     }
+    fn block_state_model(&self, state: BlockStateId) -> Result<ModelRef, ModelError> {
+        mod_api::__private::check_access(
+            "block_state_model",
+            mod_api::__private::LoadAccess::PublishedResources,
+        );
+        self.native_block_state_model(horizon_world::registry::BlockStateId(state.0))
+    }
     fn render_pipeline(&self, id: &Identifier) -> Result<RenderPipelineRef, RenderPipelineError> {
         mod_api::__private::check_access(
             "render_pipeline",
@@ -232,6 +320,36 @@ impl RenderAssets for Game<'_> {
             mod_api::__private::LoadAccess::PublishedResources,
         );
         self.pack.render.animation(id)
+    }
+    fn entity_solid(&self, texture: &Identifier) -> RenderTypeRef {
+        mod_api::__private::check_access(
+            "entity_solid",
+            mod_api::__private::LoadAccess::PublishedResources,
+        );
+        self.dynamic_render_types.borrow_mut().intern(
+            horizon_client::hud::dynamic_textures::DynamicRenderTypeKind::EntitySolid,
+            texture,
+        )
+    }
+    fn entity_cutout(&self, texture: &Identifier) -> RenderTypeRef {
+        mod_api::__private::check_access(
+            "entity_cutout",
+            mod_api::__private::LoadAccess::PublishedResources,
+        );
+        self.dynamic_render_types.borrow_mut().intern(
+            horizon_client::hud::dynamic_textures::DynamicRenderTypeKind::EntityCutout,
+            texture,
+        )
+    }
+    fn entity_translucent(&self, texture: &Identifier) -> RenderTypeRef {
+        mod_api::__private::check_access(
+            "entity_translucent",
+            mod_api::__private::LoadAccess::PublishedResources,
+        );
+        self.dynamic_render_types.borrow_mut().intern(
+            horizon_client::hud::dynamic_textures::DynamicRenderTypeKind::EntityTranslucent,
+            texture,
+        )
     }
 }
 

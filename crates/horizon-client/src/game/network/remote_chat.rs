@@ -34,10 +34,12 @@ enum CommandCheck {
 
 impl Game<'_> {
     /// `ChatListener.showMessageToPlayer`'s line and narration of a player
-    /// message: none when its sender is hidden in the Social Interactions
-    /// screen (`Minecraft.isBlocked`) or the server filtered all of it; a
-    /// partial filter mask shows and narrates `applyWithFormatting(signedContent)`
-    /// instead of the decorated `line` and `narration`.
+    /// message: none when the server filtered all of it; a partial filter
+    /// mask shows and narrates `applyWithFormatting(signedContent)` instead
+    /// of the decorated `line` and `narration`. A blocked or
+    /// friend-restricted sender is dropped only when the message shows
+    /// (`player_chat_line_body`), as vanilla evaluates it there — never at
+    /// receipt, so one unblocked during Chat Delay still shows.
     pub(super) fn shown_player_chat(
         &mut self,
         p: &play::PlayerChat,
@@ -46,9 +48,6 @@ impl Game<'_> {
     ) -> Option<(Text, String)> {
         use super::remote::Decoration;
         let filtered = horizon_client::chat::filtered_message(&p.content, &p.filter)?;
-        if self.social_hides(p.sender) {
-            return None;
-        }
         if p.filter.0 != 2 {
             return Some((line, narration));
         }
@@ -112,7 +111,7 @@ pub(super) struct CommandPrompt {
 
 /// `FriendlyByteBuf.readUtf(256)` counts UTF-16 code units, not Unicode scalar
 /// values. Keep a whole scalar at the boundary so the wire string is valid.
-fn truncate_utf16(content: &str, max_units: usize) -> String {
+pub(super) fn truncate_utf16(content: &str, max_units: usize) -> String {
     let mut units = 0;
     content
         .chars()
@@ -451,7 +450,7 @@ impl Game<'_> {
         ];
         let mut layout = self.command_prompt_layout(prompt, (w, h));
         layout.declare_no(1);
-        layout.draw(batch, atlas, self.cursor, &labels);
+        layout.draw(batch, atlas, self.cursor.pixel(), &labels);
     }
 
     /// The confirmation's answer; on no, what was behind it is back.
@@ -524,7 +523,7 @@ impl Game<'_> {
         };
         let pressed = self
             .command_prompt_layout(prompt, self.gui_size())
-            .pressed_at(self.cursor);
+            .pressed_at(self.cursor.input());
         if let Some(button) = pressed {
             self.audio.play_button_click();
             self.answer_command_prompt(button == 0);

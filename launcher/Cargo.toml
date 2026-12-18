@@ -10,7 +10,7 @@ description = "Downloads, prepares and starts Horizon builds"
 [dependencies]
 horizon-addresses = { path = "../crates/horizon-addresses" }
 # Reads the object members out of the mods' rlibs for the API route's C link (`native_mods/api_route.rs`).
-object = { version = "0.39", default-features = false, features = ["read_core", "archive", "pe", "std"] }
+object = { version = "0.39", default-features = false, features = ["read_core", "archive", "elf", "pe", "std"] }
 # The catalog and mod-owned trait injections share their generation rules.
 # GPUI Fast (longbridge/gpui-fast): Zed's GPUI with retained views and cached scroll layers, under
 # its own name. wgpu renders on Linux, not blade (#3812).
@@ -29,6 +29,10 @@ sha1 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "time", "macros", "net"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "stream"] }
 futures-util = "0.3"
+# A controller drives the launcher (`gamepad.rs`): the gilrs the game reads controllers with, and
+# the channel that hands its presses to the window (already in the lockfile through gpui).
+gilrs = "0.11"
+async-channel = "2"
 httpdate = "1"
 # The mod browser checks Modrinth's SHA-512 before a pack reaches the game folder (browser/download.rs).
 sha2 = "0.10"
@@ -93,6 +97,9 @@ libc = "0.2"
 wgpu = { version = "=30.0.1", default-features = false, features = ["std", "vulkan", "gles"] }
 oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
 futures-lite = "2"
+# Steam's Game Mode: gamescope's monitor and its width, read before GPUI starts (`gamescope`). The
+# x11rb GPUI itself uses.
+x11rb = { version = "0.13", default-features = false, features = ["randr"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
 # Decode Keychain OSStatus errors without matching localized error strings (account.rs).
@@ -129,8 +136,19 @@ syn = "2"
 # NoopTextSystem shapes deterministically (glass_server_dialog.rs's foot tests).
 gpui = { package = "gpui-fast", version = "0.1.13", features = ["test-support"] }
 
+# Same vendored mimalloc as the game workspace (see the root Cargo.toml): the registry
+# 0.1.49 build counts bits without POPCNT under MSVC, and `horizon-threads`' heap-owner
+# report uses the vendored `mi_thread_id` export.
+[patch.crates-io]
+libmimalloc-sys = { path = "../third_party/libmimalloc-sys" }
+
 [profile.release]
 strip = true
+
+# Debug builds keep line tables only: enough for a backtrace to name a file and line, without the
+# type and variable debug info that made the launcher's dev artifacts several times larger.
+[profile.dev]
+debug = "line-tables-only"
 
 # The scenery's pixel loops (blurring a sky, baking the frosted plates) are optimised in debug
 # builds too: unoptimised, one Blur step took 0.7-1 s and one Glass step 70 ms.

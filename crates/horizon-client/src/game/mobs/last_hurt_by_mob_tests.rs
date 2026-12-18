@@ -153,6 +153,15 @@ fn fields(game: &mut Game<'_>, i: usize) -> (Option<Tag>, Option<Tag>) {
     )
 }
 
+/// The saved `last_hurt_by_player` and `last_hurt_by_player_memory_time` of index `i`.
+fn player_fields(game: &mut Game<'_>, i: usize) -> (Option<Tag>, Option<Tag>) {
+    let tag = game.mob_tree_nbt(i);
+    (
+        tag.get("last_hurt_by_player").cloned(),
+        tag.get("last_hurt_by_player_memory_time").cloned(),
+    )
+}
+
 #[test]
 #[ignore = "daily"]
 fn the_saved_hurt_by_mob_follows_the_live_record_only() {
@@ -192,9 +201,48 @@ fn the_saved_hurt_by_mob_follows_the_live_record_only() {
         (None, None),
         "unresolved attacker"
     );
-    // A player: not written (unsupported here).
+    // A player: vanilla's hit sets both records, so both save — the mob
+    // reference is the player's UUID, and the player reference carries the
+    // memory time as it stands.
+    let player = game.acting_player_uuid();
     game.mobs[victim].ai.last_hurt_by = Some(Who::Player);
-    assert_eq!(fields(&mut game, victim), (None, None), "player attacker");
+    game.mobs[victim].ai.last_hurt_by_player_ref = Some(player);
+    game.mobs[victim].ai.last_hurt_by_player = 37;
+    assert_eq!(
+        fields(&mut game, victim),
+        (Some(Tag::IntArray(player.to_vec())), Some(Tag::Int(0))),
+        "player attacker, mob record"
+    );
+    assert_eq!(
+        player_fields(&mut game, victim),
+        (Some(Tag::IntArray(player.to_vec())), Some(Tag::Int(37))),
+        "player attacker, player record"
+    );
+    // The exact credit standing in the game layer (a guest's own UUID) wins
+    // over the single-player reference in both records.
+    let victim_id = game.mobs[victim].id;
+    game.last_hurt_by_player.insert(
+        victim_id,
+        crate::game::combat::PlayerCredit(
+            horizon_client::lan::playerdata::ints_uuid([0, 0, 0, 12345]),
+        ),
+    );
+    assert_eq!(
+        player_fields(&mut game, victim),
+        (
+            Some(Tag::IntArray(vec![0, 0, 0, 12345])),
+            Some(Tag::Int(37))
+        ),
+        "exact credit wins"
+    );
+    assert_eq!(
+        fields(&mut game, victim).0,
+        Some(Tag::IntArray(vec![0, 0, 0, 12345])),
+        "exact credit wins, mob record"
+    );
+    game.last_hurt_by_player.remove(&victim_id);
+    game.mobs[victim].ai.last_hurt_by_player_ref = None;
+    game.mobs[victim].ai.last_hurt_by_player = 0;
     // A dead attacker: nothing.
     game.mobs[victim].ai.last_hurt_by = Some(Who::Mob(a));
     let ai = index(&mut game, A);
@@ -324,4 +372,221 @@ fn a_loaded_hurt_by_mob_naming_the_mob_itself_resolves_and_ends_after_100_ticks(
     let me = index(&mut game, SELF);
     assert_eq!(game.mobs[me].ai.last_hurt_by, None, "101 ticks");
     assert_eq!(fields(&mut game, me), (None, None), "101 ticks");
+}
+
+/// `LivingEntity.readAdditionalSaveData` on a mob summoned with a player's
+/// hurt record and an impulse context: both save back with the vanilla keys,
+/// the loaded memory restores the player's credit until it runs out, and the
+/// impact point outlives it (only the grace time counts down).
+#[test]
+#[ignore = "daily"]
+fn a_loaded_player_hurt_and_impulse_context_save_back() {
+    use horizon_core::geometry::Vec3;
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let player = game.acting_player_uuid();
+    assert!(game.run_command(&format!(
+        "summon pig 8.5 100 12.5 {{NoAI:1b,PersistenceRequired:1b,UUID:[I;24724,0,0,7],\
+         last_hurt_by_player:[I;{},{},{},{}],last_hurt_by_player_memory_time:50,\
+         current_impulse_context_reset_grace_time:9,\
+         current_explosion_impact_pos:[1.5d,80d,-2.5d]}}",
+        player[0], player[1], player[2], player[3]
+    )));
+    let pig = index(&mut game, "00006094-0000-0000-0000-000000000007");
+    let pig_id = game.mobs[pig].id;
+    assert_eq!(
+        game.mobs[pig].impulse_impact_pos,
+        Some(Vec3::new(1.5, 80.0, -2.5))
+    );
+    assert_eq!(
+        player_fields(&mut game, pig),
+        (Some(Tag::IntArray(player.to_vec())), Some(Tag::Int(50))),
+        "read back"
+    );
+    {
+        let tag = game.mob_tree_nbt(pig);
+        let d = |v: f64| Tag::Double(v.to_bits());
+        assert_eq!(
+            tag.get("current_explosion_impact_pos"),
+            Some(&Tag::List(vec![d(1.5), d(80.0), d(-2.5)])),
+            "impact point saved"
+        );
+        assert_eq!(
+            tag.get("current_impulse_context_reset_grace_time"),
+            Some(&Tag::Int(9))
+        );
+    }
+    step(&mut game, 1);
+    let pig = index(&mut game, "00006094-0000-0000-0000-000000000007");
+    assert!(
+        game.last_hurt_by_player.contains_key(&pig_id),
+        "loaded credit restored"
+    );
+    assert_eq!(player_fields(&mut game, pig).1, Some(Tag::Int(49)), "one tick spent");
+    // The memory runs out (one tick at 0 drops the reference, as vanilla's
+    // `baseTick` else branch does): the player keys go and the credit with
+    // them, but the impact point is still saved as loaded.
+    step(&mut game, 50);
+    let pig = index(&mut game, "00006094-0000-0000-0000-000000000007");
+    assert_eq!(player_fields(&mut game, pig), (None, None), "memory spent");
+    assert!(
+        !game.last_hurt_by_player.contains_key(&pig_id),
+        "credit spent"
+    );
+    assert_eq!(
+        game.mob_tree_nbt(pig).get("current_explosion_impact_pos"),
+        Some(&{
+            let d = |v: f64| Tag::Double(v.to_bits());
+            Tag::List(vec![d(1.5), d(80.0), d(-2.5)])
+        }),
+        "impact point outlives the memory"
+    );
+}
+
+/// A player hit the game layer never recorded exact credit for (the mob
+/// layer only saw `Who::Player`): both records save the level's single
+/// player — the identity `singleplayer_uuid` names — not the offline
+/// single-player UUID, which on a migrated or dedicated save names nobody.
+#[test]
+#[ignore = "daily"]
+fn a_player_hit_without_exact_credit_saves_the_levels_player() {
+    use horizon_client::mobs::Who;
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    game.level.player_uuid = Some([9, 9, 9, 9]);
+    let victim = index(&mut game, VICTIM);
+    let victim_id = game.mobs[victim].id;
+    assert!(!game.last_hurt_by_player.contains_key(&victim_id), "no credit");
+    game.mobs[victim].ai.last_hurt_by = Some(Who::Player);
+    game.mobs[victim].ai.last_hurt_by_time = game.mobs[victim].age as i32;
+    game.mobs[victim].ai.last_hurt_by_player_ref = None;
+    game.mobs[victim].ai.last_hurt_by_player = 100;
+    let level_player = Some(Tag::IntArray(vec![9, 9, 9, 9]));
+    assert_eq!(fields(&mut game, victim).0, level_player, "mob record");
+    assert_eq!(
+        player_fields(&mut game, victim),
+        (level_player, Some(Tag::Int(100))),
+        "player record"
+    );
+    // The retained reference outlives an expired credit entry: a guest's hit
+    // keeps the guest's UUID in both records, not the level's single player.
+    game.mobs[victim].ai.last_hurt_by_player_ref = Some([0, 0, 0, 99]);
+    let guest = Some(Tag::IntArray(vec![0, 0, 0, 99]));
+    assert_eq!(fields(&mut game, victim).0, guest, "mob record: retained");
+    assert_eq!(
+        player_fields(&mut game, victim),
+        (guest, Some(Tag::Int(100))),
+        "player record: retained"
+    );
+}
+
+/// A mob loaded already dead: its saved player credit is restored before
+/// death processing reads its killer from the credit map, so being dead at
+/// the first pass does not lose the credit.
+#[test]
+#[ignore = "daily"]
+fn a_dead_loaded_mob_regains_its_player_credit() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let player = game.acting_player_uuid();
+    assert!(game.run_command(&format!(
+        "summon pig 8.5 100 12.5 {{NoAI:1b,PersistenceRequired:1b,Health:0f,UUID:[I;24724,0,0,7],\
+         last_hurt_by_player:[I;{},{},{},{}],last_hurt_by_player_memory_time:50}}",
+        player[0], player[1], player[2], player[3]
+    )));
+    let pig = index(&mut game, "00006094-0000-0000-0000-000000000007");
+    assert!(!game.mobs[pig].alive(), "loaded dead");
+    let pig_id = game.mobs[pig].id;
+    assert!(
+        !game.last_hurt_by_player.contains_key(&pig_id),
+        "no credit before the restore"
+    );
+    game.resolve_last_hurt_by_refs();
+    assert_eq!(
+        game.last_hurt_by_player.get(&pig_id),
+        Some(&crate::game::combat::PlayerCredit(
+            horizon_client::lan::playerdata::ints_uuid(player),
+        )),
+        "dead mob's loaded credit restored"
+    );
+}
+
+/// `NeutralMob.readPersistentAngerSaveData`: a reloaded mob angry at another
+/// mob resumes chasing it — the saved `angry_at` UUID becomes the anger
+/// target and the target — for the generic slice (an iron golem) and for a
+/// bee's own anger alike.
+#[test]
+#[ignore = "daily"]
+fn a_reloaded_neutral_mob_resumes_its_anger_at_a_mob() {
+    use horizon_client::mobs::Who;
+    const GOLEM: &str = "00006094-0000-0000-0000-000000000005";
+    const BEE: &str = "00006094-0000-0000-0000-000000000006";
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let a_index = index(&mut game, A);
+    let a = game.mobs[a_index].id;
+    let b_index = index(&mut game, B);
+    let b = game.mobs[b_index].id;
+    assert!(game.run_command(
+        "summon iron_golem 6.5 100 4.5 {NoAI:0b,PersistenceRequired:1b,UUID:[I;24724,0,0,5],anger_end_time:999999L,angry_at:[I;24724,0,0,2]}"
+    ));
+    assert!(game.run_command(
+        "summon bee 10.5 100 4.5 {PersistenceRequired:1b,UUID:[I;24724,0,0,6],anger_end_time:999999L,angry_at:[I;24724,0,0,3]}"
+    ));
+    let golem = index(&mut game, GOLEM);
+    let bee = index(&mut game, BEE);
+    assert_eq!(
+        game.mobs[golem].extra.angry_at_ref,
+        Some([24724, 0, 0, 2]),
+        "the golem's saved target, unresolved"
+    );
+    assert_eq!(
+        horizon_client::mobs::bee::angry_at_ref(&game.mobs[bee]),
+        Some([24724, 0, 0, 3]),
+        "the bee's saved target, unresolved"
+    );
+    step(&mut game, 1);
+    let golem = index(&mut game, GOLEM);
+    assert_eq!(
+        game.mobs[golem].extra.angry_at,
+        Some(Who::Mob(a)),
+        "the golem is angry at A again"
+    );
+    assert_eq!(game.mobs[golem].extra.angry_at_ref, None, "resolved");
+    assert_eq!(
+        game.mobs[golem].ai.target,
+        Some(Who::Mob(a)),
+        "and chasing it: setTarget at the read"
+    );
+    let bee = index(&mut game, BEE);
+    assert_eq!(
+        horizon_client::mobs::bee::get(&game.mobs[bee]).and_then(|b| b.angry_at),
+        Some(Who::Mob(b)),
+        "the bee is angry at B again"
+    );
+    assert_eq!(
+        horizon_client::mobs::bee::angry_at_ref(&game.mobs[bee]),
+        None,
+        "resolved"
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_mob_saves_an_armor_stand_that_hurt_it() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    const STAND: &str = "00006094-0000-0000-0000-000000000005";
+    assert!(game.run_command(
+        "summon minecraft:armor_stand 4.5 100 8.5 {NoGravity:1b,UUID:[I;24724,0,0,5]}"
+    ));
+    assert!(game.run_command(&format!(
+        "damage {VICTIM} 1 minecraft:hot_floor by {STAND} from {STAND}"
+    )));
+    assert!(game.run_command(&format!(
+        "execute if data entity {VICTIM} {{last_hurt_by_mob:[I;24724,0,0,5]}}"
+    )));
+    assert!(game.run_command(&format!(
+        "execute if data entity {VICTIM} ticks_since_last_hurt_by_mob"
+    )));
 }

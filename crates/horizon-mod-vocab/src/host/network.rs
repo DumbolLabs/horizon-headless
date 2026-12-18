@@ -5,6 +5,15 @@ use crate::*;
 #[horizon_mod_api_macros::host_area]
 pub trait NetworkServerHost {
     /// Side: server.
+    /// The body of a `ClientboundSetPlayerTeamPacket` for `team`, ready for
+    /// `player_send_packet` with the packet name `minecraft:set_player_team`: a mod that shows
+    /// one viewer a team colour (a glow outline only teammates see) builds it here instead of
+    /// encoding the packet's text components and layout itself. Nothing is sent and nothing on the
+    /// server changes. Refuses with `TeamPacketError`: `Client`, `InvalidName` (a name or entry over
+    /// 32 767 characters) and `InvalidText` (a text the boundary refuses).
+    #[access(WorldOnly)]
+    fn team_packet_body(&mut self, team: TeamPacketSpec) -> Result<Vec<u8>, TeamPacketError>;
+    /// Side: server.
     /// Sends `packet` to that player's client as it is (`ServerPlayer.connection.send`), as a
     /// Paper plugin sends a packet through ProtocolLib or PacketEvents: a team, an objective, a
     /// score, a Tab-list entry the server doesn't keep. Only that player gets it, at once, or
@@ -42,6 +51,23 @@ pub trait NetworkClientHost {
     /// nesting limits; rejected text is not added.
     #[access(WorldOnly)]
     fn chat_line(&mut self, line: Text) -> Result<(), TextFormError>;
+    /// Side: client.
+    /// Adds `line` to this client's chat HUD and history under `tag`, scoped to
+    /// the calling mod. If this mod already has a line under `tag` in chat, its
+    /// text is replaced in place (keeping its position, refreshing its fade tick,
+    /// and rewrapping). Otherwise it is added as `chat_line` adds it. Outside a
+    /// mod call it falls back to `chat_line`. Returns an error if the text
+    /// exceeds the boundary's size or nesting limits; rejected text is not added
+    /// or applied.
+    #[access(WorldOnly)]
+    fn chat_line_tagged(&mut self, tag: &str, line: Text) -> Result<(), TextFormError>;
+    /// Side: client.
+    /// Removes the calling mod's lines under `tag` from the HUD and its scrollback,
+    /// returning the number removed (0 if none or outside a mod call). Lines added
+    /// with `chat_line` and other mods' lines are never removed. Replacement and
+    /// removal do not erase earlier receipts from logs or control events.
+    #[access(WorldOnly)]
+    fn chat_remove_tagged(&mut self, tag: &str) -> usize;
     /// Side: client.
     /// A mod's chat line or command (`/` first), sent as `send_chat` sends
     /// it (ClientPacketListener.sendChat / sendCommand), to any server: no

@@ -190,6 +190,7 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
         b("darkMojangStudiosBackground", false),
         b("hideLightningFlashes", false),
         b("hideSplashTexts", false),
+        b("horizonAllowModScreenReplacement", true),
         u("mouseSensitivity", 0.5),
         u("damageTiltStrength", 1.0),
         b("highContrast", false),
@@ -249,7 +250,6 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
         pb("startedCleanly", true),
         n("musicToast", MUSIC_TOAST, 0),
         n("musicFrequency", MUSIC_FREQUENCY, 0),
-        n("horizonBetterGrass", &["auto", "off", "fast", "fancy"], 0),
     ];
     for (name, key, _) in crate::keybinds::MAPPINGS {
         t.push(def(
@@ -387,6 +387,21 @@ impl Spec {
             (Spec::Clouds, V::Int(x)) => (0..3).contains(x).then(|| v.clone()),
             (Spec::AnyStr, V::Str(_)) => Some(v.clone()),
             _ => None,
+        }
+    }
+
+    /// Whether a raw input is inside the option's effective bounds, before
+    /// `validate` snaps it to a step. A value outside them is refused instead
+    /// of silently clamped (e.g. `maxFps` 261 or a negative GUI scale).
+    fn accepts_raw(self, v: &V) -> bool {
+        match (self, v) {
+            (Spec::LazyInt(lo), V::Int(x)) => *x >= lo,
+            (Spec::Scaled(.., lo, hi), V::Double(x)) => double_range(*x, lo, hi).is_some(),
+            (Spec::FrameLimit, V::Int(x)) => (10..=260).contains(x),
+            (Spec::WheelSensitivity, V::Double(x)) => {
+                double_range(*x, log_mouse(-200), log_mouse(100)).is_some()
+            }
+            _ => self.validate(v).is_some(),
         }
     }
 
@@ -672,6 +687,12 @@ impl OptionsFile {
             out.push('\n');
         }
         for (d, v) in TABLE.iter().zip(&self.values) {
+            // Horizon-only options (`horizon*`) stay out of a default file, so
+            // `options.txt` matches vanilla's exactly unless the player changed
+            // one; a non-default value is written (vanilla ignores unknown keys).
+            if d.key.starts_with("horizon") && v == &d.default {
+                continue;
+            }
             let rendered = match (d.kind, v) {
                 (Kind::Option(spec), v) => match spec.encode(v) {
                     Some(s) => s,
@@ -833,7 +854,12 @@ impl OptionsFile {
             }
         };
         self.values[i] = match d.kind {
-            Kind::Option(spec) => spec.validate(&candidate).ok_or_else(refused)?,
+            Kind::Option(spec) => {
+                if !spec.accepts_raw(&candidate) {
+                    return Err(refused());
+                }
+                spec.validate(&candidate).ok_or_else(refused)?
+            }
             _ => candidate,
         };
         Ok(())
@@ -895,6 +921,24 @@ mod control_tests {
                 .contains("unknown option")
         );
     }
+    #[test]
+    fn horizon_only_options_stay_out_of_a_default_file() {
+        let saved = OptionsFile::default().serialize();
+        assert!(!saved.contains("horizonBetterGrass"), "{saved}");
+        // Better Grass lives in horizon-extras.txt now, so the vanilla file
+        // never carries it, whatever value is asked for here.
+        let mut f = OptionsFile::default();
+        f.set_name("horizonBetterGrass", "off");
+        let saved = f.serialize();
+        assert!(!saved.contains("horizonBetterGrass"), "{saved}");
+        assert_eq!(OptionsFile::parse(&saved).name("horizonBetterGrass"), "");
+        assert!(
+            !OptionsFile::parse("horizonBetterGrass:\"off\"\n")
+                .serialize()
+                .contains("horizonBetterGrass")
+        );
+    }
+
     #[test]
     fn preserves_startup_compile_setting_without_adding_an_unset_value() {
         for value in ["120", "0", "not-numeric"] {

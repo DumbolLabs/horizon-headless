@@ -8,6 +8,7 @@
 use crate::{
     blocks::{BlockFacts, Fluid},
     fast_hash::FxHashMap,
+    gfx::{ParticleQuad, ParticleQuads},
     hud::Rect,
     mesher::Vertex,
     world::World,
@@ -37,6 +38,7 @@ mod collide;
 mod explosions;
 pub use explosions::ExplosionParticle;
 mod groups;
+pub mod hooks;
 mod mod_behaviour;
 mod native;
 mod spawn;
@@ -1190,6 +1192,9 @@ pub struct ParticleEngine {
     /// The item particles' sprites (`BreakingItemParticle`'s slime ball, snowball
     /// and cobweb models, resolved for the ground), one per model layer.
     pub item_sprites: HashMap<ParticleType, Vec<String>>,
+    /// The client's loop context, for `client_particle_added`; None on a
+    /// server and in a screen scene, where the hook is never asked.
+    loop_context: Option<horizon_world::native_load_context::LoopContext>,
 }
 /// `ElderGuardianParticle.lifetime`.
 pub const ELDER_GUARDIAN_LIFETIME: i32 = 30;
@@ -1399,6 +1404,7 @@ impl ParticleEngine {
             sounds: Vec::new(),
             made: Default::default(),
             item_sprites: HashMap::new(),
+            loop_context: None,
         };
         engine.reload(root, atlas, translucent);
         engine
@@ -2078,6 +2084,13 @@ impl ParticleEngine {
                 q.controller = Some(Box::new(native::Provided::new(provider, frame as u32)));
             }
             return Some(q);
+        }
+        // `ElderGuardianParticle$Provider`: a model apparition in the
+        // ELDER_GUARDIANS group, not a sprite quad, so it queues like the
+        // curse game event's apparition instead of an ordinary particle.
+        if ty == T::ElderGuardian {
+            self.pending.push(PendingParticle::ElderGuardian);
+            return None;
         }
         let set = self.set_of(ty);
         let mut local = LegacyRandom::new(seed);
@@ -3322,6 +3335,15 @@ impl ParticleEngine {
                 let uo = r.next_float() * 3.0;
                 let vo = r.next_float() * 3.0;
                 q.uv = [(uo + 1.0) / 4.0, vo / 4.0, uo / 4.0, (vo + 1.0) / 4.0];
+                // A supplied RGB tint multiplies the crumb's colour, like the
+                // coloured providers' `o.color`; the default white leaves
+                // ordinary crumbs unchanged, and a colour outside `0.0..=1.0`
+                // (NaN included) is not applied at all.
+                if o.color[..3].iter().all(|c| (0.0..=1.0).contains(c)) {
+                    for i in 0..3 {
+                        q.rgba[i] *= o.color[i];
+                    }
+                }
                 if ty == T::Item {
                     for i in 0..3 {
                         q.velocity[i] = q.velocity[i] * f64::from(0.1f32) + v[i];
@@ -3443,6 +3465,8 @@ impl ParticleEngine {
                 q.size = 0.5;
                 q
             }
+            // Queued as `PendingParticle::ElderGuardian` above.
+            T::ElderGuardian => return None,
             T::Trail => {
                 let (target, duration) = o.trail?;
                 let mut q = Particle::moving(r, ty, p, v);
@@ -4640,12 +4664,42 @@ impl ParticleEngine {
         pixel_focal_length: f32,
         culling_enabled: bool,
         frustum: Option<&crate::gfx::JoinedFrusta>,
-        mut occluded: impl FnMut([f64; 3], [f64; 3]) -> bool,
+        occluded: impl FnMut([f64; 3], [f64; 3]) -> bool,
         light_at: &dyn Fn([i32; 3]) -> u8,
         out: &mut Vec<Vertex>,
     ) {
+        self.render_quads_culled(
+            camera,
+            base,
+            partial,
+            pixel_focal_length,
+            culling_enabled,
+            frustum,
+            occluded,
+            light_at,
+            out,
+            None,
+        );
+    }
+
+    /// [`Self::render_culled`], with `quads` (when given) taking the frame's quads that are not
+    /// additive as records instead of `out` their vertices, for the renderer to expand
+    /// (`Renderer::stage_particle_quads`). `quads.cut` is `out`'s length before: where they go.
+    pub fn render_quads_culled(
+        &self,
+        camera: DVec3,
+        base: Quat,
+        partial: f32,
+        pixel_focal_length: f32,
+        culling_enabled: bool,
+        frustum: Option<&crate::gfx::JoinedFrusta>,
+        mut occluded: impl FnMut([f64; 3], [f64; 3]) -> bool,
+        light_at: &dyn Fn([i32; 3]) -> u8,
+        out: &mut Vec<Vertex>,
+        quads: Option<&mut ParticleQuads>,
+    ) {
         if !culling_enabled {
-            self.render_in_view(camera, base, partial, frustum, light_at, out);
+            self.render_quads_in_view(camera, base, partial, frustum, light_at, out, quads);
             return;
         }
         self.render_inner::<true>(
@@ -4657,6 +4711,7 @@ impl ParticleEngine {
             &mut occluded,
             light_at,
             out,
+            quads,
         );
     }
 
@@ -4690,6 +4745,7 @@ impl ParticleEngine {
         out: &mut Vec<Vertex>,
         additive_guard: &mut Option<MutexGuard<'s, Vec<Vertex>>>,
         additive_cleared: &mut bool,
+        quads: &mut Option<&mut ParticleQuads>,
     ) {
         let partial_f64 = f64::from(partial);
         let mut last_named: Option<(&'s str, Option<(Rect, bool)>)> = None;
@@ -4833,22 +4889,29 @@ impl ParticleEngine {
             let light = particle_light(p, partial, light_cache, light_at);
             let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u32;
             let color = (c(alpha) << 24) | (c(rgb[2]) << 16) | (c(rgb[1]) << 8) | c(rgb[0]);
-            let overlay = if p.additive {
+            let additive = p.additive || blend == Some(ParticleBlend::Additive);
+            let overlay = if additive {
                 crate::gfx::ADDITIVE_PARTICLE_OVERLAY
+            } else if match blend {
+                Some(ParticleBlend::Opaque) => false,
+                Some(ParticleBlend::Translucent) => true,
+                Some(_) | None => sprite_translucent,
+            } {
+                crate::gfx::TRANSLUCENT_PARTICLE_OVERLAY
             } else {
-                let layer = match blend {
-                    Some(ParticleBlend::Opaque) => false,
-                    Some(ParticleBlend::Translucent) => true,
-                    None => sprite_translucent,
-                };
-                if layer {
-                    crate::gfx::TRANSLUCENT_PARTICLE_OVERLAY
-                } else {
-                    0
-                }
+                0
             };
             let layer_hdr = overlay | (u32::from(hdr_tier(p.ty)) << 16);
-            let target: &mut Vec<Vertex> = if p.additive {
+            // A Polytone model's faces have corners of their own, which no record holds: from the
+            // first one on, the frame's quads are vertices again, those recorded so far first, so
+            // the stream keeps its order.
+            if p.model.is_some()
+                && !additive
+                && let Some(records) = quads.take()
+            {
+                records.expand_into(out);
+            }
+            let target: &mut Vec<Vertex> = if additive {
                 additive_guard.get_or_insert_with(|| {
                     let mut guard = self.additive.lock().unwrap_or_else(|e| e.into_inner());
                     if !*additive_cleared {
@@ -4893,6 +4956,12 @@ impl ParticleEngine {
                 }
                 continue;
             }
+            // A quad that is not additive goes to the renderer as a record while it takes them.
+            let mut target = QuadTarget {
+                vertices: target,
+                records: if additive { None } else { quads.as_deref_mut() },
+            };
+            let target = &mut target;
             let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
             let uv = [
                 r.u0 + du * p.uv[0],
@@ -5005,7 +5074,12 @@ impl ParticleEngine {
         occluded: &mut dyn FnMut([f64; 3], [f64; 3]) -> bool,
         light_at: &dyn Fn([i32; 3]) -> u8,
         out: &mut Vec<Vertex>,
+        mut quads: Option<&mut ParticleQuads>,
     ) {
+        if let Some(records) = quads.as_deref_mut() {
+            records.clear();
+            records.cut = out.len() as u32;
+        }
         let live_count = self.len();
         let has_gpu = self.polytone_gpu.iter().any(|store| store.len() > 0);
         if live_count == 0 && !has_gpu {
@@ -5060,6 +5134,7 @@ impl ParticleEngine {
                     out,
                     &mut additive_guard,
                     &mut additive_cleared,
+                    &mut quads,
                 );
             }
             for group in &self.groups {
@@ -5081,6 +5156,7 @@ impl ParticleEngine {
                         out,
                         &mut additive_guard,
                         &mut additive_cleared,
+                        &mut quads,
                     );
                 }
             }
@@ -5200,9 +5276,17 @@ fn particle_light(
     }
 }
 
+/// Where a particle's quads go: its vertices, or records for the renderer to expand.
+struct QuadTarget<'a> {
+    vertices: &'a mut Vec<Vertex>,
+    records: Option<&'a mut ParticleQuads>,
+}
+
+/// One quad with corners `center ± d0` and `center ± d1` ([`ParticleQuad`]): a record where the
+/// target takes them for its layer, its vertices otherwise.
 #[inline(always)]
 fn emit_quad(
-    target: &mut Vec<Vertex>,
+    target: &mut QuadTarget<'_>,
     center: FVec3,
     d0: FVec3,
     d1: FVec3,
@@ -5211,51 +5295,28 @@ fn emit_quad(
     color: u32,
     light: u32,
 ) {
-    let [u0, v0, u1, v1] = uv;
-    let quad = [
-        Vertex {
-            normal: [0; 4],
-            pos: (center + d0).to_array(),
-            uv: [u1, v1],
-            layer,
-            color,
-            light,
-            glint_uv: [0.0, 0.0],
-        },
-        Vertex {
-            normal: [0; 4],
-            pos: (center + d1).to_array(),
-            uv: [u1, v0],
-            layer,
-            color,
-            light,
-            glint_uv: [0.0, 0.0],
-        },
-        Vertex {
-            normal: [0; 4],
-            pos: (center - d0).to_array(),
-            uv: [u0, v0],
-            layer,
-            color,
-            light,
-            glint_uv: [0.0, 0.0],
-        },
-        Vertex {
-            normal: [0; 4],
-            pos: (center - d1).to_array(),
-            uv: [u0, v1],
-            layer,
-            color,
-            light,
-            glint_uv: [0.0, 0.0],
-        },
-    ];
-    target.extend_from_slice(&quad);
+    let quad = ParticleQuad {
+        center: center.to_array(),
+        layer,
+        d0: d0.to_array(),
+        color,
+        d1: d1.to_array(),
+        light,
+        uv,
+    };
+    match target
+        .records
+        .as_deref_mut()
+        .and_then(|records| records.list(layer))
+    {
+        Some(list) => list.push(quad),
+        None => target.vertices.extend_from_slice(&quad.vertices()),
+    }
 }
 
 #[inline]
 fn emit_rotated_quad(
-    target: &mut Vec<Vertex>,
+    target: &mut QuadTarget<'_>,
     center: FVec3,
     rotation: Quat,
     size: f32,

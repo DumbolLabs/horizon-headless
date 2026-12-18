@@ -46,6 +46,9 @@ pub struct State {
     /// `ArmadilloBallUp`: running, its peek timer and whether it saw the
     /// danger around last tick.
     ball_up: bool,
+    /// `ArmadilloBallUp`'s `Behavior.endTimestamp`: started at the mob's age
+    /// plus its 6000-tick duration, so `timedOut` once the age passes it.
+    ball_up_end: i64,
     next_peek: i32,
     danger_was_around: bool,
     /// Whether the PANIC activity was the active one after the last tick.
@@ -67,6 +70,16 @@ pub fn register(m: &mut Mob) {
     let tempt = Tempt::new(1.25, m.kind.food.clone(), false);
     g.add(4, Idle(ArmadilloTempt(tempt)));
     g.add(4, Idle(BabyFollowAdult::default()));
+    // `SetWalkTargetFromLookTarget.create(1.0, 3)` shares the idle movement
+    // RunOne with the plain stroll; ahead of it here, as the goal selector
+    // starts the first goal that may run.
+    g.add(
+        5,
+        Idle(WalkToLookTarget {
+            speed: 1.0,
+            target_block: None,
+        }),
+    );
     g.add(5, Stroll::avoiding_water(1.0));
     g.add(6, LookAtPlayer::new(6.0));
     // ArmadilloAi: the brain's `RandomLookAround`, not the goal of that name.
@@ -411,8 +424,12 @@ pub fn server_ai_step(m: &mut Mob, cx: &mut Cx) {
         roll_out(m, events);
     }
     if m.extra.armadillo.panic_activity && !m.extra.armadillo.ball_up && m.on_ground && !liquid(m) {
-        // ArmadilloBallUp.start.
+        // ArmadilloBallUp.start: `Behavior.tryStart` draws the duration from
+        // the level random even though 6000 cannot vary (`nextInt(1)` still
+        // advances the LCG), and ends it that many ticks on.
+        let _ = cx.level.random().next_int_bound(1);
         m.extra.armadillo.ball_up = true;
+        m.extra.armadillo.ball_up_end = i64::from(m.age) + BALL_UP_DURATION;
         roll_up(m, events);
     }
     if m.extra.armadillo.ball_up {
@@ -424,10 +441,13 @@ pub fn server_ai_step(m: &mut Mob, cx: &mut Cx) {
 fn liquid(m: &Mob) -> bool {
     m.fluids.in_water || m.fluids.in_lava
 }
+/// `ArmadilloBallUp`'s duration, in ticks (`ArmadilloAi`).
+const BALL_UP_DURATION: i64 = 6000;
 /// `ArmadilloBallUp.tickOrStop`.
 fn ball_up_tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
-    if !scared(m) {
-        // canStillUse is false: stop.
+    // `Behavior.tickOrStop` stops on `timedOut` as on a failed `canStillUse`;
+    // `ArmadilloBallUp.stop` rolls out only when it cannot stay rolled up.
+    if !scared(m) || i64::from(m.age) > m.extra.armadillo.ball_up_end {
         m.extra.armadillo.ball_up = false;
         if !can_stay_rolled_up(m) {
             roll_out(m, events);
@@ -469,8 +489,8 @@ fn ball_up_tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
 fn next_peek_timer(m: &mut Mob) -> i32 {
     animation_duration(SCARED) + m.random.next_int_between_inclusive(100, 400).unwrap_or(100)
 }
-/// `level.broadcastEntityEvent(body, 64)`; the sound is the client's
-/// `playLocalSound`, which the server plays for everyone here.
+/// `level.broadcastEntityEvent(body, 64)`. The server plays nothing: each
+/// client plays the peek sound from the event (`peek_sound`).
 fn peek(m: &mut Mob, events: &mut Vec<MobEvent>) {
     entity_event(m, 64);
     let at = [m.position.x, m.position.y, m.position.z];
@@ -479,13 +499,24 @@ fn peek(m: &mut Mob, events: &mut Vec<MobEvent>) {
         event: 64,
         at,
     });
-    events.push(MobEvent::Sound("entity.armadillo.peek", at, 1.0, 1.0));
 }
 /// `Armadillo.handleEntityEvent`: 64 is a peek.
 pub fn entity_event(m: &mut Mob, event: u8) {
     if event == 64 {
         m.extra.armadillo.peek_received = true;
     }
+}
+/// `Armadillo.handleEntityEvent(64)` on a client: `playLocalSound` of
+/// `ARMADILLO_PEEK` at the armadillo, 1.0 and 1.0, not distance-delayed.
+pub fn peek_sound(m: &Mob, event: u8) -> Option<MobEvent> {
+    (event == 64 && m.species() == Species::Armadillo).then(|| {
+        MobEvent::Sound(
+            "entity.armadillo.peek",
+            [m.position.x, m.position.y, m.position.z],
+            1.0,
+            1.0,
+        )
+    })
 }
 
 /// `Armadillo.tick`: the animation states on a client, the ball's head held
@@ -631,6 +662,110 @@ impl Goal for ArmadilloTempt {
         self.0.tick(m, cx);
     }
 }
+/// `SetWalkTargetFromLookTarget.create(speed, 3)` of `ArmadilloAi`'s idle
+/// movement behaviours: walk toward the player being looked at
+/// (`SetEntityLookTargetSometimes(PLAYER, 6.0, 30..60)`) while farther than
+/// 3 blocks from it, at the behaviour's speed. The random look point sits
+/// ~1 block away — inside the close-enough distance — so it draws no walk.
+#[derive(Clone, Debug)]
+struct WalkToLookTarget {
+    speed: f64,
+    /// The block the current walk targets (the player's, refreshed in `tick`
+    /// as in the behaviour, which re-reads the look target every tick).
+    target_block: Option<[i32; 3]>,
+}
+impl WalkToLookTarget {
+    /// Whether the current look target is the selected player's eye (some
+    /// look goal aimed there recently): a random look point, or none, does
+    /// not count — the behaviour walks only to what is being looked at.
+    fn looking_at_player(m: &Mob, cx: &Cx) -> bool {
+        // `cooldown` is the look control's recently-aimed timer (`set_look_at`
+        // refreshes it): an expired look leaves stale coordinates behind, and
+        // only a live one counts.
+        m.ai.look.cooldown > 0
+            && cx.w.selected_player().is_some_and(|p| {
+                let wanted = Vec3::new(
+                    m.ai.look.wanted[0],
+                    m.ai.look.wanted[1],
+                    m.ai.look.wanted[2],
+                );
+                wanted.distance_squared(Vec3::new(p.eye[0], p.eye[1], p.eye[2])) <= 0.25
+            })
+    }
+    fn block_of(at: Vec3) -> [i32; 3] {
+        [
+            at.x.floor() as i32,
+            at.y.floor() as i32,
+            at.z.floor() as i32,
+        ]
+    }
+}
+impl Goal for WalkToLookTarget {
+    goal_clone!();
+    fn flags(&self) -> u8 {
+        MOVE
+    }
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        if !Self::looking_at_player(m, cx) || !m.can_see_player(cx.w, 6.0) {
+            return false;
+        }
+        let Some(at) = cx.w.selected_player().map(|p| p.position) else {
+            return false;
+        };
+        if m.distance_sqr(at) <= 3.0 * 3.0 {
+            return false;
+        }
+        let block = Self::block_of(at);
+        // Within the path's arrival tolerance (block-Manhattan, as the
+        // pathfinder measures it) the path would be just the current node:
+        // starting it would spin in place instead of approaching.
+        let from = Self::block_of(m.position);
+        let manhattan =
+            (block[0] - from[0]).abs() + (block[1] - from[1]).abs() + (block[2] - from[2]).abs();
+        if manhattan <= 3 {
+            return false;
+        }
+        m.ai.pending_path = m.create_path_to(cx.w, block, 3);
+        if m.ai.pending_path.is_some() {
+            self.target_block = Some(block);
+        }
+        m.ai.pending_path.is_some()
+    }
+    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        !m.ai.nav.is_done()
+            && Self::looking_at_player(m, cx)
+            && cx.w.selected_player().is_some_and(|p| {
+                let distance = m.distance_sqr(p.position);
+                distance > 3.0 * 3.0 && distance <= 6.0 * 6.0
+            })
+    }
+    fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
+        let path = m.ai.pending_path.take();
+        m.nav_move_to_path(cx.w, path, self.speed);
+    }
+    fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
+        // The behaviour re-reads the look target every tick: follow the
+        // player to its current block instead of the one at goal start.
+        if !Self::looking_at_player(m, cx) {
+            return;
+        }
+        let Some(at) = cx.w.selected_player().map(|p| p.position) else {
+            return;
+        };
+        let block = Self::block_of(at);
+        if self.target_block != Some(block)
+            && let Some(path) = m.create_path_to(cx.w, block, 3)
+        {
+            m.nav_move_to_path(cx.w, Some(path), self.speed);
+            self.target_block = Some(block);
+        }
+    }
+    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
+        self.target_block = None;
+        m.nav_stop();
+    }
+}
+
 /// The behaviours that do not run while the armadillo is a ball: its
 /// `MoveToTargetSink` and the idle activity's walking and looking.
 #[derive(Clone, Debug)]
@@ -660,6 +795,127 @@ mod tests {
         let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
         m.on_ground = true;
         m
+    }
+
+    /// ArmadilloBallUp's peek sends only entity event 64; the sound is each
+    /// client's `Armadillo.handleEntityEvent` (#20923), so a vanilla server's
+    /// armadillo is heard and a Horizon server's isn't heard twice.
+    #[test]
+    fn a_peek_is_heard_from_the_event_on_the_client() {
+        let mut m = armadillo();
+        m.position = Vec3::new(1.0, 2.0, 3.0);
+        set_state(&mut m, SCARED);
+        let a = &mut m.extra.armadillo;
+        a.ball_up = true;
+        a.danger = 80;
+        a.danger_was_around = true;
+        a.next_peek = 1;
+        let mut events = Vec::new();
+        ball_up_tick(&mut m, &mut events);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, MobEvent::EntityEvent { event: 64, .. })),
+            "the server broadcasts the peek event"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, MobEvent::Sound(s, ..) if *s == "entity.armadillo.peek")),
+            "the server plays no peek sound itself"
+        );
+        let Some(MobEvent::Sound(name, at, volume, pitch)) = peek_sound(&m, 64) else {
+            panic!("event 64 plays the peek sound on the client");
+        };
+        assert_eq!(
+            (name, at, volume, pitch),
+            ("entity.armadillo.peek", [1.0, 2.0, 3.0], 1.0, 1.0)
+        );
+        assert!(peek_sound(&m, 63).is_none(), "only event 64 peeks");
+    }
+
+    /// `ArmadilloBallUp` lasts 6000 ticks (`Behavior.timedOut`): stopped at
+    /// the timeout it rolls out only when it cannot stay rolled up, so a
+    /// threatened armadillo past 6000 ticks that has just lost the ground
+    /// under it (here, water) unrolls instead of staying a ball.
+    #[test]
+    fn a_ball_up_that_times_out_rolls_out_only_when_it_cannot_stay_rolled_up() {
+        let mut m = armadillo();
+        set_state(&mut m, SCARED);
+        m.age = 100;
+        let a = &mut m.extra.armadillo;
+        a.ball_up = true;
+        a.ball_up_end = 100 + BALL_UP_DURATION;
+        a.danger = 80;
+        a.danger_was_around = true;
+        a.next_peek = 400;
+        // At the end tick itself `timedOut` is still false (`now > end`).
+        m.age = 100 + BALL_UP_DURATION as u32;
+        let mut events = Vec::new();
+        ball_up_tick(&mut m, &mut events);
+        assert!(m.extra.armadillo.ball_up, "still running at the end tick");
+        assert_eq!(state(&m), SCARED);
+        // One tick past: stopped, but a ball that can stay rolled up stays a
+        // ball (`ArmadilloBallUp.stop` rolls out only when it cannot).
+        m.age += 1;
+        ball_up_tick(&mut m, &mut events);
+        assert!(!m.extra.armadillo.ball_up, "timed out");
+        assert_eq!(state(&m), SCARED, "able to stay rolled up, still a ball");
+        // Running again past its end while it cannot stay rolled up (in
+        // water): the stop rolls it out.
+        m.extra.armadillo.ball_up = true;
+        m.fluids.in_water = true;
+        ball_up_tick(&mut m, &mut events);
+        assert!(!m.extra.armadillo.ball_up);
+        assert_eq!(state(&m), IDLE, "cannot stay rolled up, so it unrolls");
+    }
+
+    /// `Behavior.tryStart` draws the duration from the level random at every
+    /// start, made even when it cannot vary: `nextInt(6000 + 1 - 6000)` is
+    /// `nextInt(1)`, which still advances the LCG one primitive draw.
+    /// Starting `ArmadilloBallUp` consumes exactly that one draw from the
+    /// level stream (and no other level draw happens on that tick).
+    #[test]
+    #[ignore = "daily"]
+    fn a_started_ball_up_draws_the_duration_from_the_level_random() {
+        use horizon_core::random::RandomSource;
+        let ran = crate::mobs::world::with_test_world(&[], |w, types| {
+            let kind = Arc::new(types.types["minecraft:armadillo"].clone());
+            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            m.on_ground = true;
+            let a = &mut m.extra.armadillo;
+            a.panic_activity = true;
+            a.danger = 80;
+            a.sensor = 5;
+            let mut test_level = crate::health::TestLevel::new(99);
+            let mut expected = test_level.random().clone();
+            let mut events = Vec::new();
+            {
+                let mut level = test_level.level();
+                server_ai_step(
+                    &mut m,
+                    &mut Cx {
+                        w,
+                        level: &mut level,
+                        events: &mut events,
+                    },
+                );
+            }
+            assert!(m.extra.armadillo.ball_up, "the ball-up started");
+            assert_eq!(
+                m.extra.armadillo.ball_up_end,
+                i64::from(m.age) + BALL_UP_DURATION,
+                "6000 ticks on"
+            );
+            // The level stream advanced by exactly the one duration draw.
+            assert_eq!(expected.next_int_bound(1), Ok(0));
+            assert_eq!(
+                test_level.random().next_int(),
+                expected.next_int(),
+                "one primitive level draw consumed at the start"
+            );
+        });
+        assert!(ran, "vanilla data is missing");
     }
 
     /// Spider eyes are armadillo food. Rolled up, the click fails; a brush
@@ -754,6 +1010,136 @@ mod tests {
             }));
         });
         out
+    }
+
+    /// `SetWalkTargetFromLookTarget.create(1.0, 3)`: an armadillo walks
+    /// toward the player it looks at (within 6) while farther than 3 away,
+    /// and stops the approach once within 3.
+    #[test]
+    #[ignore = "daily"]
+    fn an_armadillo_walks_toward_the_player_it_looks_at() {
+        fn build(
+            world: &mut crate::world::World,
+            registry: &horizon_world::registry::BlockRegistry,
+        ) {
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            for cx in -4..4 {
+                for cz in -4..4 {
+                    world
+                        .chunks
+                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                }
+            }
+            for x in -16..16 {
+                for z in -16..16 {
+                    world.set(x, -1, z, stone).unwrap();
+                }
+            }
+        }
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, _| {
+            let mut test_level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let scenario = |player_x: f64| {
+                let mut w = w.clone();
+                w.player = Some(crate::mobs::world::test_player(Vec3::new(
+                    player_x, 0.0, 0.5,
+                )));
+                w
+            };
+            // Player 5 blocks away: the walk starts at 1.0, and stops inside 3.
+            let w = scenario(5.5);
+            let mut m = armadillo();
+            m.position = Vec3::new(0.5, 0.0, 0.5);
+            m.ai.look.wanted = [5.5, 1.62, 0.5];
+            m.ai.look.cooldown = 2;
+            let mut cx = Cx {
+                w: &w,
+                level: &mut test_level.level(),
+                events: &mut events,
+            };
+            let mut goal = WalkToLookTarget {
+                speed: 1.0,
+                target_block: None,
+            };
+            assert!(goal.can_use(&mut m, &mut cx), "a player 5 blocks away");
+            goal.start(&mut m, &mut cx);
+            assert_eq!(m.ai.nav.speed_modifier, 1.0, "walks at 1.0");
+            m.position = Vec3::new(4.5, 0.0, 0.5);
+            assert!(!goal.can_continue(&mut m, &mut cx), "within 3: stop");
+            m.position = Vec3::new(0.5, 0.0, 0.5);
+            assert!(
+                goal.can_continue(&mut m, &mut cx),
+                "still approaching from 5"
+            );
+            // The player sidesteps: the walk re-targets to its new block.
+            let mut w2 = w.clone();
+            w2.player = Some(crate::mobs::world::test_player(Vec3::new(0.5, 0.0, 5.5)));
+            m.ai.look.wanted = [0.5, 1.62, 5.5];
+            m.ai.look.cooldown = 2;
+            let mut cx = Cx {
+                w: &w2,
+                level: &mut test_level.level(),
+                events: &mut events,
+            };
+            goal.tick(&mut m, &mut cx);
+            assert_eq!(
+                m.ai.nav.path.as_ref().map(|path| path.target),
+                Some([0, 0, 5]),
+                "the walk follows the player to its new block"
+            );
+            // Looking at a random point instead: no walk starts, though the
+            // player is visible 5 blocks away.
+            let mut m = armadillo();
+            m.position = Vec3::new(0.5, 0.0, 0.5);
+            m.ai.look.wanted = [1.5, 1.62, 0.5];
+            m.ai.look.cooldown = 2;
+            let mut goal = WalkToLookTarget {
+                speed: 1.0,
+                target_block: None,
+            };
+            assert!(
+                !goal.can_use(&mut m, &mut cx),
+                "the look target is a random point, not the player"
+            );
+            // The look at the player has expired (cooldown 0) though its
+            // stale coordinates still name the player's eye: no walk starts.
+            let mut m = armadillo();
+            m.position = Vec3::new(0.5, 0.0, 0.5);
+            m.ai.look.wanted = [5.5, 1.62, 0.5];
+            m.ai.look.cooldown = 0;
+            let mut cx = Cx {
+                w: &w,
+                level: &mut test_level.level(),
+                events: &mut events,
+            };
+            let mut goal = WalkToLookTarget {
+                speed: 1.0,
+                target_block: None,
+            };
+            assert!(
+                !goal.can_use(&mut m, &mut cx),
+                "the look at the player has expired"
+            );
+            // Within 3 already, or past the look range: no walk starts.
+            for player_x in [2.5, 3.6, 20.5] {
+                let w = scenario(player_x);
+                let mut m = armadillo();
+                m.position = Vec3::new(0.5, 0.0, 0.5);
+                m.ai.look.wanted = [player_x, 1.62, 0.5];
+                m.ai.look.cooldown = 2;
+                let mut cx = Cx {
+                    w: &w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                };
+                let mut goal = WalkToLookTarget {
+                    speed: 1.0,
+                    target_block: None,
+                };
+                assert!(!goal.can_use(&mut m, &mut cx), "player at {player_x}");
+            }
+        });
+        assert!(ran, "vanilla data is missing");
     }
 
     #[test]

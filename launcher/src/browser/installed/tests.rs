@@ -66,6 +66,7 @@ fn project(id: &str, kind: Kind) -> Project {
         kind,
         game_versions: vec![GAME.into()],
         loaders: vec!["minecraft".into()],
+        built_for: None,
         blocked: None,
     }
 }
@@ -119,7 +120,52 @@ fn home(name: &str) -> PathBuf {
     dir
 }
 
+/// Manifest staging does not use predictable names that a planted link can occupy.
+#[cfg(unix)]
+#[test]
+fn manifest_save_does_not_write_through_predictable_part_names() {
+    let home = home("manifest-links");
+    let outside = home.join("outside");
+    fs::write(&outside, b"keep").unwrap();
+    for id in 0..1024 {
+        std::os::unix::fs::symlink(
+            &outside,
+            home.join(format!(".{MANIFEST}.{}-{id}.part", std::process::id())),
+        )
+        .unwrap();
+    }
+
+    Installed::default().save(&home).unwrap();
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+    assert!(home.join(MANIFEST).is_file());
+    fs::remove_dir_all(&home).unwrap();
+}
+
 const NONE: &dyn Fn(&str, f32) = &|_, _| {};
+
+/// A recorded version whose file was deleted is installed again instead of
+/// being reported as already there.
+#[test]
+fn a_missing_file_is_installed_again_at_the_same_version() {
+    let home = home("missing-file");
+    let mut fake = Fake::default();
+    fake.add(project("pack", Kind::ResourcePack));
+    fake.release("pack", "1", &[], b"pack body", false);
+    let pack = fake.project("pack").unwrap();
+    let done = install(&fake, &pack, false, &home, NONE).unwrap();
+    let file = home.join(&done[0].file);
+    assert!(file.is_file());
+    fs::remove_file(&file).unwrap();
+    let again = install(&fake, &pack, false, &home, NONE).unwrap();
+    assert!(file.is_file(), "the deleted file comes back");
+    assert_eq!(again[0].version, done[0].version);
+    // Still there: the second call keeps the file as it is.
+    fs::write(&file, b"the player's own bytes").unwrap();
+    let kept = install(&fake, &pack, false, &home, NONE).unwrap();
+    assert_eq!(kept[0].file, done[0].file);
+    assert_eq!(fs::read(&file).unwrap(), b"the player's own bytes");
+    fs::remove_dir_all(&home).unwrap();
+}
 
 #[test]
 fn installs_with_dependencies_then_updates_and_removes() {
@@ -143,16 +189,21 @@ fn installs_with_dependencies_then_updates_and_removes() {
         fs::read(home.join("resourcepacks/addon-1.zip")).unwrap(),
         b"addon pack"
     );
-    assert_eq!(Installed::load(&home).entries.len(), 2);
+    assert_eq!(Installed::load(&home).unwrap().entries.len(), 2);
 
-    // Installing again with nothing new downloads nothing.
+    // A dependency whose file went missing is fetched again; one still there
+    // is left alone (checked by the test above).
     fs::remove_file(home.join("resourcepacks/base-1.zip")).unwrap();
     install(&fake, &addon, false, &home, NONE).unwrap();
-    assert!(!home.join("resourcepacks/base-1.zip").exists());
+    assert!(home.join("resourcepacks/base-1.zip").is_file());
 
     // An update replaces the old file.
     fake.release("addon", "2", &["base"], b"addon pack v2", false);
-    let entry = Installed::load(&home).lookup("addon").cloned().unwrap();
+    let entry = Installed::load(&home)
+        .unwrap()
+        .lookup("addon")
+        .cloned()
+        .unwrap();
     assert_eq!(update_for(&fake, &entry).unwrap().unwrap().number, "2");
     install(&fake, &addon, false, &home, NONE).unwrap();
     assert!(!home.join("resourcepacks/addon-1.zip").exists());
@@ -161,6 +212,7 @@ fn installs_with_dependencies_then_updates_and_removes() {
         b"addon pack v2"
     );
     let entry = Installed::load(&home)
+        .unwrap()
         .lookup("addon-slug")
         .cloned()
         .unwrap();
@@ -171,7 +223,7 @@ fn installs_with_dependencies_then_updates_and_removes() {
     assert_eq!(removed.project, "addon");
     assert!(!home.join("resourcepacks/addon-2.zip").exists());
     assert!(remove(&home, "addon").is_err());
-    assert_eq!(Installed::load(&home).entries.len(), 1);
+    assert_eq!(Installed::load(&home).unwrap().entries.len(), 1);
     fs::remove_dir_all(&home).unwrap();
 }
 
@@ -340,7 +392,7 @@ fn nothing_is_installed_when_a_check_fails() {
         !home.join("resourcepacks").exists()
             || fs::read_dir(home.join("resourcepacks")).unwrap().count() == 0
     );
-    assert!(Installed::load(&home).entries.is_empty());
+    assert!(Installed::load(&home).unwrap().entries.is_empty());
 
     // The player's own file of the same name is never replaced.
     fs::create_dir_all(home.join("resourcepacks")).unwrap();
@@ -405,7 +457,10 @@ fn a_source_name_with_a_colon_is_saved_and_recorded_under_a_plain_name() {
     let done = install(&fake, &fake.project("tools").unwrap(), false, &home, NONE).unwrap();
     assert_eq!(done[0].file, "resourcepacks/Tools- -Extra---1.zip");
     assert_eq!(fs::read(home.join(&done[0].file)).unwrap(), b"pack");
-    assert_eq!(Installed::load(&home).entries[0].file, done[0].file);
+    assert_eq!(
+        Installed::load(&home).unwrap().entries[0].file,
+        done[0].file
+    );
     fs::remove_dir_all(&home).unwrap();
 }
 
@@ -600,7 +655,7 @@ fn a_hyphenated_id_that_another_installed_mod_has_is_refused() {
         "mod.a_b:true
 "
     );
-    assert!(Installed::load(&home).entries.is_empty());
+    assert!(Installed::load(&home).unwrap().entries.is_empty());
     fs::remove_dir_all(&home).unwrap();
 }
 
@@ -671,7 +726,7 @@ fn a_refused_install_installs_none_of_its_dependencies() {
         "mod.a_b:true
 "
     );
-    assert!(Installed::load(&home).entries.is_empty());
+    assert!(Installed::load(&home).unwrap().entries.is_empty());
     fs::remove_dir_all(&home).unwrap();
 }
 
@@ -691,7 +746,7 @@ fn shader_packs_older_launchers_installed_are_left_alone() {
         entry("resource-pack", "resourcepacks/faithful-1.zip"),
     ]});
     fs::write(home.join("mod-browser.json"), manifest.to_string()).unwrap();
-    let installed = Installed::load(&home);
+    let installed = Installed::load(&home).unwrap();
     assert_eq!(installed.entries.len(), 1);
     assert_eq!(installed.entries[0].kind, Kind::ResourcePack);
     installed.save(&home).unwrap();
@@ -756,6 +811,7 @@ fn data_packs_go_into_a_world_when_something_in_them_runs() {
     assert!(world.join("datapacks/tools-2.0.zip").is_file());
     // Nothing of it in the browser's own list.
     assert!(Installed::load(world.parent().unwrap().parent().unwrap())
+        .unwrap()
         .entries
         .is_empty());
     let again = install_datapack(&fake, &tools, false, &world, off).unwrap();
@@ -794,10 +850,477 @@ fn data_packs_go_into_a_world_when_something_in_them_runs() {
     fake.release("bad", "1", &[], &runs, true);
     let bad = fake.project("bad").unwrap();
     assert!(install_datapack(&fake, &bad, false, &world, off).is_err());
+    // A combined version (mod jar primary, data-pack zip beside it)
+    // installs the zip, not the jar.
+    let mut combined = project("combined", Kind::Mod);
+    combined.loaders = vec!["datapack".into(), "fabric".into()];
+    fake.add(combined);
+    fake.release("combined", "1", &[], &runs, false);
+    let jar_url = "https://cdn.modrinth.com/data/combined/versions/1/combined-1.jar";
+    let jar_bytes = b"jar-bytes".to_vec();
+    fake.bytes
+        .lock()
+        .unwrap()
+        .insert(jar_url.into(), jar_bytes.clone());
+    {
+        use sha2::Digest;
+        let mut versions = fake.versions.lock().unwrap();
+        let files = &mut versions.get_mut("combined").unwrap()[0].files;
+        files[0].primary = false;
+        files.push(FileRef {
+            url: jar_url.into(),
+            name: "combined-1.jar".into(),
+            size: jar_bytes.len() as u64,
+            sha512: Some(
+                sha2::Sha512::digest(&jar_bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+            ),
+            sha256: None,
+            sha1: None,
+            primary: true,
+        });
+    }
+    let combined = fake.project("combined").unwrap();
+    let done = install_datapack(&fake, &combined, false, &world, off).unwrap();
+    assert_eq!(done.pack.file, "combined-1.zip");
+    assert!(world.join("datapacks/combined-1.zip").is_file());
+    assert!(!world.join("datapacks/combined-1.jar").exists());
     let names: Vec<String> = fs::read_dir(world.join("datapacks"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names.len(), 4, "{names:?}");
+    assert_eq!(names.len(), 5, "{names:?}");
     fs::remove_dir_all(world.parent().unwrap().parent().unwrap()).unwrap();
+}
+
+fn upgrade(home: &Path, same_name: bool) -> (Fake, Project, Entry) {
+    let mut fake = Fake::default();
+    let pack = project("pack", Kind::ResourcePack);
+    fake.add(pack.clone());
+    fake.release("pack", "1", &[], b"working", false);
+    let old = install(&fake, &pack, false, home, NONE).unwrap().remove(0);
+    fake.release("pack", "2", &[], b"replacement", false);
+    if same_name {
+        fake.name_newest("pack", "pack-1.zip");
+    }
+    (fake, pack, old)
+}
+
+#[test]
+fn failed_publication_or_replacement_restores_the_previous_install_and_allows_retry() {
+    for same in [true, false] {
+        for fault in ["save", "replace"] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            let (fake, pack, old) = upgrade(home, same);
+            let before = fs::read(home.join(MANIFEST)).unwrap();
+            transaction::FAULT.set(Some(fault));
+            assert!(install(&fake, &pack, false, home, NONE).is_err());
+            assert_eq!(fs::read(home.join(&old.file)).unwrap(), b"working");
+            assert!(!home.join("resourcepacks/pack-2.zip").exists());
+            assert_eq!(fs::read(home.join(MANIFEST)).unwrap(), before);
+            let new = install(&fake, &pack, false, home, NONE).unwrap().remove(0);
+            assert_eq!(fs::read(home.join(&new.file)).unwrap(), b"replacement");
+            assert_eq!(Installed::load(home).unwrap().entries, [new]);
+            assert_eq!(fs::read_dir(home.join("resourcepacks")).unwrap().count(), 1);
+        }
+    }
+}
+
+#[test]
+fn interrupted_update_recovers_according_to_manifest_publication() {
+    for same in [true, false] {
+        for fault in ["crash", "cleanup"] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            let (fake, pack, old) = upgrade(home, same);
+            transaction::FAULT.set(Some(fault));
+            assert!(std::panic::catch_unwind(|| install(&fake, &pack, false, home, NONE)).is_err());
+            recover_pending(home).unwrap();
+            let entries = Installed::load(home).unwrap().entries;
+            assert_eq!(entries.len(), 1);
+            if fault == "crash" {
+                assert_eq!(entries, [old]);
+                assert_eq!(fs::read(home.join(&entries[0].file)).unwrap(), b"working");
+            } else {
+                assert_eq!(entries[0].number, "2");
+                assert_eq!(
+                    fs::read(home.join(&entries[0].file)).unwrap(),
+                    b"replacement"
+                );
+            }
+            assert_eq!(fs::read_dir(home.join("resourcepacks")).unwrap().count(), 1);
+        }
+    }
+}
+
+#[test]
+fn rollback_never_overwrites_a_file_added_during_an_interruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let (fake, pack, old) = upgrade(home, false);
+    transaction::FAULT.set(Some("crash"));
+    assert!(std::panic::catch_unwind(|| install(&fake, &pack, false, home, NONE)).is_err());
+    let path = home.join(&old.file);
+    fs::write(&path, b"mine").unwrap();
+    assert!(Installed::load(home).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"mine");
+    fs::rename(&path, home.join("mine.zip")).unwrap();
+    assert_eq!(Installed::load(home).unwrap().entries, [old]);
+    assert_eq!(fs::read(path).unwrap(), b"working");
+}
+
+#[test]
+fn rollback_restored_before_detach_is_recognised_on_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let (fake, pack, old) = upgrade(home, true);
+    transaction::FAULT.set(Some("crash"));
+    assert!(std::panic::catch_unwind(|| install(&fake, &pack, false, home, NONE)).is_err());
+    // A first rollback that restored the backup and died before detaching
+    // the journal: the replacement was moved away and old-0 put back, but
+    // pending (journal + unpublished manifest) is still there.
+    let target = home.join(&old.file);
+    fs::remove_file(&target).unwrap();
+    let pending = home.join(transaction::PENDING);
+    fs::rename(pending.join("old-0"), &target).unwrap();
+    assert_eq!(Installed::load(home).unwrap().entries, [old]);
+    assert_eq!(fs::read(&target).unwrap(), b"working");
+    assert!(!pending.exists());
+}
+
+#[test]
+fn moves_never_replace_what_arrived_late() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("from");
+    let to = dir.path().join("to");
+    fs::write(&from, b"new").unwrap();
+    fs::write(&to, b"mine").unwrap();
+    let e = transaction::move_new(&from, &to).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&to).unwrap(), b"mine");
+    assert_eq!(fs::read(&from).unwrap(), b"new");
+    fs::remove_file(&to).unwrap();
+    transaction::move_new(&from, &to).unwrap();
+    assert_eq!(fs::read(&to).unwrap(), b"new");
+    assert!(!from.exists());
+    // Directories claim the same way.
+    let from_dir = dir.path().join("from-dir");
+    let to_dir = dir.path().join("to-dir");
+    fs::create_dir_all(from_dir.join("sub")).unwrap();
+    fs::write(from_dir.join("sub/file"), b"payload").unwrap();
+    fs::create_dir_all(&to_dir).unwrap();
+    fs::write(to_dir.join("mine"), b"mine").unwrap();
+    assert!(transaction::move_new(&from_dir, &to_dir).is_err());
+    assert_eq!(fs::read(to_dir.join("mine")).unwrap(), b"mine");
+    assert!(from_dir.join("sub/file").is_file());
+    fs::remove_dir_all(&to_dir).unwrap();
+    transaction::move_new(&from_dir, &to_dir).unwrap();
+    assert_eq!(fs::read(to_dir.join("sub/file")).unwrap(), b"payload");
+}
+
+#[cfg(unix)]
+#[test]
+fn claim_move_cleans_up_destination_when_source_cannot_be_removed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ro = dir.path().join("readonly");
+    let dst = dir.path().join("writable");
+    fs::create_dir_all(&ro).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+
+    let file_from = ro.join("file.txt");
+    let file_to = dst.join("file.txt");
+    fs::write(&file_from, b"keep").unwrap();
+
+    let dir_from = ro.join("folder");
+    let dir_to = dst.join("folder");
+    fs::create_dir_all(dir_from.join("sub")).unwrap();
+    fs::write(dir_from.join("sub/data"), b"nested").unwrap();
+
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(ro.join("probe"), "").is_ok() {
+        eprintln!("skipped: permissions don't stop this user (root?)");
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+
+    let file_err = transaction::claim_move(&file_from, &file_to);
+    let dir_err = transaction::claim_move(&dir_from, &dir_to);
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        file_err.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(
+        !file_to.exists(),
+        "failed claim_move must not leave destination file"
+    );
+    assert_eq!(fs::read(&file_from).unwrap(), b"keep");
+
+    assert_eq!(
+        dir_err.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(
+        !dir_to.exists(),
+        "failed claim_move must not leave destination dir"
+    );
+    assert_eq!(fs::read(dir_from.join("sub/data")).unwrap(), b"nested");
+}
+
+#[test]
+fn recovery_reclaims_abandoned_staging_and_detached_journals() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let dead = home.join("mod-browser/downloads/.tmp-dead");
+    fs::create_dir_all(&dead).unwrap();
+    fs::write(dead.join("payload"), b"abandoned").unwrap();
+    let discarded = home.join("mod-browser/discarded/old-0");
+    fs::create_dir_all(&discarded).unwrap();
+    fs::write(discarded.join("backup"), b"abandoned").unwrap();
+    let stage = staging(home).unwrap();
+    fs::write(stage.path().join("payload"), b"live").unwrap();
+    assert!(Installed::load(home).unwrap().entries.is_empty());
+    assert!(!dead.exists());
+    assert!(!home.join("mod-browser/discarded").exists());
+    assert_eq!(fs::read(stage.path().join("payload")).unwrap(), b"live");
+}
+
+#[cfg(unix)]
+#[test]
+fn committed_cleanup_failure_does_not_block_loading() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let (_, _, old) = upgrade(home, false);
+    let browser = home.join("mod-browser");
+    let pending = browser.join("pending");
+    fs::create_dir_all(&pending).unwrap();
+    fs::write(
+        pending.join("moves.json"),
+        r#"[{"old":null,"new":null,"digest":null}]"#,
+    )
+    .unwrap();
+    // No manifest in pending: the install committed, only cleanup remains.
+    // Make the detach rename fail.
+    fs::set_permissions(&browser, fs::Permissions::from_mode(0o555)).unwrap();
+    let loaded = Installed::load(home);
+    fs::set_permissions(&browser, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(loaded.unwrap().entries, [old]);
+    assert!(pending.exists(), "the detach is retried, not lost");
+    assert!(Installed::load(home).is_ok());
+    assert!(!pending.exists());
+}
+
+#[test]
+fn failed_removal_keeps_the_entry_and_never_deletes_a_directory_in_place_of_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let (_, _, old) = upgrade(home, false);
+    let path = home.join(&old.file);
+    transaction::FAULT.set(Some("save"));
+    assert!(remove(home, "pack").is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"working");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("mine"), b"mine").unwrap();
+    assert!(remove(home, "pack").is_err());
+    assert_eq!(Installed::load(home).unwrap().entries, [old]);
+    assert_eq!(fs::read(path.join("mine")).unwrap(), b"mine");
+}
+
+#[test]
+fn only_a_missing_manifest_allows_starting_from_an_empty_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    assert!(Installed::load(home).unwrap().entries.is_empty());
+    let (fake, pack, old) = upgrade(home, false);
+    let manifest = home.join(MANIFEST);
+    for bad in ["{", r#"{"entries":[{}]}"#, "null"] {
+        fs::write(&manifest, bad).unwrap();
+        assert!(Installed::load(home).is_err());
+        assert!(install(&fake, &pack, false, home, NONE).is_err());
+        assert!(remove(home, "pack").is_err());
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), bad);
+    }
+    fs::remove_file(&manifest).unwrap();
+    fs::create_dir(&manifest).unwrap();
+    assert!(Installed::load(home).is_err());
+    assert!(install(&fake, &pack, false, home, NONE).is_err());
+    assert!(remove(home, "pack").is_err());
+    assert!(manifest.is_dir());
+    assert_eq!(fs::read(home.join(old.file)).unwrap(), b"working");
+}
+
+#[test]
+fn failed_port_removal_restores_the_folder_and_enabled_list_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let (fake, _) = hyphenated_mod();
+    let entries = install(&fake, &fake.project("ab").unwrap(), false, home, NONE).unwrap();
+    let package = home.join("horizon-mods/a_b/horizon-mod.toml");
+    let before = fs::read(&package).unwrap();
+    transaction::FAULT.set(Some("save"));
+    assert!(remove(home, "ab").is_err());
+    assert_eq!(fs::read(package).unwrap(), before);
+    assert_eq!(
+        fs::read_to_string(home.join("horizon-mods.txt")).unwrap(),
+        "mod.a_b:true\n"
+    );
+    assert_eq!(Installed::load(home).unwrap().entries, entries);
+}
+
+#[test]
+fn a_damaged_cached_port_cannot_replace_a_working_mod() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let (fake, jar) = hyphenated_mod();
+    let project = fake.project("ab").unwrap();
+    let entries = install(&fake, &project, false, home, NONE).unwrap();
+    let path = home.join("horizon-mods/a_b/horizon-mod.toml");
+    let before = fs::read(&path).unwrap();
+    let hash = format!("{:x}", sha2::Sha512::digest(&jar));
+    let cache = home.join("mod-browser/checks-1").join(&hash[..40]);
+    fs::write(cache.join("carry/horizon-mod.toml"), "broken").unwrap();
+    fake.release("ab", "2", &[], &jar, false);
+    assert!(install(&fake, &project, false, home, NONE).is_err());
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(Installed::load(home).unwrap().entries, entries);
+}
+
+#[test]
+fn tampered_or_oversized_journal_is_refused_without_touching_outside_files() {
+    let outer = tempfile::tempdir().unwrap();
+    let home = outer.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let outside = outer.path().join("escape.txt");
+    fs::write(&outside, b"keep").unwrap();
+
+    let pending = home.join(transaction::PENDING);
+    fs::create_dir_all(&pending).unwrap();
+    fs::write(pending.join(MANIFEST), r#"{"entries":[]}"#).unwrap();
+
+    // Oversized journal is rejected before parsing.
+    let huge = vec![b' '; 70 * 1024];
+    fs::write(pending.join("moves.json"), &huge).unwrap();
+    assert!(Installed::load(&home).is_err());
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+
+    // Path-escaping journal entry is rejected before any move runs, even when paired
+    // with an otherwise valid entry.
+    fs::create_dir_all(home.join("resourcepacks")).unwrap();
+    fs::write(home.join("resourcepacks/pack-1.zip"), b"existing").unwrap();
+    fs::write(pending.join("old-0"), b"tampered").unwrap();
+    fs::write(
+        pending.join("moves.json"),
+        serde_json::json!([
+            {
+                "old": "../escape.txt",
+                "new": null,
+                "digest": null,
+                "old_digest": null
+            },
+            {
+                "old": null,
+                "new": "resourcepacks/pack-1.zip",
+                "digest": format!("{:x}", sha2::Sha256::digest(b"existing")),
+                "old_digest": null
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    assert!(Installed::load(&home).is_err());
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+    assert_eq!(
+        fs::read(home.join("resourcepacks/pack-1.zip")).unwrap(),
+        b"existing"
+    );
+}
+
+#[test]
+fn removing_last_jar_owner_deletes_cached_jar_while_shared_owner_keeps_it() {
+    use horizon_platform::mod_package::{manifest::JarRef, Package};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::create_dir_all(home.join("horizon-mods")).unwrap();
+    let cache = home.join("jars");
+    fs::create_dir_all(&cache).unwrap();
+
+    let shared = JarRef::new("shared_orig".into(), "1.0".into(), "a".repeat(128)).unwrap();
+    let only_alpha = JarRef::new("alpha_orig".into(), "1.0".into(), "b".repeat(128)).unwrap();
+    let unrelated = JarRef::new("other_orig".into(), "1.0".into(), "c".repeat(128)).unwrap();
+    for jar in [&shared, &only_alpha, &unrelated] {
+        fs::write(jar.cache_path(&cache), b"cached-jar").unwrap();
+    }
+
+    let write_mod = |id: &str, jars: &[&JarRef]| {
+        let mut manifest = format!(
+            "id = '{id}'\nname = '{id}'\nversion = '1.0.0'\napi = '0.2'\ncapabilities = ['registries']\n"
+        );
+        for jar in jars {
+            manifest.push_str(&format!(
+                "[[jar]]\nid = '{}'\nversion = '{}'\nsha512 = '{}'\n",
+                jar.id(),
+                jar.version(),
+                jar.sha512()
+            ));
+        }
+        let bytes = Package::write_files(&manifest, &[]).unwrap();
+        fs::write(home.join(format!("horizon-mods/{id}.hmod")), bytes).unwrap();
+    };
+    write_mod("alpha", &[&shared, &only_alpha]);
+    write_mod("beta", &[&shared]);
+
+    let entry = |id: &str| Entry {
+        source: SourceId::Horizon,
+        project: id.into(),
+        slug: id.into(),
+        title: id.into(),
+        kind: Kind::Mod,
+        version: "1.0.0".into(),
+        number: "1.0.0".into(),
+        file: format!("horizon-mods/{id}.hmod"),
+        checksum: String::new(),
+        page: String::new(),
+        dependency: false,
+        verdict: None,
+        skipped: Vec::new(),
+        namespaces: Vec::new(),
+    };
+    Installed {
+        entries: vec![entry("alpha"), entry("beta")],
+    }
+    .save(home)
+    .unwrap();
+
+    remove(home, "alpha").unwrap();
+    assert!(
+        !only_alpha.cache_path(&cache).exists(),
+        "jar owned only by removed mod must be deleted"
+    );
+    assert!(
+        shared.cache_path(&cache).exists(),
+        "jar still listed by beta must be kept"
+    );
+    assert!(
+        unrelated.cache_path(&cache).exists(),
+        "unrelated cached jar must not be touched"
+    );
+
+    remove(home, "beta").unwrap();
+    assert!(
+        !shared.cache_path(&cache).exists(),
+        "jar must be deleted once its last owner is removed"
+    );
+    assert!(
+        unrelated.cache_path(&cache).exists(),
+        "unrelated cached jar must still be untouched"
+    );
 }

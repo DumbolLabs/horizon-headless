@@ -37,6 +37,39 @@ pub fn native_entity_move(
     mod_api::dispatch_entity_move(&reader.context(), entity, kind, cause, delta, canceled);
 }
 
+/// The `player_move_check` hook's target: the generated dispatch, with the loop's own reader as
+/// the context. `allow` is set when a mod lets the move the named check refused stand.
+pub fn native_player_move_check(
+    context: &LoopContext,
+    player: u128,
+    name: &str,
+    reason: mod_api::MoveFail,
+    allow: &mut bool,
+) {
+    let reader = horizon_client_render::api_context::LoopReader(context);
+    mod_api::dispatch_player_move_check(&reader.context(), player, name, reason, allow);
+}
+
+/// Whether a mod lets the player's move stand though the server's `reason` check refused it
+/// (`player_move_check`). Only asked on the server's own tick and only while a mod listens: with
+/// none it costs one branch and the check stands.
+#[inline]
+pub fn move_check_allowed(
+    context: &LoopContext,
+    player: u128,
+    name: &str,
+    reason: mod_api::MoveFail,
+) -> bool {
+    if context.side() != LoopSide::Server
+        || !mod_api::__private::listened(mod_api::HookId::PlayerMoveCheck)
+    {
+        return false;
+    }
+    let mut allow = false;
+    native_player_move_check(context, player, name, reason, &mut allow);
+    allow
+}
+
 /// The cause the mod API names for a `MoverType` (`entity_move` of arismoko/horizon#2414):
 /// vanilla's five mover names, one for one.
 fn cause_of(cause: MoverType) -> MoveCause {
@@ -46,6 +79,19 @@ fn cause_of(cause: MoverType) -> MoveCause {
         MoverType::Piston => MoveCause::Piston,
         MoverType::ShulkerBox => MoveCause::ShulkerBox,
         MoverType::Shulker => MoveCause::Shulker,
+    }
+}
+
+/// The `MoverType` a mod API [`MoveCause`] names: [`cause_of`]'s inverse,
+/// or `None` for a cause this build does not know.
+pub fn mover_of(cause: MoveCause) -> Option<MoverType> {
+    match cause {
+        MoveCause::SelfMovement => Some(MoverType::SelfMovement),
+        MoveCause::Player => Some(MoverType::Player),
+        MoveCause::Piston => Some(MoverType::Piston),
+        MoveCause::ShulkerBox => Some(MoverType::ShulkerBox),
+        MoveCause::Shulker => Some(MoverType::Shulker),
+        _ => None,
     }
 }
 
@@ -234,3 +280,21 @@ pub use collide::{
     scene as scene_resolve, scene_in_border_with as scene_resolve_in_border_with,
     scene_with_context as scene_resolve_with_context,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mover_of_inverts_cause_of() {
+        for mover in [
+            MoverType::SelfMovement,
+            MoverType::Player,
+            MoverType::Piston,
+            MoverType::ShulkerBox,
+            MoverType::Shulker,
+        ] {
+            assert_eq!(mover_of(cause_of(mover)), Some(mover));
+        }
+    }
+}

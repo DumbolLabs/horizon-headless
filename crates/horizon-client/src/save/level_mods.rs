@@ -6,9 +6,9 @@
 //! saved with (`ContentModList`, the same `{ModId, ModVersion}` compounds as
 //! `fml.LoadingModList`), the namespaces of the mod block states registered when it was saved
 //! (`BlockNamespaces`), and the game commit that last saved it (`LastSavedCommit`). Before a world
-//! opens, [`missing`] names each saved mod that is no longer loaded and each saved block namespace
-//! that nothing registers now: opening the world anyway turns those blocks into air, with what
-//! they hold, for good.
+//! opens, [`problems`] names each saved mod that is no longer loaded or is loaded at another
+//! version, and each saved block namespace that nothing registers now: opening the world with a
+//! mod missing turns those blocks into air, with what they hold, for good.
 use super::{Level, Tag, compound_or_empty, put, string, text};
 use std::{
     path::{Path, PathBuf},
@@ -82,17 +82,42 @@ pub(super) fn list(mods: &[ModRecord]) -> Tag {
 /// of `fml` (left as it is while the loaded mods aren't known), and Horizon's records into its
 /// `horizon` compound.
 pub(super) fn write(data: &mut Tag) {
+    let had_saved_list = saved(data).is_some();
     if let Some(mods) = loaded() {
         write_list(data, &mods);
     }
-    write_horizon(data);
+    write_horizon(data, had_saved_list);
 }
 
-/// `write` with the list given.
+/// `write` with the list given. An empty list is omitted so unmodded saves do not
+/// add an empty `fml.LoadingModList` tag that vanilla never writes.
 fn write_list(data: &mut Tag, mods: &[ModRecord]) {
+    if mods.is_empty() {
+        if let Tag::Compound(root) = data
+            && let Some(Tag::Compound(fml)) = root.get_mut(&"fml".into())
+        {
+            fml.remove(&"LoadingModList".into());
+            if fml.is_empty() {
+                root.remove(&"fml".into());
+            }
+        }
+        return;
+    }
     let mut fml = compound_or_empty(data.get("fml").cloned());
     put(&mut fml, "LoadingModList", list(mods));
     put(data, "fml", fml);
+}
+
+/// Whether `saved` and `current` name different versions: parsed when both parse, else
+/// compared as written.
+fn version_differs(saved: &str, current: &str) -> bool {
+    match (
+        horizon_mod_package::dependencies::parse_version(saved),
+        horizon_mod_package::dependencies::parse_version(current),
+    ) {
+        (Ok(saved), Ok(current)) => saved != current,
+        _ => saved != current,
+    }
 }
 
 /// The saved mods that differ from `loaded`, NeoForge's `ModMismatchEvent`: one saved with another
@@ -109,15 +134,8 @@ pub(super) fn mismatches<'a>(
                 return None;
             }
             let current = loaded.iter().find(|m| m.id == saved.id);
-            let differs = current.is_none_or(|current| {
-                match (
-                    horizon_mod_package::dependencies::parse_version(&saved.version),
-                    horizon_mod_package::dependencies::parse_version(&current.version),
-                ) {
-                    (Ok(saved), Ok(current)) => saved != current,
-                    _ => saved.version != current.version,
-                }
-            });
+            let differs =
+                current.is_none_or(|current| version_differs(&saved.version, &current.version));
             differs.then(|| mod_api::ModMismatch {
                 mod_id: saved.id.clone(),
                 saved_version: saved.version.clone(),
@@ -243,29 +261,65 @@ pub fn horizon_records(root: &Tag) -> HorizonRecords {
 /// content mods and block namespaces once startup said them (left as they are before), and this
 /// build's commit (removed when the build does not know it, so the marker never names an
 /// earlier build than the last one to save).
-fn write_horizon(root: &mut Tag) {
-    write_with(
+fn write_horizon(root: &mut Tag, had_saved_list: bool) {
+    write_with_preserved(
         root,
         content_mods().as_deref(),
         block_namespaces().as_deref(),
         build_commit(),
+        had_saved_list,
     );
 }
 
-/// `write` with what it records given.
+/// `write` with what it records given. Empty lists and absent commits are omitted,
+/// and the `horizon` root compound itself is omitted when nothing remains in it.
+#[cfg(test)]
 fn write_with(
     root: &mut Tag,
     content: Option<&[ModRecord]>,
     namespaces: Option<&[String]>,
     commit: Option<&str>,
 ) {
+    let had_saved_list = saved(root).is_some();
+    write_with_preserved(root, content, namespaces, commit, had_saved_list);
+}
+
+/// `write_with` carrying whether `root` already had a saved mod list before `write_list` ran.
+/// When a world already had a saved list and both lists are now empty, an empty
+/// `horizon.ContentModList` is kept so `saved()` still returns `Some(vec![])` on reopen and
+/// `check_mod_mismatch` preserves its one-call guarantee.
+fn write_with_preserved(
+    root: &mut Tag,
+    content: Option<&[ModRecord]>,
+    namespaces: Option<&[String]>,
+    commit: Option<&str>,
+    had_saved_list: bool,
+) {
     let mut compound = compound_or_empty(root.get(COMPOUND).cloned());
     if let Some(content) = content {
-        put(&mut compound, CONTENT_MODS, list(content));
+        if content.is_empty() {
+            if let Tag::Compound(map) = &mut compound {
+                map.remove(&CONTENT_MODS.into());
+            }
+        } else {
+            put(&mut compound, CONTENT_MODS, list(content));
+        }
+    }
+    if had_saved_list
+        && saved_code(root).is_none()
+        && !matches!(compound.get(CONTENT_MODS), Some(Tag::List(_)))
+    {
+        put(&mut compound, CONTENT_MODS, list(&[]));
     }
     if let Some(namespaces) = namespaces {
-        let list = namespaces.iter().map(|namespace| string(namespace));
-        put(&mut compound, BLOCK_NAMESPACES, Tag::List(list.collect()));
+        if namespaces.is_empty() {
+            if let Tag::Compound(map) = &mut compound {
+                map.remove(&BLOCK_NAMESPACES.into());
+            }
+        } else {
+            let list = namespaces.iter().map(|namespace| string(namespace));
+            put(&mut compound, BLOCK_NAMESPACES, Tag::List(list.collect()));
+        }
     }
     match commit {
         Some(commit) => put(&mut compound, BUILD_COMMIT, string(commit)),
@@ -275,7 +329,13 @@ fn write_with(
             }
         }
     }
-    put(root, COMPOUND, compound);
+    if matches!(&compound, Tag::Compound(map) if map.is_empty()) {
+        if let Tag::Compound(map) = root {
+            map.remove(&COMPOUND.into());
+        }
+    } else {
+        put(root, COMPOUND, compound);
+    }
 }
 
 /// What is loaded now, to check a world against.
@@ -306,19 +366,30 @@ impl Loaded {
     }
 }
 
-/// A mod the world was saved with whose content opening the world now would lose.
+/// A mod the world was saved with whose content opening the world now would lose, or whose
+/// version changed since.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissingMod {
     /// The mod's id, or the block namespace when no saved mod has that id.
     pub id: String,
     /// Its version when the world was saved; `""` when it wasn't known.
     pub saved_version: String,
+    /// Its version loaded now, when it is still loaded at another one; `None` when it is missing.
+    pub current_version: Option<String>,
     /// Saved as a code mod (`fml.LoadingModList`) and not loaded now.
     pub code: bool,
     /// Saved as a content mod and not loaded now.
     pub content: bool,
     /// Its namespace had block states when the world was saved, and nothing registers one now.
     pub blocks: bool,
+}
+
+impl MissingMod {
+    /// Whether opening the world loses this mod's content: it is no longer loaded, or its saved
+    /// block namespace has no registered block states now.
+    pub fn loses_content(&self) -> bool {
+        self.current_version.is_none() || self.blocks
+    }
 }
 
 /// Every saved mod that is no longer loaded and every saved block namespace nothing registers
@@ -337,6 +408,7 @@ pub fn missing(root: &Tag, loaded: &Loaded) -> Vec<MissingMod> {
                 missing.push(MissingMod {
                     id: id.to_owned(),
                     saved_version: version.to_owned(),
+                    current_version: None,
                     code: false,
                     content: false,
                     blocks: false,
@@ -375,6 +447,77 @@ pub fn missing(root: &Tag, loaded: &Loaded) -> Vec<MissingMod> {
 /// not read). Reads only: nothing in `dir` changes.
 pub fn missing_in(dir: &Path, loaded: &Loaded) -> Vec<MissingMod> {
     super::read_level_dat(dir).map_or_else(Vec::new, |root| missing(&root, loaded))
+}
+
+/// Every saved mod still loaded, but at another version, by id: a `MissingMod` whose
+/// `current_version` is the one loaded now. A mod no longer loaded is [`missing`]'s, not this
+/// list's, and a world saved before these records has none.
+pub fn changed(root: &Tag, loaded: &Loaded) -> Vec<MissingMod> {
+    let saved_code = saved_code(root).unwrap_or_default();
+    let saved_content = horizon_records(root).content_mods.unwrap_or_default();
+    let mut changed: Vec<MissingMod> = Vec::new();
+    for (record, code) in saved_code
+        .iter()
+        .map(|record| (record, true))
+        .chain(saved_content.iter().map(|record| (record, false)))
+    {
+        if record.id == "minecraft" {
+            continue;
+        }
+        let Some(current) = loaded
+            .code
+            .iter()
+            .chain(&loaded.content)
+            .find(|m| m.id == record.id)
+        else {
+            continue;
+        };
+        if !version_differs(&record.version, &current.version) {
+            continue;
+        }
+        match changed.iter_mut().find(|m| m.id == record.id) {
+            Some(entry) => {
+                entry.code |= code;
+                entry.content |= !code;
+            }
+            None => changed.push(MissingMod {
+                id: record.id.clone(),
+                saved_version: record.version.clone(),
+                current_version: Some(current.version.clone()),
+                code,
+                content: !code,
+                blocks: false,
+            }),
+        }
+    }
+    changed.sort_by(|a, b| a.id.cmp(&b.id));
+    changed
+}
+
+/// Every saved mod worth a word before the world opens: the missing ones ([missing]) and the
+/// ones loaded at another version ([changed]), by id.
+pub fn problems(root: &Tag, loaded: &Loaded) -> Vec<MissingMod> {
+    let mut problems = missing(root, loaded);
+    for changed in changed(root, loaded) {
+        // A mod can be both loaded at another version and missing a block namespace: one entry
+        // keeps both facts, so the prompt counts it once.
+        match problems.iter_mut().find(|m| m.id == changed.id) {
+            Some(entry) => {
+                entry.current_version = changed.current_version;
+                if entry.saved_version.is_empty() {
+                    entry.saved_version = changed.saved_version;
+                }
+            }
+            None => problems.push(changed),
+        }
+    }
+    problems.sort_by(|a, b| a.id.cmp(&b.id));
+    problems
+}
+
+/// [`problems`] for the world in `dir`. Reads only: nothing in `dir` changes.
+pub fn problems_in(dir: &Path, loaded: &Loaded) -> Vec<MissingMod> {
+    super::read_level_dat(dir).map_or_else(Vec::new, |root| problems(&root, loaded))
 }
 
 /// `mod_mismatch`'s differences for the world in `dir`: its saved code and content mods against
@@ -463,13 +606,32 @@ pub fn unresolved(
         .collect()
 }
 
-/// One line for `m`: its id, its saved version and what opening the world loses.
+/// One line for `m`: its id, its saved version and what opening the world loses, or the version
+/// it has now when it changed.
 pub fn describe(m: &MissingMod) -> String {
     let version = if m.saved_version.is_empty() {
         crate::lang::get("horizon.missing_mods.unknown_version")
     } else {
         m.saved_version.clone()
     };
+    if let Some(current) = &m.current_version {
+        let current = if current.is_empty() {
+            crate::lang::get("horizon.missing_mods.unknown_version")
+        } else {
+            current.clone()
+        };
+        let label = crate::lang::tr(
+            "horizon.missing_mods.changed_entry",
+            &[&m.id, &version, &current],
+        );
+        if !m.blocks {
+            return label;
+        }
+        return crate::lang::tr(
+            "horizon.missing_mods.entry_kinds",
+            &[&label, &affected_kinds(m)],
+        );
+    }
     let kinds = affected_kinds(m);
     crate::lang::tr("horizon.missing_mods.mod", &[&m.id, &version, &kinds])
 }
@@ -661,5 +823,81 @@ mod tests {
             ..Level::default()
         };
         assert!(unchanged.mod_mismatches(&loaded).is_empty());
+    }
+
+    #[test]
+    fn unmodded_saves_omit_empty_fml_and_horizon_tags() {
+        let mut root = Tag::compound([(
+            "Data",
+            Tag::compound([("LevelName", Tag::String("Vanilla".into()))]),
+        )]);
+        write_list(&mut root, &[]);
+        write_with(&mut root, Some(&[]), Some(&[]), None);
+        assert!(root.get("fml").is_none(), "unexpected fml tag: {root:?}");
+        assert!(
+            root.get(COMPOUND).is_none(),
+            "unexpected horizon tag: {root:?}"
+        );
+        assert_eq!(saved(&root), None);
+
+        // Existing populated lists clear out stale entries and drop `fml`/`BlockNamespaces` while
+        // preserving unrelated keys and the saved-empty-list distinction (`saved() == Some([])`).
+        let mut with_populated = Tag::compound([
+            (
+                "fml",
+                Tag::compound([
+                    ("LoadingModList", list(&[record("old_code", "1.0.0")])),
+                    ("Other", Tag::Int(1)),
+                ]),
+            ),
+            (
+                COMPOUND,
+                Tag::compound([
+                    (CONTENT_MODS, list(&[record("old_content", "2.0.0")])),
+                    (BLOCK_NAMESPACES, Tag::List(vec![string("old_code")])),
+                    ("Other", Tag::Int(2)),
+                ]),
+            ),
+        ]);
+        let had_list = saved(&with_populated).is_some();
+        assert!(had_list);
+        write_list(&mut with_populated, &[]);
+        write_with_preserved(&mut with_populated, Some(&[]), Some(&[]), None, had_list);
+        assert!(
+            with_populated
+                .get("fml")
+                .and_then(|c| c.get("LoadingModList"))
+                .is_none()
+        );
+        assert_eq!(
+            with_populated.get("fml").and_then(|c| c.get("Other")),
+            Some(&Tag::Int(1))
+        );
+        assert!(
+            with_populated
+                .get(COMPOUND)
+                .and_then(|c| c.get(BLOCK_NAMESPACES))
+                .is_none()
+        );
+        assert_eq!(
+            with_populated.get(COMPOUND).and_then(|c| c.get("Other")),
+            Some(&Tag::Int(2))
+        );
+        assert_eq!(saved(&with_populated), Some(vec![]));
+
+        // A world that only had an empty `fml.LoadingModList` keeps `saved() == Some([])` across
+        // save and reopen while omitting the empty `fml` compound.
+        let mut explicit_empty = Tag::compound([
+            (
+                "Data",
+                Tag::compound([("LevelName", Tag::String("EmptyList".into()))]),
+            ),
+            ("fml", Tag::compound([("LoadingModList", list(&[]))])),
+        ]);
+        let had_list = saved(&explicit_empty).is_some();
+        write_list(&mut explicit_empty, &[]);
+        write_with_preserved(&mut explicit_empty, Some(&[]), Some(&[]), None, had_list);
+        assert!(explicit_empty.get("fml").is_none());
+        assert_eq!(saved(&explicit_empty), Some(vec![]));
     }
 }

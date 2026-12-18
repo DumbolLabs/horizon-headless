@@ -83,6 +83,7 @@ impl Game<'_> {
     pub(super) fn connect_quick_play_body(&mut self, address: &str, name: &str) -> Result<()> {
         if self.defer_world_entry(super::super::PendingWorldEntry::Server {
             address: address.to_owned(),
+            server_name: None,
             name: name.to_owned(),
             cookies: None,
             lan: false,
@@ -105,7 +106,7 @@ impl Game<'_> {
         name: &str,
         cookies: Option<horizon_client::net::Cookies>,
     ) -> Result<()> {
-        self.connect_server_with_options(address, name, cookies, false, false)
+        self.connect_server_with_options(address, name, cookies, false, false, None)
     }
     /// `ConnectScreen.startConnecting`: keep LAN discovery's server kind through loading.
     pub(super) fn connect_server_with_options_body(
@@ -115,6 +116,7 @@ impl Game<'_> {
         cookies: Option<horizon_client::net::Cookies>,
         lan: bool,
         realm: bool,
+        server_name: Option<&str>,
     ) -> Result<()> {
         super::super::world_loading::preload_server_loot(
             &self.options.resources,
@@ -122,6 +124,7 @@ impl Game<'_> {
         );
         if self.defer_world_entry(super::super::PendingWorldEntry::Server {
             address: address.to_owned(),
+            server_name: server_name.map(str::to_owned),
             name: name.to_owned(),
             cookies: cookies.clone(),
             lan,
@@ -132,7 +135,8 @@ impl Game<'_> {
         }
         self.join_world_rest()?;
         self.client_logging_out();
-        if let Err(error) = self.join_server(address, name, None, cookies, lan, realm) {
+        if let Err(error) = self.join_server(address, name, None, cookies, lan, realm, server_name)
+        {
             log::warn!("Horizon: could not join server: {error}");
             // A failed transfer leaves no packs of the connection it replaced behind.
             self.server_packs_disconnect();
@@ -163,8 +167,12 @@ impl Game<'_> {
         cookies: Option<horizon_client::net::Cookies>,
         lan: bool,
         realm: bool,
+        server_name: Option<&str>,
     ) -> Result<()> {
-        self.realm_session = realm;
+        self.last_server.realm = realm;
+        // A new connection starts with no menu: a snapshot detached on a
+        // previous one has nothing to serve here.
+        self.mod_screen_detached_menu = None;
         self.reset_tutorial();
         self.perf.world_opening();
         // A server's own biomes come over the connection; the last local
@@ -203,8 +211,14 @@ impl Game<'_> {
             |a| (a.name.clone(), a.uuid),
         );
         let transferred = local.is_none() && cookies.is_some();
-        self.server_packs_connect_for(local.is_none().then_some(address), user, cookies.is_some());
+        self.server_packs_connect_for(
+            local.is_none().then_some(address),
+            server_name,
+            user,
+            cookies.is_some(),
+        );
         let external_server = local.is_none();
+        self.insecure_chat.connect(cookies.is_some());
         let session = match local {
             Some(pipe) => Session::connect_local(
                 pipe,
@@ -215,7 +229,8 @@ impl Game<'_> {
                 item_data.clone(),
             ),
             None => {
-                self.extras_connecting(address, name, lan);
+                self.last_server.connecting(address, name, lan);
+                self.remember_reconnect_target(address, name, lan);
                 match cookies {
                     Some(cookies) => Session::connect_transferred(
                         address,
@@ -310,16 +325,27 @@ impl Game<'_> {
         // sends none: the game's own, plus the commands native mods own.
         let chat_tree = self.chat_tree_for(None);
         // Minecraft.services() has the keys wherever the game is played, single player's own
-        // server included: its guests' chat keys are checked against them.
+        // server included: its guests' chat keys are checked against the
+        // player-certificate keys, and remote profiles' `textures`
+        // properties against the profile-property keys.
         let services_keys = Arc::new(std::sync::Mutex::new(ServicesKeys::Pending));
         let slot = services_keys.clone();
         let _ = std::thread::Builder::new()
             .name("Services keys".into())
             .spawn(move || {
                 use horizon_server_files::profiles;
-                let keys = profiles::fetch_profile_key_keys(&profiles::discovery_url());
+                let keys = profiles::fetch_services_key_sets(&profiles::discovery_url());
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = match keys {
-                    Ok(keys) if !keys.is_empty() => ServicesKeys::Ready(keys),
+                    // Settled when either set landed, so profile-property
+                    // keys can settle skins even with no certificate keys;
+                    // `canValidateProfileKeys()` still checks the
+                    // player-certificate set alone downstream.
+                    Ok(sets)
+                        if !sets.player_certificate.is_empty()
+                            || !sets.profile_property.is_empty() =>
+                    {
+                        ServicesKeys::Ready(sets)
+                    }
                     Ok(_) => ServicesKeys::Missing,
                     Err(why) => {
                         log::error!("Horizon: {why}");
@@ -335,12 +361,14 @@ impl Game<'_> {
             session,
             external_server,
             brand: "unknown".into(),
+            brand_received: false,
             recipe_viewer: Default::default(),
             features: ["minecraft:vanilla".to_string()].into(),
             quiet_commands: false,
             custom_books: false,
             logged_out: false,
             attachments: HashMap::new(),
+            general_entities: Default::default(),
             far_terrain: None,
             splash_sound: Default::default(),
             builtin,
@@ -356,13 +384,20 @@ impl Game<'_> {
             lang,
             registries: Arc::new(Dynamic::default()),
             tags: None,
+            has_item_tags: false,
+            data_maps: None,
+            initial_data_maps: None,
+            data_map_transfer: Default::default(),
             enchantments: None,
+            banners: None,
+            painting_variants: None,
             joined: false,
             transferred,
             quick_play: false,
             reconfiguring: None,
             logged_in: false,
             entity_id: 0,
+            own_tick_count: 0,
             local_entity_silent: false,
             camera: None,
             use_item: None,
@@ -370,6 +405,10 @@ impl Game<'_> {
             level: "minecraft:overworld".into(),
             level_key: mod_api::DimensionKey::OVERWORLD,
             level_facts: None,
+            definitions: None,
+            tests: None,
+            transformers: None,
+            sulfur: None,
             level_environment: None,
             facts_cache: Default::default(),
             added_levels: Default::default(),
@@ -381,6 +420,7 @@ impl Game<'_> {
                 7,
             )),
             decoder: ChunkDecoder::new(),
+            chunk_batch: Default::default(),
             view_distance: self.settings.render_distance,
             simulation_distance: self.settings.simulation_distance,
             sequence: 0,
@@ -403,7 +443,8 @@ impl Game<'_> {
             craft_result: None,
             menu_title: None,
             menu_title_snapshot: None,
-            state_id: 0,
+            inventory_state_id: 0,
+            menu_state_id: 0,
             use_target: None,
             menu_extra: None,
             entities: HashMap::new(),
@@ -415,11 +456,13 @@ impl Game<'_> {
             lerps: HashMap::new(),
             cart_lerps: HashMap::new(),
             stepped: HashMap::new(),
+            vehicle_step: None,
             head_lerps: HashMap::new(),
             ghast_dismount: None,
             first_passenger: false,
             passenger_index: 0,
             pending_items: HashMap::new(),
+            entity_mirror: Default::default(),
             health: (20.0, 20, 5.0),
             flash_on_set_health: false,
             game_mode: 0,
@@ -470,6 +513,7 @@ impl Game<'_> {
             input: Default::default(),
             pending_keys: InputQueue::new(queued_keys::PENDING_KEYS),
             swap_answer: [false; 2],
+            unpredicted_use: [false; 2],
             stop_mining: false,
             placing: None,
             flat: false,
@@ -479,6 +523,7 @@ impl Game<'_> {
             do_limited_crafting: false,
             player_type,
             synced: vec![None; CREATIVE_SYNCED],
+            creative_drops: 0,
             decode_errors: 0,
             clocks: HashMap::new(),
             default_clock: None,
@@ -500,11 +545,14 @@ impl Game<'_> {
     }
     /// Prepare a client session and remote state to receive packets from a studio replay.
     pub(super) fn init_remote_for_replay_body(&mut self) -> Result<()> {
-        self.realm_session = false;
+        self.last_server.realm = false;
         self.reset_tutorial();
         self.perf.world_opening();
         self.world_biomes = None;
         self.world_biomes_base = None;
+        // The tables of a replay this one replaces: a recording without its own registries
+        // sets none.
+        self.set_server_items(None);
         let root = self.options.resources.clone();
         let builtin = builtin_registries(&root).ok_or("Resources are incomplete")?;
         let lang = Arc::new(horizon_client::net::load_language(&root));
@@ -522,7 +570,7 @@ impl Game<'_> {
             },
             |a| (a.name.clone(), a.uuid),
         );
-        self.server_packs_connect(None, user);
+        self.server_packs_connect(None, None, user);
         let session = Session::replay(name);
         let player_type = super::super::perspective::player_type(&root);
         let mut streaming = Streaming::new(
@@ -582,35 +630,49 @@ impl Game<'_> {
         self.clear_waypoints();
         self.boss_overlay.reset();
         let chat_tree = self.chat_tree_for(None);
-        let services_keys = Arc::new(std::sync::Mutex::new(ServicesKeys::Ready(Vec::new())));
+        let services_keys = Arc::new(std::sync::Mutex::new(ServicesKeys::Ready(
+            ServicesKeySets::default(),
+        )));
 
         self.ui.registries.selector_tokens.clear();
         self.replay.connections += 1;
         // The session made here is the replay's (an open's, or a seek's rebuild).
         self.replay.connection = self.replay.connections;
+        // A recording without kept registry data still names biomes by the network registry ids
+        // its server used; assume the game's own registry order rather than mapping every id to 0.
+        let replay_biomes = super::super::remote_chunks::default_biome_map(self.res.biomes());
         self.remote = Some(Remote {
             selector_metadata_supported: true,
             professions: self.client_professions()?,
             session,
             external_server: false,
             brand: "horizon-studio".into(),
+            brand_received: true,
             recipe_viewer: Default::default(),
             features: ["minecraft:vanilla".to_string()].into(),
             quiet_commands: false,
             custom_books: false,
             attachments: HashMap::new(),
+            general_entities: Default::default(),
             far_terrain: None,
             splash_sound: Default::default(),
             builtin: builtin.clone(),
             status: "Playing Studio Replay".into(),
             lang,
-            // A recording holds no configuration phase: the clocks `SetTime` names resolve here.
+            // For a recording that kept no registries, the clocks `SetTime` names resolve here;
+            // a kept configuration replaces these (`apply_replay_registries`).
             registries: Arc::new(super::super::replay::replay_dynamic_registries(
                 &self.ui.registries.clocks,
                 &builtin,
             )),
             tags: None,
+            has_item_tags: false,
+            data_maps: None,
+            initial_data_maps: None,
+            data_map_transfer: Default::default(),
             enchantments: None,
+            banners: None,
+            painting_variants: None,
             joined: false,
             transferred: false,
             quick_play: false,
@@ -619,23 +681,25 @@ impl Game<'_> {
             logged_out: false,
             local_entity_silent: false,
             entity_id: 0,
+            own_tick_count: 0,
             camera: None,
             use_item: None,
             dimension: DimensionType::vanilla("minecraft:overworld"),
             level: "minecraft:overworld".into(),
             level_key: mod_api::DimensionKey::OVERWORLD,
             level_facts: None,
+            definitions: None,
+            tests: None,
+            transformers: None,
+            sulfur: None,
             level_environment: None,
             facts_cache: Default::default(),
             added_levels: Default::default(),
             viewed: Default::default(),
             hashed_seed: 0,
-            chunk_format: Arc::new(ChunkFormat::new(
-                &DimensionType::vanilla("minecraft:overworld"),
-                Vec::new(),
-                7,
-            )),
+            chunk_format: Arc::new(ChunkFormat::for_replay(replay_biomes)),
             decoder: ChunkDecoder::new(),
+            chunk_batch: Default::default(),
             view_distance: self.settings.render_distance,
             simulation_distance: self.settings.simulation_distance,
             sequence: 0,
@@ -658,7 +722,8 @@ impl Game<'_> {
             craft_result: None,
             menu_title: None,
             menu_title_snapshot: None,
-            state_id: 0,
+            inventory_state_id: 0,
+            menu_state_id: 0,
             use_target: None,
             menu_extra: None,
             entities: HashMap::new(),
@@ -670,11 +735,13 @@ impl Game<'_> {
             lerps: HashMap::new(),
             cart_lerps: HashMap::new(),
             stepped: HashMap::new(),
+            vehicle_step: None,
             head_lerps: HashMap::new(),
             ghast_dismount: None,
             first_passenger: false,
             passenger_index: 0,
             pending_items: HashMap::new(),
+            entity_mirror: Default::default(),
             health: (20.0, 20, 5.0),
             flash_on_set_health: false,
             game_mode: 0,
@@ -725,6 +792,7 @@ impl Game<'_> {
             input: Default::default(),
             pending_keys: InputQueue::new(queued_keys::PENDING_KEYS),
             swap_answer: [false; 2],
+            unpredicted_use: [false; 2],
             stop_mining: false,
             placing: None,
             flat: false,
@@ -734,6 +802,7 @@ impl Game<'_> {
             do_limited_crafting: false,
             player_type,
             synced: vec![None; CREATIVE_SYNCED],
+            creative_drops: 0,
             decode_errors: 0,
             clocks: HashMap::new(),
             default_clock: None,
@@ -752,8 +821,18 @@ impl Game<'_> {
         Ok(())
     }
 
-    /// Disconnect and return to the multiplayer screen (DisconnectedScreen), whose Back
-    /// leads to the title after a single player world.
+    /// The window's streaming keeps the world's generator alive (and through
+    /// it the shared worldgen bundle) after a close. Replace it with the empty
+    /// generator a disconnected client keeps, so the bundle's last reference
+    /// goes and the streaming source leaves the worker pool (#19332).
+    pub(in crate::game) fn forget_streaming_terrain(&mut self) {
+        self.streaming = Streaming::new(Arc::new(NoTerrain), self.worker_context(), 1);
+        self.streaming.paused = true;
+    }
+
+    /// Disconnect: with a reason to DisconnectedScreen, whose Back leads to the server list,
+    /// the Realms screen or the title; without one to the server list, or Realms after a Realm
+    /// (`Minecraft.disconnectFromWorld`).
     pub(super) fn leave_server_body(&mut self, reason: Option<Text>) -> Result<()> {
         self.leave_server_with(reason, false)
     }
@@ -765,6 +844,10 @@ impl Game<'_> {
     }
 
     fn leave_server_with(&mut self, reason: Option<Text>, transferring: bool) -> Result<()> {
+        // The connection this detached menu belonged to is ending: it
+        // must not be served again on a later connection, even if a
+        // vetoed screen change below keeps a mod screen up meanwhile.
+        self.mod_screen_detached_menu = None;
         // DisconnectedScreen's title: where the connection was when it ended.
         let ended = self.remote.as_ref().map_or_else(Default::default, |r| {
             horizon_client::multiplayer::DisconnectTitle::after(
@@ -806,7 +889,7 @@ impl Game<'_> {
         self.finish_perf();
         if reason.is_none() {
             // Leaving on purpose: nothing for auto-reconnect to retry.
-            self.extras_left();
+            self.last_server.left();
         }
         self.clear_waypoints();
         self.hud_disconnected();
@@ -826,6 +909,7 @@ impl Game<'_> {
         self.ambience.clear(&mut self.audio);
         self.music.stop_playing(None, &mut self.audio);
         self.audio.stop_all();
+        self.audio.unplace_mod_audio_streams();
         self.mod_sounds.clear();
         // A world is leaving either way: its icon attempt goes with it.
         self.world_icon = None;
@@ -840,8 +924,10 @@ impl Game<'_> {
             self.native_client_disconnecting();
         }
         if let Some(mut r) = self.remote.take() {
+            self.sky_darken_memo.set(None);
             r.session.disconnect();
         }
+        self.set_server_items(None);
         super::super::lan::sync::forget_sync_data();
         self.gui.atlas.clear_object_skins();
         if transferring {
@@ -890,17 +976,30 @@ impl Game<'_> {
         self.score.board = Default::default();
         self.tab_list = Default::default();
         self.border = Default::default();
+        self.native_replaced_screen = None;
         self.set_screen(Screen::Playing);
         self.container = None;
         self.clear_lod();
         self.lod_first_load = false;
         self.pending_uploads.clear();
         if let Some(r) = self.renderer.as_mut() {
-            r.clear_sections(self.world.layout());
+            // Another server draws with this renderer in a moment: its sections go, the
+            // room a world grew stays. Back at the menu the world's memory goes too.
+            if transferring {
+                r.clear_sections(self.world.layout());
+            } else {
+                r.release_world_memory(self.world.layout());
+            }
         }
+        // DisconnectionDetails: what an exception left goes to this screen, or with the world.
+        let details = self.disconnect_details.take().unwrap_or_default();
         if transferring {
             return Ok(());
         }
+        // The world is gone; a screen is next, not another world. (A transfer keeps its pages:
+        // the next connection follows at once and would only commit them again.)
+        // The peak's pages, the worldgen bundle and the loot tables go here (#19332).
+        self.give_back_memory_after_world_close();
         let saves = std::env::current_dir()?.join("saves");
         let mut title = self
             .new_title(saves.clone())
@@ -912,16 +1011,31 @@ impl Game<'_> {
             self.capture(false);
             return Ok(());
         }
-        title.mode = horizon_client::title::Mode::Multiplayer(match reason {
-            Some(reason) => horizon_client::multiplayer::Screen::Disconnected {
-                title: ended,
-                reason,
-                retry: None,
-                lines: std::cell::Cell::new(1),
-                to_title: single_player,
-            },
-            None => horizon_client::multiplayer::Screen::list(&saves),
+        // `getCurrentServer().isRealm()`: the connection came from Realms.
+        let realm = !single_player && self.last_server.realm;
+        title.apply_mode(match reason {
+            // `ClientCommonPacketListenerImpl.createDisconnectScreen`.
+            Some(reason) => horizon_client::title::Mode::Multiplayer(
+                horizon_client::multiplayer::Screen::Disconnected {
+                    title: ended,
+                    reason,
+                    retry: None,
+                    lines: std::cell::Cell::new(1),
+                    back: horizon_client::multiplayer::DisconnectBack::after(single_player, realm),
+                    report: details.report,
+                    bug_report: details.bug_report,
+                },
+            ),
+            // `Minecraft.disconnectFromWorld`: a Realm's player goes back to
+            // `new RealmsMainScreen(new TitleScreen())`, a server's to its list.
+            None if realm => horizon_client::title::Mode::Realms(
+                horizon_client::realms::Screen::with_saves(Some(saves.clone())),
+            ),
+            None => horizon_client::title::Mode::Multiplayer(
+                horizon_client::multiplayer::Screen::list(&saves),
+            ),
         });
+        title.disconnected_without_multiplayer();
         self.show_title(title);
         self.capture(false);
         Ok(())

@@ -16,7 +16,7 @@ impl Game<'_> {
             return;
         };
         let max = self.items().mining_damage_capacity(&stack);
-        let wears = if &*stack.item == "minecraft:shears" {
+        let wears = if self.stack_shears(&stack, super::item_abilities::ability::SHEARS_DIG) {
             !self.items().block_in_tag("minecraft:fire", name)
         } else {
             hardness != 0.0
@@ -44,15 +44,46 @@ impl Game<'_> {
     /// A break inside another (a mod breaking more blocks from its
     /// `native_destroy_block`) keeps the outer break's own events.
     pub(super) fn player_break_block(&mut self, pos: [i32; 3]) -> Result<bool> {
+        // Quarantine keeps a held stack in the hand that digs, and in the block it lies in.
+        if self
+            .held()
+            .is_some_and(|stack| self.quarantine_holds(stack))
+            || self.quarantine_holds_in_block(pos)
+        {
+            if let Some(conn) = self.lan_acting
+                && let Some(host) = self.lan.as_mut()
+            {
+                host.hub.send_block_correction(conn, &self.world, pos);
+            }
+            return Ok(false);
+        }
+        let provenance = self.provenance_block_departure(pos);
+        let existing_dropped = provenance
+            .as_ref()
+            .map(|_| self.provenance_dropped_snapshot());
         let outer = self.lan_break_pos.replace(pos);
         let broken = self.with_player_actor(|game| game.break_block_as_player(pos));
         self.lan_break_pos = outer;
-        if matches!(broken, Ok(true))
-            && let Some(conn) = self.lan_acting
+        if let (Some(before), Some(existing_dropped)) = (provenance, existing_dropped)
+            && matches!(broken, Ok(true))
+        {
+            self.record_provenance_block_departure(&existing_dropped, &before);
+        }
+        if let Some(conn) = self.lan_acting
             && let Some(host) = self.lan.as_mut()
         {
-            host.hub
-                .reveal_terrain_after_break(conn, &mut self.world, pos);
+            match broken {
+                Ok(true) => {
+                    host.hub
+                        .reveal_terrain_after_break(conn, &mut self.world, pos);
+                }
+                Ok(false) => {
+                    // ServerPlayerGameMode.destroyAndAck: tell the client the block stayed
+                    // whenever destroyBlock refused or canceled the break.
+                    host.hub.send_block_correction(conn, &self.world, pos);
+                }
+                Err(_) => {}
+            }
         }
         broken
     }
@@ -60,6 +91,12 @@ impl Game<'_> {
     /// `BundleItem.dropContent`: `removeOneItemFromBundle` and `Player.drop`,
     /// then the drop sound and the used statistic.
     pub(super) fn drop_bundle_content(&mut self, slot: usize) {
+        if self
+            .stack_in(slot)
+            .is_some_and(|stack| self.quarantine_holds(stack))
+        {
+            return;
+        }
         let items = self.items();
         let Some(mut bundle) = self.stack_in(slot).cloned() else {
             return;
@@ -96,8 +133,12 @@ impl Game<'_> {
 
     /// `ServerPlayerGameMode.tick` while a player digs: level event 2020 every
     /// fourth tick since the START (the hit sound), else 2019 (the crack only),
-    /// for everyone around, the digger included (`levelEvent(null, ...)`).
+    /// for everyone around, the digger included (`levelEvent(null, ...)`). A guest's delayed
+    /// destroy takes the dig's place in that tick (`lan_dig_events_held`): no event.
     pub(super) fn destroy_progress_event(&mut self, pos: [i32; 3], face: [i32; 3], ticks: u32) {
+        if self.lan_dig_events_held {
+            return;
+        }
         let id = if ticks.is_multiple_of(4) { 2020 } else { 2019 };
         let direction = horizon_core::geometry::Direction::ALL
             .iter()
@@ -108,7 +149,6 @@ impl Game<'_> {
 
     /// `LevelRenderer.destroyBlockProgress`: any stage outside 0..10 clears the breaker.
     pub(crate) fn destroy_block_progress(&mut self, breaker: i32, pos: [i32; 3], progress: i32) {
-        self.expire_client_cracks();
         if (0..10).contains(&progress) {
             self.destroying
                 .insert(breaker, (pos, progress as u8, self.world.game_time));

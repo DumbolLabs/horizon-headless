@@ -153,7 +153,9 @@ fn expected() -> Capture {
                 wall_ms: 240.0,
                 cpu_ms: 236.0,
                 depth: 0,
+                cpu_unmeasured: false,
             }],
+            cpu_unmeasured: false,
         }],
         marks: vec![Mark {
             side: CLIENT,
@@ -222,14 +224,17 @@ fn expected() -> Capture {
                     wall_ms: 300.0,
                     cpu_ms: 280.0,
                     depth: 0,
+                    cpu_unmeasured: false,
                 },
                 SpanCost {
                     name: 1,
                     wall_ms: 120.0,
                     cpu_ms: 118.0,
                     depth: 1,
+                    cpu_unmeasured: false,
                 },
             ],
+            cpu_unmeasured: false,
         }],
         stop: vec![
             Stop {
@@ -265,4 +270,24 @@ fn the_frozen_v1_fixture_decodes_to_its_listed_values() {
         .read_to_end(&mut inflated)
         .unwrap();
     assert_eq!(Capture::decode(&inflated[..]).unwrap(), expected());
+}
+
+#[test]
+fn client_settings_round_trip_with_far_terrain_off() {
+    // Start field 17, independent of the generated encoder. Zero is distinct from not recorded.
+    let wire = b"\x08\x01\x10\x03\x8a\x01\x20\x08\x18\x10\x0c\x18\x00\
+                 \x22\x07reduced\x2a\x08fabulous\x32\x05ultra";
+    let start = Start::decode(&wire[..]).unwrap();
+    assert_eq!(
+        start.client_settings,
+        Some(ClientSettings {
+            render_distance: Some(24),
+            simulation_distance: Some(12),
+            lod_distance: Some(0),
+            far_detail: Some("reduced".into()),
+            graphics_preset: Some("fabulous".into()),
+            horizon_preset: Some("ultra".into()),
+        })
+    );
+    assert_eq!(Start::decode(&start.encode_to_vec()[..]).unwrap(), start);
 }

@@ -21,6 +21,12 @@ from tests.symlinks import symlink_or_skip
 COMMIT = "c" * 40
 
 
+def sdk_environment(**overrides: str):
+    # Restoring os.environ with patch.dict drops inherited empty values from the Windows
+    # process environment. Later Git fixtures then see a key without its GIT_CONFIG_VALUE_n.
+    return patch.object(os, "environ", {**os.environ, **overrides})
+
+
 def tar_members(archive: bytes) -> list[tuple]:
     """An xz-compressed tar's members with everything but their mode: name, type, size, times, owners, contents."""
     with tarfile.open(fileobj=io.BytesIO(lzma.decompress(archive))) as tar:
@@ -307,8 +313,10 @@ class SdkAssetTests(unittest.TestCase):
 
     def pack(self, out: Path, dist: Path) -> None:
         def run(command, **kwargs):
-            self.assertEqual(command[-3:], ["surface", str(prebuilt_game.ROOT), str(dist / "surface.json")])
+            self.assertEqual(command[-5:], ["surface", str(prebuilt_game.ROOT), str(dist / "surface.json"),
+                                            "--calls", str(dist / "calls.json")])
             (dist / "surface.json").write_text('{"hash": "ab"}')
+            (dist / "calls.json").write_text('{"schema": 1}')
         with patch.object(prebuilt_game, "head", return_value=COMMIT), patch.object(prebuilt_game, "run", side_effect=run):
             prebuilt_game.pack(out, dist, stage_tool=Path("horizon-stage"))
 
@@ -325,9 +333,10 @@ class SdkAssetTests(unittest.TestCase):
                 with patch.object(sys, "platform", "linux"):
                     self.pack(out, dist)
                 names = sorted(path.name for path in dist.iterdir())
-                self.assertEqual(names, ["api-x86_64-unknown-linux-gnu-server.tar.xz", "build-data.tar.xz",
-                                         "engine-x86_64-unknown-linux-gnu-server.tar.xz",
-                                         "runtime-x86_64-unknown-linux-gnu-server.tar.xz", "surface.json"])
+                self.assertEqual(names, sorted(["api-x86_64-unknown-linux-gnu-server.tar.xz", "build-data.tar.xz",
+                                                "engine-x86_64-unknown-linux-gnu-server.tar.xz",
+                                                "runtime-x86_64-unknown-linux-gnu-server.tar.xz", "surface.json",
+                                                "calls.json"]))
                 with tarfile.open(dist / "build-data.tar.xz") as tar:
                     self.assertEqual(tar.getnames(), [".", "./functions.json", "./internals.json", "./loops.json",
                                                       "./points.json"])
@@ -453,7 +462,7 @@ class SdkAssetTests(unittest.TestCase):
             prebuilt_game.gather(legs, root / "dist")
             self.assertEqual(sorted(path.name for path in (root / "dist").iterdir()), sorted(
                 [f"{kind}-x86_64-unknown-linux-gnu{suffix}.tar.xz" for kind in ("api", "engine", "runtime")
-                 for suffix in ("", "-server")] + ["build-data.tar.xz", "surface.json"]))
+                 for suffix in ("", "-server")] + ["build-data.tar.xz", "surface.json", "calls.json"]))
 
             def refused(why, change):
                 broken = root / "broken"
@@ -475,6 +484,7 @@ class SdkAssetTests(unittest.TestCase):
                 prebuilt_game.tar_xz(folder, prebuilt_game.tree(folder), leg / archive)
 
             refused("surface.json differs", lambda leg: (leg / "surface.json").write_text('{"hash": "cd"}'))
+            refused("calls.json differs", lambda leg: (leg / "calls.json").write_text('{"schema": 2}'))
             refused("points.json differ",
                     lambda leg: repack(leg, "build-data.tar.xz", prebuilt_game.POINTS, "{}"))
             # The package's own copy, in the api slice, is checked too.
@@ -492,12 +502,12 @@ class SdkAssetTests(unittest.TestCase):
             tools = (target / "prebuilt" / "tools").resolve()
             for platform, name in (("linux", "horizon-stage"), ("darwin", "horizon-stage"), ("win32", "horizon-stage.exe")):
                 with self.subTest(platform=platform), patch.object(sys, "platform", platform), \
-                        patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target)}), \
+                        sdk_environment(CARGO_TARGET_DIR=str(target)), \
                         contextlib.redirect_stdout(io.StringIO()):
                     # No staged tool: Cargo builds it in staging's target folder.
                     command, env = prebuilt_game.surface_tool()
                     self.assertEqual(command, ["cargo", "run", "--locked", "--release", "-q", "-p",
-                                               "horizon-mod-api-gen", "--bin", "horizon-stage", "--"])
+                                               "horizon-stage", "--bin", "horizon-stage", "--"])
                     self.assertEqual(env["CARGO_TARGET_DIR"], str(tools))
                     # Another platform's name is not this platform's tool.
                     other = tools / "release" / ("horizon-stage" if name.endswith(".exe") else "horizon-stage.exe")
@@ -572,11 +582,13 @@ class AllocatorSelectionTests(unittest.TestCase):
         # The repository's own number is the one the archive gate compares against.
         self.assertEqual(prebuilt_game.package_format(prebuilt_game.ROOT), 6)
 
-    def test_windows_and_macos_archives_use_the_system_allocator(self):
-        for platform in ("win32", "darwin"):
-            self.assertEqual(prebuilt_game.cargo_features(False, platform), ["--features", "system-allocator"])
-            self.assertEqual(prebuilt_game.cargo_features(True, platform),
-                             ["--no-default-features", "--features", "system-allocator"])
+    def test_only_windows_splits_render_exports_with_the_system_allocator(self):
+        allocator = ["--features", "horizon-mod-host/system-allocator"]
+        windows = [*allocator, "--features", "horizon-mod-wasm/sdk-render"]
+        for platform, features in (("win32", windows), ("darwin", allocator)):
+            with self.subTest(platform=platform):
+                self.assertEqual(prebuilt_game.cargo_features(False, platform), features)
+                self.assertEqual(prebuilt_game.cargo_features(True, platform), ["--no-default-features", *features])
 
     def test_linux_keeps_mimalloc(self):
         self.assertEqual(prebuilt_game.cargo_features(False, "linux"), [])
@@ -606,8 +618,8 @@ class AllocatorSelectionTests(unittest.TestCase):
                  patch.object(prebuilt_game, "rustc_host", return_value="fixture-host"), \
                  patch.object(prebuilt_game, "run", side_effect=capture), \
                  patch.object(prebuilt_game.sys, "platform", "win32"), \
-                 patch.dict(prebuilt_game.os.environ, {"CARGO_ENCODED_RUSTFLAGS": "-Cprefer-dynamic=no",
-                                                       "CARGO_PROFILE_RELEASE_LTO": "fat-sentinel"}):
+                 sdk_environment(CARGO_ENCODED_RUSTFLAGS="-Cprefer-dynamic=no",
+                                 CARGO_PROFILE_RELEASE_LTO="fat-sentinel"):
                 prebuilt_game.os.environ.pop("HORIZON_SDK_TIMINGS", None)
                 if timings:
                     prebuilt_game.os.environ["HORIZON_SDK_TIMINGS"] = timings
@@ -621,6 +633,8 @@ class AllocatorSelectionTests(unittest.TestCase):
         self.assertEqual(client[client.index("--features") + 1], f"{prebuilt_game.GAME}/system-allocator")
         self.assertEqual(server[:2], ["cargo", "rustc"])
         self.assertNotIn(prebuilt_game.OFFICIAL, server)
+        for command in (client, server):
+            self.assertIn("horizon-mod-wasm/sdk-render", command)
         # An rlib root would make the parts' own crates bitcode only (`-C linker-plugin-lto`), which rustc refuses with
         # prefer-dynamic on Windows; the server's dylib-only build keeps the profile as it is.
         self.assertEqual(lto, ["false", "false", "fat-sentinel"])
@@ -677,6 +691,8 @@ class AllocatorSelectionTests(unittest.TestCase):
                 commands = []
                 with patch.object(prebuilt_game, "extern_args", side_effect=lambda _, crate: ["--extern", crate]), \
                      patch.object(prebuilt_game, "dylib", return_value=Path("host.dll")), \
+                     patch.object(prebuilt_game, "icon_object", return_value=Path("icon.o")), \
+                     patch.object(prebuilt_game, "icon_count", return_value=1), \
                      patch.object(prebuilt_game, "run", side_effect=lambda command, **_: commands.append(command)):
                     prebuilt_game.api_route(out, [], link if official else None)
                 [command] = commands
@@ -686,6 +702,45 @@ class AllocatorSelectionTests(unittest.TestCase):
                     self.assertEqual(command[command.index("--cfg") + 1], "horizon_official")
                     self.assertIn(f"horizon_official={link / 'libhorizon_official-0123.rlib'}", command)
                     self.assertIn(f"dependency={link}", command)
+
+
+class ExecutableIconTests(unittest.TestCase):
+    """#24932: Windows' task bar shows the icon in the executable, which no build script gives this one."""
+
+    def link(self, platform: str, icons: int) -> list[str]:
+        out = Path(self.enterContext(tempfile.TemporaryDirectory())) / "out"
+        (out / "deps").mkdir(parents=True)
+        commands = []
+        with patch.object(prebuilt_game.sys, "platform", platform), \
+             patch.object(prebuilt_game, "extern_args", return_value=[]), \
+             patch.object(prebuilt_game, "dylib", return_value=Path("host.dll")), \
+             patch.object(prebuilt_game, "icon_object", return_value=Path("icon.o")), \
+             patch.object(prebuilt_game, "icon_count", return_value=icons), \
+             patch.object(prebuilt_game, "run", side_effect=lambda command, **_: commands.append(command)):
+            prebuilt_game.api_route(out, ["-Wl,--stack,1"])
+        [command] = commands
+        return command
+
+    def test_only_the_windows_executable_links_the_icon(self):
+        command = self.link("win32", icons=1)
+        self.assertIn("link-arg=icon.o", command)
+        self.assertIn("link-arg=-Wl,--stack,1", command)
+        for platform in ("linux", "darwin"):
+            with self.subTest(platform):
+                self.assertNotIn("link-arg=icon.o", self.link(platform, icons=0))
+
+    def test_a_windows_executable_without_the_icon_fails_the_build(self):
+        with self.assertRaisesRegex(SystemExit, "without Horizon's icon"):
+            self.link("win32", icons=0)
+
+    @unittest.skipUnless(sys.platform == "win32" and shutil.which("windres") and shutil.which("gcc"),
+                         "requires Windows and MinGW")
+    def test_the_compiled_icon_is_found_in_an_executable(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="with space ")))
+        (root / "main.c").write_text("int main(void) { return 0; }\n")
+        for name, icon in (("plain.exe", []), ("icon.exe", [str(prebuilt_game.icon_object(root))])):
+            subprocess.run(["gcc", str(root / "main.c"), *icon, "-o", str(root / name)], check=True)
+            self.assertEqual(prebuilt_game.icon_count(root / name), len(icon))
 
 
 class ExecutableLinkPolicyTests(unittest.TestCase):
@@ -931,7 +986,9 @@ class PrebuiltContentsTests(unittest.TestCase):
         optional_size = 240 if pe64 else 224
         struct.pack_into("<H", data, 0x94, optional_size)
         struct.pack_into("<H", data, 0x98, 0x20B if pe64 else 0x10B)
-        struct.pack_into("<II", data, 0x98 + (112 if pe64 else 96), 0x1000, 40)
+        directories = 0x98 + (112 if pe64 else 96)
+        struct.pack_into("<I", data, directories - 4, 16)  # NumberOfRvaAndSizes
+        struct.pack_into("<II", data, directories, 0x1000, 40)
         struct.pack_into("<III", data, 0x98 + optional_size + 12, 0x1000, 0x200, 0x200)
         struct.pack_into("<I", data, 0x200 + 24, count)  # NumberOfNames
         (root / "deps" / name).write_bytes(data)
@@ -946,6 +1003,31 @@ class PrebuiltContentsTests(unittest.TestCase):
             prebuilt_game.exports(root)
         for name, count in (("horizon_client", 45000), ("horizon_mod_wasm", 12000), ("serde_derive", 1)):
             self.assertIn(f"{name}.dll: {count} exported names", output.getvalue())
+
+    def test_exports_requires_a_complete_export_directory_even_for_zero_names(self):
+        root = self.folder("deps/fixture.dll")
+        dll = root / "deps/fixture.dll"
+        for pe64 in (True, False):
+            self.dll(root, dll.name, 0, pe64)
+            data = dll.read_bytes()
+            # A complete directory with no named exports is valid, including at the end of the file.
+            dll.write_bytes(data[:0x200 + 40])
+            self.assertEqual(prebuilt_game.export_count(dll), 0)
+            directories = 0x98 + (112 if pe64 else 96)
+            section = 0x98 + (240 if pe64 else 224)
+            for field, offset, size in (("directory count", directories - 4, 0),
+                                        ("export size", directories + 4, 39),
+                                        ("section size", section + 16, 39),
+                                        ("section offset", section + 20, 0)):
+                changed = bytearray(data)
+                struct.pack_into("<I", changed, offset, size)
+                dll.write_bytes(changed)
+                with self.subTest(pe64=pe64, field=field), self.assertRaisesRegex(SystemExit, r"fixture\.dll"):
+                    prebuilt_game.exports(root)
+            for length in (0x98, section + 39, 0x200 + 24, 0x200 + 26, 0x200 + 39):
+                dll.write_bytes(data[:length])
+                with self.subTest(pe64=pe64, length=length), self.assertRaisesRegex(SystemExit, r"fixture\.dll"):
+                    prebuilt_game.exports(root)
 
     def test_exports_warns_past_80_percent_without_failing(self):
         for large in ("horizon_client", "horizon_mod_wasm"):
@@ -977,10 +1059,6 @@ class PrebuiltContentsTests(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             prebuilt_game.exports(self.folder("deps/libhorizon_client.so", "deps/libhorizon_mod_wasm.so"))
         self.assertEqual(output.getvalue(), "")
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 # `start` bundles the installation into a Horizon.app and probes it on macOS, which the stubbed `subprocess.run`
@@ -1037,7 +1115,7 @@ class PublicationGateTests(unittest.TestCase):
                 patch.object(prebuilt_game, "run") as git, \
                 patch.object(train, "passed_on", return_value=True) as passed, \
                 patch.object(train, "open_blockers", return_value=[]), \
-                patch.dict(os.environ, {"RELEASES_PAUSED": ""}):
+                sdk_environment(RELEASES_PAUSED=""):
             prebuilt_game.authorize(COMMIT)
             self.assertEqual([call.args for call in passed.call_args_list],
                              [("checks", COMMIT), ("parity-main", COMMIT)])
@@ -1050,7 +1128,7 @@ class PublicationGateTests(unittest.TestCase):
                 with patch.object(train, "passed_on", side_effect=lambda workflow, _: workflow != denied), \
                         self.assertRaisesRegex(SystemExit, denied):
                     prebuilt_game.authorize(COMMIT)
-            with patch.dict(os.environ, {"RELEASES_PAUSED": "1"}), \
+            with sdk_environment(RELEASES_PAUSED="1"), \
                     self.assertRaisesRegex(SystemExit, "PAUSED"):
                 prebuilt_game.authorize(COMMIT)
             with patch.object(train, "open_blockers", return_value=[42]), \
@@ -1112,7 +1190,7 @@ class PublicationInventoryTests(unittest.TestCase):
                     prebuilt_game.tar_xz(out, names, dist / f"{kind}-{target}{suffix}.tar.xz")
             for target, suffix in SDK_LEGS:
                 repack(target, suffix)
-            for name in ("api-source.tar.xz", "build-data.tar.xz", "surface.json"):
+            for name in ("api-source.tar.xz", "build-data.tar.xz", "surface.json", "calls.json"):
                 (dist / name).write_bytes(name.encode())
             def reindex():
                 index = {"build": {"commit": commit}, "package_format": 6, "toolchain": {"rust": "1.99.1"},
@@ -1160,3 +1238,27 @@ class PublicationInventoryTests(unittest.TestCase):
                 reindex()
                 with self.assertRaisesRegex(SystemExit, "patch bytes"):
                     prebuilt_game.validate_release(dist, commit)
+
+
+class SdkModuleTests(unittest.TestCase):
+    def test_direct_run_includes_smoke_and_publication_with_an_empty_git_setting(self):
+        # The gate patches the environment before the inventory test starts Git. On
+        # Windows, restoring the process environment could drop an empty config value.
+        env = os.environ.copy()
+        index = int(env.get("GIT_CONFIG_COUNT", "0"))
+        env["GIT_CONFIG_COUNT"] = str(index + 1)
+        env[f"GIT_CONFIG_KEY_{index}"] = "sdk.fixture"
+        env[f"GIT_CONFIG_VALUE_{index}"] = ""
+
+        cases = (SmokeStartTests, PublicationGateTests, PublicationInventoryTests)
+        filters = [arg for case in cases for arg in ("-k", case.__name__)]
+        result = subprocess.run([sys.executable, "-m", "tests.test_prebuilt_game", "-v", *filters],
+                                cwd=prebuilt_game.ROOT, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for case in cases:
+            for name in unittest.defaultTestLoader.getTestCaseNames(case):
+                self.assertIn(name, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

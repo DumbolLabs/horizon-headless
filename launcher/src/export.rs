@@ -95,11 +95,16 @@ pub fn export(
     for folder in FOLDERS {
         walk(home, &home.join(folder), &[], &mut files);
     }
+    // Each picked world's lock, held until the zip is in place: the game writes
+    // an open world in place, and reading it file by file without the lock
+    // would export a half-old/half-new copy that only fails when opened.
+    let mut locks = Vec::new();
     for world in worlds {
         let dir = home.join("saves").join(world);
         if world.contains(['/', '\\']) || !dir.join("level.dat").is_file() {
             return Err(format!("{name} has no world {world}."));
         }
+        locks.push(crate::worlds::lock_world(&dir).map_err(|e| format!("{}: {e}", dir.display()))?);
         walk(home, &dir, &PER_PLAYER, &mut files);
     }
     let linked: Vec<&Linked> = match format {
@@ -118,6 +123,7 @@ pub fn export(
     let part = out.with_extension("part");
     let written = write(&part, name, format, &files, &linked);
     let done = written.and_then(|()| fs::rename(&part, out).map_err(|e| e.to_string()));
+    drop(locks);
     if let Err(e) = done {
         let _ = fs::remove_file(&part);
         return Err(format!("Could not export {name}: {e}"));
@@ -288,7 +294,7 @@ fn shareable_level(file: &Path) -> Result<Vec<u8>, String> {
 /// The resource packs the browser installed from Modrinth that are still the file it checked:
 /// with `lookup` (the source's file for an entry), what a `.mrpack` can list by download.
 pub fn linkable(home: &Path, lookup: &dyn Fn(&Entry) -> Option<FileRef>) -> Vec<Linked> {
-    Installed::load(home)
+    Installed::for_display(home)
         .entries
         .iter()
         .filter(|e| e.source == SourceId::Modrinth && e.kind == Kind::ResourcePack)

@@ -97,7 +97,7 @@ pub fn start<G>(
     load: impl FnOnce(
         &horizon_mod_package::runtime::Runtime,
         &LaunchArguments,
-    ) -> (Vec<&'static str>, G),
+    ) -> (horizon_mod_package::selection::StartupPackages, G),
     code: CodeRuntime,
     startup: Startup,
 ) {
@@ -111,11 +111,10 @@ pub fn start<G>(
     } = startup;
     runtime_environment::capture(&launch);
     horizon_threads::configure_allocator();
-    horizon_chat_filter::install();
-    // OptiFine's and Polytone's pack formats (platform, docs/layers.md), before any pack loads.
-    horizon_client::pack_formats::install();
-    // The controller glyphs' pictures: Horizon's own art, until a platform crate registers its own.
+    // The controller glyphs' provider: Horizon's own, until a platform crate registers its own.
     horizon_client::pad_glyph::install();
+    // Splitscreen's app, until its crate registers it (spec #14206).
+    game::split::register();
     // horizon-extras (docs/forking.md): without the feature, no Horizon Settings or Mods page.
     if !cfg!(feature = "horizon-extras") {
         horizon_client::options_ui::HORIZON_EXTRAS
@@ -137,6 +136,10 @@ pub fn start<G>(
     horizon_client::lang::install_crate_files(horizon_hooks::lang::engine::all());
     horizon_client::spans::startup::init(started);
     logging::set_game_home(launch.context.home.clone());
+    let is_convert = launch
+        .rest
+        .iter()
+        .any(|arg| matches!(arg, Argument::Convert(_)));
     // The dedicated server logs in its own folder, as vanilla's does; the game in its home.
     let (home, side, thread) = if launch
         .rest
@@ -144,6 +147,8 @@ pub fn start<G>(
         .any(|arg| matches!(arg, Argument::Dedicated(_)))
     {
         (launch.context.game_dir.clone(), "server", "Server thread")
+    } else if is_convert {
+        (launch.context.home.clone(), "server", "Convert thread")
     } else {
         // A player's own log stays separate; crash reports follow the shared home.
         if let Some(dir) = launch.rest.iter().find_map(|arg| match arg {
@@ -154,10 +159,12 @@ pub fn start<G>(
         }
         (launch.context.home.clone(), "client", "Render thread")
     };
-    logging::init(
-        logging::player_dir_override().unwrap_or(home.as_path()),
-        thread,
-    );
+    if !is_convert {
+        logging::init(
+            logging::player_dir_override().unwrap_or(home.as_path()),
+            thread,
+        );
+    }
     // The log's first line names the build, so a bug report that carries the log says which one it was.
     log::info!("Horizon {}", crash::version());
     // The machine's power state, on its own thread at 1 Hz and never in the frame loop: the
@@ -171,8 +178,10 @@ pub fn start<G>(
     // Mods' startup bars and lines (`RegistrationContext::progress`), before they register.
     game::startup_progress::install(side == "server");
     // Mod loading emits refusals; both client and dedicated logs must exist first.
-    let (_ids, _loaded_code) = load(&native, &launch);
-    crash::install(home.clone(), side);
+    let (packages, _loaded_code) = load(&native, &launch);
+    if !is_convert {
+        crash::install(home.clone(), side);
+    }
     if horizon_world::native_load_hooks::install(
         horizon_world::native_load_hooks::NativeLoadHooks {
             item_ability_default: horizon_items::item_abilities::vanilla_can_perform,
@@ -212,6 +221,7 @@ pub fn start<G>(
         horizon_world::native_worldgen_hooks::NativeWorldgenHooks {
             alter_ground: crate::game::api_values::alter_ground,
             on_tree_grow: crate::game::native_tree_grow::on_tree_grow,
+            mirror: crate::game::native_mirror::mirror,
             rotate: crate::game::native_rotate::rotate,
             can_survive: crate::game::native_survival::can_survive_v2,
             may_place_on: crate::game::native_survival::may_place_on_v2,
@@ -230,18 +240,23 @@ pub fn start<G>(
     {
         log::warn!("The enchantment level hook is already installed; keeping the first");
     }
+    // Tank-only fluids a mod declared are in no registry export; the
+    // engine's fluid tag check asks here for the ids it may name (#22352).
+    horizon_items::items::install_declared_fluids(mod_api::__private::declared_fluid_ids);
     install_client_hooks();
     raise_open_file_limit();
-    if let Err(error) = game::run_with(options, native) {
+    if let Err(error) = game::run_with(options, native, packages) {
         // A bad command line is the caller's mistake, not a crash: no report.
         let missing_mods = game::dedicated::is_missing_mods_refusal(error.as_ref());
         let usage = error.is::<game::UsageError>() || missing_mods;
-        if !missing_mods {
+        if is_convert {
+            eprintln!("Horizon: {error}");
+        } else if !missing_mods {
             log::error!("Horizon: {error}");
         }
         logging::flush();
         // The report's path is the last line on stderr (crash::SAVED_LINE).
-        if !usage {
+        if !usage && !is_convert {
             crash::report_error(&home, side, &*error);
         }
         // Started from Explorer, the console window closes with the game:
@@ -272,6 +287,18 @@ pub(crate) fn install_client_hooks() {
         menu_still_valid_listens: |menu| {
             mod_api::__private::menu_listens(mod_api::HookId::MenuStillValid, menu)
         },
+        blockless_menu_still_valid: game::api_values::blockless_menu_still_valid,
+        blockless_menu_still_valid_listens: |menu| {
+            mod_api::__private::menu_listens(mod_api::HookId::BlocklessMenuStillValid, menu)
+        },
+        block_interaction_range: |context, player, pos, buffer, within| {
+            if !mod_api::__private::listened(mod_api::HookId::BlockInteractionRange) {
+                return;
+            }
+            let reader = horizon_client_render::api_context::LoopReader(context);
+            let context = reader.context();
+            mod_api::dispatch_block_interaction_range(&context, player, pos, buffer, within);
+        },
         item_stacked_on_other: |context, event, canceled| {
             game::api_values::stacked_on_other(context, event, canceled);
         },
@@ -291,19 +318,27 @@ pub(crate) fn install_client_hooks() {
             let context = reader.context();
             mod_api::dispatch_living_heal_cause(&context, entity, cause, amount);
         },
-        living_breathe: |context, entity, kind, can_breathe, consume, refill| {
-            if !mod_api::__private::listened(mod_api::HookId::LivingBreathe) {
-                return;
-            }
-            let reader = horizon_client_render::api_context::LoopReader(context);
-            let context = reader.context();
-            mod_api::dispatch_living_breathe(&context, entity, kind, can_breathe, consume, refill);
-        },
         player_login_profile: |player, name, properties| {
             if !mod_api::__private::listened(mod_api::HookId::PlayerLoginProfile) {
                 return;
             }
             mod_api::dispatch_player_login_profile(player, name, properties);
+        },
+        connection_accepted: |address, cancel| {
+            if !mod_api::__private::listened(mod_api::HookId::ConnectionAccepted) {
+                return;
+            }
+            mod_api::dispatch_connection_accepted(address, cancel);
+        },
+        player_login_start: |address, name, protocol, host, cancel, reason| {
+            use game::api_values::TryIntoEngine;
+            if !mod_api::__private::listened(mod_api::HookId::PlayerLoginStart) {
+                return;
+            }
+            let mut api = None;
+            mod_api::dispatch_player_login_start(address, name, protocol, host, &mut api, cancel);
+            // A reason that cannot be an engine component leaves the plain disconnect.
+            *reason = api.and_then(|text: mod_api::Text| text.try_into_engine(&()).ok());
         },
         farmland_trample: |context, entity, pos, state, distance, cancel| {
             if !mod_api::__private::listened(mod_api::HookId::FarmlandTrample) {
@@ -378,6 +413,14 @@ pub(crate) fn install_client_hooks() {
             let reader = horizon_client_render::api_context::LoopReader(context);
             let context = reader.context();
             mod_api::dispatch_living_jump(&context, entity, kind);
+        },
+        living_jump_velocity: |context, entity, kind, velocity| {
+            if !mod_api::__private::listened(mod_api::HookId::LivingJumpVelocity) {
+                return;
+            }
+            let reader = horizon_client_render::api_context::LoopReader(context);
+            let context = reader.context();
+            mod_api::dispatch_living_jump_velocity(&context, entity, kind, velocity);
         },
         living_jump_power: |context, entity, kind, power| {
             if !mod_api::__private::listened(mod_api::HookId::LivingJumpPower) {
@@ -462,15 +505,15 @@ pub(crate) fn install_client_hooks() {
             let context = reader.context();
             mod_api::dispatch_fluid_flow(&context, fluid, pos, flow);
         },
-        sound_type: |context, pos, state, entity, cause, sound| {
-            crate::game::native_block_sounds::sound_type(context, pos, state, entity, cause, sound);
-        },
+        sound_type: crate::game::native_block_sounds::sound_type,
+        sound_type_v2: crate::game::native_block_sounds::sound_type_v2,
         can_grindstone_repair: crate::game::native_item_menu_parts::can_grindstone_repair,
         is_combine_repairable: crate::game::native_item_menu_parts::is_combine_repairable,
         can_fit_inside_container_items:
             crate::game::native_item_menu_parts::can_fit_inside_container_items,
         crafting_recipe_choice_listens: crate::game::native_recipe_choice::listens,
         crafting_recipe_choice: crate::game::native_recipe_choice::choose,
+        max_stack_size: crate::game::native_item_menu_parts::max_stack_size,
     }) {
         log::warn!("Native client hooks already installed; keeping the first callbacks");
     }

@@ -48,13 +48,19 @@ pub struct Rocket {
     /// `Entity.onGround`: whether its last move was stopped going down (or
     /// the one it was loaded with, until it moves).
     pub on_ground: bool,
+    pub support: horizon_world::ground_support::GroundState,
     /// `Entity.horizontalCollision`: whether the last move was stopped on X
     /// or Z. `FireworkRocketEntity.tick` uses it to drop horizontal thrust.
     pub horizontal_collision: bool,
     /// `Projectile.hasBeenShot`: its first tick posts `projectile_shoot`.
     pub has_been_shot: bool,
+    /// `Projectile.canBreak`: the decoded adventure-mode break predicate,
+    /// kept from its save; a launched rocket takes none from its stack.
+    pub can_break: Option<horizon_core::nbt::Tag>,
     /// `Entity.isSilent`: no launch sound.
     pub silent: bool,
+    /// `Entity.remainingFireTicks`: the saved `Fire`.
+    pub fire_ticks: i32,
     /// `Entity.fallDistance`.
     pub fall_distance: f64,
     /// `Entity.stuckSpeedMultiplier`: a cobweb or powder snow it went through
@@ -64,6 +70,9 @@ pub struct Rocket {
     pub was_touching_water: bool,
     /// `Entity.firstTick`: no splash on the tick it appears in water.
     pub first_tick: bool,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`):
+    /// `dims` and `bounds` use it while it holds.
+    pub size_answer: Option<horizon_client::pose::SizeAnswer>,
 }
 impl Rocket {
     /// A rocket a server sent (`handleAddEntity`): placed and moved by it.
@@ -91,14 +100,18 @@ impl Rocket {
             item,
             random: horizon_client::projectiles::unique_random(position),
             on_ground: false,
+            support: Default::default(),
             horizontal_collision: false,
             // The server posts the shot.
             has_been_shot: true,
+            can_break: None,
             silent: false,
+            fire_ticks: 0,
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             was_touching_water: false,
             first_tick: true,
+            size_answer: None,
         }
     }
     /// `Projectile.setOwner`; the UUID is kept only for an owner `who` can't name.
@@ -131,6 +144,8 @@ impl Rocket {
                 left_owner: self.left_owner,
                 on_ground: self.on_ground,
                 has_been_shot: self.has_been_shot,
+                can_break: self.can_break.as_ref(),
+                fire_ticks: self.fire_ticks,
                 fall_distance: self.fall_distance,
             },
             uuid,
@@ -164,13 +179,17 @@ impl Rocket {
             item,
             random: horizon_client::projectiles::unique_random(r.position),
             on_ground: r.on_ground,
+            support: Default::default(),
             horizontal_collision: false,
             has_been_shot: r.has_been_shot,
+            can_break: r.can_break,
             silent: r.silent,
+            fire_ticks: r.fire_ticks,
             fall_distance: r.fall_distance,
             stuck: Vec3::ZERO,
             was_touching_water: false,
             first_tick: true,
+            size_answer: None,
         }
     }
     /// `Entity.load` over a live rocket (`/data merge`, `/data modify`): what
@@ -180,7 +199,9 @@ impl Rocket {
         let loaded = Self::from_nbt(r);
         self.rotation = loaded.rotation;
         self.has_been_shot = loaded.has_been_shot;
+        self.can_break = loaded.can_break;
         self.silent = loaded.silent;
+        self.fire_ticks = loaded.fire_ticks;
         self.position = loaded.position;
         self.previous = loaded.position;
         self.velocity = loaded.velocity;
@@ -191,6 +212,9 @@ impl Rocket {
         self.angled = loaded.angled;
         self.left_owner = loaded.left_owner;
         self.on_ground = loaded.on_ground;
+        if !self.on_ground {
+            self.support = Default::default();
+        }
         self.fall_distance = loaded.fall_distance;
     }
     /// One tick of a server's client: the rocket flies on by itself between
@@ -245,11 +269,37 @@ impl Rocket {
             )
         }
     }
-    /// `EntityType.FIREWORK_ROCKET`: 0.25 x 0.25.
-    pub fn bounds(&self) -> Aabb {
-        Self::bounds_at(self.position)
+    /// Vanilla `[width, height, eye_height]` (`EntityType.FIREWORK_ROCKET`).
+    pub fn vanilla_dims(&self) -> [f32; 3] {
+        [0.25_f32, 0.25_f32, 0.25_f32 * 0.85_f32]
     }
-    /// [`Self::bounds`] at `position`.
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    pub fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    pub fn eye_height(&self) -> f64 {
+        f64::from(self.dims()[2])
+    }
+    /// `EntityType.FIREWORK_ROCKET`: 0.25 x 0.25, or the `entity_size` answer while it holds.
+    pub fn bounds(&self) -> Aabb {
+        Self::bounds_for_dims(self.position, self.dims())
+    }
+    /// Box at `position` with dimensions `dims` (`[width, height, eye_height]`).
+    pub fn bounds_for_dims(position: Vec3, dims: [f32; 3]) -> Aabb {
+        let h = f64::from(dims[0]) / 2.0;
+        Aabb::new(
+            Vec3::new(position.x - h, position.y, position.z - h),
+            Vec3::new(
+                position.x + h,
+                position.y + f64::from(dims[1]),
+                position.z + h,
+            ),
+        )
+    }
+    /// Vanilla [`Self::bounds`] at `position`.
     pub fn bounds_at(position: Vec3) -> Aabb {
         let h = 0.125;
         Aabb::new(
@@ -285,6 +335,9 @@ impl Rocket {
             horizon_world::entity_move::MoverType::SelfMovement,
             wanted,
         );
+        if gate.skipped() {
+            return None;
+        }
         let wanted = gate.delta();
         let Ok(moved) =
             horizon_client::move_gate::scene_resolve(&mut gate, scene, bounds, wanted, 0.0, false)
@@ -292,14 +345,25 @@ impl Rocket {
             return None;
         };
         let horizontal = (moved.x - wanted.x).abs() > 1e-7 || (moved.z - wanted.z).abs() > 1e-7;
-        // Entity.move: on the ground when a move down was stopped.
-        self.on_ground = wanted.y < 0.0 && moved.y != wanted.y;
         self.horizontal_collision = horizontal;
         self.position = Vec3::new(
             self.position.x + moved.x,
             self.position.y + moved.y,
             self.position.z + moved.z,
         );
+        if wanted.y != 0.0 || context.side() == horizon_world::native_load_context::LoopSide::Server
+        {
+            self.on_ground = wanted.y < 0.0 && moved.y != wanted.y;
+            horizon_client::entities::check_body_support(
+                scene,
+                self.position,
+                self.bounds(),
+                self.on_ground,
+                Some(moved),
+                None,
+                &mut self.support,
+            );
+        }
         // setDeltaMovement(movement2): the motion before the move's scaling.
         self.velocity = if horizontal {
             Vec3::new(self.velocity.x, motion.y, self.velocity.z)

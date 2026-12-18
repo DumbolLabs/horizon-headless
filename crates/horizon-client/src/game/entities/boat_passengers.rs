@@ -8,12 +8,20 @@ use super::{Game, boats::Boat, lan_mobs::guest_bounds};
 use horizon_client::{
     camera::wrap_degrees,
     fast_hash::FxHashMap,
-    join_seq::ListStamp,
+    join_seq::{JoinSeq, ListStamp},
     mobs::{BoxReach, Mob, Species, Who, drops::is_animal, riders, seen_grid::SeenGrid},
     scoreboard::pushable_by,
 };
 use horizon_core::geometry::{Aabb, Vec3};
 use std::cell::{Cell, RefCell};
+
+/// What a boat's push pass meets, by id: a mob (touched by the boat's sweep, its own
+/// `pushEntities` reaches the boat), another boat, or a minecart.
+enum Met {
+    Mob(u32, bool, bool),
+    Boat(u32),
+    Cart(u32),
+}
 
 /// `Entity.boardingCooldown` once a mob leaves its boat.
 pub(super) const BOARDING_COOLDOWN: i32 = 60;
@@ -136,10 +144,14 @@ impl Game<'_> {
     /// vehicles tick, one walk over the mobs answers for every vehicle until the mob list is
     /// next written: each boat asks for its passengers and each cart on rails whether it is
     /// ridden, and each one walked every mob of the level.
-    fn vehicle_riders(&self, id: u32) -> Vec<usize> {
-        let rides = |v: u32| move |&j: &usize| self.mobs[j].extra.mount == Some(v);
+    fn vehicle_riders(&self, id: u32, mut visit: impl FnMut(usize)) {
         if !self.vehicle_mobs_indexed() {
-            return (0..self.mobs.len()).filter(rides(id)).collect();
+            for (j, mob) in self.mobs.iter().enumerate() {
+                if mob.extra.mount == Some(id) {
+                    visit(j);
+                }
+            }
+            return;
         }
         let stamp = self.mobs.stamp();
         let mut riders = self.vehicle_mobs.riders.borrow_mut();
@@ -152,18 +164,33 @@ impl Game<'_> {
             }
             *riders = Some((stamp, by_vehicle));
         }
-        let of = riders
+        if let Some(slots) = riders
             .as_ref()
-            .and_then(|(_, by_vehicle)| by_vehicle.get(&id));
-        of.cloned().unwrap_or_default()
+            .and_then(|(_, by_vehicle)| by_vehicle.get(&id))
+        {
+            for &j in slots {
+                visit(j);
+            }
+        }
     }
-    /// Whether a mob (one not removed) rides vehicle `id`: `Entity.isVehicle` for a cart.
+
+    /// `Entity.isVehicle` for mob links, including retained objects. A
+    /// dying passenger still owns its seat until it has been removed.
     pub(in crate::game) fn mob_rides(&self, id: u32) -> bool {
-        let riders = self.vehicle_riders(id);
-        riders.iter().any(|&j| !self.mobs[j].removed)
-            || self.persist.off_level.values().any(|entity| {
-                matches!(entity, super::persist::OffLevel::Mob(m) if !m.removed && m.extra.mount == Some(id))
-            })
+        let mut aboard = false;
+        self.visit_vehicle_mobs(id, |mob| aboard |= !mob.removed);
+        aboard
+    }
+
+    pub(in crate::game) fn visit_vehicle_mobs(&self, id: u32, mut visit: impl FnMut(&Mob)) {
+        self.vehicle_riders(id, |j| visit(&self.mobs[j]));
+        for object in self.persist.off_level.values() {
+            if let super::persist::OffLevel::Mob(mob) = object
+                && mob.extra.mount == Some(id)
+            {
+                visit(mob);
+            }
+        }
     }
     /// Whether what a stretch of vehicle ticks reads from the mob list may stand in for a walk
     /// over it: a stretch runs, and no native mod is loaded (a hook can move a mob unseen, as
@@ -255,20 +282,18 @@ impl Game<'_> {
         });
         usize::from(self.riding == Some(id)) + guests
     }
-    /// The mobs in boat `id`, in their seat order after the players
-    /// (`Entity.addPassenger` puts a player first).
-    pub(super) fn boat_mobs(&self, id: u32) -> Vec<usize> {
-        let mut riders = self.vehicle_riders(id);
-        riders.retain(|&j| !self.mobs[j].removed && self.mobs[j].alive());
-        riders
+    /// The live resident mobs in boat `id`, in slot order. Unlike seat
+    /// capacity, picking needs only bodies that can stand in the ray.
+    pub(super) fn boat_mobs(&self, id: u32, mut visit: impl FnMut(usize)) {
+        self.vehicle_riders(id, |j| {
+            if !self.mobs[j].removed && self.mobs[j].alive() {
+                visit(j);
+            }
+        });
     }
     /// `getPassengers().size()` of boat `id`.
     pub(super) fn boat_passengers(&self, id: u32) -> usize {
-        self.boat_players(id)
-            + self
-                .mob_objects()
-                .filter(|m| m.extra.mount == Some(id) && !m.removed)
-                .count()
+        self.seat_counts(id).0
     }
     /// `AbstractBoat.canAddPassenger`: a seat is free and the boat is not
     /// under water.
@@ -318,12 +343,8 @@ impl Game<'_> {
     /// `Entity.positionRider` for a player whose seat the server has assigned.
     pub(super) fn boat_seat(&self, i: usize, index: usize) -> Vec3 {
         let b = &self.boats[i];
-        let players = self.boat_players(b.id);
-        let count = if self.persist.off_level.is_empty() {
-            players.max(1) + self.boat_mobs(b.id).len()
-        } else {
-            self.boat_passengers(b.id) + usize::from(players == 0)
-        };
+        let (aboard, players) = self.seat_counts(b.id);
+        let count = aboard + usize::from(players == 0);
         b.seat(index, count, false, PLAYER_RIDING_OFFSET, false)
     }
     /// `getRootVehicle` of mob `j`: the mob or boat at the bottom of what it
@@ -367,7 +388,7 @@ impl Game<'_> {
         }
         out
     }
-    /// `getEntityCollisions` of boat `id` within `area`, with
+    /// `getEntityCollisions` of boat or cart `id` within `area`, with
     /// `AbstractBoat.canVehicleCollide`: the other boats, minecarts,
     /// shulkers and pushable mobs and players, but not its own passengers.
     pub(super) fn boat_obstacles(&self, id: u32, area: Aabb) -> Vec<Aabb> {
@@ -382,7 +403,7 @@ impl Game<'_> {
                 .iter()
                 .filter(|b| b.id != id)
                 .map(Boat::bounds)
-                .chain(self.carts.iter().map(|c| c.bounds()))
+                .chain(self.carts.iter().filter(|c| c.id != id).map(|c| c.bounds()))
                 .chain(self.players_outside(id).into_iter().map(|(bb, _)| bb))
                 .filter(|bb| bb.intersects(area)),
         );
@@ -416,9 +437,9 @@ impl Game<'_> {
             f64::from(-0.01_f32),
             f64::from(0.2_f32),
         ));
-        let mut count = self.boat_passengers(id);
+        let (mut count, players) = self.seat_counts(id);
         // getControllingPassenger is a player: one rides it (players sit first).
-        let pick_up = self.boat_players(id) == 0;
+        let pick_up = players == 0;
         // canAddPassenger, which startRiding asks after the checks below.
         let room = !self.boats[i].under_water();
         // The mobs near the two boxes: the teams are only worked out when something
@@ -434,13 +455,15 @@ impl Game<'_> {
             || outside
                 .iter()
                 .any(|(pb, _)| pb.intersects(area) || pb.intersects(bb));
-        // (mob, touched by the boat's sweep, its own pushEntities reaches the boat)
         let teams = if touching {
             self.mob_teams()
         } else {
             Default::default()
         };
-        let mobs: Vec<(u32, bool, bool)> = near
+        // The mobs, other boats and minecarts it touches, met in the order they joined the
+        // level (`getEntities`): a mob it picks up counts as a passenger only for what
+        // joined after it, so a cart that joined first still pushes the empty boat back.
+        let mut met: Vec<(JoinSeq, Met)> = near
             .into_iter()
             .filter_map(|j| {
                 let m = &self.mobs[j];
@@ -454,9 +477,18 @@ impl Game<'_> {
                 let pushes = m.species() != Species::Bat
                     && mb.intersects(bb)
                     && pushable_by(team, None, true);
-                (touched || pushes).then_some((m.id, touched, pushes))
+                (touched || pushes).then_some((m.join, Met::Mob(m.id, touched, pushes)))
             })
             .collect();
+        met.extend(self.boats.iter().enumerate().filter_map(|(k, ob)| {
+            (k != i && ob.bounds().intersects(area) && boat_pushes(bb, ob.bounds(), true))
+                .then_some((ob.join, Met::Boat(ob.id)))
+        }));
+        met.extend(self.carts.iter().filter_map(|c| {
+            (c.bounds().intersects(area) && boat_pushes(bb, c.bounds(), false))
+                .then_some((c.join, Met::Cart(c.id)))
+        }));
+        met.sort_by_key(|&(join, _)| join);
         let player_team = teams.of(Who::Player);
         let players: Vec<(Aabb, bool, bool, bool)> = outside
             .into_iter()
@@ -471,7 +503,24 @@ impl Game<'_> {
             })
             .collect();
         drop(teams);
-        for (mob, touched, pushes) in mobs {
+        for (_, met) in met {
+            // A mod's hooks (mount, unleash) have `&mut self` and may have moved the boat
+            // in its list: find it again before each contact.
+            let Some(bi) = self.boats.iter().position(|b| b.id == id) else {
+                return;
+            };
+            i = bi;
+            let (mob, touched, pushes) = match met {
+                Met::Mob(mob, touched, pushes) => (mob, touched, pushes),
+                Met::Boat(other) => {
+                    self.boat_push_boat(i, other, count, area, bb);
+                    continue;
+                }
+                Met::Cart(cart) => {
+                    self.boat_push_cart(i, cart, count, area, bb);
+                    continue;
+                }
+            };
             // By id: a mod's mount hook may have removed mobs since the list
             // was made, which moves the others' indices.
             let Some(j) = self.mobs.iter().position(|m| m.id == mob) else {
@@ -493,18 +542,18 @@ impl Game<'_> {
                     // is under water, or when a mod cancels it
                     // (EntityMountEvent).
                     let ready = m.extra.boarding_cooldown <= 0 && species_can_ride(m.species());
-                    if room && ready && self.native_mob_may_ride(mob, id, true) {
-                        // The hook had `&mut self`: find the boat and the mob
-                        // again by id and check the boarding still holds.
-                        let Some(bi) = self.boats.iter().position(|b| b.id == id) else {
+                    if room && ready {
+                        let allowed = self.native_mob_may_ride(mob, id, true);
+                        // The hook had `&mut self`, allowed or not: check the boat is
+                        // still there, count its passengers again, and check the boarding
+                        // still holds.
+                        if !self.boats.iter().any(|b| b.id == id) {
                             return;
-                        };
-                        i = bi;
-                        let fresh = self.boat_passengers(id);
-                        if fresh >= max {
+                        }
+                        count = self.boat_passengers(id);
+                        if !allowed || count >= max {
                             continue;
                         }
-                        count = fresh;
                         let Some(m) = self
                             .mobs
                             .iter_mut()
@@ -516,12 +565,13 @@ impl Game<'_> {
                         m.extra.mount = Some(id);
                         m.extra.passenger = true;
                         m.ai.nav.stop();
-                        count += 1;
                         self.seat_mob(mob);
                         // Mob.startRiding drops its lead.
                         self.break_leash(mob, true, false);
                         self.note_started_riding(id);
                         self.vehicle_picked_up();
+                        // The unleash and advancement hooks have `&mut self` too.
+                        count = self.boat_passengers(id);
                     }
                     continue;
                 }
@@ -531,6 +581,10 @@ impl Game<'_> {
                 self.boat_push_mob(i, j, count);
             }
         }
+        let Some(bi) = self.boats.iter().position(|b| b.id == id) else {
+            return;
+        };
+        i = bi;
         for (pb, own, touched, pushes) in players {
             let Some(v) = push_impulse(self.boats[i].position, pb.center())
                 .filter(|_| boat_pushes(bb, pb, false))
@@ -547,44 +601,52 @@ impl Game<'_> {
                 }
             }
         }
-        for k in 0..self.boats.len() {
-            let ob = self.boats[k].bounds();
-            if k == i || !ob.intersects(area) || !boat_pushes(bb, ob, true) {
-                continue;
-            }
-            let Some(v) = push_impulse(self.boats[i].position, self.boats[k].position) else {
-                continue;
-            };
-            if count == 0 {
-                self.boats
-                    .update(i, |b| b.velocity = b.velocity.subtract(v));
-            }
-            if self.boat_passengers(self.boats[k].id) == 0 {
-                self.boats
-                    .update(k, |b| b.velocity = b.velocity.add_vector(v));
-            }
+    }
+    /// `AbstractBoat.push(boat)` from boat `i`, which has `count` passengers, against the
+    /// boat with id `other`, if it is still there and still touches `area` (a mod's hook
+    /// may have removed or moved it since the pass began).
+    fn boat_push_boat(&mut self, i: usize, other: u32, count: usize, area: Aabb, bb: Aabb) {
+        let Some(k) = self.boats.iter().position(|b| b.id == other) else {
+            return;
+        };
+        let ob = self.boats[k].bounds();
+        if !ob.intersects(area) || !boat_pushes(bb, ob, true) {
+            return;
         }
-        let guest_carts = self.guest_vehicles();
-        for c in 0..self.carts.len() {
-            let cb = self.carts[c].bounds();
-            if !cb.intersects(area) || !boat_pushes(bb, cb, false) {
-                continue;
-            }
-            let Some(v) = push_impulse(self.boats[i].position, self.carts[c].position) else {
-                continue;
-            };
-            if count == 0 {
-                self.boats
-                    .update(i, |b| b.velocity = b.velocity.subtract(v));
-            }
-            let cid = self.carts[c].id;
-            let ridden = self.riding == Some(cid)
-                || guest_carts.contains(&cid)
-                || self.mobs.iter().any(|m| m.extra.mount == Some(cid));
-            if !ridden {
-                self.carts
-                    .update(c, |c| c.velocity = c.velocity.add_vector(v));
-            }
+        let Some(v) = push_impulse(self.boats[i].position, self.boats[k].position) else {
+            return;
+        };
+        if count == 0 {
+            self.boats
+                .update(i, |b| b.velocity = b.velocity.subtract(v));
+        }
+        if self.boat_passengers(other) == 0 {
+            self.boats
+                .update(k, |b| b.velocity = b.velocity.add_vector(v));
+        }
+    }
+    /// `Entity.push` from boat `i`, which has `count` passengers, against the minecart
+    /// with id `cart`, if it is still there and still touches `area`; a ridden cart is not
+    /// moved.
+    fn boat_push_cart(&mut self, i: usize, cart: u32, count: usize, area: Aabb, bb: Aabb) {
+        let Some(c) = self.carts.iter().position(|c| c.id == cart) else {
+            return;
+        };
+        let cb = self.carts[c].bounds();
+        if !cb.intersects(area) || !boat_pushes(bb, cb, false) {
+            return;
+        }
+        let Some(v) = push_impulse(self.boats[i].position, self.carts[c].position) else {
+            return;
+        };
+        if count == 0 {
+            self.boats
+                .update(i, |b| b.velocity = b.velocity.subtract(v));
+        }
+        let ridden = self.seat_counts(cart).0 != 0;
+        if !ridden {
+            self.carts
+                .update(c, |c| c.velocity = c.velocity.add_vector(v));
         }
     }
     /// `AbstractBoat.push(mob)` from boat `i`, which has `count` passengers.
@@ -627,8 +689,9 @@ impl Game<'_> {
             let players = self.boat_players(id);
             // A server's client counts and seats the server's passenger list.
             let listed = self.listed_boat_passengers(i);
-            let retained_seats =
-                (!self.persist.off_level.is_empty()).then(|| self.seated_passengers(id));
+            let retained_seats = (!self.persist.off_level.is_empty()
+                || self.general_riders(id).next().is_some())
+            .then(|| self.seated_passengers(id));
             let count = match (listed.len(), retained_seats.as_ref()) {
                 (0, Some(seats)) => seats.len(),
                 (0, None) => players + mobs.len(),
@@ -715,13 +778,10 @@ impl Game<'_> {
         };
         if !self.persist.notified_vehicle_removals.remove(&id)
             && self
-                .with_destroying_vehicle(target, |game| {
-                    game.dismount_destroyed_vehicle_players(id);
-                    match target {
-                        Target::Boat(_) => game.dismount_killed_boat(id),
-                        Target::Cart(_) => game.dismount_killed_cart(id),
-                        _ => unreachable!(),
-                    }
+                .with_destroying_vehicle(target, |game| match target {
+                    Target::Boat(_) => game.dismount_killed_boat(id),
+                    Target::Cart(_) => game.dismount_killed_cart(id),
+                    _ => unreachable!(),
                 })
                 .is_none()
         {
@@ -755,56 +815,54 @@ impl Game<'_> {
         true
     }
 
-    /// `Entity.setRemoved` also attempts the player edges, using their own
-    /// server context and rechecking each after earlier callbacks.
-    pub(super) fn dismount_destroyed_vehicle_players(&mut self, vehicle: u32) {
-        let players: Vec<_> = self
-            .seated_passengers(vehicle)
-            .into_iter()
-            .filter_map(|(_, id, player)| player.then_some(id))
-            .collect();
-        let local_listed = self
-            .lan_acting_entity
-            .is_some_and(|id| players.contains(&id));
-        for id in players {
-            if self
-                .seated_passengers(vehicle)
-                .iter()
-                .any(|&(_, rider, player)| player && rider == id)
-                && let Some(rider) = self.entity(id)
-            {
-                self.entity_stop_riding(rider);
-            }
-        }
-        // A local player outside a server guest turn has no seated entity ID.
-        if !local_listed
-            && self.lan_acting.is_none()
-            && self.player.is_some()
-            && self.riding == Some(vehicle)
-        {
+    /// `Entity.setRemoved`: process the player at this place in the
+    /// snapshot, in their own context, if still aboard.
+    pub(super) fn dismount_destroyed_vehicle_players(&mut self, vehicle: u32, rider: u32) {
+        if self.riding == Some(vehicle) && self.lan_acting_entity.unwrap_or(0) == rider {
             self.stop_riding();
+        } else if let Some(entity) = self.entity(rider)
+            && let Some(target) = self.native_entity_target(entity)
+            && self.native_vehicle_id(target) == Some(vehicle)
+        {
+            self.entity_stop_riding(entity);
         }
     }
 
-    /// `Entity.setRemoved`: attempt each passenger once; a veto keeps the edge.
-    pub(super) fn dismount_destroyed_vehicle_mobs(&mut self, vehicle: u32, y: f64) {
-        for rider in self.mob_passenger_ids(vehicle) {
-            if self
-                .mob_object(rider)
-                .is_some_and(|mob| !mob.removed && mob.extra.mount == Some(vehicle))
-            {
-                self.dismount_cart_mob_at(rider, y);
-            }
+    /// `Entity.setRemoved`: recheck the mob edge even for an object
+    /// refused level residency. Boats and carts use the removed height.
+    pub(super) fn dismount_destroyed_vehicle_mobs(
+        &mut self,
+        vehicle: u32,
+        rider: u32,
+        y: Option<f64>,
+    ) {
+        if self.native_vehicle_id(super::commands::Target::Mob(rider)) != Some(vehicle) {
+            return;
+        }
+        if let Some(y) = y {
+            self.dismount_mob_from_removed_vehicle(rider, y);
+        } else {
+            self.dismount_mob(rider);
         }
     }
 
-    /// `ejectPassengers` for the mobs in boat `i`: each gets out where
-    /// `getDismountLocationForPassenger` puts it (beside the boat when it
-    /// broke: `LivingEntity.dismountVehicle`) and can't board for a while.
+    /// `ejectPassengers` for boat `i`. A destroyed boat uses `setRemoved`
+    /// instead, including its players and retained objects in passenger order.
     pub(super) fn eject_boat_mobs(&mut self, i: usize, broken: bool) {
         let b = &self.boats[i];
         let (id, y) = (b.id, b.position.y);
-        for rider in self.mob_passenger_ids(id) {
+        if broken {
+            self.dismount_removed_passengers(id, Some(y));
+            return;
+        }
+        for (_, rider, player) in self.seated_passengers(id).into_iter().rev() {
+            if player {
+                continue;
+            }
+            if self.mob_object(rider).is_none() {
+                self.stop_general_riding(rider, id);
+                continue;
+            }
             if self
                 .mob_object(rider)
                 .is_none_or(|m| m.removed || m.extra.mount != Some(id))
@@ -820,29 +878,34 @@ impl Game<'_> {
             else {
                 continue;
             };
-            let at = if broken {
-                self.removed_vehicle_dismount_point(
-                    m.position,
-                    f64::from(m.width()),
-                    f64::from(m.height()),
-                    y,
+            let removed = || {
+                (
+                    self.removed_vehicle_dismount_point(
+                        m.position,
+                        f64::from(m.width()),
+                        f64::from(m.height()),
+                        y,
+                    ),
+                    None,
                 )
-            } else if let Some(boat) = self.boats.iter().find(|b| b.id == id) {
-                self.boat_dismount_target(boat, f64::from(m.width()), m.yaw)
+            };
+            let (at, pose) = if let Some(boat) = self.boats.iter().find(|b| b.id == id) {
+                self.boat_mob_dismount_full(boat, m)
             } else {
-                self.removed_vehicle_dismount_point(
-                    m.position,
-                    f64::from(m.width()),
-                    f64::from(m.height()),
-                    y,
-                )
+                removed()
             };
             let m = self.mob_object_mut(rider).unwrap();
             m.extra.mount = None;
             m.extra.passenger = false;
             m.extra.boarding_cooldown = BOARDING_COOLDOWN;
+            // `setPos` after `removePassenger`: a shulker lands centred on its block.
+            let at = horizon_client::mobs::shulker::server_dismount_pos(m, at);
             m.position = at;
             m.previous = at;
+            // `setPose`: the dismount pose the boat's search fit.
+            if let Some(pose) = pose {
+                horizon_client::mobs::riders::apply_dismount_pose(m, pose.into());
+            }
             self.snap_mob_passengers(rider);
         }
     }
@@ -851,6 +914,12 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn boat_indices(game: &Game<'_>, id: u32) -> Vec<usize> {
+        let mut slots = Vec::new();
+        game.boat_mobs(id, |slot| slots.push(slot));
+        slots
+    }
 
     #[test]
     #[ignore = "daily"]
@@ -870,7 +939,8 @@ mod tests {
                     .off_level
                     .insert(id, super::super::persist::OffLevel::Mob(rider));
             }
-            assert!(game.boat_mobs(71).is_empty());
+            assert!(boat_indices(game, 71).is_empty());
+            assert!(game.mob_rides(71));
             // An ordinary oak boat has two seats; rejected passengers still own both.
             assert_eq!(game.boat_passengers(71), 2);
             assert!(!game.boat_has_room(0));
@@ -976,6 +1046,39 @@ mod tests {
         assert_eq!(pushed[0], pushed[1]);
     }
 
+    /// A boat picking up a sheep in its push pass takes the push back from a minecart that
+    /// joined before the sheep (the boat was still empty when it met the cart), and none
+    /// from one that joined after it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_boat_meets_a_cart_and_a_mob_in_the_order_they_joined() {
+        use super::super::minecarts::{CartKind, Minecart};
+        let back = [true, false].map(|cart_first| {
+            let mut resources = None;
+            let mut game = super::super::game_tests::tests::server_game(&mut resources);
+            let sheep = game.res.mob_types().get("minecraft:sheep").unwrap().clone();
+            let at = Vec3::new(0.5, 64.0, 0.5);
+            game.boats.push(Boat::new(1, "oak".into(), at, 0.0));
+            let cart = Minecart::new(2, CartKind::Rideable, Vec3::new(0.5, 64.0, 0.34));
+            let sheep = Mob::new(3, sheep, at, 0.0);
+            if cart_first {
+                game.carts.push(cart);
+                game.mobs.push(sheep);
+            } else {
+                game.mobs.push(sheep);
+                game.carts.push(cart);
+            }
+            game.boat_contacts(0);
+            assert!(
+                !boat_indices(&game, 1).is_empty(),
+                "the sheep is picked up either way"
+            );
+            game.boats[0].velocity.z
+        });
+        assert!(back[0] > 0.0, "cart first: pushed back south, {}", back[0]);
+        assert_eq!(back[1], 0.0, "sheep first: the boat already carries it");
+    }
+
     /// A vehicle's box query during a stretch of vehicle ticks names the mobs a walk over
     /// every box names, in the same order, also right after a mob moved into the box (a
     /// push or a pick-up writes the mob list in the middle of a stretch).
@@ -1045,8 +1148,12 @@ mod tests {
         for id in 1..=4 {
             game.mobs.push(Mob::new(id, pig.clone(), Vec3::ZERO, 0.0));
         }
-        let riders =
-            |game: &Game| [100, 101, 102].map(|id| (game.mob_rides(id), game.boat_mobs(id)));
+        let riders = |game: &Game| {
+            [100, 101, 102].map(|id| {
+                assert_eq!(game.boat_passengers(id) != 0, game.mob_rides(id));
+                (game.mob_rides(id), boat_indices(game, id))
+            })
+        };
         game.mobs[0].extra.mount = Some(100);
         game.vehicles_ticking(true);
         let none = (false, vec![]);
@@ -1211,6 +1318,74 @@ mod boat_callback_review_tests {
             });
         });
     }
+
+    /// `Shulker.setPos` after `removePassenger`: a shulker whose boat is over
+    /// water gets out on top of the boat, centred on its block.
+    #[test]
+    #[ignore = "daily"]
+    fn a_shulker_getting_out_of_a_boat_over_water_lands_on_the_block_centre_on_top() {
+        use horizon_client::chunk::Chunk;
+        super::super::native_entity_refs::tests::with_game(|game| {
+            for (cx, cz) in [(-1, -1), (-1, 0), (0, -1), (0, 0)] {
+                game.world
+                    .chunks
+                    .insert((cx, cz), Arc::new(Chunk::empty(cx, cz)));
+            }
+            let water = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:water")
+                .unwrap();
+            // Below the spot ahead of a south-facing rider (the boat's top
+            // block's neighbour down): water there sends it out on top.
+            game.world.set(10, 63, -5, water).unwrap();
+            let at = Vec3::new(10.3, 64.2, -5.7);
+            game.boats
+                .push(super::super::boats::Boat::new(71, "oak".into(), at, 0.0));
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:shulker")
+                .unwrap()
+                .clone();
+            let mut rider = Mob::new(72, kind, at, 0.0);
+            rider.extra.mount = Some(71);
+            game.mobs.push(rider);
+            game.dismount_mob(72);
+            let rider = game.mob_object(72).unwrap();
+            assert_eq!(rider.position, Vec3::new(10.5, 65.0, -5.5));
+            assert_eq!(rider.extra.mount, None);
+        });
+    }
+
+    /// `ejectPassengers` off a broken boat: the shulker lands centred on its
+    /// block instead of keeping the raw removed-vehicle point.
+    #[test]
+    #[ignore = "daily"]
+    fn a_shulker_ejected_from_a_broken_boat_lands_on_the_block_centre() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.boats.push(super::super::boats::Boat::new(
+                71,
+                "oak".into(),
+                Vec3::new(4.3, 64.2, 4.7),
+                0.0,
+            ));
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:shulker")
+                .unwrap()
+                .clone();
+            let mut rider = Mob::new(72, kind, Vec3::new(6.3, 64.4, 7.7), 0.0);
+            rider.extra.mount = Some(71);
+            game.mobs.push(rider);
+            game.eject_boat_mobs(0, true);
+            let rider = game.mob_object(72).unwrap();
+            assert_eq!(rider.position, Vec3::new(6.5, 64.0, 7.5));
+            assert_eq!(rider.extra.mount, None);
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1284,6 +1459,20 @@ mod server_passenger_order_tests {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::new(5.0, 64.0, 5.0)).unwrap());
             add(game, 30, "minecraft:oak_boat");
             add(game, 31, "minecraft:oak_boat");
+            // Vanilla refuses a player entity with no player-info entry, so
+            // the riders' roster entries land before their spawns.
+            game.handle_packet(C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+                actions: 1,
+                entries: [41, 42]
+                    .into_iter()
+                    .map(|uuid| play::PlayerInfo {
+                        uuid,
+                        name: Some(format!("Player{uuid}")),
+                        ..Default::default()
+                    })
+                    .collect(),
+            }))
+            .unwrap();
             add(game, 41, "minecraft:player");
 
             set(game, 30, vec![41, 7]);

@@ -24,6 +24,17 @@ impl MenusClientBackend for Client {
             Result,
             Equipment,
             Other,
+            Input,
+        ])
+    }
+
+    fn menu_creative_catalog(
+        &self,
+        _: mod_api::MenuRef,
+    ) -> Option<Vec<([f32; 4], Option<mod_api::ItemStack>)>> {
+        Some(vec![
+            ([71.0, 70.0, 16.0, 16.0], None),
+            ([89.0, 70.0, 16.0, 16.0], None),
         ])
     }
 }
@@ -50,6 +61,14 @@ fn menu_slot_kinds_native_and_guest_round_trip() {
             *kind
         );
     }
+    let expected_catalog = menu.creative_catalog(&client);
+    assert_eq!(
+        expected_catalog,
+        Some(vec![
+            ([71.0, 70.0, 16.0, 16.0], None),
+            ([89.0, 70.0, 16.0, 16.0], None),
+        ])
+    );
     let mut frame = boundary::Frame::default();
     frame.set_client_host_mut(&mut client);
     let mut cx = boundary::Cx::default();
@@ -62,5 +81,6 @@ fn menu_slot_kinds_native_and_guest_round_trip() {
         out.into_bytes()
     })));
     assert_eq!(menu.slot_kinds(&guest::Guest), expected);
+    assert_eq!(menu.creative_catalog(&guest::Guest), expected_catalog);
     guest::set_transport(None);
 }

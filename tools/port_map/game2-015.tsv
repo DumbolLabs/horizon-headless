@@ -16,7 +16,7 @@ PotentSulfurBlock.triggerEvent	port	crates/horizon-world/src/level/pistons.rs::S
 PotentSulfurBlock.getTicker	port	crates/horizon-client/src/game/blocks/potent_sulfur.rs::Game::tick_potent_sulfur	ticked in arismoko/horizon#3516; `PotentSulfurBlock.getTicker` is cited at crates/horizon-client/src/game/blocks/potent_sulfur.rs:133
 PowderSnowBlock.skipRendering	port	crates/horizon-world/src/block_render.rs::FaceVisibility::skips	same_block skip kind from the block data
 PowderSnowBlock.fallOn	port	crates/horizon-world/src/block_landing.rs::BlockLandingRegistry::fall_on	powder snow landing sound from 4 blocks, small or big by 7
-PowderSnowBlock.getEntityInsideCollisionShape	inline	crates/horizon-client/src/motion.rs::MotionWorld::check_inside_blocks	gap: minor: each powder snow cell is swept as a full box; vanilla uses the entity-context shape, which for falling entities over 2.5 blocks is a 0.9 tall box
+PowderSnowBlock.getEntityInsideCollisionShape	inline	crates/horizon-client/src/motion.rs::PlayerInside::inside_shape	powder snow uses its collision shape (empty or whole block reads Full, else swept Boxes; a fall over 2.5 gives the 0.9 falling shape via powder_snow_collision_shape); gap: minor: MobInside::inside_shape still returns Full for every block a mob meets, and arrows sweep the whole block
 RailBlock.updateState	port	crates/horizon-world/src/level/rails.rs::Sim::rail_update_state
 RailBlock.rotate	port	crates/horizon-world/src/worldgen/structure.rs::StateTransforms::rotate	rail shape rotation from the generated state table, as PoweredRailBlock.rotate
 RailBlock.mirror	port	crates/horizon-world/src/worldgen/structure.rs::StateTransforms::mirror	rail shape mirror from the generated state table, as PoweredRailBlock.rotate
@@ -41,7 +41,7 @@ RedstoneWireBlock.makeShapes	skip:data		wire shapes are per-state data from the 
 RedstoneWireBlock.getMissingConnections	inline	crates/horizon-world/src/level/redstone.rs::Sim::wire_connection_state	the missing-side loop of the connection state
 RedstoneWireBlock.updateShape	port	crates/horizon-world/src/level/redstone.rs::Sim::redstone_wire_update_shape
 RedstoneWireBlock.isCross	port	crates/horizon-world/src/level/redstone.rs::Sim::wire_is_cross
-RedstoneWireBlock.isDot	port	crates/horizon-world/src/level/redstone.rs::Sim::wire_is_dot
+RedstoneWireBlock.isDot	port	crates/horizon-world/src/level/redstone.rs::Signals::wire_is_dot
 RedstoneWireBlock.getConnectingSide	port	crates/horizon-world/src/level/redstone.rs::Sim::wire_connecting_side
 RedstoneWireBlock.canSurvive	port	crates/horizon-world/src/level/redstone.rs::Sim::wire_can_survive_on	checks the block below through the same sturdy-face test
 RedstoneWireBlock.canSurviveOn	port	crates/horizon-world/src/level/redstone.rs::Sim::wire_can_survive_on
@@ -52,9 +52,9 @@ RedstoneWireBlock.onPlace	port	crates/horizon-world/src/level/hooks.rs::Sim::on_
 RedstoneWireBlock.affectNeighborsAfterRemoval	port	crates/horizon-world/src/level/hooks.rs::Sim::affect_neighbors_after_removal	wire arm of the removal hook
 RedstoneWireBlock.updateNeighborsOfNeighboringWires	port	crates/horizon-world/src/level/redstone.rs::Sim::wire_update_neighbors_of_neighboring_wires
 RedstoneWireBlock.neighborChanged	port	crates/horizon-world/src/level/hooks.rs::Sim::neighbor_changed	gap: minor: no block-is-this check for the experimental evaluator
-RedstoneWireBlock.getDirectSignal	port	crates/horizon-world/src/level/redstone.rs::Sim::state_direct_signal	zero while the wire signal is off
-RedstoneWireBlock.getSignal	port	crates/horizon-world/src/level/redstone.rs::Sim::wire_signal
-RedstoneWireBlock.shouldConnectTo	port	crates/horizon-world/src/level/redstone.rs::Sim::should_wire_connect_to
+RedstoneWireBlock.getDirectSignal	port	crates/horizon-world/src/level/redstone.rs::Signals::state_direct_signal	zero while the wire signal is off
+RedstoneWireBlock.getSignal	port	crates/horizon-world/src/level/redstone.rs::Signals::wire_signal
+RedstoneWireBlock.shouldConnectTo	port	crates/horizon-world/src/level/redstone.rs::Signals::should_wire_connect_to
 RedstoneWireBlock.spawnParticlesAlongLine	inline	crates/horizon-client/src/animate_tick.rs::block_animate_tick	the dust line closure in the redstone wire arm
 RedstoneWireBlock.animateTick	port	crates/horizon-client/src/animate_tick.rs::block_animate_tick	redstone wire arm: dust per connected side by power colour
 RedstoneWireBlock.rotate	port	crates/horizon-world/src/worldgen/structure.rs::StateTransforms::rotate	rotation from the generated state table, as PoweredRailBlock.rotate
@@ -74,7 +74,7 @@ SculkSensorBlock.onPlace	port	crates/horizon-world/src/level/hooks.rs::Sim::on_p
 SculkSensorBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	waterlogged water tick
 SculkSensorBlock.updateNeighbours	port	crates/horizon-world/src/level/sculk.rs::Sim::sensor_update_neighbours
 SculkSensorBlock.getTicker	port	crates/horizon-client/src/game/blocks/sculk.rs::Game::tick_sculk_block	the vibration tick: pending vibrations start and are received here; the cooldown is the block tick in horizon-world tick.rs
-SculkSensorBlock.getDirectSignal	port	crates/horizon-world/src/level/redstone.rs::Sim::state_direct_signal	the upward signal comes from the generated strong facts
+SculkSensorBlock.getDirectSignal	port	crates/horizon-world/src/level/redstone.rs::Signals::state_direct_signal	the upward signal comes from the generated strong facts
 SculkSensorBlock.tryResonateVibration	port	crates/horizon-client/src/game/blocks/sculk.rs::Game::activate_sensor	resonator game event and amethyst sound; the sensor activation is in the same fn
 SculkSensorBlock.createBlockStateDefinition	skip:data		block state definition is data (blocks table in horizon-items)
 SculkSensorBlock.spawnAfterBreak	inline	crates/horizon-world/src/level/removal.rs::break_experience	sensor experience of 5 in break_experience
@@ -96,8 +96,8 @@ SculkVeinBlock.SculkVeinSpreaderConfig.stateCanBeReplaced	port	crates/horizon-wo
 SelectableSlotContainer.getRelativeHitCoordinatesForBlockFace	inline	crates/horizon-world/src/level/interact.rs::hit_slot	face coordinates of the click, folded into hit_slot
 SelectableSlotContainer.getSection	inline	crates/horizon-world/src/level/interact.rs::hit_slot	section clamp folded into hit_slot
 SeaPickleBlock.getStateForPlacement	port	crates/horizon-world/src/level/place.rs::Sim::placement_class	adds a pickle to a same block; waterlogged from the clicked fluid
-SeaPickleBlock.mayPlaceOn	port	crates/horizon-world/src/level/survive.rs::Sim::may_place_on
-SeaPickleBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Sim::can_survive_class	sea pickle arm, checks the block below
+SeaPickleBlock.mayPlaceOn	port	crates/horizon-world/src/level/survive.rs::Signals::may_place_on
+SeaPickleBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Signals::can_survive_class	sea pickle arm, checks the block below
 SeaPickleBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class
 SeaPickleBlock.canBeReplaced	port	crates/horizon-world/src/level/place.rs::Sim::can_be_replaced	a pickle is replaceable when stacking one more
 SeaPickleBlock.getShape	skip:data		per-state shape table from the vanilla data
@@ -113,7 +113,7 @@ ShelfBlock.swapSingleItem	inline	crates/horizon-client/src/game/blocks/shelf.rs:
 ShelfBlock.swapHotbar	inline	crates/horizon-client/src/game/blocks/shelf.rs::Game::use_shelf	the powered chain's hotbar swap is the `powered` arm of `use_shelf`
 ShelfBlock.getFluidState	port	crates/horizon-world/src/registry_fluid.rs::RegistryFluidWorld::fluid_state	waterlogged state from block data
 ShelfBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class
-ShulkerBoxBlock.useWithoutItem	port	crates/horizon-client/src/game.rs::Game::open_menu	opens the box and awards the open stat; canOpen via shulker_can_open
+ShulkerBoxBlock.useWithoutItem	port	crates/horizon-world/src/level/interact.rs::Sim::use_without_item	ShulkerBox arm emits PlayerEffect::OpenMenu and Success; Game::open_block_effect_menu asks shulker_can_open for the lid room before the lock, then stat and piglin anger
 ShulkerBoxBlock.playerWillDestroy	port	crates/horizon-client/src/game/blocks/block_items.rs::Game::drop_creative_shulker	creative filled box spawns directly with collected components; ordinary removal keeps contents for survival drops
 ShulkerBoxBlock.getDrops	port	crates/horizon-world/src/level/removal.rs::pre_remove	gap: minor: the contents kept on the dropped box come from the same kind; the loot drop is not traced here
 ShulkerBoxBlock.getBlockSupportShape	port	crates/horizon-world/src/dynamic_support.rs::DynamicSupport::shape	a closed box is the full cube; an open one (shulker_is_closed false) is the plate on the face opposite its facing, LevelBlockEntities reading the lid state from the level
@@ -134,7 +134,7 @@ SideChainPartBlock.SideChainNeighbor.disconnectFromLeft	port	crates/horizon-worl
 SignBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	waterlogged water tick
 SignBlock.getFluidState	port	crates/horizon-world/src/registry_fluid.rs::RegistryFluidWorld::fluid_state	waterlogged state from block data
 SignBlock.otherPlayerIsEditingSign	missing		unsure: minor: no check that another player is editing the sign; sign_edit.rs tracks sign_editing per connection only
-SignBlock.setPlacedBy	port	crates/horizon-client/src/game/use_hand.rs::Game::use_hand	gap: minor: the sign editor opens after a sign is placed; no allowed-editor player is stored
+SignBlock.setPlacedBy	inline	crates/horizon-client/src/game/items/use_hand.rs::Game::use_hand	the setPlacedBy match opens the front text edit for an unwaxed sign with editable front text, and open_text_edit stores the editor's uuid; minor: has_editable_text takes the plain-text copy only (Horizon keeps no filtered text)
 SnifferEggBlock.onPlace	port	crates/horizon-world/src/level/hooks.rs::Sim::on_place	sniffer egg arm: moss boost, place event and the hatch timer
 SnowLayerBlock.isPathfindable	skip:data		path types come from the per-state path data (mobs/path.rs)
 SnowLayerBlock.getShadeBrightness	inline	crates/horizon-client-render/src/mesher.rs::MeshTables::new	a full eight-layer snow block shades 0.2 like a full cube, fewer layers 1.0, in the shade table

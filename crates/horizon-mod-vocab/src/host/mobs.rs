@@ -153,6 +153,11 @@ pub trait MobsBackend {
     #[access(WorldOnly)]
     fn mob_ai_paused(&self, mob: MobRef) -> Option<bool>;
     /// Side: server.
+    /// Whether a `NoAI` mob's navigation and move control run on (`set_navigation_ticks`);
+    /// false until a mod says so. None for anything but a mob.
+    #[access(WorldOnly)]
+    fn mob_navigation_ticks(&self, mob: MobRef) -> Option<bool>;
+    /// Side: server.
     /// `Mob.getRestrictCenter`: the restriction's block position, kept
     /// after `clear_restriction` and after a load (`[0, 0, 0]` for a mob
     /// that never had one, vanilla's `ZERO`). None for a stale or
@@ -330,11 +335,12 @@ pub trait MobsBackendMut {
     /// cauldron is raised onto its rim, and with avoid-sun a ground navigation
     /// cuts at the first node that can see the sky. The path is finished once
     /// its next-node index reaches the node count; [`mob_is_done`](MobsBackend::mob_is_done)
-    /// is true when there is no path or it is finished. A supplied path keeps
-    /// no recompute target, so a block change on it or the stuck check drops
-    /// it and no search is ever run in its place (stricter than vanilla, which
-    /// re-searches to the previous target); the per-node timeout drops it as
-    /// well. Only non-finite coordinates and speeds are refused; there is no
+    /// is true when there is no path or it is finished. As in vanilla
+    /// `PathNavigation.moveTo(Path, speed)`, this leaves the navigation's last
+    /// searched target untouched: a block change near the path keeps the
+    /// supplied path when no search has run, and re-searches to that last
+    /// searched target otherwise. The stuck check and the per-node timeout
+    /// drop the path as they drop any path. Only non-finite coordinates and speeds are refused; there is no
     /// cap on the node count, and unloaded or out-of-world nodes are neither
     /// refused nor clamped: a finite coordinate at the edge of the `i32` range
     /// saturates when it is floored to its block, and every block step after
@@ -447,6 +453,16 @@ pub trait MobsBackendMut {
     #[access(WorldOnly)]
     fn mob_set_ai_paused(&mut self, mob: MobRef, paused: bool) -> Result<(), MobAiPauseRefusal>;
     /// Side: server.
+    /// Lets a `NoAI` mob follow the path or move a mod gave it (`true`), as an AI mob's tick
+    /// does after its decisions: `PathNavigation.tick`, the move, look and jump controls and
+    /// the travel they drive, with gravity, fluids and pushes. Neither goals nor brains run, so
+    /// the mob goes only where a mod sent it (`move_to`, `move_to_path`). Without `NoAI` the
+    /// mob's own AI ticks its navigation as always and the switch changes nothing, and a mob
+    /// whose AI a mod paused stays paused. Horizon's own switch, transient, never saved.
+    /// False for anything but a mob.
+    #[access(WorldOnly)]
+    fn mob_set_navigation_ticks(&mut self, mob: MobRef, ticks: bool) -> bool;
+    /// Side: server.
     /// `Mob.setBaby` through the species' setter: ageable mobs use their
     /// baby start age (`-48000` for sniffers, otherwise `-24000`) or `0`,
     /// including age-boundary attribute and AI setup changes. Non-ageable
@@ -505,6 +521,13 @@ pub trait MobsBackendMut {
     /// guest target (refused for now).
     #[access(WorldOnly)]
     fn mob_attack(&mut self, mob: MobRef, target: LivingRef) -> bool;
+    /// Side: server.
+    /// `Mob.doHurtTarget(target)`: runs the mob's melee blow (including warden, creeper and iron
+    /// golem overrides) without swinging the arm, returning whether the target was hurt
+    /// (`wasHurt`), or `Err(AttackRefused)` when refused before running.
+    #[access(WorldOnly)]
+    fn mob_do_hurt_target(&mut self, mob: MobRef, target: EntityRef)
+    -> Result<bool, AttackRefused>;
     /// Side: server.
     /// `Mob.restrictTo(pos, radius)`: the home area the mob keeps to — its
     /// own stroll and wander goals pick their positions inside it, as a

@@ -74,9 +74,6 @@ impl Render for Launcher {
             Page::Shop => self.shop_page(cx),
             Page::Settings => self.settings_page(cx),
         };
-        self.pictures.free_retired(window);
-        self.wardrobe_marks.free_replaced(window);
-        self.shop.free_replaced(window);
         // The new page fades in and rises a few pixels, as the website's tabs do (`hzl-pop`).
         let content = div()
             .relative()
@@ -84,20 +81,28 @@ impl Render for Launcher {
             // Let the page shrink inside the padded flex row so long notices can wrap.
             .min_w_0()
             .child(content)
+            // Marks frames that actually paint content (including non-glass themes) so retired
+            // atlas images are only freed after a real paint, not a cached-layer replay (#23953).
+            .child(glass::content_paint_ack())
             .with_animation(
                 ElementId::named_usize("page", self.switches),
                 motion::eased(motion::PAGE),
                 |d, p| d.opacity(p).top(px(motion::PAGE_RISE * (1. - p))),
             );
-        let (reveal, held) = self.opening_phase(window);
-        let ui = ease_out_cubic((reveal - 0.3) / 0.7);
-        if self.opening.is_none() && window.focused(cx).is_none() {
+        if window.focused(cx).is_none() {
             window.focus(&self.root_focus, cx);
         }
         // The glass look draws the new design's scene in the dark appearance; the light look and
         // the blocky looks keep the baked sky. The sky is tiles that don't depend on the
         // window's size, so a resize costs no rebake.
-        glass::begin_build(window);
+        // A scroll-only frame never paints the page: GPUI Fast just replays its cached scroll
+        // layer, whose paint operations can still reference the atlas tiles of images retired
+        // then (#23953). Free those images only once a frame has painted content again.
+        if glass::begin_build(window) {
+            self.pictures.free_retired(window);
+            self.wardrobe_marks.free_replaced(window);
+            self.shop.free_replaced(window);
+        }
         let painted = (!sunset).then(|| {
             let (night, size) = (t.night, (size.width.into(), size.height.into()));
             // A new blur, size or theme is blurred on a worker; the plates keep the last one
@@ -213,7 +218,11 @@ impl Render for Launcher {
             .id("root")
             .track_focus(&self.root_focus)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && this.pending_consent.is_some() {
+                if ev.keystroke.key == "escape" && this.pending_build_import.is_some() {
+                    this.cancel_build_import();
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if ev.keystroke.key == "escape" && this.pending_consent.is_some() {
                     this.cancel_native_consent();
                     cx.stop_propagation();
                     cx.notify();
@@ -285,8 +294,6 @@ impl Render for Launcher {
                     .flex()
                     .flex_col()
                     .size_full()
-                    .opacity(ui)
-                    .top(px(theme::RISE * (1. - ui)))
                     .child(topbar)
                     // The page keeps the collapsed rail's room; the rail opens over it, so the
                     // page never moves or squeezes when the pointer reaches for an instance.
@@ -309,22 +316,15 @@ impl Render for Launcher {
                             ),
                     )
             } else {
-                div()
-                    .relative()
-                    .flex()
-                    .size_full()
-                    .opacity(ui)
-                    .top(px(theme::RISE * (1. - ui)))
-                    .child(sidebar)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(topbar)
-                            .child(page),
-                    )
+                div().relative().flex().size_full().child(sidebar).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(topbar)
+                        .child(page),
+                )
             });
         root = root.children(row_menu);
         if self.page == Page::Servers {
@@ -362,61 +362,8 @@ impl Render for Launcher {
         if self.asking_owner() {
             root = root.child(self.owner_screen(cx));
         }
+        root = root.children(self.build_import_consent(window, cx));
         root = root.children(self.toast_float());
-        if let Some(opening) = &self.opening {
-            // The wordmark arrives letter by letter, then gives way to the launcher; a click or
-            // a key skips ahead.
-            let gone = 1. - ease_out_cubic(reveal / 0.6);
-            let word = div()
-                .flex()
-                .font_family(theme::PIXEL)
-                .text_size(px(theme::WORDMARK.px * 0.5))
-                .line_height(px(theme::WORDMARK.px * 0.5))
-                .font_weight(FontWeight::BOLD)
-                .text_color(t.ink)
-                .children("HORIZON".chars().enumerate().map(|(i, c)| {
-                    let at = held - i as f32 * theme::STAGGER.as_secs_f32() * 1.5;
-                    let p = ease_out_cubic(at / theme::ENTER.as_secs_f32());
-                    div()
-                        .relative()
-                        .opacity(p)
-                        .top(px(theme::RISE * 2. * (1. - p)))
-                        .child(c.to_string())
-                }));
-            root = root.child(
-                div()
-                    .id("opening")
-                    .track_focus(&opening.focus)
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(t.page.opacity(gone))
-                    .when(reveal == 0., |d| d.cursor_pointer())
-                    .child(
-                        div()
-                            .relative()
-                            .top(px(-24. * (1. - gone)))
-                            .opacity(gone)
-                            .child(word),
-                    )
-                    .when(reveal == 0., |d| {
-                        d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.skip_opening();
-                            cx.notify();
-                        }))
-                        .on_key_down(cx.listener(
-                            |this, _: &KeyDownEvent, _, cx| {
-                                this.skip_opening();
-                                cx.notify();
-                            },
-                        ))
-                    }),
-            );
-        }
         div()
             .flex()
             .flex_col()
@@ -443,32 +390,6 @@ pub(crate) struct Pushed {
 }
 
 impl Launcher {
-    /// Where the opening is: the reveal's progress (1 when there is no opening) and how long
-    /// the wordmark has been showing, in seconds.
-    pub(crate) fn opening_phase(&mut self, window: &mut Window) -> (f32, f32) {
-        // Reduced motion: the wordmark's arrival and the reveal are all motion, so no opening.
-        if motion::still() {
-            self.opening = None;
-        }
-        let loaded = !matches!(self.releases, Load::Loading);
-        let Some(opening) = &mut self.opening else {
-            return (1., 10.);
-        };
-        let held = opening.started.get_or_insert_with(Instant::now).elapsed();
-        if opening.reveal.is_none() && ((held >= OPENING_HOLD && loaded) || held >= OPENING_MAX) {
-            opening.reveal = Some(Instant::now());
-        }
-        let reveal = opening.reveal.map_or(0., |at| {
-            at.elapsed().as_secs_f32() / OPENING_REVEAL.as_secs_f32()
-        });
-        if reveal >= 1. {
-            self.opening = None;
-            return (1., 10.);
-        }
-        window.request_animation_frame();
-        (reveal, held.as_secs_f32())
-    }
-
     /// `horizon-launcher benchmark`: scroll the page a little on every frame, back to the top at
     /// the bottom, so the frame times measure scrolling.
     pub(crate) fn bench_scroll(&mut self, window: &mut Window) {
@@ -480,11 +401,5 @@ impl Launcher {
         }
         handle.set_offset(offset);
         window.request_animation_frame();
-    }
-
-    pub(crate) fn skip_opening(&mut self) {
-        if let Some(opening) = &mut self.opening {
-            opening.reveal.get_or_insert_with(Instant::now);
-        }
     }
 }

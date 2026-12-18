@@ -31,17 +31,24 @@ pub struct ThrownTrident {
     /// `AbstractArrow.shakeTime`: seven ticks after sticking, no pickup.
     pub shake: i32,
     pub dealt_damage: bool,
+    /// `AbstractArrow.isCritArrow`: a summoned critical trident trails crit
+    /// particles in flight; sticking in a block clears it.
+    pub critical: bool,
     pub loyalty: u32,
     pub no_physics: bool,
     pub returning: u32,
     pub pickup: Pickup,
     pub left_owner: bool,
     pub has_been_shot: bool,
+    /// `Projectile.canBreak`: the decoded adventure-mode break predicate,
+    /// taken from the thrown stack's `can_break` component at spawn.
+    pub can_break: Option<horizon_core::nbt::Tag>,
     pub owner_uuid: Option<[i32; 4]>,
     /// `Entity.isNoGravity`: `AbstractArrow.applyGravity` then skips the pull.
     pub no_gravity: bool,
     /// `Entity.onGround`: moved by `setPos`, it keeps the one it was loaded with.
     pub on_ground: bool,
+    pub support: horizon_world::ground_support::GroundState,
     /// `Entity.remainingFireTicks`; on clients, the synchronized on-fire flag.
     pub fire_ticks: i32,
     pub random: EntityRandom,
@@ -67,6 +74,9 @@ pub struct ThrownTrident {
     pub owner: u32,
     /// The guest that threw it (`Projectile.getOwner`); `None` for the host.
     pub guest: Option<u32>,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`):
+    /// `dims` and `bounds` use it while it holds.
+    pub size_answer: Option<horizon_client::pose::SizeAnswer>,
 }
 impl ThrownTrident {
     /// A trident loaded from its NBT (`AbstractArrow.readAdditionalSaveData`).
@@ -106,13 +116,18 @@ impl ThrownTrident {
         self.in_ground_time = 0;
         self.shake = n.shake;
         self.dealt_damage = n.dealt_damage;
+        self.critical = n.critical;
         self.pickup = n.pickup;
         self.left_owner = n.left_owner;
         self.has_been_shot = n.has_been_shot;
+        self.can_break = n.can_break;
         self.owner_uuid = n.owner;
         self.guest = None;
         self.no_gravity = n.no_gravity;
         self.on_ground = n.on_ground;
+        if !self.on_ground {
+            self.support = Default::default();
+        }
         self.fire_ticks = n.fire_ticks;
         self.fall_distance = n.fall_distance;
         self.sound_event = n.sound_event;
@@ -134,9 +149,11 @@ impl ThrownTrident {
                 life: self.life,
                 shake: self.shake,
                 dealt_damage: self.dealt_damage,
+                critical: self.critical,
                 pickup: self.pickup,
                 left_owner: self.left_owner,
                 has_been_shot: self.has_been_shot,
+                can_break: self.can_break.as_ref(),
                 owner: self.owner_uuid,
                 no_gravity: self.no_gravity,
                 on_ground: self.on_ground,
@@ -179,15 +196,18 @@ impl ThrownTrident {
             life: 0,
             shake: 0,
             dealt_damage: false,
+            critical: false,
             loyalty: 0,
             no_physics: false,
             returning: 0,
             pickup: Pickup::Disallowed,
             left_owner: false,
             has_been_shot: false,
+            can_break: None,
             owner_uuid: None,
             no_gravity: false,
             on_ground: false,
+            support: Default::default(),
             fire_ticks: 0,
             fall_distance: 0.0,
             sound_event: horizon_client::entity_nbt::TRIDENT_HIT_GROUND.to_owned(),
@@ -200,7 +220,31 @@ impl ThrownTrident {
             first_tick: true,
             canceled_impact_inside: false,
             last_state: None,
+            size_answer: None,
         }
+    }
+    /// Vanilla `[width, height, eye_height]` (`EntityType.TRIDENT`).
+    pub fn vanilla_dims(&self) -> [f32; 3] {
+        [0.5_f32, 0.5_f32, 0.13_f32]
+    }
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    pub fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    pub fn eye_height(&self) -> f64 {
+        f64::from(self.dims()[2])
+    }
+    pub fn bounds(&self) -> Aabb {
+        let [w, h, _] = self.dims();
+        let half = f64::from(w) / 2.0;
+        let p = self.position;
+        Aabb::new(
+            Vec3::new(p.x - half, p.y, p.z - half),
+            Vec3::new(p.x + half, p.y + f64::from(h), p.z + half),
+        )
     }
     /// The check that opens `AbstractArrow.tick`, with `inside` its answer: a
     /// position inside the block's collision shape stops the trident.
@@ -213,6 +257,8 @@ impl ThrownTrident {
                 self.shake = 7;
             }
             self.in_ground = true;
+            // `AbstractArrow.onHitBlock`: `setCritArrow(false)`.
+            self.critical = false;
         }
         self.canceled_impact_inside &= inside;
     }
@@ -306,7 +352,12 @@ impl ThrownTrident {
         enchantments: &horizon_client::enchant::Enchantments,
         random: &mut horizon_core::random::LegacyRandom,
     ) {
-        self.loyalty = loyalty_from_item(enchantments, &self.stack, random);
+        self.loyalty = loyalty_from_item(
+            enchantments,
+            &self.stack,
+            Some([self.position.x, self.position.y, self.position.z]),
+            random,
+        );
     }
     /// `ThrownTrident.tick`'s Loyalty return: pulled up and towards the
     /// owner's eye.
@@ -325,22 +376,59 @@ impl ThrownTrident {
             self.velocity.z * 0.95 + v.z / len * accel,
         );
     }
+    /// `applyEffectsFromBlocks`' honey (`HoneyBlock.entityInside`) along a
+    /// move: the cells the box at its end (deflated by 1e-5F) swept through.
+    /// `isAffectedByBlocks` is false without physics (a Loyalty return).
+    fn slide_beside_honey(&mut self, w: &impl ProjectileWorld, from: Vec3, to: Vec3) {
+        if self.no_physics {
+            return;
+        }
+        let eps = f64::from(1.0e-5_f32);
+        let bounds = Aabb::new(
+            Vec3::new(to.x - HALF, to.y, to.z - HALF),
+            Vec3::new(to.x + HALF, to.y + 2.0 * HALF, to.z + HALF),
+        )
+        .deflate(Vec3::new(eps, eps, eps));
+        for p in horizon_client::projectiles::swept_cells(from, to, bounds) {
+            let cell = [p.x, p.y, p.z];
+            if w.honey(cell)
+                && let Some(v) = horizon_client::projectiles::honey_slide(
+                    self.velocity,
+                    to,
+                    self.on_ground,
+                    2.0 * HALF,
+                    cell,
+                )
+            {
+                self.velocity = v;
+                // `doSlideMovement` ends with `resetFallDistance`.
+                self.fall_distance = 0.0;
+            }
+        }
+    }
     /// `ThrownTrident.tick` on a server's client: it flies on by itself
     /// between the server's updates (`AbstractArrow.tick`: gravity and drag,
     /// a block holds it), and Loyalty pulls it back to its owner; only the
-    /// server decides what it hits.
-    pub fn remote_tick(&mut self, w: &impl ProjectileWorld, owner_eye: Option<Vec3>) {
+    /// server decides what it hits. True when the return discards it: a
+    /// non-player owner's trident goes within `getBbWidth() + 1.0` of the
+    /// owner's eye, where a player's is picked up instead.
+    pub fn remote_tick(&mut self, w: &impl ProjectileWorld, owner: Option<ReturnOwner>) -> bool {
         self.previous = self.position;
         if self.in_ground_time > 4 {
             self.dealt_damage = true;
         }
         if self.loyalty > 0
             && (self.dealt_damage || self.no_physics)
-            && let Some(eye) = owner_eye
+            && let Some(owner) = owner
         {
+            if let Some(width) = owner.width
+                && self.position.distance(owner.eye) < width + 1.0
+            {
+                return true;
+            }
             self.no_physics = true;
             self.in_ground = false;
-            self.loyalty_pull(eye);
+            self.loyalty_pull(owner.eye);
         }
         // AbstractArrow.tick opens here, before its `--shakeTime`.
         self.settle_inside_block(!self.no_physics && w.inside_collision(self.position));
@@ -349,7 +437,7 @@ impl ThrownTrident {
         // clients release from the non-SELF move after a piston push.
         if self.in_ground && !self.no_physics {
             self.in_ground_time += 1;
-            return;
+            return false;
         }
         self.in_ground_time = 0;
         // A flight reaches `Entity.baseTick`, even one that hits a block below.
@@ -358,35 +446,62 @@ impl ThrownTrident {
         self.turn_towards_movement();
         let m = self.velocity;
         let to = self.position.add_vector(m);
-        if !self.no_physics
-            && let Some((at, _, _)) = w.clip(self.position, to)
-        {
-            // AbstractArrow.onHitBlock's back-off, as the server's tick does it.
-            self.position = back_off(at, m);
-            self.velocity = Vec3::ZERO;
-            self.in_ground = true;
-            self.shake = 7;
-            return;
+        let (hit, border) = if self.no_physics {
+            (None, false)
+        } else {
+            w.clip_with_border_flag(self.position, to)
+        };
+        // `stepMoveAndHit` applies the block effects up to the hit before it.
+        let reached = hit.map_or(to, |(at, _, _)| at);
+        self.slide_beside_honey(w, self.position, reached);
+        match hit {
+            // `hitTargetOrDeflectSelf` on the world border: a client's
+            // `deflect` turns nothing and `onHit` doesn't run, so it only
+            // stops on the border and flies on.
+            Some((at, _, _)) if border => self.position = at,
+            Some((at, _, _)) => {
+                // AbstractArrow.onHitBlock's back-off, as the server's tick does it.
+                self.position = back_off(at, self.velocity);
+                self.velocity = Vec3::ZERO;
+                self.in_ground = true;
+                self.shake = 7;
+                self.critical = false;
+                return false;
+            }
+            None => self.position = to,
         }
-        self.position = to;
-        // A trident's water inertia (0.99) equals the air drag.
-        self.velocity = self.velocity.scale(0.99);
+        // A trident's water inertia (0.99) equals the air drag, a float in
+        // vanilla, as the server's tick has it.
+        self.velocity = self.velocity.scale(f64::from(0.99f32));
         if !self.no_physics && !self.no_gravity {
             self.velocity.y -= 0.05;
         }
+        false
     }
 }
-/// `ThrownTrident.getLoyaltyFromItem`: `EnchantmentHelper.getTridentReturnToOwnerAcceleration`
-/// (the stack's `minecraft:trident_return_acceleration` effects from 0, cut to
-/// an int, at least 0), clamped to the synced byte's 0..=127.
-pub fn loyalty_from_item(
+/// The owner Loyalty pulls a client-side trident to: its eye position, and
+/// its bounding-box width when it is not a player (`None` for a player,
+/// whose return ends in a pickup, not the discard).
+#[derive(Clone, Copy, Debug)]
+pub struct ReturnOwner {
+    pub eye: Vec3,
+    pub width: Option<f64>,
+}
+/// `EnchantmentHelper.getTridentReturnToOwnerAcceleration`: the stack's
+/// `minecraft:trident_return_acceleration` effects from 0, cut to an int
+/// (`MutableFloat.intValue()`, truncating like `as i32`, NaN to 0), at least
+/// 0 — with no upper clamp, which is `getLoyaltyFromItem`'s alone.
+pub fn trident_return_acceleration(
     enchantments: &horizon_client::enchant::Enchantments,
     stack: &ItemStack,
+    origin: Option<[f64; 3]>,
     random: &mut horizon_core::random::LegacyRandom,
-) -> u32 {
-    // `Enchantment.entityContext`: the trident is `this`.
+) -> i32 {
+    // `Enchantment.entityContext(trident, trident.position())`: the trident
+    // is `this`, and ORIGIN is its position.
     let ctx = horizon_client::enchant::EffectContext {
         this: Some("minecraft:trident"),
+        origin,
         ..Default::default()
     };
     let acceleration = enchantments.modify_value(
@@ -396,8 +511,18 @@ pub fn loyalty_from_item(
         random,
         0.0,
     );
-    // `MutableFloat.intValue()` truncates like `as i32` (NaN to 0).
-    (acceleration as i32).clamp(0, 127) as u32
+    (acceleration as i32).max(0)
+}
+/// `ThrownTrident.getLoyaltyFromItem`: the acceleration clamped to the
+/// synced byte's 0..=127. On a client level vanilla reads 0; Horizon's
+/// loyalty is only ever read on the server side, as its callers stand.
+pub fn loyalty_from_item(
+    enchantments: &horizon_client::enchant::Enchantments,
+    stack: &ItemStack,
+    origin: Option<[f64; 3]>,
+    random: &mut horizon_core::random::LegacyRandom,
+) -> u32 {
+    trident_return_acceleration(enchantments, stack, origin, random).clamp(0, 127) as u32
 }
 pub const HALF: f64 = 0.25;
 /// `Breeze.PROJECTILE_DEFLECTION`: `ProjectileDeflection.REVERSE` at power
@@ -411,6 +536,17 @@ pub fn breeze_deflect(t: &mut ThrownTrident, jitter: f32) {
         t.velocity.z * -0.5,
     );
     t.yaw += 170.0 + jitter * 20.0;
+    t.needs_sync = true;
+}
+/// The world border's branch of `Projectile.hitTargetOrDeflectSelf`
+/// (`AbstractArrow.shouldBounceOnWorldBorder`): `deflect(REVERSE, null,
+/// owner, false, 0.2)`, one draw from its random, and no `onHit`, so it
+/// neither sticks nor sounds. Loyalty still calls it back from the inside.
+pub fn border_bounce(t: &mut ThrownTrident) {
+    let (velocity, rotation) =
+        horizon_client::projectiles::border_bounce(t.velocity, &mut t.random);
+    t.velocity = velocity;
+    t.yaw += rotation;
     t.needs_sync = true;
 }
 /// The entry distance of a segment into a box, if it crosses it.
@@ -448,6 +584,62 @@ mod tests {
     use super::{ThrownTrident, breeze_deflect};
     use horizon_client::{mobs::Who, projectiles::ProjectileWorld};
     use horizon_core::geometry::{Aabb, Vec3};
+
+    /// `EnchantmentHelper.getTridentReturnToOwnerAcceleration` has no upper
+    /// clamp (a definition adding 200 reads 200); the 127 cap is
+    /// `ThrownTrident.getLoyaltyFromItem`'s alone, and a negative total
+    /// floors at 0 in the helper.
+    #[test]
+    fn loyalty_clamps_only_in_get_loyalty_from_item() {
+        use horizon_client::enchant::Enchantments;
+        use horizon_client::items::ItemStack;
+        let loyalty = |id: &str, base: f64| {
+            let definition = serde_json::json!({
+                "description": {"translate": "enchantment.minecraft.loyalty"},
+                "supported_items": "#minecraft:enchantable/trident",
+                "weight": 5,
+                "max_level": 3,
+                "min_cost": {"base": 12, "per_level_above_first": 7},
+                "max_cost": {"base": 50, "per_level_above_first": 0},
+                "anvil_cost": 2,
+                "slots": ["mainhand"],
+                "effects": {"minecraft:trident_return_acceleration": [{
+                    "effect": {"type": "minecraft:add", "value": {
+                        "type": "minecraft:linear",
+                        "base": base,
+                        "per_level_above_first": 0.0
+                    }}
+                }]}
+            });
+            Enchantments::default()
+                .with_entries([(id, &definition)])
+                .unwrap()
+                .unwrap()
+        };
+        let mut random = horizon_core::random::LegacyRandom::new(0);
+        let mut stack = ItemStack::new("minecraft:trident", 1);
+        stack.enchant("test:strong", 1);
+        let strong = loyalty("test:strong", 200.0);
+        assert_eq!(
+            super::trident_return_acceleration(&strong, &stack, None, &mut random),
+            200
+        );
+        assert_eq!(
+            super::loyalty_from_item(&strong, &stack, None, &mut random),
+            127
+        );
+        let mut stack = ItemStack::new("minecraft:trident", 1);
+        stack.enchant("test:weak", 1);
+        let weak = loyalty("test:weak", -3.0);
+        assert_eq!(
+            super::trident_return_acceleration(&weak, &stack, None, &mut random),
+            0
+        );
+        assert_eq!(
+            super::loyalty_from_item(&weak, &stack, None, &mut random),
+            0
+        );
+    }
 
     struct Air;
     impl ProjectileWorld for Air {
@@ -645,6 +837,36 @@ mod tests {
         assert_eq!(fall(&back.to_nbt([1; 4], &registry, None)), Some(5.0));
     }
 
+    /// `AbstractArrow`: a summoned critical trident (`crit: 1b`) keeps its
+    /// flag through a save and reload, and sticking in a block clears it
+    /// (`onHitBlock`'s `setCritArrow(false)`).
+    #[test]
+    fn a_critical_trident_keeps_its_flag_across_a_reload_and_clears_when_it_sticks() {
+        use horizon_core::nbt::Tag;
+        let registry = stone_registry();
+        let tag = Tag::compound([
+            ("Pos", Tag::List(vec![Tag::Double(0.0_f64.to_bits()); 3])),
+            ("crit", Tag::Byte(1)),
+        ]);
+        let n = horizon_client::entity_nbt::trident_from_nbt(&tag).unwrap();
+        assert!(n.critical);
+        let back = ThrownTrident::from_nbt(n, &tag, &registry);
+        assert!(back.critical);
+        let saved = back.to_nbt([1; 4], &registry, None);
+        assert_eq!(saved.get("crit"), Some(&Tag::Byte(1)));
+        let n = horizon_client::entity_nbt::trident_from_nbt(&saved).unwrap();
+        let mut stuck = ThrownTrident::from_nbt(n, &saved, &registry);
+        assert!(stuck.critical);
+        stuck.first_tick = false;
+        stuck.settle_inside_block(true);
+        assert!(stuck.in_ground);
+        assert!(!stuck.critical);
+        assert_eq!(
+            stuck.to_nbt([1; 4], &registry, None).get("crit"),
+            Some(&Tag::Byte(0))
+        );
+    }
+
     /// `AbstractArrow.startFalling` on `new Random(42)`: its first three
     /// `nextFloat() * 0.2F` draws (computed from Java's LCG) scale x, y, z.
     #[test]
@@ -699,6 +921,119 @@ mod tests {
         home.remote_tick(&Air, None);
         // atan2(-1, -1) = -135: a fifth of the way is -27.
         assert!((home.yaw + 27.0).abs() < 1e-5, "yaw {}", home.yaw);
+    }
+
+    /// A column of honey blocks at x 5, z 10, y 200..=209.
+    struct Honey;
+    impl ProjectileWorld for Honey {
+        fn clip(&self, _: Vec3, _: Vec3) -> Option<(Vec3, [i32; 3], [i32; 3])> {
+            None
+        }
+        fn in_water(&self, _: Aabb) -> bool {
+            false
+        }
+        fn targets(&self) -> &[(Who, Aabb)] {
+            &[]
+        }
+        fn honey(&self, p: [i32; 3]) -> bool {
+            p[0] == 5 && p[2] == 10 && (200..=209).contains(&p[1])
+        }
+    }
+
+    /// A client's trident beside honey slides as the server's does
+    /// (`AbstractArrow.tick`'s `applyEffectsFromBlocks`, before its drag and
+    /// gravity): the values the official 26.3 server gives after one tick
+    /// (`projectile honey slide` harness group, 0.72 east of the centre).
+    #[test]
+    fn a_remote_trident_beside_honey_slides_down_it() {
+        let mut trident = ThrownTrident::remote(1, Vec3::new(6.22, 209.0, 10.5), 0.0, 0.0);
+        trident.velocity = Vec3::new(0.05, -0.6, 0.0);
+        trident.fall_distance = 6.0;
+        trident.remote_tick(&Honey, None);
+        assert_eq!(
+            trident.velocity,
+            Vec3::new(0.004650115179577094, -0.1761260036697388, 0.0)
+        );
+        // `HoneyBlock.doSlideMovement` ends with `resetFallDistance`.
+        assert_eq!(trident.fall_distance, 0.0);
+        let mut far = ThrownTrident::remote(1, Vec3::new(6.4, 209.0, 10.5), 0.0, 0.0);
+        far.velocity = Vec3::new(0.0, -0.6, 0.0);
+        far.fall_distance = 6.0;
+        far.remote_tick(&Honey, None);
+        assert_eq!(
+            far.velocity,
+            Vec3::new(0.0, -0.6 * f64::from(0.99f32) - 0.05, 0.0)
+        );
+        assert_eq!(far.fall_distance, 6.0);
+        // A returning trident has no physics: `isAffectedByBlocks` skips the
+        // honey (review on #14674).
+        let mut ghost = ThrownTrident::remote(1, Vec3::new(6.22, 209.0, 10.5), 0.0, 0.0);
+        ghost.no_physics = true;
+        ghost.velocity = Vec3::new(0.05, -0.6, 0.0);
+        ghost.fall_distance = 6.0;
+        ghost.remote_tick(&Honey, None);
+        assert_eq!(
+            ghost.velocity,
+            Vec3::new(0.05 * f64::from(0.99f32), -0.6 * f64::from(0.99f32), 0.0)
+        );
+        assert_eq!(ghost.fall_distance, 6.0);
+        // A diagonal move whose enclosing box holds the honey column but whose
+        // swept box never touches it (review on #14674): no slide.
+        let mut diagonal = ThrownTrident::remote(1, Vec3::new(5.5, 209.5, 6.5), 0.0, 0.0);
+        diagonal.velocity = Vec3::new(4.0, -0.5, 4.0);
+        diagonal.remote_tick(&Honey, None);
+        let drag = f64::from(0.99f32);
+        assert_eq!(
+            diagonal.velocity,
+            Vec3::new(4.0 * drag, -0.5 * drag - 0.05, 4.0 * drag)
+        );
+    }
+
+    /// The honey column, with every move stopped at y 208.7 by a block
+    /// (or, with the flag, by the world border).
+    struct HoneyStop(bool);
+    impl ProjectileWorld for HoneyStop {
+        fn clip(&self, from: Vec3, _: Vec3) -> Option<(Vec3, [i32; 3], [i32; 3])> {
+            Some((Vec3::new(from.x, 208.7, from.z), [6, 208, 10], [0, 1, 0]))
+        }
+        fn clip_with_border_flag(
+            &self,
+            from: Vec3,
+            to: Vec3,
+        ) -> (Option<(Vec3, [i32; 3], [i32; 3])>, bool) {
+            (self.clip(from, to), self.0)
+        }
+        fn in_water(&self, _: Aabb) -> bool {
+            false
+        }
+        fn targets(&self) -> &[(Who, Aabb)] {
+            &[]
+        }
+        fn honey(&self, p: [i32; 3]) -> bool {
+            Honey.honey(p)
+        }
+    }
+
+    /// `AbstractArrow.stepMoveAndHit` runs `applyEffectsFromBlocks` up to the
+    /// hit before the hit itself: a trident that reaches a block (or the
+    /// border) beside honey slides, and its fall resets, first.
+    #[test]
+    fn a_remote_trident_slides_down_honey_before_its_hit() {
+        let hit = |border: bool| {
+            let mut trident = ThrownTrident::remote(1, Vec3::new(6.22, 209.0, 10.5), 0.0, 0.0);
+            trident.velocity = Vec3::new(0.0, -0.6, 0.0);
+            trident.fall_distance = 6.0;
+            trident.remote_tick(&HoneyStop(border), None);
+            trident
+        };
+        let block = hit(false);
+        assert!(block.in_ground);
+        assert_eq!(block.velocity, Vec3::ZERO);
+        assert_eq!(block.fall_distance, 0.0);
+        let border = hit(true);
+        assert!(!border.in_ground);
+        assert_eq!(border.velocity, Vec3::new(0.0, -0.1761260036697388, 0.0));
+        assert_eq!(border.fall_distance, 0.0);
     }
 
     /// Solid below y 100.
@@ -781,6 +1116,36 @@ mod tests {
         assert!(!t.canceled_impact_inside);
         t.settle_inside_block(true);
         assert!(t.in_ground);
+    }
+
+    /// `ThrownTrident.tick`: a returning Loyalty trident whose owner is not
+    /// a player is discarded within `getBbWidth() + 1.0` of the owner's eye
+    /// (a drowned's width is 0.6, so 1.6 blocks); a player's return never
+    /// discards here, because the pickup takes it.
+    #[test]
+    fn a_returning_trident_is_discarded_at_a_mob_owners_eye_not_a_players() {
+        use super::ReturnOwner;
+        let loyal = |at: Vec3| {
+            let mut t = ThrownTrident::remote(1, at, 0.0, 0.0);
+            (t.loyalty, t.dealt_damage) = (3, true);
+            t
+        };
+        let mob = ReturnOwner {
+            eye: Vec3::ZERO,
+            width: Some(0.6),
+        };
+        let mut near = loyal(Vec3::new(1.5, 0.0, 0.0));
+        assert!(near.remote_tick(&Air, Some(mob)), "1.5 < 0.6 + 1.0");
+        let mut edge = loyal(Vec3::new(1.6, 0.0, 0.0));
+        assert!(!edge.remote_tick(&Air, Some(mob)), "1.6 is not within 1.6");
+        assert!(edge.no_physics, "pulled home instead");
+        let player = ReturnOwner {
+            eye: Vec3::ZERO,
+            width: None,
+        };
+        let mut home = loyal(Vec3::new(0.5, 0.0, 0.0));
+        assert!(!home.remote_tick(&Air, Some(player)));
+        assert!(home.no_physics);
     }
 
     #[test]

@@ -31,6 +31,16 @@ pub fn set_icon_png(png: &'static [u8]) {
     horizon_client::window::set_icon_png(png);
 }
 
+/// Gives the page where a player gets the newest launcher, named when the game refuses a folder
+/// the launcher never registered. Call it before [`main`]; without it the refusal names no site.
+/// The address is the product's, so the executable gives it, not the platform.
+pub fn set_launcher_download(page: &'static str) {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    horizon_mod_package::holder::set_launcher_download(page);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let _ = page;
+}
+
 /// Gives the menus the platform's look (tokens and fonts of `horizon-theme`). [`main`] calls it;
 /// an executable that starts the game another way (the launcher's native-mod build) calls it
 /// before. A second call keeps the first look.
@@ -50,6 +60,11 @@ pub fn main() {
     std::hint::black_box(&horizon_mod_package::holder::CAPABILITY);
     horizon_mod_host::main_with(Vec::new(), &[], &[], startup);
 }
+
+/// A built-in mod compiled into the executable, registered before [`main`].
+pub use horizon_mod_host::BuiltinMod;
+/// Registers a built-in mod before [`main`] starts the game.
+pub use horizon_mod_host::register_builtin as register_builtin_mod;
 
 /// Establish the executable main thread stack before initialization.
 pub use horizon_guest_stack::prepare_main as prepare_main_stack;

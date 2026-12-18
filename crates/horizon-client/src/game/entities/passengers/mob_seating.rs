@@ -69,8 +69,7 @@ impl Game<'_> {
                 (mob_seat + 1, aboard.len() + 1)
             } else {
                 if let Some(driver) = vehicle.extra.rider
-                    && let Some(pos) =
-                        aboard.iter().position(|&k| self.mobs[k].id == driver)
+                    && let Some(pos) = aboard.iter().position(|&k| self.mobs[k].id == driver)
                     && pos != 0
                 {
                     let driver_idx = aboard.remove(pos);
@@ -79,18 +78,19 @@ impl Game<'_> {
                 let seat = aboard.iter().position(|&k| k == i).unwrap_or(0);
                 (seat, aboard.len())
             };
-            let (seat, count) = if self.persist.off_level.is_empty() {
-                (seat, count)
-            } else {
-                let seats = self.seated_passengers(v);
-                (
-                    seats
-                        .iter()
-                        .position(|&(_, id, _)| id == self.mobs[i].id)
-                        .unwrap_or(seat),
-                    seats.len(),
-                )
-            };
+            let (seat, count) =
+                if self.persist.off_level.is_empty() && self.general_riders(v).next().is_none() {
+                    (seat, count)
+                } else {
+                    let seats = self.seated_passengers(v);
+                    (
+                        seats
+                            .iter()
+                            .position(|&(_, id, _)| id == self.mobs[i].id)
+                            .unwrap_or(seat),
+                        seats.len(),
+                    )
+                };
             place = (seat, count);
         }
         if vehicle.species() == horizon_client::mobs::Species::HappyGhast
@@ -106,18 +106,18 @@ impl Game<'_> {
                     .iter()
                     .filter(|r| r.extra.mount == Some(v))
                     .count();
-            let seat = if self.persist.off_level.is_empty() {
-                seat
-            } else {
-                self.seated_passengers(v)
-                    .iter()
-                    .position(|&(_, id, _)| id == self.mobs[i].id)
-                    .unwrap_or(seat)
-            };
+            let seat =
+                if self.persist.off_level.is_empty() && self.general_riders(v).next().is_none() {
+                    seat
+                } else {
+                    self.seated_passengers(v)
+                        .iter()
+                        .position(|&(_, id, _)| id == self.mobs[i].id)
+                        .unwrap_or(seat)
+                };
             place = (seat, 1);
         }
-        let attach =
-            Self::mob_passenger_attachment(vehicle, &self.mobs[i], place.0, place.1);
+        let attach = Self::mob_passenger_attachment(vehicle, &self.mobs[i], place.0, place.1);
         let (pos, prev) = (vehicle.position, vehicle.previous);
         let (yaw, prev_yaw) = (vehicle.yaw, vehicle.previous_yaw);
         let (body, prev_body) = (vehicle.body_yaw, vehicle.previous_body_yaw);

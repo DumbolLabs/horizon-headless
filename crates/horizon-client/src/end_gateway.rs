@@ -59,12 +59,12 @@ impl Traveller {
 /// `to` is inside an End portal (its entity-inside shape), and the End gateway
 /// block the box swept from `from` to `to` through. Neither block has a
 /// dimension test, so a gateway outside the End takes an entity in too.
-pub fn end_portals_inside(
+pub fn end_portals_inside<N: std::ops::Deref<Target = str>>(
     from: Vec3,
     to: Vec3,
     width: f64,
     height: f64,
-    mut block_name: impl FnMut(BlockPos) -> std::sync::Arc<str>,
+    mut block_name: impl FnMut(BlockPos) -> N,
 ) -> (bool, Option<BlockPos>) {
     let w = width / 2.0;
     let lo = [to.x - w, to.y, to.z - w];
@@ -127,8 +127,8 @@ pub fn pearl_gateway(
     if !matches!(pearl.kind, ProjectileKind::EnderPearl) {
         return None;
     }
-    let size = pearl.kind.size() as f32;
-    swept_gateway(pearl.previous, pearl.position, size, size, is_gateway)
+    let [width, height, _] = pearl.dims();
+    swept_gateway(pearl.previous, pearl.position, width, height, is_gateway)
 }
 
 /// A thrown ender pearl at its gateway's exit `at`

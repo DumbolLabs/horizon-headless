@@ -229,7 +229,7 @@ impl Game<'_> {
             // explodes before that comparison.
             respawn_point: self
                 .respawn_config
-                .filter(|c| self.anchor_works() && c.dim == self.dim)
+                .filter(|c| self.anchor_works_at(c.pos) && c.dim == self.dim)
                 .map(|c| BlockPos::new(c.pos[0], c.pos[1], c.pos[2])),
         }
     }
@@ -278,6 +278,7 @@ mod interaction_click_tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn a_click_on_a_server_interaction_records_it_and_ends_there() {
         if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
             return;

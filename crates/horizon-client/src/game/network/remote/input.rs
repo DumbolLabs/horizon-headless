@@ -24,29 +24,127 @@ impl Game<'_> {
             && self.screen == Screen::Playing
             && self.sleeping.is_none()
             && !self.screen_over_playing();
+        // Minecraft.tick: `gui.screen() != null` → `missTime = 10000`, before
+        // handleKeybinds and its count-down, which runs only with no screen.
+        // A remote client never reaches `tick_local_hand`'s else branch, so
+        // the set runs here under the same conditions: a screen of its own
+        // (`Screen::Playing` is vanilla's null), the title screen, sleeping,
+        // or a screen over the world (a book, sign, dialog or prompt is a
+        // vanilla `Screen`). The loading screen rides over `Playing` with
+        // none of these, as on the local path; its close grabs through
+        // `capture_vanilla_grab` instead.
+        let screen_open = self.screen != Screen::Playing
+            || self.title.is_some()
+            || self.sleeping.is_some()
+            || self.screen_over_playing();
+        if screen_open {
+            self.clicks.miss_time = 10000;
+        }
         // MultiPlayerGameMode.tick, first in Minecraft.tick, screen or not: the slot
         // chosen since the last tick (the wheel, the last tick's number keys, the
         // server's SetHeldSlot) goes out before anything else of this tick.
         self.remote_send_carried();
+        // ClientPacketListener.tick runs right after ensureHasSentCarriedItem
+        // inside MultiPlayerGameMode.tick, so a newly ready profile key pair
+        // sends ChatSessionUpdate before handleKeybinds and player movement.
+        self.tick_chat_session();
         if stop || !ready {
             self.stop_remote_mining();
         }
         if !ready {
             // A screen's opening released the keys (`KeyMapping.releaseAll`).
             self.hotbar_presses.clear();
+            self.physical_hotbar_presses.clear();
+            self.physical_hotbar_stamps
+                .iter_mut()
+                .for_each(std::collections::VecDeque::clear);
             return;
         }
+        // The remote client's handleKeybinds path (integrated and dedicated
+        // servers): offer the same replaceable click input as the local hand.
+        // `attack` and `use_item` stay bound to `key.attack` / `key.use`
+        // (`self.left` / `self.right`, which include agent and pad holds)
+        // rather than raw `mouse_held()`, so rebound mouse buttons do not
+        // trigger `attack_down` or `use_down`.
         let (attack, use_item) = (self.left, self.right);
-        input.tick(&mut RemoteInputWorld(self), attack, use_item);
+        let [attack_clicks, use_clicks, _] = input.queued();
+        let adjusted =
+            self.apply_remote_click_input(false, [attack_clicks, use_clicks], attack, use_item);
+        if adjusted.attack_clicks != attack_clicks {
+            input.set_queued(
+                horizon_client::interaction_input::Button::Attack,
+                adjusted.attack_clicks,
+            );
+        }
+        if adjusted.use_clicks != use_clicks {
+            input.set_queued(
+                horizon_client::interaction_input::Button::Use,
+                adjusted.use_clicks,
+            );
+        }
+        input.tick(
+            &mut RemoteInputWorld(self),
+            adjusted.attack_down,
+            adjusted.use_down,
+        );
         // Minecraft.tick counts `missTime` down after `handleKeybinds`, so a miss's 10
-        // ticks start after this tick's attack.
-        if self.clicks.miss_time > 0 {
+        // ticks start after this tick's attack. With a screen open there is
+        // no count-down (the screen tick above keeps it at 10000).
+        if !screen_open && self.clicks.miss_time > 0 {
             self.clicks.miss_time -= 1;
         }
         if let Some(r) = self.remote.as_mut() {
             input.merge_queued(std::mem::take(&mut r.input));
             r.input = input;
         }
+    }
+
+    /// Dispatches `client_click_input` for the remote client (`held_repeat`
+    /// `false` before queued clicks, `true` before held repeats) and syncs
+    /// `right_click_delay` into `use_delay` so mods control remote repeats.
+    fn apply_remote_click_input(
+        &mut self,
+        held_repeat: bool,
+        queued: [u32; 2],
+        attack_down: bool,
+        use_down: bool,
+    ) -> mod_api::ClickInput {
+        let right_click_delay = i32::try_from(self.use_delay).unwrap_or(i32::MAX);
+        let vanilla = mod_api::ClickInput {
+            miss_time: self.clicks.miss_time,
+            right_click_delay,
+            use_delay: self.use_delay,
+            attack_clicks: queued[0],
+            use_clicks: queued[1],
+            attack_down,
+            use_down,
+        };
+        let mut replacement = None;
+        self.native_client_click_input(mod_api::__private::ClientClickInputCall {
+            held_repeat,
+            vanilla,
+            input: &mut replacement,
+        });
+        let Some(adjusted) = replacement else {
+            return vanilla;
+        };
+        let (miss_time, use_delay, right_click_delay) =
+            crate::game::resolve_click_delays(vanilla, adjusted);
+        self.clicks.miss_time = miss_time;
+        self.use_delay = use_delay;
+        self.clicks.right_click_delay = right_click_delay;
+        adjusted
+    }
+
+    /// Second `client_click_input` phase (`held_repeat = true`) on a connected
+    /// client, after queued clicks and before held use/attack repeats.
+    pub(super) fn remote_held_repeat_click_input(
+        &mut self,
+        attack_down: bool,
+        use_down: bool,
+    ) -> (bool, bool) {
+        let adjusted = self.apply_remote_click_input(true, [0, 0], attack_down, use_down);
+        (adjusted.attack_down, adjusted.use_down)
     }
 
     /// `MultiPlayerGameMode.ensureHasSentCarriedItem`: the server hears of a
@@ -228,8 +326,10 @@ impl Game<'_> {
             return Ok(false);
         }
         match key {
-            KeyCode::KeyT | KeyCode::Slash | KeyCode::Enter => {
-                // ChatScreen, over the server's command tree.
+            KeyCode::KeyT | KeyCode::Slash => {
+                // ChatScreen, over the server's command tree. `Gui.handleKeybinds` opens it from
+                // key.chat and key.command only: no vanilla mapping defaults to Enter, and a key
+                // with no mapping reaches here unchanged, so Enter must not open the chat.
                 self.open_chat_method(if key == KeyCode::Slash { "/" } else { "" });
                 // `Minecraft.handleKeybinds` opens it in the call that then
                 // releases an active use (Gui.handleKeybinds runs before the
@@ -312,19 +412,31 @@ impl Game<'_> {
         self.send_action(6);
         // a mod's Stop may skip the item's release, and a mod's own release follows.
         let hand = self.used_hand();
-        if let Some((slot, ticks)) = self.using.take()
-            && let Some(hand) = hand
-            && let Some(stack) = self.stack_in(slot).cloned()
-        {
-            self.with_hand(hand, |g| {
-                if !g.use_item_stopped(&stack, ticks) {
-                    return;
-                }
-                if &*stack.item == "minecraft:trident" {
-                    g.release_trident(g.ticks_held(&stack, ticks));
-                }
-                g.mod_release_using(&stack, ticks);
-            });
+        if let Some((slot, ticks)) = self.using.take() {
+            // The stack the use began with: a slot update may already have
+            // replaced it, and the replacement must not take the release or
+            // the stop notification (as on the player's own server).
+            let started = self.remote.as_mut().and_then(|r| r.use_item.take());
+            if let Some(hand) = hand
+                && let Some(stack) = self.stack_in(slot).cloned()
+            {
+                let replaced = started
+                    .as_ref()
+                    .is_some_and(|started| started.item != stack.item);
+                let notify = started
+                    .filter(|_| replaced)
+                    .unwrap_or_else(|| stack.clone());
+                self.with_hand(hand, |g| {
+                    let time_left = super::super::item_use::ticks_left(g.use_duration, ticks);
+                    if !replaced && g.use_item_stopped(&stack, ticks) {
+                        if &*stack.item == "minecraft:trident" {
+                            g.release_trident(g.ticks_held(&stack, ticks));
+                        }
+                        g.mod_release_using(&stack, ticks);
+                    }
+                    g.stopped_using(&notify, None, hand, time_left);
+                });
+            }
         }
     }
     /// ClientPacketListener.sendChat / sendCommand, signed with a chat
@@ -365,6 +477,16 @@ impl Game<'_> {
         self.remote_send_carried();
         let dropped =
             horizon_client::items::take_held_drop(&mut self.inventory[self.selected], all, false);
+        if dropped.is_some()
+            && self.creative
+            && let Some(r) = self.remote.as_mut()
+            && let Some(slot) = r.synced.get_mut(self.selected)
+        {
+            // The drop action already tells the server to update this slot; keep it
+            // marked synced so the end-of-tick creative diff does not emit a surplus
+            // SetCreativeModeSlot after movement.
+            *slot = self.inventory[self.selected].clone();
+        }
         self.send_action(if all { 4 } else { 5 });
         if dropped.is_some() {
             self.swing_hand(Hand::Main, SwingAnimation::DEFAULT);
@@ -385,10 +507,12 @@ impl Game<'_> {
     /// The server set inventory `slot` (`shield::OFFHAND_SLOT` for the off
     /// hand), `changed` from the stack this client held there. The stack
     /// that answers a swap (`setItemInHand`) is another object, which the
-    /// hand shows after the swap animation (`hand_stack_replaced`); other
-    /// updates of a hand's slot count as the held stack changing in place,
-    /// as this client doesn't predict every use the way vanilla's does
-    /// (a thrown snowball's stack shrinks only when the server says so).
+    /// hand shows after the swap animation (`hand_stack_replaced`), as is the
+    /// one that follows the use of an item whose `Item.use` vanilla's client
+    /// runs to no effect (a plugin's thrown fire charge). Other updates of a
+    /// hand's slot count as the held stack changing in place, as this client
+    /// doesn't predict every use the way vanilla's does (a thrown snowball's
+    /// stack shrinks only when the server says so).
     pub(super) fn remote_hand_slot_set_body(&mut self, slot: usize, changed: bool) {
         let hand = if slot == super::super::shield::OFFHAND_SLOT {
             1
@@ -397,16 +521,17 @@ impl Game<'_> {
         } else {
             return;
         };
-        let answer = self
-            .remote
-            .as_mut()
-            .is_some_and(|r| std::mem::take(&mut r.swap_answer[hand]));
+        let answer = self.remote.as_mut().is_some_and(|r| {
+            let swap = std::mem::take(&mut r.swap_answer[hand]);
+            std::mem::take(&mut r.unpredicted_use[hand]) || swap
+        });
         if answer && changed {
             self.hand_stack_replaced(slot);
         }
     }
     /// A container click: the server answers with the authoritative slots.
     pub(super) fn remote_click_body(&mut self, right: bool) {
+        let cursor = self.cursor.input();
         let Some(size) = self
             .renderer
             .as_ref()
@@ -415,7 +540,7 @@ impl Game<'_> {
             return;
         };
         let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
-        let Some(internal) = self.slot_at(&batch, self.cursor.0, self.cursor.1) else {
+        let Some(internal) = self.slot_at(&batch, cursor.0, cursor.1) else {
             return;
         };
         let input = if self.has_shift_down() {
@@ -437,8 +562,12 @@ impl Game<'_> {
     /// click answers with is the open menu's, not another window's.
     pub(super) fn remote_menu_state_body(&mut self, container: i32, state: i32) {
         let open = self.remote_menu().0;
-        if let Some(r) = self.remote.as_mut().filter(|_| container == open) {
-            r.state_id = state;
+        if let Some(r) = self.remote.as_mut() {
+            if container == 0 {
+                r.inventory_state_id = state;
+            } else if container == open {
+                r.menu_state_id = state;
+            }
         }
     }
 }

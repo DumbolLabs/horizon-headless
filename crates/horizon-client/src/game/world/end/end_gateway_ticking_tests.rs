@@ -18,11 +18,13 @@ fn item(id: u32, at: Vec3) -> ItemEntity {
         random: horizon_core::random::EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
         rotation: [0.0, 0.0],
         join: Default::default(),
+        section_order: 0,
         no_gravity: true,
         id,
         thrower: None,
         target: None,
         stack: ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: Arc::from("minecraft:white_carpet"),
             count: 1,
             damage: 0,
@@ -34,6 +36,7 @@ fn item(id: u32, at: Vec3) -> ItemEntity {
         previous: at,
         velocity: Vec3::ZERO,
         on_ground: false,
+        support: Default::default(),
         vertical_collision: false,
         horizontal_collision: false,
         age: 97,
@@ -43,6 +46,7 @@ fn item(id: u32, at: Vec3) -> ItemEntity {
         needs_sync: false,
         stuck: Vec3::ZERO,
         was_touching_water: false,
+        size_answer: None,
     }
 }
 
@@ -72,6 +76,14 @@ fn items_past_the_simulation_distance_enter_no_end_gateway() {
             .insert((cx, 0), Arc::new(Chunk::empty(cx, 0)));
         game.load_ticking_neighbourhood(cx, 0);
         game.world.set(x, 64, 8, gateway).unwrap();
+        // Every placement path makes the gateway's block entity beside its block
+        // (`EndGatewayFeature.place`, the block edits); the per-tick sweep skips
+        // entities in a level with none.
+        game.world
+            .block_entities
+            .get_or_insert_with((x, 64, 8), || {
+                horizon_client::containers::BlockEntity::EndGateway(Default::default())
+            });
         game.dropped
             .push(item(id, Vec3::new(f64::from(x) + 0.5, 64.2, 8.5)));
     }
@@ -94,6 +106,57 @@ fn items_past_the_simulation_distance_enter_no_end_gateway() {
     // It waits there: the gateways' pass leaves it alone.
     game.handle_end_gateway_portals();
     assert!(game.dropped.iter().any(|d| d.id == 2));
+}
+
+/// #14221 follow-up: the gateway pass traces items from their
+/// start-of-tick position, so a loaded gateway with no nether/End portal
+/// anywhere must still take the snapshot — a fast item that ends the
+/// tick past the gateway (inside no portal block) still crossed it.
+#[test]
+#[ignore = "daily"]
+fn a_fast_item_crosses_an_end_gateway_with_no_other_portal_loaded() {
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
+    game.dim = Dim::End;
+    game.settings.simulation_distance = 4;
+    game.settings.render_distance = 12;
+    let gateway = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:end_gateway")
+        .unwrap();
+    game.player = Some(
+        horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(8.5, 65.0, 8.5)).unwrap(),
+    );
+    game.world
+        .chunks
+        .insert((2, 0), Arc::new(Chunk::empty(2, 0)));
+    game.load_ticking_neighbourhood(2, 0);
+    game.world.set(40, 64, 8, gateway).unwrap();
+    // The block entity every placement path makes beside the gateway block.
+    game.world
+        .block_entities
+        .get_or_insert_with((40, 64, 8), || {
+            horizon_client::containers::BlockEntity::EndGateway(Default::default())
+        });
+    game.dropped
+        .push(item(1, Vec3::new(38.5, 64.2, 8.5)));
+    game.update_chunk_tickets();
+    assert!(
+        game.entity_ticking_area()(40, 8),
+        "chunk (2, 0) ticks entities"
+    );
+    // The tick opens: portal passes snapshot start-of-tick positions.
+    game.handle_vehicle_portals();
+    game.handle_entity_portals();
+    // The item flies through the gateway block and lands past it.
+    game.dropped.update(0, |e| e.position.x = 41.5);
+    game.find_end_gateway_portals();
+    assert!(
+        game.end.gateways.contains_key(&1),
+        "the fast item crossed the gateway this tick"
+    );
 }
 
 /// `TheEndGatewayBlockEntity.portalTick` counts the Age up in the block entity

@@ -6,7 +6,10 @@
 //! drawing so the parity fixture can compare them with the vanilla client.
 use crate::{font::Font, text::Text};
 use horizon_core::random::{LegacyRandom, RandomSource};
-pub use mod_api::client::hud_layout::{Blend, HealthInputs, HeartKind, PoseOp};
+pub use mod_api::client::hud_layout::{
+    Blend, ContextualBar, GuiVertex, HealthInputs, HeartKind, HudStatusFacts, HudStatusLayout,
+    PoseOp,
+};
 use smallvec::{SmallVec, smallvec};
 use std::borrow::Cow;
 
@@ -41,6 +44,19 @@ pub enum GuiDraw {
     Blit {
         texture: Cow<'static, str>,
         blend: Blend,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        uv: [f32; 2],
+        src: [i32; 2],
+        tex: [i32; 2],
+        color: u32,
+    },
+    /// `blit(RenderPipelines.GUI_TEXTURED, id, x, y, uv[0], uv[1], w, h, src[0], src[1], tex[0], tex[1], color)`
+    /// for a standalone texture outside the GUI atlas (`assets/<namespace>/<path>`).
+    Texture {
+        id: mod_api::Identifier,
         x: i32,
         y: i32,
         w: i32,
@@ -92,6 +108,21 @@ pub enum GuiDraw {
     Push(Vec<PoseOp>),
     /// `pose().popMatrix()`.
     Pop,
+    /// `PlayerFaceExtractor.extractRenderState`: a player's skin face by UUID,
+    /// with optional hat layer, vertical flip, and ARGB tint.
+    PlayerFace {
+        uuid: u128,
+        x: i32,
+        y: i32,
+        size: i32,
+        hat: bool,
+        flip: bool,
+        color: u32,
+    },
+    /// Untextured triangles with a straight-alpha ARGB colour per corner, in the current pose
+    /// and clip. Either winding draws. If any corner is non-finite (before or after the pose),
+    /// nothing from this command is drawn.
+    Triangles(Vec<[GuiVertex; 3]>),
 }
 
 /// A JOML `Matrix3x2f` as `[m00, m01, m10, m11, m20, m21]`.
@@ -129,13 +160,30 @@ pub const WHITE: u32 = 0xFFFF_FFFF;
 pub fn draws_top(draws: &[GuiDraw]) -> Option<i32> {
     draws
         .iter()
-        .filter_map(|d| match *d {
+        .filter_map(|d| match d {
             GuiDraw::Sprite { y, .. }
             | GuiDraw::AtlasSprite { y, .. }
             | GuiDraw::Blit { y, .. }
+            | GuiDraw::Texture { y, .. }
             | GuiDraw::Text { y, .. }
-            | GuiDraw::Item { y, .. } => Some(y),
-            GuiDraw::Fill { y0, .. } | GuiDraw::FillGradient { y0, .. } => Some(y0),
+            | GuiDraw::Item { y, .. }
+            | GuiDraw::PlayerFace { y, .. } => Some(*y),
+            GuiDraw::Fill { y0, .. } | GuiDraw::FillGradient { y0, .. } => Some(*y0),
+            GuiDraw::Triangles(tris) => {
+                let mut min_y: Option<f32> = None;
+                for tri in tris {
+                    for v in tri {
+                        if !v.pos[0].is_finite() || !v.pos[1].is_finite() {
+                            return None;
+                        }
+                        min_y = Some(match min_y {
+                            Some(cur) => cur.min(v.pos[1]),
+                            None => v.pos[1],
+                        });
+                    }
+                }
+                min_y.map(|y| y.floor() as i32)
+            }
             GuiDraw::Push(_) | GuiDraw::Pop => None,
         })
         .min()
@@ -486,6 +534,7 @@ pub fn experience_colored(
 }
 
 /// Appends [`experience_colored`] draws to `out` without allocating a new buffer.
+/// The level number is included whenever `level` is positive.
 pub fn experience_colored_into(
     [number, outline]: [Option<u32>; 2],
     w: i32,
@@ -493,6 +542,31 @@ pub fn experience_colored_into(
     progress: f32,
     level: i32,
     bar: bool,
+    width: &dyn Fn(&str) -> i32,
+    out: &mut Vec<GuiDraw>,
+) {
+    experience_colored_into_with_level(
+        [number, outline],
+        w,
+        h,
+        progress,
+        level,
+        bar,
+        true,
+        width,
+        out,
+    );
+}
+
+/// [`experience_colored_into`] with an independent gate for the numeric level.
+pub fn experience_colored_into_with_level(
+    [number, outline]: [Option<u32>; 2],
+    w: i32,
+    h: i32,
+    progress: f32,
+    level: i32,
+    bar: bool,
+    show_level: bool,
     width: &dyn Fn(&str) -> i32,
     out: &mut Vec<GuiDraw>,
 ) {
@@ -511,7 +585,7 @@ pub fn experience_colored_into(
             ));
         }
     }
-    if level > 0 {
+    if show_level && level > 0 {
         let text = level.to_string();
         let x = (w - width(&text)) / 2;
         let y = h - 24 - 9 - 2;
@@ -552,16 +626,39 @@ pub fn vehicle_max_hearts(max_health: f32) -> i32 {
 
 /// `Hud.extractVehicleHealth`.
 pub fn vehicle_health(w: i32, h: i32, hearts: i32, health: f32) -> Vec<GuiDraw> {
+    vehicle_health_with_offset(w, h, hearts, health, 0)
+}
+
+/// [`vehicle_health`] with a pixel offset applied to every vehicle-health row.
+pub fn vehicle_health_with_offset(
+    w: i32,
+    h: i32,
+    hearts: i32,
+    health: f32,
+    offset: i32,
+) -> Vec<GuiDraw> {
     let mut out = Vec::new();
-    vehicle_health_into(w, h, hearts, health, &mut out);
+    vehicle_health_into_with_offset(w, h, hearts, health, offset, &mut out);
     out
 }
 
 /// Appends [`vehicle_health`] draws to `out` without allocating a new buffer.
 pub fn vehicle_health_into(w: i32, h: i32, hearts: i32, health: f32, out: &mut Vec<GuiDraw>) {
+    vehicle_health_into_with_offset(w, h, hearts, health, 0, out);
+}
+
+/// [`vehicle_health_into`] with a pixel offset applied to every vehicle-health row.
+pub fn vehicle_health_into_with_offset(
+    w: i32,
+    h: i32,
+    hearts: i32,
+    health: f32,
+    offset: i32,
+    out: &mut Vec<GuiDraw>,
+) {
     let current = f64::from(health).ceil() as i32;
     let x_right = w / 2 + 91;
-    let mut yo = h - 39;
+    let mut yo = h.saturating_sub(39).saturating_add(offset);
     let mut hearts = hearts;
     let mut base = 0;
     while hearts > 0 {
@@ -694,6 +791,26 @@ impl HealthHud {
         blink: bool,
         out: &mut Vec<GuiDraw>,
     ) {
+        let layout = HudStatusLayout {
+            vehicle_health_offset: 0,
+            show_food_while_riding: false,
+            air_vehicle_health_hearts: i.vehicle_hearts,
+            contextual_bar: ContextualBar::Empty,
+            show_experience_level: true,
+        };
+        self.layout_into_with_heart_blink_and_status(i, w, h, blink, &layout, out);
+    }
+
+    /// Appends the player status rows with the supplied shared HUD layout decisions.
+    pub fn layout_into_with_heart_blink_and_status(
+        &mut self,
+        i: &HealthInputs,
+        w: i32,
+        h: i32,
+        blink: bool,
+        layout: &HudStatusLayout,
+        out: &mut Vec<GuiDraw>,
+    ) {
         let tick = i64::from(i.tick);
         let current = ceil(i.health);
         if current < self.last_health && i.damage_cooldown {
@@ -786,7 +903,8 @@ impl HealthHud {
                 out.push(sprite(name, x, y, 9, 9));
             }
         }
-        if i.vehicle_hearts == 0 {
+        let show_food = i.vehicle_hearts == 0 || layout.show_food_while_riding;
+        if show_food {
             let (empty, half, full) = if i.hunger {
                 (
                     "hud/food_empty_hunger",
@@ -816,8 +934,8 @@ impl HealthHud {
         let max_air = i.max_air.max(1);
         let air = i.air.clamp(0, max_air);
         if i.under_water || air < max_air {
-            let rows = (f64::from(i.vehicle_hearts) / 10.0).ceil() as i32;
-            let y = y_air - (rows - 1) * 10;
+            let rows = (f64::from(layout.air_vehicle_health_hearts.max(0)) / 10.0).ceil() as i32;
+            let y = y_air.saturating_sub((rows - 1).saturating_mul(10));
             let bubble = |offset: i32| ceil(((air + offset) * 10) as f32 / max_air as f32);
             let full = bubble(-2);
             let popping = bubble(0);
@@ -866,7 +984,13 @@ pub fn paint_with_scratch(
     draws: &[GuiDraw],
     scratch: &mut crate::hud::HudGlyphScratch,
 ) {
-    paint_translated_with_scratch(batch, atlas, draws, [0.0; 2], scratch);
+    paint_translated_with_scratch(batch, atlas, draws, [0.0; 2], scratch, None);
+}
+
+/// Skin texture lookup for [`GuiDraw::PlayerFace`] calls.
+pub trait GuiFaces {
+    /// Atlas sprite key for `uuid`'s skin (downloaded skin once resident, else default skin).
+    fn face_skin(&mut self, uuid: u128) -> String;
 }
 
 /// Paints the same calls starting at `translation` instead of the origin.
@@ -880,7 +1004,53 @@ pub fn paint_translated(
         return;
     }
     let mut scratch = crate::hud::HudGlyphScratch::new();
-    paint_translated_with_scratch(batch, atlas, draws, translation, &mut scratch);
+    paint_translated_with_scratch(batch, atlas, draws, translation, &mut scratch, None);
+}
+
+/// Paints the same calls starting at `translation`, resolving [`GuiDraw::PlayerFace`] through
+/// `faces`.
+pub fn paint_translated_with_faces(
+    batch: &mut crate::hud::HudBatch,
+    atlas: &crate::hud::HudAtlas,
+    draws: &[GuiDraw],
+    translation: [f32; 2],
+    faces: &mut dyn GuiFaces,
+) {
+    if draws.is_empty() {
+        return;
+    }
+    let mut scratch = crate::hud::HudGlyphScratch::new();
+    paint_translated_with_scratch(batch, atlas, draws, translation, &mut scratch, Some(faces));
+}
+
+fn blit_textured(
+    batch: &mut crate::hud::HudBatch,
+    atlas: &crate::hud::HudAtlas,
+    texture: &str,
+    rect: [i32; 4],
+    uv: [f32; 2],
+    src: [i32; 2],
+    tex: [i32; 2],
+    color: u32,
+) {
+    let Some(mut r) = atlas.sprites.get(texture).copied() else {
+        return;
+    };
+    let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
+    let u0 = r.u0 + du * uv[0] / tex[0] as f32;
+    let v0 = r.v0 + dv * uv[1] / tex[1] as f32;
+    r.u1 = r.u0 + du * (uv[0] + src[0] as f32) / tex[0] as f32;
+    r.v1 = r.v0 + dv * (uv[1] + src[1] as f32) / tex[1] as f32;
+    r.u0 = u0;
+    r.v0 = v0;
+    batch.rect_uv(
+        rect[0] as f32,
+        rect[1] as f32,
+        rect[2] as f32,
+        rect[3] as f32,
+        r,
+        abgr(color),
+    );
 }
 
 /// [`paint_translated`], reusing `scratch` for staged glyphs.
@@ -890,6 +1060,7 @@ fn paint_translated_with_scratch(
     draws: &[GuiDraw],
     [dx, dy]: [f32; 2],
     scratch: &mut crate::hud::HudGlyphScratch,
+    mut faces: Option<&mut dyn GuiFaces>,
 ) {
     if draws.is_empty() {
         return;
@@ -924,19 +1095,41 @@ fn paint_translated_with_scratch(
                         .is_some_and(|(_, path)| path.starts_with("mob_effect/"));
                 let key: &str = if effect {
                     sprite
-                } else if GUI_SPRITE_PREFIX.len() + sprite.len() <= name_buf.len() {
-                    let end = GUI_SPRITE_PREFIX.len() + sprite.len();
-                    name_buf[GUI_SPRITE_PREFIX.len()..end].copy_from_slice(sprite.as_bytes());
-                    std::str::from_utf8(&name_buf[..end]).expect("valid utf-8 sprite key")
                 } else {
-                    name_overflow.clear();
-                    name_overflow.push_str(GUI_SPRITE_PREFIX);
-                    name_overflow.push_str(sprite);
-                    name_overflow.as_str()
+                    let (ns, path) = match sprite.split_once(':') {
+                        Some(("minecraft", path)) => ("", path),
+                        Some((ns, path)) => (ns, path),
+                        None => ("", sprite),
+                    };
+                    let ns_len = if ns.is_empty() { 0 } else { ns.len() + 1 };
+                    let end = ns_len + GUI_SPRITE_PREFIX.len() + path.len();
+                    if end <= name_buf.len() {
+                        let mut pos = 0;
+                        if !ns.is_empty() {
+                            name_buf[..ns.len()].copy_from_slice(ns.as_bytes());
+                            pos += ns.len();
+                            name_buf[pos] = b':';
+                            pos += 1;
+                        }
+                        name_buf[pos..pos + GUI_SPRITE_PREFIX.len()]
+                            .copy_from_slice(GUI_SPRITE_PREFIX.as_bytes());
+                        pos += GUI_SPRITE_PREFIX.len();
+                        name_buf[pos..pos + path.len()].copy_from_slice(path.as_bytes());
+                        std::str::from_utf8(&name_buf[..end]).expect("valid utf-8 sprite key")
+                    } else {
+                        name_overflow.clear();
+                        if !ns.is_empty() {
+                            name_overflow.push_str(ns);
+                            name_overflow.push(':');
+                        }
+                        name_overflow.push_str(GUI_SPRITE_PREFIX);
+                        name_overflow.push_str(path);
+                        name_overflow.as_str()
+                    }
                 };
                 let found = match effect {
                     true => atlas.sprite_or_missing(key),
-                    false => atlas.sprites.get(key).copied(),
+                    false => atlas.gui_sprite_or_packed(sprite, key),
                 };
                 let Some(mut r) = found else {
                     continue;
@@ -972,15 +1165,12 @@ fn paint_translated_with_scratch(
                 h,
                 color,
             } => {
-                batch.sprite_scaled(
-                    atlas,
-                    sprite,
-                    *x as f32,
-                    *y as f32,
-                    *w as f32,
-                    *h as f32,
-                    abgr(*color),
-                );
+                // A sprite the atlas lacks (a pack's portal particle
+                // texture that does not exist) draws as the missing
+                // sprite, as a stitched atlas answers, not nothing.
+                if let Some(r) = atlas.sprite_or_missing(sprite) {
+                    batch.rect_uv(*x as f32, *y as f32, *w as f32, *h as f32, r, abgr(*color));
+                }
             }
             GuiDraw::Blit {
                 texture,
@@ -994,19 +1184,39 @@ fn paint_translated_with_scratch(
                 tex,
                 color,
             } => {
-                let Some(mut r) = atlas.sprites.get(texture.as_ref()).copied() else {
-                    continue;
-                };
-                let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
-                let u0 = r.u0 + du * uv[0] / tex[0] as f32;
-                let v0 = r.v0 + dv * uv[1] / tex[1] as f32;
-                r.u1 = r.u0 + du * (uv[0] + src[0] as f32) / tex[0] as f32;
-                r.v1 = r.v0 + dv * (uv[1] + src[1] as f32) / tex[1] as f32;
-                r.u0 = u0;
-                r.v0 = v0;
-                batch.rect_uv(*x as f32, *y as f32, *w as f32, *h as f32, r, abgr(*color));
+                blit_textured(
+                    batch,
+                    atlas,
+                    texture.as_ref(),
+                    [*x, *y, *w, *h],
+                    *uv,
+                    *src,
+                    *tex,
+                    *color,
+                );
             }
             GuiDraw::Blit { .. } | GuiDraw::Item { .. } => {}
+            GuiDraw::Texture {
+                id,
+                x,
+                y,
+                w,
+                h,
+                uv,
+                src,
+                tex,
+                color,
+            } => {
+                batch.standalone_texture(
+                    atlas,
+                    id,
+                    [*x as f32, *y as f32, *w as f32, *h as f32],
+                    *uv,
+                    [src[0] as f32, src[1] as f32],
+                    [tex[0] as f32, tex[1] as f32],
+                    abgr(*color),
+                );
+            }
             GuiDraw::Fill {
                 x0,
                 y0,
@@ -1071,6 +1281,72 @@ fn paint_translated_with_scratch(
                     stack.pop();
                 }
             }
+            GuiDraw::PlayerFace {
+                uuid,
+                x,
+                y,
+                size,
+                hat,
+                flip,
+                color,
+            } => {
+                let Some(faces) = faces.as_deref_mut() else {
+                    continue;
+                };
+                let skin = faces.face_skin(*uuid);
+                let mut blits = Vec::with_capacity(if *hat { 2 } else { 1 });
+                crate::tab_list::face(&mut blits, &skin, *x, *y, *size, *hat, *flip, *color);
+                for blit in blits {
+                    if let GuiDraw::Blit {
+                        texture,
+                        x,
+                        y,
+                        w,
+                        h,
+                        uv,
+                        src,
+                        tex,
+                        color,
+                        ..
+                    } = blit
+                    {
+                        blit_textured(
+                            batch,
+                            atlas,
+                            texture.as_ref(),
+                            [x, y, w, h],
+                            uv,
+                            src,
+                            tex,
+                            color,
+                        );
+                    }
+                }
+            }
+            GuiDraw::Triangles(tris) => {
+                let all_finite = tris.iter().all(|tri| {
+                    tri.iter().all(|v| {
+                        let [x, y] = v.pos;
+                        if !x.is_finite() || !y.is_finite() {
+                            return false;
+                        }
+                        if pose != IDENTITY {
+                            let px = pose[0] * x + pose[2] * y + pose[4];
+                            let py = pose[1] * x + pose[3] * y + pose[5];
+                            px.is_finite() && py.is_finite()
+                        } else {
+                            true
+                        }
+                    })
+                });
+                if all_finite {
+                    for tri in tris {
+                        let corners = [tri[0].pos, tri[1].pos, tri[2].pos];
+                        let colors = [abgr(tri[0].argb), abgr(tri[1].argb), abgr(tri[2].argb)];
+                        batch.fill_triangle_shaded(atlas, corners, colors);
+                    }
+                }
+            }
         }
         if pose != IDENTITY {
             for v in &mut batch.vertices[start..] {
@@ -1102,6 +1378,14 @@ fn opaque(color: u32) -> u32 {
 #[cfg(test)]
 #[path = "hud_layout_gradient_tests.rs"]
 mod gradient_tests;
+
+#[cfg(test)]
+#[path = "hud_layout_face_tests.rs"]
+mod face_tests;
+
+#[cfg(test)]
+#[path = "hud_layout_triangle_tests.rs"]
+mod triangle_tests;
 
 #[cfg(test)]
 mod pose_tests {
@@ -1197,6 +1481,88 @@ mod heart_blink_tests {
         assert_eq!(suppressed.last_health_time, 2_000);
         assert_eq!(suppressed.health_blink_time, 30);
         assert!(suppressed.heart_blink(15));
+    }
+
+    #[test]
+    fn status_layout_controls_food_air_rows_and_experience_level() {
+        let inputs = HealthInputs {
+            tick: 28,
+            millis: 12_345,
+            health: 20.0,
+            max_health: 20.0,
+            absorption: 0.0,
+            armor: 0,
+            food: 20,
+            saturation: 5.0,
+            kind: HeartKind::Normal,
+            regeneration: false,
+            hunger: false,
+            hardcore: false,
+            damage_cooldown: false,
+            air: 150,
+            max_air: 300,
+            under_water: true,
+            vehicle_hearts: 15,
+        };
+        let at = |draw: &GuiDraw, name: &str, y: i32| matches!(draw, GuiDraw::Sprite { sprite, y: sy, .. } if sprite == name && *sy == y);
+        // The vanilla wrapper at h = 240: no food while a vehicle health row
+        // shows, and 15 vehicle hearts (2 rows) lift the air row 10px above
+        // the air line at 191.
+        let mut vanilla = HealthHud::default();
+        let mut draws = Vec::new();
+        vanilla.layout_into_with_heart_blink(&inputs, 427, 240, false, &mut draws);
+        assert!(!draws.iter().any(|d| at(d, "hud/food_empty", 201)));
+        assert!(draws.iter().any(|d| at(d, "hud/air", 181)));
+        // A layout keeping food while riding and counting no vehicle hearts
+        // for the air row: food returns on the base line (201), and the air
+        // row sits on the line below the food row's (191).
+        let layout = HudStatusLayout {
+            vehicle_health_offset: 0,
+            show_food_while_riding: true,
+            air_vehicle_health_hearts: 0,
+            contextual_bar: ContextualBar::Experience,
+            show_experience_level: true,
+        };
+        let mut hud = HealthHud::default();
+        let mut draws = Vec::new();
+        hud.layout_into_with_heart_blink_and_status(&inputs, 427, 240, false, &layout, &mut draws);
+        assert!(draws.iter().any(|d| at(d, "hud/food_empty", 201)));
+        assert!(draws.iter().any(|d| at(d, "hud/air", 191)));
+        assert!(!draws.iter().any(|d| at(d, "hud/air", 181)));
+        // The numeric experience level is drawn only when the layout allows
+        // it; the bar itself is drawn either way.
+        let width = |s: &str| (s.len() * 6) as i32;
+        let mut shown = Vec::new();
+        experience_colored_into_with_level(
+            [None, None],
+            427,
+            240,
+            0.5,
+            7,
+            true,
+            true,
+            &width,
+            &mut shown,
+        );
+        assert!(shown.iter().any(|d| matches!(d, GuiDraw::Text { .. })));
+        let mut hidden = Vec::new();
+        experience_colored_into_with_level(
+            [None, None],
+            427,
+            240,
+            0.5,
+            7,
+            true,
+            false,
+            &width,
+            &mut hidden,
+        );
+        assert!(!hidden.iter().any(|d| matches!(d, GuiDraw::Text { .. })));
+        assert!(
+            hidden
+                .iter()
+                .any(|d| at(d, "hud/experience_bar_background", 211))
+        );
     }
 }
 
@@ -1734,6 +2100,44 @@ mod tests {
     }
 
     #[test]
+    fn an_atlas_sprite_the_atlas_lacks_draws_as_missing() {
+        let mut atlas = test_atlas();
+        let rect = |u0: f32| crate::hud::Rect {
+            u0,
+            v0: 0.0,
+            u1: u0 + 0.25,
+            v1: 0.25,
+            w: 16,
+            h: 16,
+        };
+        atlas
+            .sprites
+            .insert("block/portal_known".into(), rect(0.25));
+        atlas
+            .sprites
+            .insert(crate::hud::MISSING_SPRITE.into(), rect(0.5));
+        let draw = |name: &str| GuiDraw::AtlasSprite {
+            sprite: Cow::Owned(name.to_owned()),
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 8,
+            color: 0xFFFF_FFFF,
+        };
+        // A sprite the atlas has draws unchanged.
+        let mut batch = HudBatch::scratch([854, 480]);
+        paint(&mut batch, &atlas, &[draw("block/portal_known")]);
+        assert_eq!(batch.vertices.len(), 6);
+        assert_eq!(batch.vertices[0].uv, [0.25, 0.0]);
+        // One it lacks (a pack's portal particle texture that does not
+        // exist) draws as the missing sprite, not nothing.
+        let mut batch = HudBatch::scratch([854, 480]);
+        paint(&mut batch, &atlas, &[draw("block/does_not_exist")]);
+        assert_eq!(batch.vertices.len(), 6);
+        assert_eq!(batch.vertices[0].uv, [0.5, 0.0]);
+    }
+
+    #[test]
     fn paint_with_scratch_matches_paint_and_reuses_glyph_scratch() {
         let atlas = test_atlas();
         let width = |s: &str| HudBatch::text_width(&atlas, s) as i32;
@@ -1773,5 +2177,43 @@ mod tests {
             bytemuck::cast_slice::<HudVertex, u8>(&with_scratch.vertices),
             bytemuck::cast_slice::<HudVertex, u8>(&plain_short.vertices),
         );
+    }
+
+    #[test]
+    fn custom_namespace_sprite_paints_from_gui_sprites_key() {
+        let mut atlas = test_atlas();
+        let rect = atlas.white;
+        atlas
+            .sprites
+            .insert("rina:gui/sprites/hud/locator_bar_dot/wild".to_owned(), rect);
+        atlas
+            .sprites
+            .insert("gui/sprites/hud/locator_bar_dot/default".to_owned(), rect);
+
+        let draws = [
+            GuiDraw::Sprite {
+                sprite: Cow::Borrowed("rina:hud/locator_bar_dot/wild"),
+                x: 10,
+                y: 20,
+                w: 9,
+                h: 9,
+                region: None,
+                color: 0xFFFF_FFFF,
+                blend: Blend::Textured,
+            },
+            GuiDraw::Sprite {
+                sprite: Cow::Borrowed("minecraft:hud/locator_bar_dot/default"),
+                x: 20,
+                y: 20,
+                w: 9,
+                h: 9,
+                region: None,
+                color: 0xFFFF_FFFF,
+                blend: Blend::Textured,
+            },
+        ];
+        let mut batch = HudBatch::scratch([854, 480]);
+        paint(&mut batch, &atlas, &draws);
+        assert_eq!(batch.vertices.len(), 12);
     }
 }

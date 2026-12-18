@@ -261,7 +261,7 @@ jobs:
           set -euo pipefail
           {
             echo "java=$(sed -n 's/.*"java_major": *\([0-9]*\).*/\1/p' research-lock.json | head -1)"
-            echo "prepare=$(git ls-files -s crates/horizon-prepare mods/horizon/src/test/java research-lock.json tools/ci/vanilla-data.sh tools/ci/seed_prepared_extras.py tools/prepare_output.py | sha256sum | cut -c1-16)"
+            echo "prepare=$(git ls-files -s crates/horizon-prepare mods/horizon/src/test/java research-lock.json tools/ci/vanilla-data.sh tools/ci/seed_prepared_extras.py tools/ci/prepare_vanilla_extras.py tools/ci/preparation_step.py tools/prepare_output.py | sha256sum | cut -c1-16)"
           } >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: steps.access.outputs.data == 'true'
@@ -984,8 +984,8 @@ jobs:
               print(f"- failed: {listed(blocking)}")
               print(f"- passed only on retry: {listed(retried)}")
               print(f"- known failing, failed again: {listed(again)}")
-              print(f"- known failing, passed in every shard (can come off known_failing in tools/parity_hosts.json "
-                    f"once parity-main agrees): {listed(off)}")
+              print(f"- known failing, passed in every shard (can come off the differences registry in "
+                    f"tools/differences/ once parity-main agrees): {listed(off)}")
               print(f"- known failing, passed where run, not all shards: {listed(partly)}")
               print(f"- did not finish: {listed(unfinished)}")
           elif data == "true" and plan == "success":

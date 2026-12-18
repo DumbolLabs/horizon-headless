@@ -201,7 +201,7 @@ mod player_bed_leave_tests {
                     .default_state("minecraft:red_bed")
                     .unwrap();
                 game.world.day_time = 13000;
-                assert!(game.bed_can_sleep_now());
+                assert!(game.bed_can_sleep_now([5, 64, 5]));
                 game.world.set(5, 64, 5, air).unwrap();
                 in_bed(game, 12);
                 game.guest_sleep_tick(game.guest_index(12).unwrap());
@@ -231,7 +231,7 @@ mod player_bed_leave_tests {
                 assert_eq!(game.command_guest(12).unwrap().sleep_timer, 0);
 
                 game.world.day_time = 6000;
-                assert!(!game.bed_can_sleep_now());
+                assert!(!game.bed_can_sleep_now([5, 64, 5]));
                 in_bed(game, 12);
                 game.guest_sleep_tick(game.guest_index(12).unwrap());
                 assert_eq!(
@@ -345,6 +345,29 @@ mod player_bed_leave_tests {
                     assert!(!guest.sleeping);
                     assert_eq!(guest.sleep_timer, expected);
                 }
+                // A restored sleeper's bed was never registered by
+                // `lie_in_bed`; the sleep tick registers it, so the wake
+                // frees it like any other sleeper's.
+                game.world.day_time = 6000;
+                game.world.set(5, 64, 5, bed).unwrap();
+                game.player_beds.clear();
+                in_bed(game, 12);
+                game.guest_sleep_tick(game.guest_index(12).unwrap());
+                assert!(!game.command_guest(12).unwrap().sleeping);
+                assert!(game.player_beds.contains(&(game.dim, [5, 64, 5])));
+                game.free_left_beds();
+                assert!(game.player_beds.is_empty());
+                assert_eq!(
+                    game.pack
+                        .assets
+                        .registry
+                        .state(game.world.block(5, 64, 5))
+                        .unwrap()
+                        .properties
+                        .get("occupied")
+                        .map(String::as_str),
+                    Some("false")
+                );
             })
         });
     }

@@ -315,7 +315,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let fluid = self.fluid_at(ctx.pos);
         let mut answer = None;
         self.level
-            .before_state_for_placement(default, ctx, fluid, &mut answer);
+            .before_state_for_placement(self.ticks, default, ctx, fluid, &mut answer);
         match answer {
             // A mod's answer, for a state of the block being placed, as
             // vanilla's `getStateForPlacement` returns its own `defaultBlockState`
@@ -330,10 +330,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             Some(None) => return None,
             _ => {}
         }
-        self.placement_at(block, 0, ctx)
+        self.place_with_waterlogged(block, ctx)
     }
 
-    fn placement_at(
+    pub(crate) fn placement_at(
         &mut self,
         block: BlockId,
         depth: usize,
@@ -1091,9 +1091,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             Class::Leaves => {
                 let state = wl(table.set_bool(default, p.persistent, true));
                 let mut distance = 7;
-                for direction in Direction::ALL {
-                    distance =
-                        distance.min(self.leaf_distance_at(self.rel_state(pos, direction)) + 1);
+                for neighbour in self.level.cardinal_blocks(pos) {
+                    distance = distance.min(self.leaf_distance_at(neighbour) + 1);
                     if distance == 1 {
                         break;
                     }
@@ -1895,6 +1894,27 @@ impl Behaviours {
             ctx.pos = rel(input.clicked_pos, input.face);
         }
         sim.state_for_placement(block, &ctx)
+    }
+    /// `Block.getStateForPlacement(context)` for `block` using the supplied
+    /// `PlacementContext` as written, borrowing `signal_ticks` for read-only
+    /// signal inputs (comparator outputs and moving pistons) while keeping any
+    /// scheduled ticks in an empty scratch `Ticks`.
+    pub fn state_for_placement_context<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        signal_ticks: &Ticks,
+        block: BlockId,
+        ctx: &PlacementContext,
+    ) -> Option<BlockStateId> {
+        let mut scratch_ticks = Ticks::new(0);
+        let mut sim = Sim {
+            b: self,
+            level,
+            ticks: &mut scratch_ticks,
+            signal_ticks: Some(signal_ticks),
+            wire_signal_off: std::cell::Cell::new(false),
+        };
+        sim.state_for_placement(block, ctx)
     }
 }
 

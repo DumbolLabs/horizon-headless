@@ -159,22 +159,27 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) fn new() -> Option<Self> {
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            eprintln!("Post destination test skipped: no GPU adapter");
-            return None;
-        };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .expect("GPU device for destination contract");
+        let adapter = crate::gfx::test_gpu::adapter()?;
+        let (device, queue) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        )?;
         eprintln!("Post destination adapter: {:?}", adapter.get_info());
         Some(Self {
             adapter,
             device,
             queue,
         })
+    }
+
+    /// Whether the adapter blends two mip levels by the level's fraction: a software one
+    /// (WARP, lavapipe). NVIDIA's hardware weighs them its own way, and differently on
+    /// Vulkan and DirectX 12 (#16295).
+    pub(super) fn blends_exactly(&self) -> bool {
+        self.adapter.get_info().device_type == wgpu::DeviceType::Cpu
     }
 
     fn texture(&self, size: [u32; 2], format: T) -> wgpu::TextureView {
@@ -194,6 +199,7 @@ impl Fixture {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default())
     }
@@ -249,7 +255,7 @@ impl Fixture {
     }
 
     pub(super) fn render(&self, post: &mut PackPost, size: [u32; 2]) -> Vec<[u8; 4]> {
-        self.render_with_terrain(post, size, &mut |_, _, _, _| {})
+        self.render_with_terrain(post, size, &mut |_, _, _, _, _| {})
     }
 
     /// `render`, with `terrain` drawing the game's terrain lists.
@@ -442,8 +448,10 @@ fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         bob: glam::Mat4::IDENTITY,
         spin: glam::Mat4::IDENTITY,
         sky: crate::environment::Sky::default(),
+        celestial_visibility: Default::default(),
         distance: 12.0,
         detail_distance: 12.0,
+        world_warp: None,
         depth_far: 1000.0,
         underwater: false,
         cave_culling: false,
@@ -461,7 +469,7 @@ fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         outline: Vec::new(),
         outline_after_terrain: false,
         outline_high_contrast: false,
-        pvp: Default::default(),
+        look: Default::default(),
         debug_lines: &[],
         debug_lines_on_top: &[],
         debug_crosshair: &[],

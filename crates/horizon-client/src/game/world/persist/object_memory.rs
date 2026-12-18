@@ -1,5 +1,20 @@
 //! Object-owned passenger memory and typed transfer loading.
-use super::*;
+use super::{loaded_pass::decode_disk_entity, *};
+
+fn decode_saved_mob(
+    tag: &Tag,
+    types: &HashMap<String, std::sync::Arc<horizon_client::mobs::MobType>>,
+    id: u32,
+    registry: Option<&horizon_world::registry::BlockRegistry>,
+    random: horizon_core::random::EntityRandom,
+    prototypes: &horizon_client::item_data::ItemPrototypes,
+) -> Option<Mob> {
+    decode_disk_entity(|| {
+        let mut mob = entity_nbt::mob_from_nbt_with_random(tag, types, id, registry, random)?;
+        mob.clean_saved_stacks(tag, prototypes);
+        Some(mob)
+    })
+}
 
 impl Game<'_> {
     pub(super) fn mob_at(&self, object: MobObject) -> &Mob {
@@ -26,6 +41,12 @@ impl Game<'_> {
     /// Internal object lookup, including a passenger refused level residency.
     /// This is deliberately separate from `level_entity` and native handle queries.
     pub(in crate::game) fn mob_object(&self, id: u32) -> Option<&Mob> {
+        if let Some(index) = self.save_index() {
+            return index
+                .mob_first(id)
+                .map(|i| &self.mobs[i])
+                .or_else(|| self.persist.off_level.get(&id).and_then(OffLevel::as_mob));
+        }
         self.mobs
             .iter()
             .find(|mob| mob.id == id)
@@ -46,10 +67,14 @@ impl Game<'_> {
     /// A boat object, resident or retained by a passenger graph.
     /// Selectors, tracking and ticking keep iterating `boats` instead.
     pub(in crate::game) fn boat_object(&self, id: u32) -> Option<&crate::game::boats::Boat> {
-        self.boats
-            .iter()
-            .find(|boat| boat.id == id)
-            .or_else(|| self.persist.off_level.get(&id).and_then(OffLevel::as_boat))
+        if let Some(index) = self.save_index() {
+            if let Some(position) = index.boat_first(id) {
+                return Some(&self.boats[position]);
+            }
+        } else if let Some(boat) = self.boats.iter().find(|boat| boat.id == id) {
+            return Some(boat);
+        }
+        self.persist.off_level.get(&id).and_then(OffLevel::as_boat)
     }
 
     /// A minecart object, resident or retained by a passenger graph.
@@ -58,10 +83,14 @@ impl Game<'_> {
         &self,
         id: u32,
     ) -> Option<&crate::game::minecarts::Minecart> {
-        self.carts
-            .iter()
-            .find(|cart| cart.id == id)
-            .or_else(|| self.persist.off_level.get(&id).and_then(OffLevel::as_cart))
+        if let Some(index) = self.save_index() {
+            if let Some(position) = index.cart_first(id) {
+                return Some(&self.carts[position]);
+            }
+        } else if let Some(cart) = self.carts.iter().find(|cart| cart.id == id) {
+            return Some(cart);
+        }
+        self.persist.off_level.get(&id).and_then(OffLevel::as_cart)
     }
 
     /// Internal topology only: resident objects followed by retained passengers.
@@ -84,7 +113,9 @@ impl Game<'_> {
         let fresh = horizon_client::save::insecure_uuid(&mut own);
         let bob = own.next_float() * std::f32::consts::PI * 2.0;
         own.next_float();
-        if let Some(mut e) = entity_nbt::item_entity_from_nbt(&tag, self.next_entity, bob) {
+        if let Some(mut e) =
+            decode_disk_entity(|| entity_nbt::item_entity_from_nbt(&tag, self.next_entity, bob))
+        {
             self.clean_stack(&mut e.stack);
             e.random = own;
             if let Some(state) = transferred {
@@ -268,12 +299,14 @@ impl Game<'_> {
                 drop_item,
                 fall_distance,
                 on_ground: entity_nbt::flag(&tag, "OnGround"),
+                support: Default::default(),
                 stuck: Vec3::ZERO,
                 damage: horizon_client::falling_block::Damage::from_nbt(
                     &tag,
                     self.res.facts().get(state).name.ends_with("anvil"),
                 ),
                 saved: Some(Box::new((uuid, tag.clone()))),
+                size_answer: None,
             });
         }
     }
@@ -364,6 +397,7 @@ impl Game<'_> {
                 entity_nbt::loaded_rotation(&tag)
             };
             self.tnts.push(crate::game::tnt::PrimedTnt {
+                ticks: 0,
                 used_portal,
                 attachment_lifetime: Default::default(),
                 rotation,
@@ -375,6 +409,7 @@ impl Game<'_> {
                 velocity: entity_nbt::motion(&tag),
                 fuse,
                 on_ground: entity_nbt::flag(&tag, "OnGround"),
+                support: Default::default(),
                 fall_distance: horizon_client::save::float(tag.get("fall_distance")).unwrap_or(0.0),
                 stuck: Vec3::ZERO,
                 in_water: false,
@@ -386,6 +421,7 @@ impl Game<'_> {
                 block_state: tag
                     .get("block_state")
                     .and_then(|v| entity_nbt::state_from_nbt(self.pack.assets.registry, v)),
+                size_answer: None,
             });
             // `Entity.load`: the `PortalCooldown` of one that just came through,
             // which `handlePortal` counts down every tick.
@@ -427,14 +463,17 @@ impl Game<'_> {
             b.fire_ticks = crate::game::boats::saved_fire(&tag);
             b.ticks_frozen = crate::game::boats::saved_ticks_frozen(&tag);
             b.pitch = entity_nbt::rotation(&tag)[1];
+            b.previous_pitch = b.pitch;
             // Entity.load: OnGround and fall_distance, as saved.
             (b.on_ground, b.fall_distance) = entity_nbt::ground_from_nbt(&tag);
             if chest {
                 b = b.with_chest();
-                b.items = horizon_client::save::decode_items(
-                    tag.get("Items"),
-                    crate::game::boats::CHEST_SLOTS,
-                );
+                b.items = decode_disk_entity(|| {
+                    horizon_client::save::decode_items(
+                        tag.get("Items"),
+                        crate::game::boats::CHEST_SLOTS,
+                    )
+                });
                 b.items
                     .iter_mut()
                     .flatten()
@@ -477,7 +516,9 @@ impl Game<'_> {
         let mut tag = tag;
         let riders = passenger_graph::take_passengers(&mut tag);
         let id = self.next_entity + 1;
-        if let Some(mut c) = crate::game::minecarts::Minecart::from_nbt(&tag, id, kind) {
+        if let Some(mut c) =
+            decode_disk_entity(|| crate::game::minecarts::Minecart::from_nbt(&tag, id, kind))
+        {
             c.items
                 .iter_mut()
                 .flatten()
@@ -540,14 +581,14 @@ impl Game<'_> {
         // The mob's own random makes its UUID, kept unless the tag has one.
         let (own, fresh) = horizon_client::mobs::living_random();
         let uuid = Some(uuid.unwrap_or(fresh));
-        let mut m = entity_nbt::mob_from_nbt_with_random(
+        let mut m = decode_saved_mob(
             &tag,
             self.res.mob_types(),
             self.next_entity,
             Some(self.pack.assets.registry),
             own,
+            &self.items().component_defaults,
         )?;
-        m.clean_saved_stacks(&tag, &self.items().component_defaults);
         self.resolve_loaded_profession(&mut m);
         if horizon_client::mobs::camel::is_camel(m.species()) {
             horizon_client::mobs::camel::finish_load(&mut m, self.world.game_time);
@@ -631,26 +672,31 @@ impl Game<'_> {
     /// `Passengers`, after the passengers it kept from loading. Discarded
     /// passengers cannot save even before their list entry is swept.
     pub(super) fn mob_passenger_objects(&self, id: u32) -> Vec<MobObject> {
-        let mut riders: Vec<(i64, u32, MobObject)> = self
-            .mobs
-            .iter()
-            .enumerate()
-            .filter(|(_, mob)| mob.extra.mount == Some(id) && !mob.removed)
-            .map(|(index, mob)| (mob.extra.vehicle_order, mob.id, MobObject::Resident(index)))
-            .chain(
-                self.persist
-                    .off_level
-                    .iter()
-                    .filter_map(|(&object_id, object)| {
-                        let mob = object.as_mob()?;
-                        (mob.extra.mount == Some(id) && !mob.removed).then_some((
-                            mob.extra.vehicle_order,
-                            mob.id,
-                            MobObject::OffLevel(object_id),
-                        ))
-                    }),
-            )
-            .collect();
+        // Under a save index the riders are already grouped by vehicle; outside
+        // one (the walks below) every level mob is asked about each vehicle.
+        let mut riders: Vec<(i64, u32, MobObject)> = match self.save_index() {
+            Some(index) => index.riders_of(id).to_vec(),
+            None => self
+                .mobs
+                .iter()
+                .enumerate()
+                .filter(|(_, mob)| mob.extra.mount == Some(id) && !mob.removed)
+                .map(|(index, mob)| (mob.extra.vehicle_order, mob.id, MobObject::Resident(index)))
+                .chain(
+                    self.persist
+                        .off_level
+                        .iter()
+                        .filter_map(|(&object_id, object)| {
+                            let mob = object.as_mob()?;
+                            (mob.extra.mount == Some(id) && !mob.removed).then_some((
+                                mob.extra.vehicle_order,
+                                mob.id,
+                                MobObject::OffLevel(object_id),
+                            ))
+                        }),
+                )
+                .collect(),
+        };
         riders.sort_by_key(|&(order, id, _)| (order, id));
         if let Some(driver) = self.mob_object(id).and_then(|mob| mob.extra.rider)
             && let Some(position) = riders.iter().position(|&(_, id, _)| id == driver)
@@ -679,7 +725,9 @@ impl Game<'_> {
             (VehicleTreeKind::Mob, self.mob_object_nbt(object))
         } else if self.boat_object(root).is_some() {
             let uuid = self.uuid_for(root);
-            let mut tag = self.boat_object(root)?.to_nbt(uuid, self.persist.raw.get(&root));
+            let mut tag = self
+                .boat_object(root)?
+                .to_nbt(uuid, self.persist.raw.get(&root));
             if let Some(index) = self.boats.iter().position(|boat| boat.id == root) {
                 self.write_boat_leash(&mut tag, index);
             }
@@ -687,7 +735,9 @@ impl Game<'_> {
             (VehicleTreeKind::Boat, tag)
         } else if self.cart_object(root).is_some() {
             let uuid = self.uuid_for(root);
-            let mut tag = self.cart_object(root)?.to_nbt(uuid, self.persist.raw.get(&root));
+            let mut tag = self
+                .cart_object(root)?
+                .to_nbt(uuid, self.persist.raw.get(&root));
             self.save_portal_cooldown(root, &mut tag);
             (VehicleTreeKind::Cart, tag)
         } else {
@@ -837,17 +887,17 @@ impl Game<'_> {
     }
 
     pub(super) fn mob_object_slot(&self, id: u32) -> Option<MobObject> {
-        self.mobs
-            .iter()
-            .position(|mob| mob.id == id)
-            .map(MobObject::Resident)
-            .or_else(|| {
-                self.persist
-                    .off_level
-                    .get(&id)
-                    .and_then(OffLevel::as_mob)
-                    .map(|_| MobObject::OffLevel(id))
-            })
+        let first = match self.save_index() {
+            Some(index) => index.mob_first(id),
+            None => self.mobs.iter().position(|mob| mob.id == id),
+        };
+        first.map(MobObject::Resident).or_else(|| {
+            self.persist
+                .off_level
+                .get(&id)
+                .and_then(OffLevel::as_mob)
+                .map(|_| MobObject::OffLevel(id))
+        })
     }
 
     pub(super) fn mob_object_slots(&self) -> impl Iterator<Item = MobObject> + '_ {
@@ -938,6 +988,15 @@ impl Game<'_> {
         } else {
             None
         };
+        // A projected or ended anger target replaces the loaded reference; a
+        // kept sentinel (`Who::Mob(0)`) or a targetless angry mob keeps it, so
+        // the saved `angry_at` still names the entity it was read naming.
+        if anger == 0
+            || (self.mob_at(object).extra.angry_at.is_some()
+                && self.mob_at(object).extra.angry_at != Some(horizon_client::mobs::Who::Mob(0)))
+        {
+            self.mob_at_mut(object).extra.angry_at_ref = None;
+        }
         // A mob gets its UUID when it is first saved (`uuid_for`): the anger
         // target still in the world gets it now, so `uuid_of` can name it.
         if let Some(horizon_client::mobs::Who::Mob(target)) = self.mob_at(object).extra.angry_at
@@ -974,6 +1033,9 @@ impl Game<'_> {
         write_attachments(&mut tag, id, &self.entity_attachments);
         // A mod's AI pause beside the mods' attachments, whose map would drop it.
         entity_nbt::write_ai_paused(self.mob_at(object).ai.ai_paused, &mut tag);
+        // `Entity.saveWithoutId`: the live `PortalCooldown` the portal state
+        // ticks down, not the value in the loaded compound.
+        self.save_portal_cooldown(id, &mut tag);
         tag
     }
 
@@ -1005,7 +1067,13 @@ impl Game<'_> {
                 }
             }
         }
-        for vehicle in self.riding.into_iter().chain(
+        let general = self
+            .resident_entities
+            .general
+            .rows
+            .iter()
+            .filter_map(|r| r.mount);
+        for vehicle in self.riding.into_iter().chain(general).chain(
             self.lan
                 .iter()
                 .flat_map(|host| host.hub.guests.iter().filter_map(|guest| guest.vehicle)),
@@ -1072,5 +1140,64 @@ mod namespace_review_tests {
             assert_eq!(tree.name, "example:mob");
             assert!(game.prepare_vehicle_transfer(tag, tree).is_some());
         });
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+    use crate::game::persist::loaded_pass::restore_disk_entities;
+    use horizon_client::items::ItemStack;
+    use horizon_core::provenance::{StackId, with_disk_codec};
+
+    #[test]
+    fn provenance_piglin_final_inventory_decode_keeps_disk_ids() {
+        let resources = tempfile::tempdir().unwrap();
+        std::fs::write(
+            resources.path().join("entity-types.json"),
+            r#"{"minecraft:piglin":{}}"#,
+        )
+        .unwrap();
+        let catalog = horizon_world::attributes::entity::Catalog::from_json(&serde_json::json!({
+            "data_version": horizon_world::DATA_VERSION,
+            "attributes": [],
+            "entities": {}
+        }))
+        .unwrap();
+        let types =
+            horizon_client::mobs::MobTypes::load_for_server(resources.path(), &catalog).unwrap();
+        let types = types
+            .types
+            .into_iter()
+            .map(|(id, ty)| (id, std::sync::Arc::new(ty)))
+            .collect();
+        let id = StackId::new(3, 76);
+        let mut cargo = ItemStack::new("minecraft:gold_ingot", 7);
+        cargo.stack_id = id;
+        let item = with_disk_codec(|| horizon_client::save::item_to_nbt(&cargo));
+        let tag = Tag::compound([
+            ("id", Tag::String("minecraft:piglin".into())),
+            (
+                "Pos",
+                Tag::List(vec![
+                    Tag::Double(0.5_f64.to_bits()),
+                    Tag::Double(64.0_f64.to_bits()),
+                    Tag::Double(0.5_f64.to_bits()),
+                ]),
+            ),
+            ("Inventory", Tag::List(vec![item])),
+        ]);
+        for active in [true, false] {
+            let (random, _) = horizon_client::mobs::living_random();
+            let mob = restore_disk_entities(active, || {
+                decode_saved_mob(&tag, &types, 1, None, random, &Default::default())
+            })
+            .unwrap();
+            assert_eq!(mob.extra.inventory.len(), 1);
+            assert_eq!(
+                mob.extra.inventory[0].stack_id.raw(),
+                if active { id.raw() } else { 0 }
+            );
+        }
     }
 }

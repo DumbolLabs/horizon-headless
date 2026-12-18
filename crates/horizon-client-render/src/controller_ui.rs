@@ -4,7 +4,7 @@
 //! settings they are and what device the game sees; which controller drives which player stays
 //! the splitscreen router's.
 use crate::{
-    gamepad::{self, GlyphOf, GlyphStyle, MenuJob, PadSettings},
+    gamepad::{self, GlyphOf, GlyphStyle, PadSettings},
     lang,
     options_ui::Event,
     pad_glyph::{Glyph, Glyphs},
@@ -132,7 +132,9 @@ fn choice_description(opt: Opt, pad: &PadSettings) -> Option<&'static str> {
                 "Opens Steam's keyboard on a Steam Deck under Steam, and Horizon's otherwise."
             }
             gamepad::TextKeyboard::Horizon => "Always opens Horizon's keyboard.",
-            gamepad::TextKeyboard::Steam => "Always opens Steam's keyboard.",
+            gamepad::TextKeyboard::Steam => {
+                "Opens Steam's keyboard when Steam started the game, and Horizon's otherwise."
+            }
         },
         Opt::PadLightbar => match pad.lightbar {
             gamepad::Lightbar::Health => {
@@ -226,6 +228,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             Opt::PadLookDeadzone,
                             "How far the right stick moves before the view turns. Raise it if the view drifts.",
                         ),
+                        option(
+                            Opt::PadFlickStick,
+                            "The right stick turns you at once by the angle you push it, like a compass: flick right to face right. Let go to re-arm it.",
+                        ),
+                        option(Opt::PadFlickStickSensitivity, "How far a flick turns you."),
                     ],
                 ),
                 (
@@ -424,6 +431,7 @@ impl Item {
             Item::Switch(Switch::ImpulseTriggers) => Some(c.impulse_triggers),
             Item::Option(Opt::PadPlayInBackground) => Some(c.play_in_background),
             Item::Option(Opt::PadAdaptiveTriggers) => Some(c.adaptive_triggers),
+            Item::Option(Opt::PadFlickStick) => Some(c.flick_stick),
             Item::Option(Opt::PadInvertX) => Some(c.invert_x),
             Item::Option(Opt::PadInvertY) => Some(c.invert_y),
             Item::Option(Opt::PadCraftOnServers) => Some(c.craft_on_servers),
@@ -487,7 +495,6 @@ fn binding(action: &'static str, pad: &PadSettings, glyphs: Glyphs) -> Binding {
         capture: Capture::Pad(action),
         shown: Shown::Pad {
             glyph: Glyph::of(GlyphOf::Bound(action), pad, glyphs),
-            cancel: Glyph::menu(MenuJob::Start, glyphs),
         },
         shared,
         reset: if pad.is_default(action) {
@@ -845,8 +852,8 @@ mod tests {
         assert!(!ui.changed());
     }
 
-    /// A press makes the host wait for a button; meanwhile the row is marked and the strip names
-    /// the button that cancels. Cancelled, it reads as before and nothing changed.
+    /// A press makes the host wait for a button; meanwhile the row is marked and the strip says
+    /// a click or a key cancels (no pad button is reserved, so Start stays bindable).
     #[test]
     fn a_binding_row_waits_for_a_button_and_cancelling_changes_nothing() {
         let mut s = Settings::default();
@@ -866,9 +873,8 @@ mod tests {
         let waiting = Some(Capture::Pad(JUMP));
         let shown = drawn(&mut ui, &s, waiting);
         assert!(shown.ends_with("> A <"), "{shown}");
-        let start = Glyph::menu(MenuJob::Start, Glyphs::default()).label();
         let said = strip(&mut ui, &s, waiting, jump).unwrap();
-        assert!(said.contains(start) && said.contains("cancels"), "{said}");
+        assert!(said.contains("cancels"), "{said}");
         // Another row's wait doesn't mark this one.
         let other = Some(Capture::Pad("key.sneak"));
         let unmarked = drawn(&mut ui, &s, other);
@@ -1091,6 +1097,20 @@ mod tests {
         key(&mut general, &mut s, K::Enter);
         key(&mut general, &mut s, K::ArrowRight);
         assert!((s.controller.move_deadzone - deadzone - 0.01).abs() < 0.001);
+    }
+
+    /// A dead zone set by hand in the file, past the old slider's 50%, keeps its place on a nudge.
+    #[test]
+    fn a_wide_dead_zone_from_the_file_steps_from_where_it_is() {
+        let mut s = Settings {
+            controller: PadSettings::parse("lookDeadzone:0.8\n"),
+            ..Settings::default()
+        };
+        let mut general = ui(Page::General);
+        general.set_focus(Some(Target::Row(Item::Option(Opt::PadLookDeadzone))));
+        key(&mut general, &mut s, K::Enter);
+        key(&mut general, &mut s, K::ArrowLeft);
+        assert!((s.controller.look_deadzone - 0.79).abs() < 0.001);
     }
 
     /// Left and Right step a choice both ways, as `<` `>` show (#12332).

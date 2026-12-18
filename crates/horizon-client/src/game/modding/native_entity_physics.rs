@@ -366,6 +366,7 @@ mod tests {
             // An item entity recomputes it from the blocks it is in.
             game.spawn_item(
                 ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
                     item: "minecraft:stone".into(),
                     count: 1,
                     damage: 0,
@@ -717,6 +718,7 @@ mod tests {
             game.persist.no_physics.insert(id, false);
             assert!(game.persist.no_physics.contains_key(&id));
 
+            game.begin_ordered_ticks();
             game.tick_breath();
             assert!(
                 !game.breath_clouds.iter().any(|c| c.id == id),

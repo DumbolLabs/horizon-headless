@@ -103,7 +103,6 @@ pub mod options_fixes;
 pub mod options_ui;
 pub mod overlay;
 pub mod pack_browser;
-pub mod pack_formats;
 pub mod pack_hooks;
 pub mod pack_options_ui;
 pub mod pack_palette;
@@ -174,6 +173,8 @@ pub mod vault;
 pub mod weather;
 pub mod widgets;
 pub mod world;
+#[cfg(test)]
+mod world_cardinal_tests;
 pub mod worldborder;
 pub use horizon_assets::zip;
 pub use horizon_client_core::Result;

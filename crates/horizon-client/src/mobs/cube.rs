@@ -171,7 +171,11 @@ pub fn move_control(m: &mut Mob, events: &mut Vec<MobEvent>) {
             };
             let pitch = sound_pitch(m);
             let vol = super::ai::sound_volume(m);
-            events.push(MobEvent::Sound(jump, m.center(), vol, pitch));
+            // `AbstractCubeMob`: `playSound(getJumpSound(), …)`, which a
+            // silent cube does not make; the pitch draw above still happens.
+            if !m.silent {
+                events.push(MobEvent::Sound(jump, m.center(), vol, pitch));
+            }
         } else {
             m.ai.xxa = 0.0;
             m.ai.zza = 0.0;
@@ -268,7 +272,11 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         };
         let pitch = ((m.random.next_float() - m.random.next_float()) * 0.2 + 1.0) / 0.8;
         let vol = super::ai::sound_volume(m);
-        events.push(MobEvent::Sound(squish, m.center(), vol, pitch));
+        // `AbstractCubeMob`: `playSound(getSquishSound(), …)`, silent or not
+        // the draw above happens first.
+        if !m.silent {
+            events.push(MobEvent::Sound(squish, m.center(), vol, pitch));
+        }
         m.anim.v[TARGET_SQUISH] = -0.5;
     } else if !m.on_ground && was {
         m.anim.v[TARGET_SQUISH] = 1.0;
@@ -286,6 +294,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         && let Some(p) = w.selected_player()
         && p.alive
         && !p.creative
+        && !p.hidden
         && crate::scoreboard::teams_allow_damage(
             w.teams.of(Who::Mob(m.id)),
             w.teams.of(Who::Player),
@@ -370,10 +379,13 @@ fn hurt_touching_golems(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
 }
 /// MagmaCubeModel.setupAnim (slimes have no animation).
 pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
+    const CUBES: [&str; 8] = [
+        "cube0", "cube1", "cube2", "cube3", "cube4", "cube5", "cube6", "cube7",
+    ];
     if m.species() == Species::MagmaCube {
         let squish = m.anim.lerp(SQUISH, s.partial).max(0.0);
-        for i in 0..8 {
-            p.get(&format!("cube{i}"))[1] = -((4 - i) as f32) * squish * 1.7;
+        for (i, name) in CUBES.into_iter().enumerate() {
+            p.get(name)[1] = -((4 - i as i32) as f32) * squish * 1.7;
         }
     }
 }
@@ -422,7 +434,7 @@ impl Goal for CubeAttack {
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         m.target_info(cx.w)
-            .is_some_and(|t| t.alive && !(t.is_player && t.creative))
+            .is_some_and(|t| t.alive && !(t.is_player && (t.creative || !t.can_be_seen_as_enemy)))
     }
     fn start(&mut self, _: &mut Mob, _: &mut Cx) {
         self.tired = reduced(300);
@@ -430,7 +442,7 @@ impl Goal for CubeAttack {
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         if !m
             .target_info(cx.w)
-            .is_some_and(|t| t.alive && !(t.is_player && t.creative))
+            .is_some_and(|t| t.alive && !(t.is_player && (t.creative || !t.can_be_seen_as_enemy)))
         {
             return false;
         }
@@ -642,6 +654,7 @@ mod golem_touch_tests {
                 ),
                 eye: [at.x, at.y + 1.62, at.z],
                 alive: true,
+                health: 20.0,
                 invulnerable: false,
                 creative: false,
                 sneaking: false,
@@ -656,10 +669,12 @@ mod golem_touch_tests {
                 armor_cover: 0.0,
                 invisible: false,
                 spectator: false,
+                hidden: false,
                 on_climbable: false,
                 gold_armor: false,
                 hurt_by: None,
                 last_hurt: None,
+                team: None,
                 velocity: Vec3::ZERO,
                 yaw: 0.0,
                 sprinting: false,
@@ -781,6 +796,42 @@ mod keep_jumping_tests {
         });
         if ran {
             assert_eq!(result, Some(true));
+        }
+    }
+}
+
+#[cfg(test)]
+mod silent_sound_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// `CubeMobMoveControl.tick` plays the jump through `Entity.playSound`
+    /// (#20950): a silent slime still hops, but makes no jump sound.
+    #[test]
+    fn a_silent_slime_jumps_without_the_jump_sound() {
+        for silent in [false, true] {
+            let mut kind = crate::mobs::sensor_scan_tests::kind();
+            let ty = Arc::make_mut(&mut kind);
+            ty.id = "minecraft:slime".into();
+            ty.species = Species::Slime;
+            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            set_size(&mut m, 2);
+            m.silent = silent;
+            m.on_ground = true;
+            m.extra.counter = 0;
+            m.ai.mov.operation = Operation::MoveTo;
+            m.ai.mov.speed_modifier = 1.0;
+            let mut events = Vec::new();
+            move_control(&mut m, &mut events);
+            let jump = events
+                .iter()
+                .filter(|e| matches!(e, MobEvent::Sound("entity.slime.jump", ..)))
+                .count();
+            assert_eq!(jump, usize::from(!silent), "silent: {silent}");
+            assert!(
+                m.ai.jump,
+                "the hop itself happens either way, silent: {silent}"
+            );
         }
     }
 }

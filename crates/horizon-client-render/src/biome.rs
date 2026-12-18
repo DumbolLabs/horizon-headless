@@ -306,11 +306,18 @@ impl BiomeInfo {
                         .collect()
                 })
                 .collect(),
-            attributes: horizon_world::environment_attributes::AttributeMap::parse(attributes)
-                .unwrap_or_else(|e| {
-                    log::warn!("biome attributes: {e}");
-                    Default::default()
-                }),
+            attributes: v
+                .get("attributes")
+                .filter(|a| !a.is_null())
+                .map(|a| {
+                    horizon_world::environment_attributes::AttributeMap::parse(a).unwrap_or_else(
+                        |e| {
+                            log::warn!("biome attributes ({name}): {e}");
+                            Default::default()
+                        },
+                    )
+                })
+                .unwrap_or_default(),
             name,
         }
     }
@@ -324,7 +331,7 @@ pub fn identifier_order(a: &str, b: &str) -> std::cmp::Ordering {
     split(a).cmp(&split(b))
 }
 /// The content mods' own biomes (every id outside `minecraft`) from the content root's
-/// `worldgen/biomes.json` bundle (id to file text), in registry order; none when the root has
+/// `worldgen/biomes.json` bundle (id to file text), in identifier order; none when the root has
 /// no bundle. A file that does not parse is warned and left out.
 pub fn mod_biome_files(prepared: &std::path::Path) -> Vec<(String, Value)> {
     let Ok(bytes) = std::fs::read(prepared.join("worldgen/biomes.json")) else {
@@ -465,11 +472,15 @@ impl Biomes {
     pub fn has_packs(&self) -> bool {
         !self.packs.is_empty()
     }
-    /// The biome names in the network registry's order: `RegistryDataLoader`
-    /// sorts a registry's files by `Identifier` (path, then namespace).
+    /// The network registry sorts file identifiers before stripping the extension
+    /// (`ResourceManagerRegistryLoadTask.load`, as in LAN's `file_order`). Thus
+    /// `a-b.json` and `a.b.json` both precede `a.json`, unlike the bare ids.
     pub fn registry_order(&self) -> Vec<&str> {
         let mut names: Vec<&str> = self.list.iter().map(|b| b.name.as_str()).collect();
-        names.sort_by(|a, b| identifier_order(a, b));
+        names.sort_by_cached_key(|&name| {
+            let (namespace, path) = name.split_once(':').unwrap_or(("minecraft", name));
+            (format!("{path}.json"), namespace)
+        });
         names
     }
     pub fn id(&self, name: &str) -> u16 {
@@ -784,7 +795,7 @@ mod pack_tests {
     }
 
     #[test]
-    fn registry_order_is_path_then_namespace() {
+    fn identifier_order_is_path_then_namespace() {
         use std::cmp::Ordering::*;
         assert_eq!(identifier_order("minecraft:a", "minecraft:b"), Less);
         assert_eq!(identifier_order("z:a", "a:b"), Less);
@@ -1374,5 +1385,35 @@ mod colormap_size_tests {
         let map = super::decode_colormap(crate::hud::grey_png(256, 256)).unwrap();
         assert_eq!(map.len(), 256 * 256);
         assert_eq!(map[0], 0x0080_8080);
+    }
+}
+
+#[cfg(test)]
+mod attribute_tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_null_biome_attributes_default_cleanly() {
+        let maps = Colormaps {
+            grass: Vec::new(),
+            foliage: Vec::new(),
+            dry: Vec::new(),
+        };
+        let no_attrs: Value = serde_json::json!({
+            "temperature": 0.5,
+            "downfall": 0.5,
+            "effects": { "water_color": 0x3F76E4 }
+        });
+        let info = BiomeInfo::from_json("test:no_attrs".into(), &no_attrs, &maps);
+        assert!(info.attributes.is_empty());
+
+        let null_attrs: Value = serde_json::json!({
+            "temperature": 0.5,
+            "downfall": 0.5,
+            "effects": { "water_color": 0x3F76E4 },
+            "attributes": null
+        });
+        let info = BiomeInfo::from_json("test:null_attrs".into(), &null_attrs, &maps);
+        assert!(info.attributes.is_empty());
     }
 }

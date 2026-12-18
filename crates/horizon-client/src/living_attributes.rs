@@ -1,7 +1,7 @@
 //! The live attribute map of a living entity, shared by the player, mobs,
 //! armor stands and the dragon: vanilla's `AttributeMap` over the type's
 //! defaults, the `attributes` NBT list (`AttributeMap.pack` and `apply`) and
-//! the item modifiers of `LivingEntity.collectEquipmentChanges`.
+//! the item and enchantment modifiers of `LivingEntity.collectEquipmentChanges`.
 //!
 //! A player owns its map from the start. The others build theirs on first use
 //! (an item with attribute modifiers, a read through a `LivingRef`, the save),
@@ -9,6 +9,7 @@
 use crate::Result;
 use horizon_client_core::nbt_value::{float, string, text};
 use horizon_items::{
+    enchant::Enchantments,
     equipment::Equipment,
     items::{ItemStack, Items},
 };
@@ -56,6 +57,41 @@ pub fn modifier_applies(group: &str, slot: &str) -> bool {
         || group == "any"
         || (group == "hand" && matches!(slot, "mainhand" | "offhand"))
         || (group == "armor" && matches!(slot, "feet" | "legs" | "chest" | "head"))
+}
+
+/// [`modifier_applies`] with a named group's coverage: vanilla group names
+/// follow vanilla rules, while a named group applies in every slot when its
+/// coverage is `None` and only in the covered slots when it is `Some`.
+pub fn modifier_applies_covered(
+    group: &str,
+    coverage: Option<&std::collections::BTreeSet<horizon_core::equipment_slot::EquipmentSlot>>,
+    slot: &str,
+) -> bool {
+    if matches!(
+        group,
+        "any"
+            | "hand"
+            | "armor"
+            | "mainhand"
+            | "offhand"
+            | "head"
+            | "chest"
+            | "legs"
+            | "feet"
+            | "body"
+            | "saddle"
+    ) {
+        return modifier_applies(group, slot);
+    }
+    match coverage {
+        None => true,
+        Some(slots) => horizon_items::equipment::SLOT_NAMES
+            .iter()
+            .position(|name| *name == slot)
+            .is_some_and(|index| {
+                slots.contains(&horizon_core::equipment_slot::EquipmentSlot::ALL[index])
+            }),
+    }
 }
 
 fn operation_named(name: &str) -> Operation {
@@ -312,6 +348,22 @@ impl LivingAttributes {
             .is_some_and(|w| w.iter().any(Option::is_some))
     }
 
+    /// Whether a map built now would hold something of `name` beyond the
+    /// type's default: a loaded or written base or permanent modifier, or a
+    /// mod's transient modifier. A built map answers for itself, and item
+    /// modifiers only live on a built one.
+    pub fn holds(&self, name: &str) -> bool {
+        self.saved
+            .iter()
+            .flat_map(|s| s.iter())
+            .any(|e| text(e.get("id")).as_deref() == Some(name))
+            || self
+                .transient
+                .iter()
+                .flat_map(|t| t.iter())
+                .any(|(n, _)| &**n == name)
+    }
+
     /// Drops the map, because what it was built from changed: the next use
     /// builds it again and the next equipment pass puts the item modifiers back.
     pub fn invalidate(&mut self) {
@@ -319,9 +371,64 @@ impl LivingAttributes {
         self.worn = None;
     }
 
+    /// Whether a map not built yet would hold something of `name` past the
+    /// type's default: a loaded entry or a mod's transient modifier names it.
+    /// A read that finds neither can take the default without building.
+    pub fn unbuilt_names(&self, name: &str) -> bool {
+        self.saved
+            .iter()
+            .flat_map(|s| s.iter())
+            .any(|entry| text(entry.get("id")).as_deref() == Some(name))
+            || self
+                .transient
+                .iter()
+                .flat_map(|t| t.iter())
+                .any(|(n, _)| &**n == name)
+    }
+
+    /// The ids of `attribute`'s modifiers the map holds from the items it last
+    /// collected (`lastEquipmentItems`), the ones `collectEquipmentChanges`
+    /// takes away first. A read that puts the current gear's modifiers in
+    /// drops these, so it never mixes two equipment states.
+    pub fn worn_modifier_ids(&self, attribute: &str, items: &Items) -> Vec<String> {
+        let Some(worn) = self.worn.as_deref() else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        for (slot, stack) in worn.iter().enumerate() {
+            let Some(stack) = stack else {
+                continue;
+            };
+            let slot_name = horizon_items::equipment::SLOT_NAMES[slot];
+            for row in crate::item_attributes::attribute_modifiers(stack, items).iter() {
+                if row.attribute == attribute
+                    && modifier_applies_covered(&row.slot, row.coverage.as_ref(), slot_name)
+                {
+                    ids.push(row.id.clone());
+                }
+            }
+        }
+        ids
+    }
+
     /// The map, if it is built.
     pub fn built(&self) -> Option<&Live> {
         self.map.get().map(|map| &**map)
+    }
+
+    /// Whether an instance of `name` exists without building the map: a
+    /// loaded saved entry for it, or one in the built map.
+    pub fn has_instance(&self, name: &str) -> bool {
+        if self
+            .saved
+            .iter()
+            .flat_map(|s| s.iter())
+            .any(|e| text(e.get("id")).as_deref() == Some(name))
+        {
+            return true;
+        }
+        self.built()
+            .is_some_and(|map| map.instances().any(|(_, key, _)| key.name() == name))
     }
 
     fn build(&self, catalog: &Arc<Catalog>, entity: &str, seed: Vec<Tag>) -> Result<Live> {
@@ -383,6 +490,77 @@ impl LivingAttributes {
             self.saved = Some(saved.into_boxed_slice());
         }
         Some(out)
+    }
+
+    /// `AttributeMap.getInstance(name)` with no edit: builds the map first if
+    /// needed and creates the instance at the type's base value when none
+    /// exists, so it is what `pack` saves from then on. When newly created,
+    /// its packed entry also replaces its saved entry, so a rebuilt map keeps
+    /// it after the map is dropped. An existing instance is left untouched:
+    /// its base and modifiers stay as they are. False for an attribute the
+    /// entity type does not have in its supplier (`createInstance` returning
+    /// null): nothing is created and no map is built for it.
+    pub fn ensure_instance(
+        &mut self,
+        catalog: &Arc<Catalog>,
+        entity: &str,
+        name: &str,
+        seed: impl FnOnce() -> Vec<Tag>,
+    ) -> bool {
+        // An instance already there is the common case on a repeated call:
+        // `getInstance` returns it without touching anything.
+        if self.built().is_some_and(|map| {
+            map.key(name)
+                .is_some_and(|key| map.lookup(Some(&key)).is_some())
+        }) {
+            return true;
+        }
+        // The supplier decides whether an instance can exist at all, and
+        // checking it first keeps a type without `name` from building a map.
+        let Some(id) = catalog.id(name) else {
+            return false;
+        };
+        if catalog.default_base(entity, id).is_none() {
+            return false;
+        }
+        if self.map.get().is_none() {
+            let built = match self.build(catalog, entity, seed()) {
+                Ok(built) => built,
+                Err(_) => return false,
+            };
+            self.map.get_or_init(|| Box::new(built));
+        }
+        let Some(map) = self.map.get_mut() else {
+            return false;
+        };
+        let Some(key) = map.key(name) else {
+            return false;
+        };
+        if map.lookup(Some(&key)).is_some() {
+            // The build just made it, from the saved entries or a transient
+            // modifier: it already has its saved entry or never gets one.
+            return true;
+        }
+        let Some(handle) = map.get_instance(Some(key)).ok().flatten() else {
+            return false;
+        };
+        let entry = match map.instance(&handle) {
+            Ok(instance) => packed_entry(name, instance, true),
+            Err(_) => return true,
+        };
+        // Persist the new instance's entry now, because `invalidate` may drop
+        // the map before the save and a rebuilt map must still have it.
+        let kept = self.saved.as_deref().is_some_and(|saved| {
+            saved
+                .iter()
+                .any(|t| text(t.get("id")).as_deref() == Some(name))
+        });
+        if !kept {
+            let mut saved = self.saved.take().map(Vec::from).unwrap_or_default();
+            saved.push(entry);
+            self.saved = Some(saved.into_boxed_slice());
+        }
+        true
     }
 
     /// Keeps a mod's transient modifier on `name` for the next build, or
@@ -467,14 +645,17 @@ impl LivingAttributes {
     /// `LivingEntity.collectEquipmentChanges` for the item modifiers: every
     /// slot, in `EquipmentSlot` order, whose item is not the one the map
     /// holds loses the old item's modifiers; then the changed slots, in the
-    /// same order, take the new item's. Nothing is allocated when no slot
-    /// changed.
+    /// same order, take the new item's (`ItemStack.forEachModifier`: its
+    /// `attribute_modifiers`, then its enchantments' `minecraft:attributes`
+    /// effects from `enchantments`), unless the new stack is broken. Nothing
+    /// is allocated when no slot changed.
     pub fn collect_equipment_changes(
         &mut self,
         catalog: &Arc<Catalog>,
         entity: &str,
         equipment: &Equipment,
         items: &Items,
+        enchantments: &Enchantments,
         seed: impl FnOnce() -> Vec<Tag>,
     ) -> Result<()> {
         let item = |slot: usize| equipment.get(slot);
@@ -504,7 +685,7 @@ impl LivingAttributes {
                 worn[slot] = None;
                 continue;
             };
-            apply_item(map, &old, slot, items, false)?;
+            apply_item(map, &old, slot, items, enchantments, false)?;
         }
         for slot in 0..8 {
             if changed & (1 << slot) == 0 {
@@ -514,7 +695,15 @@ impl LivingAttributes {
             let Some(new) = &worn[slot] else {
                 continue;
             };
-            if crate::item_attributes::attribute_modifiers(new, items).is_empty() {
+            // `collectEquipmentChanges` applies a stack's modifiers only
+            // while it is not broken (`ItemStack.isBroken`).
+            let max_damage = items.stack_max_damage(new);
+            if max_damage > 0 && new.damage >= max_damage {
+                continue;
+            }
+            if crate::item_attributes::attribute_modifiers(new, items).is_empty()
+                && enchantments.modifier_rows(new).is_empty()
+            {
                 continue;
             }
             if self.map.get().is_none() {
@@ -523,7 +712,7 @@ impl LivingAttributes {
                 self.map.get_or_init(|| Box::new(built));
             }
             if let Some(map) = self.map.get_mut() {
-                apply_item(map, new, slot, items, true)?;
+                apply_item(map, new, slot, items, enchantments, true)?;
             }
         }
         self.worn = Some(worn);
@@ -552,11 +741,14 @@ impl LivingAttributes {
     }
 }
 
+/// `ItemStack.forEachModifier(EquipmentSlot, ...)` of `stack` worn in `slot`,
+/// each modifier put in the map (or, with `present` false, taken out).
 fn apply_item(
     map: &mut Live,
     stack: &ItemStack,
     slot: usize,
     items: &Items,
+    enchantments: &Enchantments,
     present: bool,
 ) -> Result<()> {
     let slot_name = horizon_items::equipment::SLOT_NAMES[slot];
@@ -566,10 +758,30 @@ fn apply_item(
         amount,
         operation,
         slot: group,
+        coverage,
     } in crate::item_attributes::attribute_modifiers(stack, items).iter()
     {
-        if modifier_applies(group, slot_name) {
+        if modifier_applies_covered(group, coverage.as_ref(), slot_name) {
             set_modifier(map, attribute, id, *amount, operation, present)?;
+        }
+    }
+    // `EnchantmentHelper.forEachModifier`: an enchantment whose slot groups
+    // cover the slot (`matchingSlot`) adds each of its `minecraft:attributes`
+    // effects, the effect's id suffixed with the slot
+    // (`EnchantmentAttributeEffect.getModifier`, `idForSlot`). Respiration's
+    // `oxygen_bonus` and Depth Strider's `water_movement_efficiency` reach a
+    // mob this way (horizon-rust/horizon#20780).
+    for row in enchantments.modifier_rows(stack) {
+        if modifier_applies(&row.slot, slot_name) {
+            let id = format!("{}/{slot_name}", row.id);
+            set_modifier(
+                map,
+                &row.attribute,
+                &id,
+                row.amount,
+                &row.operation,
+                present,
+            )?;
         }
     }
     Ok(())
@@ -642,6 +854,108 @@ mod tests {
         }
     }
 
+    /// `AttributeMap.getInstance` (`decreaseAirSupply`'s `oxygen_bonus` read):
+    /// the first call creates the instance at the supplier's base and persists
+    /// its saved entry, later calls leave an edited instance alone, a type
+    /// without the attribute creates nothing and builds no map, and the entry
+    /// survives a save and reload.
+    #[test]
+    fn an_ensured_instance_is_created_once_and_survives_a_reload() {
+        let bits = |v: f64| format!("{:016x}", v.to_bits());
+        let catalog = Arc::new(
+            Catalog::from_json(&serde_json::json!({
+                "data_version": horizon_world::DATA_VERSION,
+                "attributes": [{"id": "minecraft:oxygen_bonus", "default": bits(0.0), "min": bits(0.0), "max": bits(1024.0), "syncable": true}],
+                "entities": {
+                    "minecraft:pillager": {"minecraft:oxygen_bonus": bits(0.0)},
+                    "minecraft:pig": {},
+                },
+            }))
+            .unwrap(),
+        );
+        let saved_oxygen = |live: &LivingAttributes| -> Vec<Tag> {
+            let mut list = Vec::new();
+            live.save_into(&mut list);
+            list.into_iter()
+                .filter(|e| text(e.get("id")).as_deref() == Some("minecraft:oxygen_bonus"))
+                .collect()
+        };
+
+        // A mob that never lost air: no map built, nothing saved.
+        let untouched = LivingAttributes::default();
+        assert!(untouched.built().is_none());
+        assert!(saved_oxygen(&untouched).is_empty());
+
+        // The first drowning tick's read creates the entry at the base value.
+        let mut live = LivingAttributes::default();
+        assert!(live.ensure_instance(
+            &catalog,
+            "minecraft:pillager",
+            "minecraft:oxygen_bonus",
+            Vec::new,
+        ));
+        let created = saved_oxygen(&live);
+        assert_eq!(created.len(), 1, "one saved oxygen_bonus entry");
+        assert_eq!(float(created[0].get("base")), Some(0.0));
+        assert!(created[0].get("modifiers").is_none());
+
+        // A later write's base is not reset by ensuring again.
+        live.edit(
+            &catalog,
+            "minecraft:pillager",
+            "minecraft:oxygen_bonus",
+            false,
+            Vec::new,
+            |value, observer| value.set_base_value(2.5, observer),
+        )
+        .unwrap();
+        assert!(live.ensure_instance(
+            &catalog,
+            "minecraft:pillager",
+            "minecraft:oxygen_bonus",
+            Vec::new,
+        ));
+        assert_eq!(
+            live.read(
+                &catalog,
+                "minecraft:pillager",
+                "minecraft:oxygen_bonus",
+                ValueKind::Computed,
+                Vec::new,
+            ),
+            Some(2.5),
+        );
+
+        // The saved entry reloads: a fresh map takes it and saves it back.
+        let mut reloaded = LivingAttributes::default();
+        reloaded.load(Some(&Tag::List(saved_oxygen(&live))), |_| true);
+        let again = saved_oxygen(&reloaded);
+        assert_eq!(again.len(), 1, "the entry survives the reload");
+        assert_eq!(float(again[0].get("base")), Some(2.5));
+        assert_eq!(
+            reloaded.read(
+                &catalog,
+                "minecraft:pillager",
+                "minecraft:oxygen_bonus",
+                ValueKind::Computed,
+                Vec::new,
+            ),
+            Some(2.5),
+        );
+
+        // A type whose supplier lacks the attribute gets no instance, no map
+        // and no entry, and neither does an unknown attribute name.
+        for (entity, name) in [
+            ("minecraft:pig", "minecraft:oxygen_bonus"),
+            ("minecraft:pillager", "minecraft:not_an_attribute"),
+        ] {
+            let mut live = LivingAttributes::default();
+            assert!(!live.ensure_instance(&catalog, entity, name, Vec::new));
+            assert!(live.built().is_none(), "{entity}/{name}: no map built");
+            assert!(saved_oxygen(&live).is_empty());
+        }
+    }
+
     /// Held items apply their main-hand and off-hand modifiers (arismoko/horizon#4118, arismoko/horizon#4777).
     #[test]
     fn equipment_modifiers_follow_their_slot_group() {
@@ -663,5 +977,45 @@ mod tests {
         assert!(modifier_applies("saddle", "saddle"));
         assert!(!modifier_applies("armor", "body"));
         assert!(modifier_applies("any", "saddle"));
+
+        let offhand = std::collections::BTreeSet::from([
+            horizon_core::equipment_slot::EquipmentSlot::OffHand,
+        ]);
+        assert!(modifier_applies_covered(
+            "curios:ring",
+            Some(&offhand),
+            "offhand"
+        ));
+        assert!(!modifier_applies_covered(
+            "curios:ring",
+            Some(&offhand),
+            "mainhand"
+        ));
+        assert!(modifier_applies_covered("curios:ring", None, "mainhand"));
+        assert!(modifier_applies_covered("curios:ring", None, "offhand"));
+
+        // Vanilla groups keep vanilla rules even with explicit coverage.
+        assert!(modifier_applies_covered(
+            "mainhand",
+            Some(&offhand),
+            "mainhand"
+        ));
+        assert!(!modifier_applies_covered(
+            "mainhand",
+            Some(&offhand),
+            "offhand"
+        ));
+
+        let empty = std::collections::BTreeSet::new();
+        assert!(!modifier_applies_covered(
+            "curios:ring",
+            Some(&empty),
+            "mainhand"
+        ));
+        assert!(!modifier_applies_covered(
+            "curios:ring",
+            Some(&empty),
+            "offhand"
+        ));
     }
 }

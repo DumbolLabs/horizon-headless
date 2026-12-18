@@ -3,7 +3,6 @@
 //! broken (`copy_components` in the banner loot tables).
 use super::{Game, maps::MapBanner};
 use horizon_client::{banner, containers::BlockEntity};
-use horizon_core::nbt::Tag;
 
 #[cfg(test)]
 #[path = "tests/banner_nbt_tests.rs"]
@@ -17,7 +16,7 @@ impl Game<'_> {
         else {
             return;
         };
-        let banners = &self.stations().banners;
+        let banners = self.active_banners();
         for layer in b.layers.iter().take(16) {
             let texture = banners.layer_texture_cow(layer);
             visit(&texture, banner::dye_rgb(&layer.color));
@@ -53,10 +52,7 @@ pub(super) fn map_banner(
     Some(MapBanner {
         pos,
         color: color.to_owned(),
-        // `MapBanner.fromWorld` keeps the component; the marker shows its text.
-        name: banner.name.as_ref().map(|name| match name {
-            Tag::String(text) => text.to_string_lossy(),
-            component => horizon_client::component::name_text(component).plain(),
-        }),
+        // `MapBanner.fromWorld` keeps the component (`getCustomName`).
+        name: banner.name.clone(),
     })
 }

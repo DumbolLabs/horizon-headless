@@ -47,7 +47,13 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
         // behavior when calling Win32 directly, including a destination
         // that does not exist yet.
         let from = fs::canonicalize(from)?;
-        let to = fs::canonicalize(parent_dir(to))?.join(to.file_name().unwrap());
+        let file_name = to.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("destination path has no file name: {}", to.display()),
+            )
+        })?;
+        let to = fs::canonicalize(parent_dir(to))?.join(file_name);
         let from: Vec<_> = from.as_os_str().encode_wide().chain(Some(0)).collect();
         let to: Vec<_> = to.as_os_str().encode_wide().chain(Some(0)).collect();
         retry_busy(&BUSY_WAITS_MS, || {
@@ -329,10 +335,35 @@ fn stage_copy(path: &Path, bytes: &[u8], older: Vec<PathBuf>) -> io::Result<Opti
     }
 }
 
+/// A failure a test gives the next [`rewrite`] on its thread (`REWRITE_FAULT`).
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum RewriteFault {
+    /// The file is emptied and half the bytes written, then the write fails.
+    Partial,
+    /// Every byte is written, then the final sync fails.
+    Sync,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REWRITE_FAULT: std::cell::Cell<Option<RewriteFault>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// `file` emptied and given `bytes`, synced.
 fn rewrite(mut file: fs::File, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     file.set_len(0)?;
+    #[cfg(test)]
+    if let Some(fault) = REWRITE_FAULT.take() {
+        let (written, what) = match fault {
+            RewriteFault::Partial => (&bytes[..bytes.len() / 2], "write"),
+            RewriteFault::Sync => (bytes, "sync"),
+        };
+        file.write_all(written)?;
+        return Err(io::Error::other(format!("a test's {what} failure")));
+    }
     file.write_all(bytes)?;
     file.sync_all()
 }
@@ -651,5 +682,30 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), "two");
         remove(path).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn replace_rejects_destination_without_file_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-durable-no-filename-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("source.tmp");
+        std::fs::write(&src, b"keep").unwrap();
+        for bad in [Path::new(""), Path::new(".")] {
+            let err = replace(&src, bad).expect_err("destination without file name should fail");
+            #[cfg(windows)]
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+            #[cfg(not(windows))]
+            let _ = err;
+            assert_eq!(
+                std::fs::read(&src).unwrap(),
+                b"keep",
+                "source should remain intact after {bad:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

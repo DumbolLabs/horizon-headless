@@ -13,14 +13,22 @@ type LivingFluidTravel = fn(crate::motion::LivingFluidTravelCall<'_>);
 pub struct NativeClientHooks {
     pub menu_still_valid: fn(&LoopContext, u128, &str, [i32; 3], [f64; 3], &mut bool),
     pub menu_still_valid_listens: fn(&str) -> bool,
+    pub blockless_menu_still_valid:
+        fn(&LoopContext, u128, &str, Option<[i32; 3]>, [f64; 3], &mut bool),
+    pub blockless_menu_still_valid_listens: fn(&str) -> bool,
     pub item_stacked_on_other: fn(&LoopContext, &mut crate::menu::StackedOnOther<'_>, &mut bool),
     pub living_heal: fn(&LoopContext, u32, &mut f32, &mut bool),
     /// `living_heal_cause`: the entity, the cause name and the amount applied.
     pub living_heal_cause: fn(&LoopContext, u32, &str, f32),
-    pub living_breathe: fn(&LoopContext, u32, &str, &mut bool, &mut i32, &mut i32),
     /// `player_login_profile`: a login's UUID, name and profile properties, before the login
     /// success sends them. The login thread calls it, so the callback has no host.
     pub player_login_profile: fn(u128, &str, &mut Vec<mod_api::ProfileProperty>),
+    /// `connection_accepted`: an accepted socket's IP, before anything is read from it. The
+    /// listener thread calls it.
+    pub connection_accepted: fn(&str, &mut bool),
+    /// `player_login_start`: a Login Start's address, name, protocol and host, with the refusal
+    /// and its reason. The connection thread calls it.
+    pub player_login_start: fn(&str, &str, i32, &str, &mut bool, &mut Option<crate::text::Text>),
     pub farmland_trample: fn(&LoopContext, u32, [i32; 3], u32, f64, &mut bool),
     pub has_mods: fn() -> bool,
     pub player_name_format: fn(&LoopContext, &crate::text::Text, &mut crate::text::Text),
@@ -28,6 +36,7 @@ pub struct NativeClientHooks {
     pub living_drown: fn(&LoopContext, u32, &str, &mut bool, &mut f32, &mut i32, &mut bool),
     pub living_fall: fn(&LoopContext, u32, &str, &mut f64, &mut f32, &mut bool),
     pub living_jump: fn(&LoopContext, u32, &str),
+    pub living_jump_velocity: fn(&LoopContext, u32, &str, [f64; 3]),
     pub living_jump_power: fn(&LoopContext, u32, &str, &mut f32),
     pub living_speed: fn(&LoopContext, u32, &str, &mut f32),
     pub living_flying_speed: fn(&LoopContext, u32, &str, &mut f32),
@@ -46,6 +55,14 @@ pub struct NativeClientHooks {
     pub fluid_flow: fn(&LoopContext, &str, BlockPos, &mut [f64; 3]),
     pub sound_type: fn(
         &LoopContext,
+        BlockPos,
+        BlockStateId,
+        Option<(u32, &str)>,
+        BlockSoundCause,
+        &mut BlockSoundType,
+    ),
+    pub sound_type_v2: fn(
+        &crate::block_sounds::SoundLevel<'_>,
         BlockPos,
         BlockStateId,
         Option<(u32, &str)>,
@@ -73,6 +90,11 @@ pub struct NativeClientHooks {
         &[ItemStack],
         &mut u32,
     ),
+    /// `max_stack_size` for a specific item stack in a menu; `max_stack` arrives with vanilla's answer.
+    pub max_stack_size: fn(&LoopContext, &ItemStack, &mut u32),
+    /// `block_interaction_range`: whether `player` is within interaction reach of `pos`
+    /// with `buffer`; `within` arrives with the game's answer.
+    pub block_interaction_range: fn(&LoopContext, u128, BlockPos, f64, &mut bool),
 }
 
 static HOOKS: OnceLock<NativeClientHooks> = OnceLock::new();
@@ -108,6 +130,42 @@ pub(crate) fn menu_still_valid_listens(menu: &str) -> bool {
         .is_some_and(|hooks| (hooks.menu_still_valid_listens)(menu))
 }
 
+/// Ask the installed adapter for a blockless mod menu type's `stillValid` answer; with
+/// none installed, `valid` stays `true`.
+pub(crate) fn blockless_menu_still_valid(
+    context: &LoopContext,
+    player: u128,
+    menu: &str,
+    pos: Option<[i32; 3]>,
+    eye: [f64; 3],
+    valid: &mut bool,
+) {
+    if let Some(hooks) = HOOKS.get() {
+        (hooks.blockless_menu_still_valid)(context, player, menu, pos, eye, valid);
+    }
+}
+
+/// Whether a part on the menu type `menu` answers `blockless_menu_still_valid`.
+pub(crate) fn blockless_menu_still_valid_listens(menu: &str) -> bool {
+    HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.blockless_menu_still_valid_listens)(menu))
+}
+
+/// Ask installed mods whether `player` is within interaction reach of `pos` with `buffer`;
+/// with no adapter installed, `within` keeps the game's answer.
+pub(crate) fn block_interaction_range(
+    context: &LoopContext,
+    player: u128,
+    pos: BlockPos,
+    buffer: f64,
+    within: &mut bool,
+) {
+    if let Some(hooks) = HOOKS.get() {
+        (hooks.block_interaction_range)(context, player, pos, buffer, within);
+    }
+}
+
 pub(crate) fn item_stacked_on_other(
     context: &LoopContext,
     event: &mut crate::menu::StackedOnOther<'_>,
@@ -130,19 +188,6 @@ pub(crate) fn living_heal_cause(context: &LoopContext, entity: u32, cause: &str,
     }
 }
 
-pub(crate) fn living_breathe(
-    context: &LoopContext,
-    entity: u32,
-    kind: &str,
-    can_breathe: &mut bool,
-    consume: &mut i32,
-    refill: &mut i32,
-) {
-    if let Some(hooks) = HOOKS.get() {
-        (hooks.living_breathe)(context, entity, kind, can_breathe, consume, refill);
-    }
-}
-
 pub(crate) fn player_login_profile(
     player: u128,
     name: &str,
@@ -150,6 +195,25 @@ pub(crate) fn player_login_profile(
 ) {
     if let Some(hooks) = HOOKS.get() {
         (hooks.player_login_profile)(player, name, properties);
+    }
+}
+
+pub(crate) fn connection_accepted(address: &str, cancel: &mut bool) {
+    if let Some(hooks) = HOOKS.get() {
+        (hooks.connection_accepted)(address, cancel);
+    }
+}
+
+pub(crate) fn player_login_start(
+    address: &str,
+    name: &str,
+    protocol: i32,
+    host: &str,
+    cancel: &mut bool,
+    reason: &mut Option<crate::text::Text>,
+) {
+    if let Some(hooks) = HOOKS.get() {
+        (hooks.player_login_start)(address, name, protocol, host, cancel, reason);
     }
 }
 
@@ -229,6 +293,17 @@ pub(crate) fn living_fall(
 pub(crate) fn living_jump(context: &LoopContext, entity: u32, kind: &str) {
     if let Some(hooks) = HOOKS.get() {
         (hooks.living_jump)(context, entity, kind);
+    }
+}
+
+pub(crate) fn living_jump_velocity(
+    context: &LoopContext,
+    entity: u32,
+    kind: &str,
+    velocity: [f64; 3],
+) {
+    if let Some(hooks) = HOOKS.get() {
+        (hooks.living_jump_velocity)(context, entity, kind, velocity);
     }
 }
 
@@ -361,6 +436,19 @@ pub(crate) fn sound_type(
     }
 }
 
+pub(crate) fn sound_type_v2(
+    level: &crate::block_sounds::SoundLevel<'_>,
+    pos: BlockPos,
+    state: BlockStateId,
+    entity: Option<(u32, &str)>,
+    cause: BlockSoundCause,
+    sound: &mut BlockSoundType,
+) {
+    if let Some(hooks) = HOOKS.get() {
+        (hooks.sound_type_v2)(level, pos, state, entity, cause, sound);
+    }
+}
+
 /// Ask the installed adapter for the parts of `stack`'s item (`can_grindstone_repair`); with none
 /// installed, `can_repair` keeps vanilla's answer.
 pub(crate) fn can_grindstone_repair(
@@ -418,5 +506,12 @@ pub(crate) fn crafting_recipe_choice(
 ) {
     if let Some(hooks) = HOOKS.get() {
         (hooks.crafting_recipe_choice)(context, crafter, grid, width, recipes, results, choice);
+    }
+}
+
+/// Ask the installed adapter for the maximum stack size of `stack`; with none installed, `max_stack` keeps vanilla's answer.
+pub(crate) fn max_stack_size(context: &LoopContext, stack: &ItemStack, max_stack: &mut u32) {
+    if let Some(hooks) = HOOKS.get() {
+        (hooks.max_stack_size)(context, stack, max_stack);
     }
 }

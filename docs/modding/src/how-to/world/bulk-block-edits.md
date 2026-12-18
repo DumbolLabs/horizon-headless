@@ -29,7 +29,9 @@ Data a mod reads from an older source (a schematic, a structure file, an old wor
 `host.upgrade_entity_nbt(data_version, nbt)` run the game's own datafixes on one such value, the ones the chunk
 loader runs on a block entity of a chunk of that version and the entity chunk loader on an entity (its passengers
 included), up to the game's `DataVersion`. Both are server-side and pure: they read nothing from the level and change
-nothing in it.
+nothing in it. A block state's saved entry is `host.block_state_nbt(state)`, and back `host.block_state_from_nbt(&nbt)`:
+the `{Name, Properties}` compound `upgrade_block_state_nbt` upgrades, and the `{id, properties}` one a chunk palette
+holds.
 
 - Data at exactly the game's version comes back unchanged, and so does a block entity whose `id` its version
   doesn't know (as a chunk keeps one) and data the fixes can't read. Version 0 is a valid source.
@@ -53,3 +55,18 @@ nothing in it.
 does: `minecraft:oak`, `minecraft:birch`, `minecraft:huge_red_mushroom` and the other vanilla or data-pack features. It returns
 `Ok(false)` when the feature placed nothing, and a `FeatureRefusal` (`Stale`, `Client`, `NotInPlace`, `UnknownFeature`) otherwise.
 Server only.
+
+## Place a registry structure
+
+`LevelRef::generate_structure` places a registry structure by its id (`minecraft:village_plains`, `minecraft:shipwreck`) with its
+start in the chunk of a position, as `/place structure` does: its pieces, their block entities and loot, and the entities they
+carry. It returns `Ok(false)` when the structure found no start there, a chunk of its box is not loaded, or a piece failed, and a
+`StructureRefusal` (`Stale`, `Client`, `NotInPlace`, `UnknownStructure`) otherwise. Server only.
+
+## Use an item on a block with no player
+
+`LevelRef::use_item_on_block(host, pos, item, face)` uses any item on a block as a player's right click does (reach, protection,
+the block's use, the item's `useOn`, the mods' hooks), by a connectionless actor that exists for the call. It returns
+`InteractionResult::Success` when the click was consumed, `Pass` when nothing took the item and `Fail` when it was refused or
+the position is unloaded or locked, and a `UseRefusal` (`Stale`, `Client`, `NotInPlace`, `UnknownItem`) otherwise. Nothing is
+taken from a stack: the mod that holds the item decides what the use costs. Server only.

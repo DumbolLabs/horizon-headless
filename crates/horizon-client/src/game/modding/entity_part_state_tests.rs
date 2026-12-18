@@ -148,12 +148,15 @@ fn robot_tag(uuid: i32) -> Tag {
         velocity: [0.0; 3],
         rotation: [0.0, 90.0],
         uuid: [uuid, 0, 0, 2],
+        custom_name: None,
+        custom_name_visible: false,
         envelope: super::general::GeneralTypeEnvelope {
             type_key: "part_state:robot".to_owned(),
             payload_version: 1,
             payload_bytes: Vec::new(),
         },
         passengers: Vec::new(),
+        base: Default::default(),
     }
     .to_tag()
 }

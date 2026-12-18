@@ -18,8 +18,8 @@ use horizon_world::registry::BlockStateId;
 use mod_api::world::mod_chunk_tickets::ModTicket;
 use mod_api::{
     BlockHit, BlockTransformPreview, ChunkDeltaCursor, ChunkDeltas, ChunkRef, ChunkStatus,
-    ChunkTicket, ClipBlock, ClipFluid, DimensionKey, FullChunkStatus, Hand, LevelRef, LightLayer,
-    MapState, PlayerRef, RespawnData, TicketController, Vec3,
+    ChunkTicket, DimensionKey, FullChunkStatus, Hand, LevelRef, LightLayer, MapState, PlayerRef,
+    RespawnData, TicketController, Vec3,
 };
 
 fn block_pos([x, y, z]: [i32; 3]) -> BlockPos {
@@ -27,13 +27,13 @@ fn block_pos([x, y, z]: [i32; 3]) -> BlockPos {
 }
 
 /// Whether chunk `pos` lies inside the world (`/forceload`'s 30 million block bound).
-fn chunk_in_world(pos: [i32; 2]) -> bool {
+pub(super) fn chunk_in_world(pos: [i32; 2]) -> bool {
     const LIMIT: i32 = 30_000_000 >> 4;
     pos.iter().all(|c| (-LIMIT..LIMIT).contains(c))
 }
 
 /// Whether the mod running owns `controller`: a mod uses only the controllers it registered.
-fn calling_mod_owns(controller: TicketController) -> bool {
+pub(super) fn calling_mod_owns(controller: TicketController) -> bool {
     controller
         .owner()
         .is_some_and(|owner| mod_api::content::crash::current_native_mod() == Some(owner))
@@ -46,6 +46,204 @@ pub(super) fn world_brightness(world: &World, layer: LightLayer, pos: [i32; 3]) 
         LightLayer::Block => light & 15,
         LightLayer::Sky => light >> 4,
     })
+}
+
+/// Read-only view of one level for `Behaviours::fire_odds_read_only` and the
+/// `fire_odds` block-part hook.
+struct FireOddsView<'g, 'a> {
+    game: &'g Game<'a>,
+    world: &'g World,
+    level: LevelRef,
+    dimension: horizon_core::dimension::Dimension,
+    authoritative: bool,
+    random: horizon_core::random::LegacyRandom,
+}
+
+super::native_tags::impl_tags!(FireOddsView<'_, '_>, view, view.game.native_tag_items());
+
+impl horizon_world::level::BlockEntityNeighbors for FireOddsView<'_, '_> {}
+
+impl horizon_world::level::LevelAccess for FireOddsView<'_, '_> {
+    fn block_state(&self, pos: BlockPos) -> BlockStateId {
+        self.world.block(pos.x, pos.y, pos.z)
+    }
+    fn set_raw(&mut self, _pos: BlockPos, _state: BlockStateId) -> Option<BlockStateId> {
+        None
+    }
+    fn is_loaded(&self, pos: BlockPos) -> bool {
+        self.world.loaded(pos.x, pos.z)
+    }
+    fn random(&mut self) -> &mut horizon_core::random::LegacyRandom {
+        &mut self.random
+    }
+    fn game_time(&self) -> i64 {
+        self.world.game_time
+    }
+    fn min_y(&self) -> i32 {
+        self.world.shape.min_y
+    }
+    fn max_y(&self) -> i32 {
+        self.world.shape.max_y()
+    }
+    fn dimension(&self) -> horizon_core::dimension::Dimension {
+        self.dimension
+    }
+    fn is_client_side(&self) -> bool {
+        !self.authoritative
+    }
+    fn before_fire_odds(
+        &self,
+        state: BlockStateId,
+        pos: BlockPos,
+        face: Direction,
+        odds: &mut Option<(i32, i32)>,
+    ) {
+        if !self.authoritative
+            || !super::api_values::block_state::block_listens(mod_api::HookId::FireOdds, state)
+        {
+            return;
+        }
+        use super::api_values::TryIntoApi;
+        let Ok(state) = state.try_into_api() else {
+            return;
+        };
+        mod_api::dispatch_fire_odds(self, self.dimension, state, pos, face, odds);
+    }
+}
+
+impl mod_api::LevelHost for FireOddsView<'_, '_> {
+    fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
+        use mod_api::__private::game::Fields;
+        let fields = entity.fields();
+        if fields.level != self.level {
+            return None;
+        }
+        let [x, y, z] = fields.position;
+        let key = (x, y, z);
+        if self.world.block_entities.generation(&key) != Some(fields.generation) {
+            return None;
+        }
+        let block_entity = self.world.block_entities.get(&key)?;
+        let block = &self
+            .game
+            .pack
+            .assets
+            .registry
+            .state(self.world.block(x, y, z))?
+            .name;
+        super::native_block_entity_refs::save_without_metadata(self.world, key, block_entity, block)
+    }
+    fn block_state(&self, [x, y, z]: [i32; 3]) -> Option<mod_api::BlockState> {
+        use super::api_values::TryIntoApi;
+        self.world.block(x, y, z).try_into_api().ok()
+    }
+    fn state_block(&self, state: mod_api::BlockState) -> Option<&str> {
+        use super::api_values::TryIntoEngine;
+        self.game
+            .pack
+            .assets
+            .registry
+            .state(state.try_into_engine(&()).ok()?)
+            .map(|s| &*s.name)
+    }
+    fn block_state_id(&self, name: &str) -> Option<mod_api::BlockState> {
+        use super::api_values::TryIntoApi;
+        self.game.block_state_id(name)?.try_into_api().ok()
+    }
+    fn block_state_default(&self, block: mod_api::BlockKey) -> Option<mod_api::BlockState> {
+        use super::api_values::TryIntoApi;
+        self.game.block_state_default(block)?.try_into_api().ok()
+    }
+    fn state_property(&self, state: mod_api::BlockState, key: &str) -> Option<&str> {
+        use super::api_values::TryIntoEngine;
+        super::native_hooks::state_property(
+            self.game.pack.assets.registry,
+            state.try_into_engine(&()).ok()?,
+            key,
+        )
+    }
+    fn state_string(&self, state: mod_api::BlockState) -> Option<String> {
+        use super::api_values::TryIntoEngine;
+        self.game
+            .block_state_string(state.try_into_engine(&()).ok()?)
+    }
+    fn min_y(&self) -> i32 {
+        self.world.shape.min_y
+    }
+    fn height(&self) -> i32 {
+        self.world.shape.height
+    }
+    fn block_in_tag(&self, block: mod_api::BlockKey, tag: &str) -> Option<bool> {
+        super::native_world_read::block_in_tag(block, tag)
+    }
+    fn tags(&self) -> &dyn mod_api::Tags {
+        self
+    }
+    fn block_states(&self) -> mod_api::BlockStates<'_> {
+        mod_api::BlockStates::of(self.game)
+    }
+    fn fluid_state(&self, [x, y, z]: [i32; 3]) -> Option<mod_api::FluidState> {
+        self.world
+            .is_loaded_at(x, y, z)
+            .then(|| self.world.block(x, y, z))
+            .and_then(|state| self.game.state_fluid_state(state))
+    }
+    fn state_fluid_state(&self, state: mod_api::BlockState) -> Option<mod_api::FluidState> {
+        use super::api_values::TryIntoEngine;
+        self.game
+            .state_fluid_state(state.try_into_engine(&()).ok()?)
+    }
+    fn fluid_in_tag(&self, fluid: &str, tag: &str) -> Option<bool> {
+        Some(super::native_world_read::fluid_in_tag(
+            self.game.items(),
+            fluid,
+            tag,
+        ))
+    }
+    fn state_with_property(
+        &self,
+        state: mod_api::BlockState,
+        key: &str,
+        value: &str,
+    ) -> Option<mod_api::BlockState> {
+        use super::api_values::{TryIntoApi, TryIntoEngine};
+        super::native_hooks::with_property(
+            self.game.pack.assets.registry,
+            state.try_into_engine(&()).ok()?,
+            key,
+            value,
+        )?
+        .try_into_api()
+        .ok()
+    }
+    fn brightness(&self, layer: LightLayer, pos: [i32; 3]) -> i32 {
+        world_brightness(self.world, layer, pos)
+    }
+    fn raw_brightness(&self, pos: [i32; 3], sky_darken: i32) -> i32 {
+        self.brightness(LightLayer::Block, pos)
+            .max(self.brightness(LightLayer::Sky, pos) - sky_darken)
+    }
+    fn is_loaded(&self, [x, y, z]: [i32; 3]) -> bool {
+        self.world.is_loaded_at(x, y, z)
+    }
+    fn is_raining_at(&self, pos: [i32; 3]) -> bool {
+        self.game
+            .level_is_raining_at(self.level, pos)
+            .unwrap_or(false)
+    }
+    fn enabled_features(&self) -> mod_api::FeatureFlags {
+        mod_api::FeatureFlags::new(self.game.enabled_feature_ids().clone())
+    }
+    fn has_item_capability(&self, pos: [i32; 3], side: Option<mod_api::Direction>) -> Option<bool> {
+        crate::game::machines::native_items::world_has_item_capability(
+            self.world,
+            self.game.pack.assets.registry,
+            Some(self.level),
+            self,
+            pos,
+            side,
+        )
+    }
 }
 
 /// A mod's registry id or `#tag`, namespaced as a command argument is.
@@ -340,9 +538,27 @@ impl Game<'_> {
     }
 
     /// The border of a resident server level, through the handle's lifetime check.
+    /// Returns the level's own border (active or parked), not a shared one.
     pub(super) fn level_world_border(&self, level: LevelRef) -> Option<[f64; 4]> {
         self.native_level_world(level)?;
-        Some(self.border.bounds())
+        let dim = super::Dim::from_id(level.dimension_id());
+        Some(self.border_of(dim).bounds())
+    }
+    /// `getDamagePerBlock` / `getSafeZone`: how strongly the border damages players past
+    /// the safe zone, and how far outside they are safe.
+    pub(super) fn level_world_border_damage(&self, level: LevelRef) -> Option<(f64, f64)> {
+        self.native_level_world(level)?;
+        let dim = super::Dim::from_id(level.dimension_id());
+        let border = self.border_of(dim);
+        Some((border.damage_per_block, border.safe_zone))
+    }
+    /// `getWarningBlocks` / `getWarningTime`: how near the border, in blocks, and how soon a
+    /// shrinking border reaches the player, in ticks, before their screen tints red.
+    pub(super) fn level_world_border_warning(&self, level: LevelRef) -> Option<(i32, i32)> {
+        self.native_level_world(level)?;
+        let dim = super::Dim::from_id(level.dimension_id());
+        let border = self.border_of(dim);
+        Some((border.warning_distance, border.warning_time))
     }
     /// The world a handle names now, or None for a stale or foreign one.
     pub(super) fn native_level_world(&self, level: LevelRef) -> Option<&World> {
@@ -378,18 +594,20 @@ impl Game<'_> {
             && level.dimension() == self.native_level_key())
         .then_some(&self.world)
     }
-    /// Find a loaded chunk in an open server level.
+    /// Find a loaded chunk in an open level: a server level in place or parked, or on a client
+    /// the level it shows or one it views.
     pub(super) fn chunk(&self, level: LevelRef, pos: [i32; 2]) -> Option<ChunkRef> {
-        self.native_level_world(level)?
+        self.native_level_view_world(level)?
             .chunks
             .contains_key(&(pos[0], pos[1]))
             .then_some(mod_api::__private::game::chunk_ref(level, pos))
     }
-    /// Every loaded chunk of an open server level as handles, ordered by chunk x then z. None
-    /// for a stale handle or on a client. Loads nothing.
+    /// Every loaded chunk of an open level as handles, ordered by chunk x then z: a server
+    /// level in place or parked, or on a client the level it shows or one it views. None for a
+    /// stale handle. Loads nothing.
     pub(super) fn level_loaded_chunks(&self, level: LevelRef) -> Option<Vec<ChunkRef>> {
         let mut positions: Vec<(i32, i32)> = self
-            .native_level_world(level)?
+            .native_level_view_world(level)?
             .chunks
             .keys()
             .copied()
@@ -432,9 +650,11 @@ impl Game<'_> {
                 delta.loaded = chunks.contains_key(&(x, z));
             }
         }
-        Some(mod_api::__private::built::chunk_deltas(cursor, full, changes))
+        Some(mod_api::__private::built::chunk_deltas(
+            cursor, full, changes,
+        ))
     }
-    /// Whether this chunk is loaded; false on a client or for a stale handle.
+    /// Whether this chunk is loaded (on a server or a client); false for a stale handle.
     pub(super) fn chunk_loaded(&self, chunk: ChunkRef) -> bool {
         self.chunk(chunk.level(), chunk.pos()).is_some()
     }
@@ -467,8 +687,12 @@ impl Game<'_> {
     /// `ChunkHolder.getFullStatus`: the loading track alone determines a resident chunk's status.
     pub(super) fn chunk_full_status(&self, chunk: ChunkRef) -> Option<FullChunkStatus> {
         let [x, z] = chunk.pos();
-        let (tickets, _) = self.resident_chunk_ticket_sources(chunk.level(), (x, z))?;
-        Some(match tickets.loading_level(x, z) {
+        let (tickets, streaming) = self.resident_chunk_ticket_sources(chunk.level(), (x, z))?;
+        let mut level = tickets.loading_level(x, z);
+        if streaming.has_unknown_ticket((x, z)) {
+            level = level.min(ticket_levels::FULL);
+        }
+        Some(match level {
             ..=ticket_levels::ENTITY_TICKING => FullChunkStatus::EntityTicking,
             ticket_levels::BLOCK_TICKING => FullChunkStatus::BlockTicking,
             ticket_levels::FULL => FullChunkStatus::Full,
@@ -494,6 +718,9 @@ impl Game<'_> {
         {
             push(controller.id(), forced_level);
         }
+        if streaming.has_unknown_ticket(pos) {
+            push("unknown", i32::from(ticket_levels::FULL));
+        }
         direct.sort_unstable_by(|a, b| (&a.kind, a.level).cmp(&(&b.kind, b.level)));
         Some(direct)
     }
@@ -505,7 +732,7 @@ impl Game<'_> {
         chunk: ChunkRef,
         block: mod_api::BlockKey,
     ) -> Option<Vec<i32>> {
-        let world = self.native_level_world(chunk.level())?;
+        let world = self.native_level_view_world(chunk.level())?;
         let [cx, cz] = chunk.pos();
         let loaded = world.chunks.get(&(cx, cz))?;
         let name = block.id(self);
@@ -539,7 +766,7 @@ impl Game<'_> {
     }
     /// The streaming of the level a handle names now, or None for a stale or
     /// foreign one.
-    fn native_level_streaming(&self, level: LevelRef) -> Option<&Streaming> {
+    pub(super) fn native_level_streaming(&self, level: LevelRef) -> Option<&Streaming> {
         self.native_level_world(level)?;
         if level.dimension() == self.dim.key() {
             return Some(&self.streaming);
@@ -673,7 +900,7 @@ impl Game<'_> {
     /// The streaming of `chunk`'s level for a ticket of `controller`: None
     /// outside the calling mod's own controller, for a chunk outside the
     /// world and for a level the server has not opened.
-    fn mod_ticket_streaming(
+    pub(super) fn mod_ticket_streaming(
         &mut self,
         chunk: ChunkRef,
         controller: TicketController,
@@ -728,6 +955,12 @@ impl Game<'_> {
     /// the server sent for a column the client holds, of its own level or a viewed one.
     pub(super) fn level_block_state(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockStateId> {
         let world = self.native_level_view_world(level)?;
+        if let Some((at, state)) = self.client_block_notice.get()
+            && at == pos
+            && std::ptr::eq(world, &self.world)
+        {
+            return Some(state);
+        }
         let [x, y, z] = pos;
         world.is_loaded_at(x, y, z).then(|| world.block(x, y, z))
     }
@@ -807,6 +1040,27 @@ impl Game<'_> {
             );
             Vec3::new(flow.x, flow.y, flow.z)
         })
+    }
+    /// `LivingEntity.hasLineOfSight`'s clip between two points (collider shapes, no fluids):
+    /// whether it misses. None on unloaded columns or errors.
+    pub(super) fn level_line_of_sight(
+        &self,
+        level: LevelRef,
+        from: [f64; 3],
+        to: [f64; 3],
+    ) -> Option<bool> {
+        match self.level_clip_typed(
+            level,
+            from,
+            to,
+            mod_api::ClipBlock::Collider,
+            mod_api::ClipFluid::None,
+            mod_api::CollisionContext::Empty,
+        ) {
+            Ok(mod_api::ClipOutcome::Miss) => Some(true),
+            Ok(mod_api::ClipOutcome::Hit(_)) => Some(false),
+            _ => None,
+        }
     }
     /// The block at `pos` without its properties: `minecraft:oak_stairs`.
     /// None as for `block_state`. API 381.
@@ -909,6 +1163,83 @@ impl Game<'_> {
         let state = self.level_block_state(level, pos)?;
         self.native_level_signals(level, |s| s.is_redstone_conductor(state, block_pos(pos)))
     }
+    /// Validate `level`, `pos` and `state` for a read-only block query on either side,
+    /// guarding against nested queries.
+    fn native_level_block_query<R>(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockStateId,
+        f: impl FnOnce(&World, bool) -> R,
+    ) -> Result<R, mod_api::LevelReadError> {
+        use std::cell::Cell;
+        thread_local! {
+            static IN_BLOCK_QUERY: Cell<bool> = const { Cell::new(false) };
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                IN_BLOCK_QUERY.with(|busy| busy.set(false));
+            }
+        }
+        let entered = IN_BLOCK_QUERY.with(|busy| {
+            if busy.get() {
+                false
+            } else {
+                busy.set(true);
+                true
+            }
+        });
+        if !entered {
+            return Err(mod_api::LevelReadError::Unavailable);
+        }
+        let _reset = Reset;
+
+        let (world, authoritative) = if self.is_logical_server() {
+            (self.native_level_world_result(level)?, true)
+        } else {
+            if !self.remote.as_ref().is_some_and(|r| r.logged_in) {
+                return Err(mod_api::LevelReadError::Unavailable);
+            }
+            if !self.level_handle_current(level) {
+                return Err(mod_api::LevelReadError::Stale);
+            }
+            let world = self
+                .client_view_world(level)
+                .ok_or(mod_api::LevelReadError::Unavailable)?;
+            (world, false)
+        };
+        if !world.is_loaded_at(pos[0], pos[1], pos[2])
+            || self.pack.assets.registry.state(state).is_none()
+        {
+            return Err(mod_api::LevelReadError::Unavailable);
+        }
+        Ok(f(world, authoritative))
+    }
+    /// `FireBlock.getIgniteOdds` and `getBurnOdds` for `state` at `pos` from `face`,
+    /// through the same block-part -> `neoforge:flammable` data-map -> vanilla-table
+    /// priority chain as fire spread.
+    pub(super) fn level_fire_odds(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockStateId,
+        face: Direction,
+    ) -> Result<(i32, i32), mod_api::LevelReadError> {
+        self.native_level_block_query(level, pos, state, |world, authoritative| {
+            let view = FireOddsView {
+                game: self,
+                world,
+                level,
+                dimension: super::Dim::from_id(level.dimension_id()).level(),
+                authoritative,
+                random: horizon_core::random::LegacyRandom::new(0),
+            };
+            self.res
+                .behaviours()
+                .fire_odds_read_only(&view, state, block_pos(pos), face)
+        })
+    }
     /// Whether `pos` is inside the world's height and its chunk is loaded
     /// (`Level.isLoaded`, which is false outside `isInValidBounds`): a block
     /// read or write there finds the world. False on a client or for a stale
@@ -917,6 +1248,40 @@ impl Game<'_> {
     pub(super) fn level_is_loaded(&self, level: LevelRef, pos: [i32; 3]) -> bool {
         self.native_level_read_world(level)
             .is_some_and(|w| w.is_loaded_at(pos[0], pos[1], pos[2]))
+    }
+    pub(super) fn level_has_item_capability(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+        side: Option<mod_api::Direction>,
+    ) -> Option<bool> {
+        use mod_api::LevelHost;
+        if !self.level_in_place(level) {
+            return None;
+        }
+        super::native_level_signals::ReadLevel { game: self, level }.has_item_capability(pos, side)
+    }
+    /// Whether `pos` is inside a village (`ServerLevel.isVillage`: within one section of an
+    /// occupied village POI section, using the same occupied POI sections as raid logic).
+    /// Reads already-loaded chunks only, without loading chunks or adding tickets.
+    pub(super) fn level_is_village(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Result<bool, mod_api::LevelReadError> {
+        let world = self.native_level_world_result(level)?;
+        if !world.is_loaded_at(pos[0], pos[1], pos[2]) {
+            return Err(mod_api::LevelReadError::Unavailable);
+        }
+        let mobs: &[horizon_client::mobs::Mob] = if level.dimension() == self.dim.key() {
+            &self.mobs
+        } else {
+            self.levels
+                .parked_mobs_of(level.dimension_id())
+                .ok_or(mod_api::LevelReadError::Stale)?
+        };
+        let centers = self.village_centers_for(world, mobs);
+        Ok(horizon_gameplay::village_siege::is_village(&centers, pos))
     }
     /// The stored light of one layer at `pos` (`BlockAndLightGetter.getBrightness`), 0 to 15.
     /// None as for `block_state`: a position that isn't loaded has no light to read.
@@ -933,10 +1298,10 @@ impl Game<'_> {
             .is_loaded_at(pos[0], pos[1], pos[2])
             .then(|| world_brightness(world, layer, pos))
     }
-    /// `BlockAndTintGetter.canSeeSky`: the sky light at `pos` is full. None as for
-    /// `level_brightness`.
+    /// `BlockAndLightGetter.canSeeSky`: sky light is 15 (false without a sky layer).
     pub(super) fn level_can_see_sky(&self, level: LevelRef, pos: [i32; 3]) -> Option<bool> {
-        Some(self.level_brightness(level, LightLayer::Sky, pos)? >= 15)
+        let world = self.native_level_view_world(level)?;
+        Some(super::native_viewed_levels::world_can_see_sky(world, pos))
     }
     /// `LevelReader.canSeeSkyFromBelowWater`: at and above the level's sea level `canSeeSky`;
     /// below it, the sky seen at sea level and nothing on the way down that dampens light but
@@ -1008,19 +1373,52 @@ impl Game<'_> {
         {
             return false;
         }
-        self.after_commit(super::transactions::After::Capabilities((x, y, z)));
+        self.after_commit_here(super::transactions::After::Capabilities((x, y, z)));
         true
     }
-    /// `LivingEntity.hasLineOfSight`'s clip between two points (collider shapes, no fluids):
-    /// whether it misses. None as for `level_clip`.
-    pub(super) fn level_line_of_sight(
-        &self,
+    /// Apply one brush stroke to the brushable block entity at `pos` on `face`
+    /// (`BrushableBlockEntity.brush`), reusing [`Game::brush_block`] with an explicit tool and
+    /// optional acting player. Returns `true` only on the completing tenth stroke.
+    pub(super) fn level_brush_block(
+        &mut self,
         level: LevelRef,
-        from: [f64; 3],
-        to: [f64; 3],
-    ) -> Option<bool> {
-        let hit = self.level_clip(level, from, to, ClipBlock::Collider, ClipFluid::None)?;
-        Some(hit.miss)
+        pos: [i32; 3],
+        face: Direction,
+        player: Option<PlayerRef>,
+        tool: Option<&ItemStack>,
+    ) -> bool {
+        if !self.transactions.is_empty()
+            || !self.native_level_write_allowed(level, pos)
+            || self.dim.key() != level.dimension()
+        {
+            return false;
+        }
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        if !matches!(
+            &*self.res.facts().get(state).name,
+            "minecraft:suspicious_sand" | "minecraft:suspicious_gravel"
+        ) || !matches!(
+            self.world.block_entities.get(&(pos[0], pos[1], pos[2])),
+            Some(horizon_client::containers::BlockEntity::Brushable(_))
+        ) {
+            return false;
+        }
+        let normal = face.normal();
+        let Some(player) = player else {
+            return self.brush_block(pos, normal, super::brush::BrushTool::Explicit(tool), false);
+        };
+        match self.player_handle_read(player) {
+            Some(super::native_server::PlayerRead::Acting { body, .. })
+                if body.is_some_and(|p| p.health.health() > 0.0) => {}
+            Some(super::native_server::PlayerRead::Guest(guest))
+                if !guest.dead && guest.dimension == self.dim.id() => {}
+            _ => return false,
+        }
+        let mut completed = false;
+        self.native_as_player_handle(player, |game| {
+            completed =
+                game.brush_block(pos, normal, super::brush::BrushTool::Explicit(tool), true);
+        }) && completed
     }
     /// Whether `level` is a current handle on the server: what the world's own data (its
     /// respawn data and maps, shared by its levels) needs.
@@ -1083,8 +1481,28 @@ impl Game<'_> {
             return false;
         }
         self.map(id)
-            .and_then(|map| map.paint(colors))
+            .and_then(|mut map| map.paint(colors))
             .unwrap_or(false)
+    }
+    /// Reads the per-map mod data entry stored under `key` on map `id`.
+    pub(super) fn level_map_custom_data(
+        &self,
+        level: LevelRef,
+        id: i32,
+        key: &str,
+    ) -> Option<horizon_core::nbt::Compound> {
+        if key.is_empty() || !self.level_handle_current(level) {
+            return None;
+        }
+        if self.is_logical_server() {
+            self.with_map(id, |map| map.custom_data.get(key).cloned())
+                .flatten()
+        } else {
+            self.maps
+                .data
+                .get(id)
+                .and_then(|map| map.custom_data.get(key).cloned())
+        }
     }
     /// `MapItemSavedData.setLocked` for a mod's call (`set_locked`). False on a client, for a
     /// stale handle and a map nothing made; true otherwise, the flag set as given.
@@ -1093,10 +1511,26 @@ impl Game<'_> {
             return false;
         }
         match self.map(id) {
-            Some(map) => {
+            Some(mut map) => {
                 map.set_locked(locked);
                 true
             }
+            None => false,
+        }
+    }
+    /// Writes or removes a per-map mod data entry under `key` on map `id`.
+    pub(super) fn level_set_map_custom_data(
+        &mut self,
+        level: LevelRef,
+        id: i32,
+        key: &str,
+        data: Option<horizon_core::nbt::Compound>,
+    ) -> bool {
+        if key.is_empty() || !self.native_world_data_allowed(level) {
+            return false;
+        }
+        match self.map(id) {
+            Some(mut map) => map.set_custom_data(key, data),
             None => false,
         }
     }
@@ -1240,6 +1674,17 @@ impl Game<'_> {
         let dim = super::Dim::from_id(level.dimension_id());
         self.dimension_type_of(dim).default_clock.as_ref()?;
         Some(self.command_clock_time(&self.level_clock_name(dim)))
+    }
+    /// The displayed client level's configured tick rate
+    /// (`ClientLevel.tickRateManager().tickrate()`), including while frozen.
+    pub(super) fn level_tick_rate(
+        &self,
+        level: LevelRef,
+    ) -> Result<Option<f32>, mod_api::LevelReadError> {
+        if self.native_client_level() != Some(level) {
+            return Ok(None);
+        }
+        Ok(Some(self.clock.rate()))
     }
 }
 
@@ -1591,11 +2036,17 @@ mod tests {
 
             // The locked flag changes alone: the pixels stay; refusals change nothing.
             assert!(level.set_map_locked(game, id, true));
-            assert!(level.set_map_locked(game, id, true), "already locked is still true");
+            assert!(
+                level.set_map_locked(game, id, true),
+                "already locked is still true"
+            );
             let locked = level.map_data(game, id).unwrap();
             assert_eq!((locked.locked, locked.colors[5 + 2 * 128]), (true, 34));
             assert!(!stale.set_map_locked(game, id, false));
-            assert!(!level.set_map_locked(game, i32::MAX, false), "a map nothing made");
+            assert!(
+                !level.set_map_locked(game, i32::MAX, false),
+                "a map nothing made"
+            );
             assert!(level.map_data(game, id).unwrap().locked);
             // A new map keeps the centre, scale and colours it is given, in the level's dimension.
             let mut painted = vec![0u8; 128 * 128];
@@ -1604,9 +2055,16 @@ mod tests {
             assert_ne!(made, id);
             let new = level.map_data(game, made).unwrap();
             assert_eq!(new.center, [64, -64]);
-            assert_eq!((new.scale, new.dimension.as_str()), (2, "minecraft:overworld"));
+            assert_eq!(
+                (new.scale, new.dimension.as_str()),
+                (2, "minecraft:overworld")
+            );
             assert_eq!((new.colors[7 + 3 * 128], new.locked), (52, false));
-            assert_eq!(level.new_map(game, [0, 0], 5, &painted), None, "scale over 4");
+            assert_eq!(
+                level.new_map(game, [0, 0], 5, &painted),
+                None,
+                "scale over 4"
+            );
             assert_eq!(level.new_map(game, [0, 0], 0, &painted[..10]), None);
             assert_eq!(stale.new_map(game, [0, 0], 0, &painted), None);
 
@@ -1708,8 +2166,12 @@ mod tests {
             let stale_epoch = WorldEpoch::new(level.epoch().get() + 1);
             let stale = LevelRef::new(stale_epoch, level.dimension());
             assert_eq!(stale.world_border(game), None);
+            assert_eq!(stale.world_border_damage(game), None);
+            assert_eq!(stale.world_border_warning(game), None);
             let unopened = LevelRef::new(level.epoch(), mod_api::DimensionKey::NETHER);
             assert_eq!(unopened.world_border(game), None);
+            assert_eq!(unopened.world_border_damage(game), None);
+            assert_eq!(unopened.world_border_warning(game), None);
             game.border.set_center([0.0, 0.0]);
             assert_eq!(level.world_border(game), Some([-20.0, -20.0, 20.0, 20.0]));
         });
@@ -2079,7 +2541,7 @@ mod tests {
             // update to save and unload, including their entity data.
             let old = std::sync::Arc::new(horizon_client::chunk::Chunk::empty(-40, 40));
             game.world.chunks.insert((-40, 40), old.clone());
-            game.world.modified.insert((-40, 40));
+            game.world.mark_dirty((-40, 40));
             assert!(!game.chunk_loaded(far));
             assert!(game.chunk_set_forced(far, true));
             assert!(game.chunk_loaded(far), "loaded before returning");
@@ -2313,6 +2775,63 @@ mod tests {
     /// A game whose mods are `Machines` and `Other`, with their controllers registered.
     fn with_machines(test: impl FnOnce(&mut super::super::Game<'_>)) {
         mod_platform::testing::with_mods(mods(), || with_chunk_streaming(test));
+    }
+
+    /// A request made without generation for a chunk the save lacks answers `Absent` and holds
+    /// nothing; with generation it holds the chunk and is `Pending`; the ticket is the calling
+    /// mod's own, released once, and another mod can neither read nor release it.
+    #[test]
+    #[ignore = "daily"]
+    fn chunk_requests_hold_only_what_they_ask_for_and_release_once() {
+        use mod_api::ChunkTicketState;
+        with_machines(|game| {
+            let level = game.level(game.dim.id()).unwrap();
+            // Outside a mod's hook there is no caller to own a request.
+            assert_eq!(
+                game.level_request_chunk(level, [50, 50], quarry(), true),
+                None
+            );
+            let guard = in_mod("machines");
+            assert_eq!(
+                game.level_request_chunk(level, [50, 50], controller("other:vault"), true),
+                None,
+                "another mod's controller"
+            );
+            let absent = game
+                .level_request_chunk(level, [50, 50], quarry(), false)
+                .unwrap();
+            assert_eq!(
+                game.chunk_request_ticket_state(absent),
+                Some(ChunkTicketState::Absent)
+            );
+            assert!(
+                !game.streaming.mod_tickets().holds((50, 50)),
+                "nothing held"
+            );
+            let held = game
+                .level_request_chunk(level, [51, 51], quarry(), true)
+                .unwrap();
+            assert_eq!(
+                game.chunk_request_ticket_state(held),
+                Some(ChunkTicketState::Pending)
+            );
+            assert!(game.streaming.mod_tickets().holds((51, 51)));
+            drop(guard);
+            let _other = in_mod("other");
+            assert_eq!(
+                game.chunk_request_ticket_state(held),
+                None,
+                "not the owner's"
+            );
+            assert!(!game.chunk_request_ticket_release(held));
+            drop(_other);
+            let _guard = in_mod("machines");
+            assert!(game.chunk_request_ticket_release(held));
+            assert!(!game.chunk_request_ticket_release(held), "released once");
+            assert_eq!(game.chunk_request_ticket_state(held), None);
+            assert!(!game.streaming.mod_tickets().holds((51, 51)));
+            assert!(game.chunk_request_ticket_release(absent));
+        });
     }
 
     #[test]
@@ -3230,6 +3749,426 @@ mod tests {
             assert_eq!(game.world.light_edits.len(), 1);
         });
     }
+
+    #[test]
+    #[ignore = "daily"]
+    fn load_chunk_brings_a_lit_full_chunk_under_a_ticket_that_expires_after_a_tick() {
+        use crate::game::Dim;
+        use horizon_client::streaming::MAX_CHUNK_COORDINATE;
+        use mod_api::{
+            ChunkLoadEvent, ChunkStatus, FullChunkStatus, Hooks, ModEntry, ServerHost, WorldEpoch,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct Observer(Arc<Mutex<Vec<(String, [i32; 2], bool)>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Observer {
+            fn chunk_load(&self, host: &mut dyn ServerHost, event: &mut ChunkLoadEvent<'_>) {
+                let resident = host
+                    .level(event.dimension)
+                    .and_then(|lvl| lvl.chunk_ref(host, event.chunk))
+                    .is_some_and(|c| c.loaded(host));
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((event.dimension.to_owned(), event.chunk, resident));
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mods = vec![ModEntry::new(
+            "load_chunk_probe",
+            Box::new(Observer(seen.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_chunk_streaming(|game| {
+                let level = game.level(game.dim.id()).unwrap();
+                let target = [50, 50];
+                let chunk_ref = level.chunk_ref(game, target).unwrap();
+                assert!(!chunk_ref.loaded(game));
+
+                // Synchronously loads to FULL (resident + lit) and fires chunk_load before returning.
+                assert!(level.load_chunk(game, target));
+                assert!(chunk_ref.loaded(game));
+                assert_eq!(chunk_ref.status(game), Some(ChunkStatus::Full));
+                assert_eq!(chunk_ref.full_status(game), Some(FullChunkStatus::Full));
+                assert!(game.streaming.full_column_ready(&game.world, (50, 50)));
+                assert!(!game.streaming.forced.contains(&(50, 50)));
+
+                let target_loads: Vec<_> = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(dim, pos, _)| dim == "minecraft:overworld" && *pos == target)
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    target_loads,
+                    vec![("minecraft:overworld".to_owned(), target, true)],
+                    "chunk_load fires once for the target while resident before returning"
+                );
+
+                // Calling again while FULL returns true immediately without firing chunk_load again.
+                let before = seen.lock().unwrap().len();
+                assert!(level.load_chunk(game, target));
+                assert_eq!(seen.lock().unwrap().len(), before);
+
+                // Tick T+1: UNKNOWN ticket survives one purge, holding (50, 50) while neighbours unload.
+                // Ticket expiry is not physical unloading: the streaming sweep that unloads runs
+                // only on a view-area change or every eighth tick, so tick until it has run.
+                assert!(game.world.chunks.contains_key(&(51, 51)));
+                game.streaming.purge_unknown_tickets();
+                assert!(game.streaming.has_unknown_ticket((50, 50)));
+                for _ in 0..16 {
+                    game.update_world();
+                    if !game.world.chunks.contains_key(&(51, 51)) {
+                        break;
+                    }
+                }
+                assert!(game.world.chunks.contains_key(&(50, 50)));
+                assert!(!game.world.chunks.contains_key(&(51, 51)));
+
+                // Tick T+2: UNKNOWN ticket expires, and (50, 50) unloads at the next sweep.
+                game.streaming.purge_unknown_tickets();
+                assert!(!game.streaming.has_unknown_ticket((50, 50)));
+                for _ in 0..16 {
+                    game.update_world();
+                    if !game.world.chunks.contains_key(&(50, 50)) {
+                        break;
+                    }
+                }
+                assert!(!game.world.chunks.contains_key(&(50, 50)));
+
+                // Refusals: stale handle, out of bounds, paused streaming.
+                let stale =
+                    LevelRef::new(WorldEpoch::new(level.epoch().get() + 1), level.dimension());
+                assert!(!stale.load_chunk(game, [50, 50]));
+                assert!(!level.load_chunk(game, [MAX_CHUNK_COORDINATE + 1, 0]));
+                assert!(!level.load_chunk(game, [i32::MIN, 0]));
+                game.streaming.paused = true;
+                assert!(!level.load_chunk(game, [60, 60]));
+                game.streaming.paused = false;
+
+                // Parked level: works without switching game.dim and keeps idle level open.
+                game.enter_level(Dim::Nether).unwrap();
+                game.streaming.paused = false;
+                game.streaming.mesh = false;
+                game.streaming.radius = 0;
+                game.enter_level(Dim::Overworld).unwrap();
+                let nether = game.level("minecraft:the_nether").unwrap();
+                assert!(nether.load_chunk(game, [40, 40]));
+                assert_eq!(game.dim, Dim::Overworld);
+                let nether_chunk = nether.chunk_ref(game, [40, 40]).unwrap();
+                assert!(nether_chunk.loaded(game));
+                assert_eq!(nether_chunk.status(game), Some(ChunkStatus::Full));
+                assert!(
+                    game.levels
+                        .parked_of("minecraft:the_nether")
+                        .unwrap()
+                        .streaming
+                        .has_unknown_ticket((40, 40))
+                );
+                let nether_loads: Vec<_> = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(dim, pos, _)| dim == "minecraft:the_nether" && *pos == [40, 40])
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    nether_loads,
+                    vec![("minecraft:the_nether".to_owned(), [40, 40], true)]
+                );
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn load_chunk_refuses_clients() {
+        use super::super::native_entity_refs::tests::with_client_game;
+        use mod_api::WorldEpoch;
+
+        with_client_game(|game| {
+            let level = LevelRef::new(WorldEpoch::new(0), game.dim.key());
+            assert!(!level.load_chunk(game, [0, 0]));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn brush_block_advances_dusted_unpacks_loot_and_completes_on_tenth_stroke() {
+        use horizon_client::chunk::Chunk;
+        use horizon_client::containers::BlockEntity;
+        use horizon_core::geometry::Direction;
+        use horizon_core::nbt::Tag;
+        use horizon_items::items::ItemStack;
+        use mod_api::BlockUpdateFlags;
+        use std::sync::Arc;
+
+        with_game(|game| {
+            let loot = horizon_world::loot::LootData::load(
+                &game.options.resources,
+                &Default::default(),
+                game.res.item_defaults(),
+            )
+            .unwrap();
+            game.server_loot.set(Some(Arc::new(loot)));
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let level = game.level(game.dim.id()).unwrap();
+            let pos = [3, 64, 5];
+            let sand = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:suspicious_sand")
+                .unwrap();
+            assert_eq!(
+                game.level_set_block(level, pos, sand, BlockUpdateFlags::NONE),
+                Ok(true)
+            );
+            if let Some(BlockEntity::Brushable(b)) = game.world.block_entities.get_mut(&(3, 64, 5))
+            {
+                b.loot_table = Some(Tag::String("minecraft:archaeology/desert_pyramid".into()));
+            } else {
+                panic!("suspicious_sand should create a Brushable block entity");
+            }
+            // Holding a brush must not be required or worn by `LevelRef::brush_block`.
+            game.inventory[game.selected] = Some(ItemStack::new("minecraft:brush", 1));
+            let initial_damage = game.inventory[game.selected].as_ref().unwrap().damage;
+
+            let expected_dusted = ["1", "1", "2", "2", "2", "3", "3", "3", "3"];
+            for (i, expected) in expected_dusted.iter().enumerate() {
+                assert!(
+                    !level.brush_block(game, pos, Direction::Up, None, None),
+                    "stroke {} should not complete",
+                    i + 1
+                );
+                // A second stroke inside the 10-tick cooldown must not count.
+                game.world.game_time += 5;
+                assert!(
+                    !level.brush_block(game, pos, Direction::East, None, None),
+                    "cooldown stroke after stroke {} should not count",
+                    i + 1
+                );
+                let state = game
+                    .pack
+                    .assets
+                    .registry
+                    .state(game.world.block(pos[0], pos[1], pos[2]))
+                    .unwrap();
+                assert_eq!(state.name, "minecraft:suspicious_sand");
+                assert_eq!(
+                    state.properties.get("dusted").map(String::as_str),
+                    Some(*expected),
+                    "dusted after stroke {}",
+                    i + 1
+                );
+                if i == 0 {
+                    let Some(BlockEntity::Brushable(b)) =
+                        game.world.block_entities.get(&(3, 64, 5))
+                    else {
+                        panic!("brushable block entity missing after first stroke");
+                    };
+                    assert!(
+                        b.loot_table.is_none(),
+                        "loot table should unpack on stroke 1"
+                    );
+                    assert!(b.item.is_some(), "unpacked loot item should be stored");
+                    assert_eq!(b.hit_direction, Some(1), "first face (Up) should latch");
+                }
+                game.world.game_time += 5;
+            }
+
+            assert!(
+                level.brush_block(game, pos, Direction::Up, None, None),
+                "tenth stroke should complete brushing"
+            );
+            let final_state = game
+                .pack
+                .assets
+                .registry
+                .state(game.world.block(pos[0], pos[1], pos[2]))
+                .unwrap();
+            assert_eq!(final_state.name, "minecraft:sand");
+            let drops = level.item_entities(game).unwrap();
+            assert_eq!(drops.len(), 1, "completed brush should drop the loot item");
+            assert_eq!(
+                game.inventory[game.selected].as_ref().unwrap().damage,
+                initial_damage,
+                "held brush must not wear"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn brush_block_refuses_invalid_targets_and_open_transactions() {
+        use horizon_client::chunk::Chunk;
+        use horizon_core::geometry::Direction;
+        use mod_api::{BlockUpdateFlags, HostTransaction};
+        use std::sync::Arc;
+
+        with_game(|game| {
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let level = game.level(game.dim.id()).unwrap();
+            let stone_pos = [2, 64, 5];
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            assert_eq!(
+                game.level_set_block(level, stone_pos, stone, BlockUpdateFlags::NONE),
+                Ok(true)
+            );
+            assert!(!level.brush_block(game, stone_pos, Direction::Up, None, None));
+            assert_eq!(game.world.block(2, 64, 5), stone);
+
+            let pos = [3, 64, 5];
+            let sand = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:suspicious_sand")
+                .unwrap();
+            assert_eq!(
+                game.level_set_block(level, pos, sand, BlockUpdateFlags::NONE),
+                Ok(true)
+            );
+
+            // Stale level, unloaded position, out-of-height position, and unknown player.
+            let stale = LevelRef::new(WorldEpoch::new(u64::MAX), game.dim.key());
+            assert!(!stale.brush_block(game, pos, Direction::Up, None, None));
+            assert!(!level.brush_block(game, [16, 64, 0], Direction::Up, None, None));
+            assert!(!level.brush_block(game, [3, 320, 5], Direction::Up, None, None));
+            let epoch = game.native_lifecycle.epoch().unwrap();
+            let bogus_player =
+                mod_api::__private::game::player_ref(mod_api::EntityRef::new(epoch, 999), 999);
+            assert!(!level.brush_block(game, pos, Direction::Up, Some(bogus_player), None));
+
+            // Inside an open transaction: refused without mutating.
+            let _: Result<(), ()> = game.transaction(|host, _| {
+                assert!(!level.brush_block(host, pos, Direction::Up, None, None));
+                Err(())
+            });
+            assert!(game.brushing.is_empty());
+
+            // Removing the brushable block entity makes the block non-brushable.
+            assert!(level.remove_block_entity(game, pos));
+            assert!(!level.brush_block(game, pos, Direction::Up, None, None));
+            assert!(game.brushing.is_empty());
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn brush_block_passes_explicit_player_and_detached_tool_to_loot_drops() {
+        use horizon_client::chunk::Chunk;
+        use horizon_client::containers::BlockEntity;
+        use horizon_core::geometry::Direction;
+        use horizon_items::items::ItemStack;
+        use mod_api::{BlockUpdateFlags, ItemKey};
+        use std::sync::{Arc, Mutex};
+
+        struct LootProbe(Arc<Mutex<Vec<(Option<u128>, Option<ItemKey>)>>>);
+
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for LootProbe {
+            fn loot_drops(
+                &self,
+                _host: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::LootDropsEvent<'_>,
+            ) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((event.context.player, event.context.tool.map(|s| s.item())));
+            }
+        }
+
+        with_game(|game| {
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            game.player = Some(
+                horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    horizon_core::geometry::Vec3::ZERO,
+                )
+                .unwrap(),
+            );
+            crate::game::native_entity_refs::tests::bind_local_player(game, 11, 123);
+            let level = game.level(game.dim.id()).unwrap();
+            let player = game.player(123).unwrap();
+            let sand = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:suspicious_sand")
+                .unwrap();
+            let brush_key = mod_api::__private::item_key("minecraft:brush").unwrap();
+
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mods = vec![mod_api::ModEntry::new(
+                "brush_loot_probe",
+                Box::new(LootProbe(Arc::clone(&seen))) as Box<dyn mod_api::Hooks>,
+            )]
+            .into();
+            mod_platform::testing::with_mods(mods, || {
+                // 1. With explicit player and detached tool (distinct from held item).
+                let pos_a = [3, 64, 5];
+                assert_eq!(
+                    game.level_set_block(level, pos_a, sand, BlockUpdateFlags::NONE),
+                    Ok(true)
+                );
+                if let Some(BlockEntity::Brushable(b)) =
+                    game.world.block_entities.get_mut(&(3, 64, 5))
+                {
+                    b.item = Some(ItemStack::new("minecraft:diamond", 1));
+                }
+                game.inventory[game.selected] = Some(ItemStack::new("minecraft:stick", 1));
+                let detached = mod_api::ItemStack::new(brush_key, 1).unwrap();
+                for stroke in 0..10 {
+                    let done = level.brush_block(
+                        game,
+                        pos_a,
+                        Direction::Up,
+                        Some(player),
+                        Some(&detached),
+                    );
+                    assert_eq!(done, stroke == 9);
+                    game.world.game_time += 10;
+                }
+
+                // 2. Playerless and toolless.
+                let pos_b = [4, 64, 5];
+                assert_eq!(
+                    game.level_set_block(level, pos_b, sand, BlockUpdateFlags::NONE),
+                    Ok(true)
+                );
+                if let Some(BlockEntity::Brushable(b)) =
+                    game.world.block_entities.get_mut(&(4, 64, 5))
+                {
+                    b.item = Some(ItemStack::new("minecraft:emerald", 1));
+                }
+                for stroke in 0..10 {
+                    let done = level.brush_block(game, pos_b, Direction::Up, None, None);
+                    assert_eq!(done, stroke == 9);
+                    game.world.game_time += 10;
+                }
+            });
+
+            let seen = seen.lock().unwrap();
+            assert_eq!(*seen, vec![(Some(123), Some(brush_key)), (None, None)]);
+        });
+    }
 }
 
 #[cfg(test)]
@@ -3423,10 +4362,116 @@ mod environment_read_tests {
             game.connect_local(client, "EnvironmentReadTest").unwrap();
             game.remote.as_mut().unwrap().logged_in = true;
             let level = game.level("minecraft:overworld").unwrap();
+            paint_biome(game, "minecraft:pale_garden");
+            let pos = [8.5, 64.0, 8.5];
             assert_eq!(
-                level.environment_float(game, "visual/sky_light_factor", [8.5, 64.0, 8.5]),
+                level.environment_float(game, "audio/music_volume", pos),
+                Some(0.0),
+                "the client's copy of the biome"
+            );
+            paint_biome(game, "minecraft:plains");
+            assert_eq!(
+                level.environment_float(game, "audio/music_volume", pos),
+                Some(1.0)
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn environment_values_are_typed_and_answer_for_a_clients_level() {
+        use crate::game::execution_role::ExecutionRole;
+        use horizon_protocol::connection::Pipe;
+        use mod_api::{EnvironmentValue as V, MoonPhase};
+
+        with_game(|game| {
+            let pos = [8.5, 64.0, 8.5];
+            let overworld = game.level("minecraft:overworld").unwrap();
+            paint_biome(game, "minecraft:plains");
+            game.world.weather.rain_level = (0.0, 0.0);
+            game.world.weather.thunder_level = (0.0, 0.0);
+            let read =
+                |game: &crate::game::Game<'_>, id: &str| overworld.environment_value(game, id, pos);
+            // Noon of the first day, then a day later: data/minecraft/timeline/moon.json.
+            game.world.day_time = 6000;
+            assert_eq!(
+                read(game, "visual/moon_phase"),
+                Some(V::MoonPhase(MoonPhase::FullMoon))
+            );
+            game.world.day_time = 4 * 24000 + 6000;
+            assert_eq!(
+                read(game, "minecraft:visual/moon_phase"),
+                Some(V::MoonPhase(MoonPhase::NewMoon))
+            );
+            game.world.day_time = 6000;
+            assert_eq!(
+                read(game, "visual/sky_light_factor"),
+                Some(V::Float(1.0)),
+                "a float as environment_float reads it"
+            );
+            // plains.json: #78a7ff, untouched at noon.
+            let plains = [0x78, 0xa7, 0xff].map(|c: u8| f32::from(c) / 255.0);
+            assert_eq!(read(game, "visual/sky_color"), Some(V::Rgb(plains)));
+            assert!(matches!(read(game, "visual/cloud_color"), Some(V::Rgba(_))));
+            assert_eq!(
+                read(game, "gameplay/water_evaporates"),
+                Some(V::Bool(false))
+            );
+            assert!(matches!(
+                read(game, "gameplay/eyeblossom_open"),
+                Some(V::TriState(_))
+            ));
+            assert_eq!(read(game, "gameplay/monsters_burn"), Some(V::Bool(true)));
+            for id in [
+                "audio/ambient_sounds",
+                "audio/background_music",
+                "gameplay/villager_activity",
+                "visual/nothing",
+                "other:visual/sky_color",
+            ] {
+                assert_eq!(read(game, id), None, "{id}");
+            }
+            game.enter_level(Dim::Nether).unwrap();
+            let nether = game.level("minecraft:the_nether").unwrap();
+            assert_eq!(
+                nether.environment_value(game, "gameplay/water_evaporates", pos),
+                Some(V::Bool(true))
+            );
+            assert_eq!(
+                read(game, "visual/sky_color"),
+                Some(V::Rgb(plains)),
+                "a parked level"
+            );
+            game.enter_level(Dim::Overworld).unwrap();
+
+            game.options.execution_role = ExecutionRole::Client;
+            game.options.dedicated = None;
+            let (client, _server) = Pipe::pair();
+            game.connect_local(client, "EnvironmentValueTest").unwrap();
+            assert_eq!(read(game, "visual/sky_color"), None, "not logged in yet");
+            game.remote.as_mut().unwrap().logged_in = true;
+            paint_biome(game, "minecraft:desert");
+            let level = game.level("minecraft:overworld").unwrap();
+            let read =
+                |game: &crate::game::Game<'_>, id: &str| level.environment_value(game, id, pos);
+            assert!(
+                matches!(read(game, "visual/fog_color"), Some(V::Rgb(_))),
+                "the client's own level"
+            );
+            assert_eq!(
+                read(game, "gameplay/water_evaporates"),
+                Some(V::Bool(false))
+            );
+            assert_eq!(
+                read(game, "gameplay/monsters_burn"),
                 None,
-                "server only"
+                "an attribute a server does not send"
+            );
+            assert!(
+                nether
+                    .environment_value(game, "visual/fog_color", pos)
+                    .is_none(),
+                "only the level the client is in"
             );
         });
     }
@@ -3989,7 +5034,8 @@ mod environment_read_tests {
         if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
             return;
         }
-        let mut game = crate::game::native_machines::tests::server_game();
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
         game.world
             .chunks
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
@@ -4008,8 +5054,106 @@ mod environment_read_tests {
         let ore_key = mod_api::__private::block_key("minecraft:diamond_ore").unwrap();
         let gold_key = mod_api::__private::block_key("minecraft:gold_ore").unwrap();
 
-        assert_eq!(loaded.sections_with_block(&game, ore_key), Some(vec![-3, 1]));
-        assert_eq!(loaded.sections_with_block(&game, gold_key), Some(Vec::new()));
+        assert_eq!(
+            loaded.sections_with_block(&game, ore_key),
+            Some(vec![-3, 1])
+        );
+        assert_eq!(
+            loaded.sections_with_block(&game, gold_key),
+            Some(Vec::new())
+        );
         assert_eq!(unloaded.sections_with_block(&game, ore_key), None);
+    }
+
+    #[test]
+    fn level_is_village_reads_occupied_poi_sections_without_loading_chunks() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
+        for x in 0..=2 {
+            for z in 0..=2 {
+                game.world
+                    .chunks
+                    .insert((x, z), Arc::new(Chunk::empty(x, z)));
+            }
+        }
+        let registry = game.pack.assets.registry;
+        let air = registry.default_state("minecraft:air").unwrap();
+        let foot = registry.default_state("minecraft:white_bed").unwrap();
+        let mut head_state = registry.state(foot).unwrap().clone();
+        head_state.properties.insert("part".into(), "head".into());
+        let head = registry.id(&head_state).unwrap();
+        game.world.set(2, 64, 2, foot).unwrap();
+        game.world.set(2, 64, 1, head).unwrap();
+
+        let level = <dyn mod_api::Host>::level(&game, "minecraft:overworld").unwrap();
+        let chunks_before = (game.world.chunks.len(), game.streaming.pending());
+
+        // An unclaimed bed is not an occupied village POI.
+        assert_eq!(level.is_village(&game, [2, 64, 1]), Ok(false));
+
+        // Claim the bed with a living villager.
+        let kind = game
+            .res
+            .mob_types()
+            .get("minecraft:villager")
+            .unwrap()
+            .clone();
+        let mut villager = horizon_client::mobs::Mob::new(
+            1,
+            kind,
+            horizon_core::geometry::Vec3::new(3.5, 64.0, 2.5),
+            0.0,
+        );
+        villager.extra.bed = Some([2, 64, 1]);
+        game.mobs.push(villager);
+
+        // Same section and neighboring sections (Chebyshev distance <= 1) answer true.
+        assert_eq!(level.is_village(&game, [2, 64, 1]), Ok(true));
+        assert_eq!(level.is_village(&game, [16, 64, 1]), Ok(true));
+        assert_eq!(level.is_village(&game, [16, 80, 16]), Ok(true));
+        // Two sections away answers false.
+        assert_eq!(level.is_village(&game, [32, 64, 1]), Ok(false));
+
+        // Querying an unloaded chunk or out-of-bounds y returns Unavailable without loading chunks.
+        assert_eq!(
+            level.is_village(&game, [80, 64, 80]),
+            Err(mod_api::LevelReadError::Unavailable)
+        );
+        assert_eq!(
+            level.is_village(&game, [2, 400, 1]),
+            Err(mod_api::LevelReadError::Unavailable)
+        );
+        assert_eq!(
+            (game.world.chunks.len(), game.streaming.pending()),
+            chunks_before,
+            "is_village must not load or queue chunks"
+        );
+
+        // Removing the claimed bed head ends the village claim immediately.
+        game.world.set(2, 64, 1, air).unwrap();
+        assert_eq!(level.is_village(&game, [2, 64, 1]), Ok(false));
+
+        // Stale epoch, unopened dimension, and client execution role return typed errors.
+        let stale = LevelRef::new(
+            mod_api::WorldEpoch::new(level.epoch().get() + 1),
+            mod_api::DimensionKey::OVERWORLD,
+        );
+        assert_eq!(
+            stale.is_village(&game, [2, 64, 1]),
+            Err(mod_api::LevelReadError::Stale)
+        );
+        let unopened = LevelRef::new(level.epoch(), mod_api::DimensionKey::NETHER);
+        assert_eq!(
+            unopened.is_village(&game, [2, 64, 1]),
+            Err(mod_api::LevelReadError::Stale)
+        );
+        game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
+        assert_eq!(
+            level.is_village(&game, [2, 64, 1]),
+            Err(mod_api::LevelReadError::Unavailable)
+        );
     }
 }

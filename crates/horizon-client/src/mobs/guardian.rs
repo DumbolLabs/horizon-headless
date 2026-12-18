@@ -7,7 +7,8 @@ use super::{
     anim::{Poses, State},
     control::{MoveKind, Operation, rotlerp},
     goals::{
-        Cx, Goal, LOOK, LookAtPlayer, MOVE, NearestTarget, RandomLookAround, Stroll, goal_clone,
+        Cx, Goal, LOOK, LookAtPlayer, MOVE, NearestTarget, Prey, RandomLookAround, Stroll,
+        goal_clone,
     },
     nav::NavKind,
     path::PathType,
@@ -64,18 +65,13 @@ pub fn register(m: &mut Mob) {
         LookAtPlayer::species(GUARDIAN_CLASS, 12.0).probability(0.01),
     );
     g.add(9, RandomLookAround::default());
-    // GuardianAttackSelector: players, squid and axolotls beyond 3 blocks.
+    // `NearestAttackableTargetGoal<>(this, LivingEntity.class, 10, true,
+    // false, GuardianAttackSelector)`: one search over players, squid and
+    // axolotls beyond 3 blocks, keeping the nearest of them all.
     m.ai.targets.add(
         1,
-        NearestTarget::player(true).when(|m, w| {
-            w.selected_player()
-                .is_some_and(|p| p.position.distance_squared(m.position) > 9.0)
-        }),
-    );
-    m.ai.targets.add(
-        1,
-        NearestTarget::species(
-            &[Species::Squid, Species::GlowSquid, Species::Axolotl],
+        NearestTarget::new(
+            Prey::PlayerOrSpecies(vec![Species::Squid, Species::GlowSquid, Species::Axolotl]),
             true,
         )
         .beyond(9.0),
@@ -154,6 +150,10 @@ impl Goal for GuardianAttack {
                         amount: magic,
                         from,
                         kind: "minecraft:indirect_magic",
+                        // The laser is `hurtServer` only; `doHurtTarget`'s
+                        // melee hit that follows runs the post-attack effects.
+                        attack: false,
+                        wielder: None,
                     })),
                 Who::Mob(id) => cx.events.push(MobEvent::DamageMob {
                     target: id,
@@ -163,6 +163,8 @@ impl Goal for GuardianAttack {
                         attacker: Some(Who::Mob(m.id)),
                         from: Some(from),
                         attacker_species: Some(m.species()),
+                        direct: false,
+                        direct_on_fire: false,
                     },
                 }),
             }
@@ -271,6 +273,42 @@ pub fn tail_and_spikes(m: &mut Mob) {
         a.v[SPIKES] += (1.0 - a.v[SPIKES]) * 0.06;
     }
 }
+/// `Guardian.aiStep`'s client flop sound (`getFlopSound` by kind):
+/// out of water, moving up after the ground was touched while falling
+/// (`clientSideTouchedGround`), and not silent, `playLocalSound` at the
+/// guardian. A server's `playLocalSound` is empty, so both this copy (the
+/// window's own, in `ai_step`) and a remote client's copy play a
+/// `LocalSound`; nobody is sent the sound. `can_stand_below` is vanilla's
+/// `loadedAndEntityCanStandOn(blockPosition().below(), this)`.
+pub fn client_flop(m: &mut Mob, can_stand_below: bool, events: &mut Vec<MobEvent>) {
+    if m.fluids.in_water {
+        return;
+    }
+    let up = m.velocity.y;
+    if up > 0.0 && m.extra.guardian_touched_ground && !m.silent {
+        events.push(MobEvent::LocalSound(
+            if is_elder(m) {
+                "entity.elder_guardian.flop"
+            } else {
+                "entity.guardian.flop"
+            },
+            [m.position.x, m.position.y, m.position.z],
+            1.0,
+            1.0,
+        ));
+    }
+    m.extra.guardian_touched_ground = up < 0.0 && can_stand_below;
+}
+/// Whether `pos` (the block below the feet) can be stood on, as
+/// `loadedAndEntityCanStandOnFace(pos, entity, UP)` asks it.
+fn can_stand_below(m: &Mob, w: &MobWorld) -> bool {
+    let below = horizon_core::position::BlockPos::new(
+        m.position.x.floor() as i32,
+        m.position.y.floor() as i32 - 1,
+        m.position.z.floor() as i32,
+    );
+    crate::collisions::projectile_can_stand_on(w.world, w.collision, below, m.position.y)
+}
 /// `Guardian.aiStep`: the client animations, air, flopping on land and the
 /// beam's clock. The spikes are in [`hurt_server`].
 pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
@@ -280,6 +318,10 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     let in_water = m.fluids.in_water;
     tail_and_spikes(m);
     client_tick(m);
+    // The client branch's flop check runs before the on-ground bounce
+    // below, as in vanilla's `aiStep`.
+    let standable = !in_water && can_stand_below(m, w);
+    client_flop(m, standable, events);
     if in_water {
         m.air = 300;
     } else if m.on_ground {
@@ -290,19 +332,6 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             .add_vector(Vec3::new(f64::from(x) * 0.4, 0.5, f64::from(z) * 0.4));
         m.yaw = m.random.next_float() * 360.0;
         m.on_ground = false;
-        if !m.silent {
-            let flop = if is_elder(m) {
-                "entity.elder_guardian.flop"
-            } else {
-                "entity.guardian.flop"
-            };
-            events.push(MobEvent::Sound(
-                flop,
-                [m.position.x, m.position.y, m.position.z],
-                1.0,
-                1.0,
-            ));
-        }
     }
     if m.extra.flag {
         m.yaw = m.head_yaw;
@@ -342,6 +371,8 @@ pub fn hurt_server(m: &mut Mob, d: &Damage) {
                 amount: 2.0,
                 from,
                 kind: "minecraft:thorns",
+                attack: false,
+                wielder: None,
             }),
             Some(Who::Mob(id)) => m.outbox.push(MobEvent::DamageMob {
                 target: id,
@@ -351,6 +382,8 @@ pub fn hurt_server(m: &mut Mob, d: &Damage) {
                     attacker: Some(Who::Mob(m.id)),
                     from: Some(from),
                     attacker_species: Some(m.species()),
+                    direct: true,
+                    direct_on_fire: false,
                 },
             }),
             None => {}
@@ -485,11 +518,91 @@ mod elder_home_tests {
         assert_eq!(elder_curse_param(true), 0.0);
     }
 }
+#[cfg(test)]
+mod flop_tests {
+    use super::*;
+
+    fn guardian(species: Species, id: &str) -> Mob {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let guardian = std::sync::Arc::make_mut(&mut kind);
+        guardian.id = id.into();
+        guardian.species = species;
+        Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0)
+    }
+
+    /// `Guardian.aiStep`'s client flop: falling onto standable ground sets
+    /// `clientSideTouchedGround`, and the next tick moving up plays the
+    /// local flop once — not while silent, not in water.
+    #[test]
+    fn falling_then_rising_flops_once() {
+        let mut m = guardian(Species::Guardian, "minecraft:guardian");
+        let mut events = Vec::new();
+        m.velocity = Vec3::new(0.0, -1.0, 0.0);
+        client_flop(&mut m, true, &mut events);
+        assert!(events.is_empty(), "{events:?}");
+        assert!(m.extra.guardian_touched_ground);
+        m.velocity = Vec3::new(0.0, 0.5, 0.0);
+        client_flop(&mut m, true, &mut events);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(matches!(
+            &events[0],
+            MobEvent::LocalSound("entity.guardian.flop", _, 1.0, 1.0)
+        ));
+        assert!(!m.extra.guardian_touched_ground);
+        // Still rising, but the ground touch is spent.
+        client_flop(&mut m, true, &mut events);
+        assert_eq!(events.len(), 1, "{events:?}");
+        // A silent guardian touches and rises without the sound.
+        m.silent = true;
+        m.velocity = Vec3::new(0.0, -1.0, 0.0);
+        client_flop(&mut m, true, &mut events);
+        m.velocity = Vec3::new(0.0, 0.5, 0.0);
+        client_flop(&mut m, true, &mut events);
+        assert_eq!(events.len(), 1, "{events:?}");
+        // In water the touch is never taken.
+        m.silent = false;
+        m.fluids.in_water = true;
+        m.velocity = Vec3::new(0.0, -1.0, 0.0);
+        client_flop(&mut m, true, &mut events);
+        assert!(!m.extra.guardian_touched_ground);
+    }
+
+    #[test]
+    fn an_elder_flops_with_its_own_sound() {
+        let mut m = guardian(Species::ElderGuardian, "minecraft:elder_guardian");
+        m.extra.guardian_touched_ground = true;
+        m.velocity = Vec3::new(0.0, 0.5, 0.0);
+        let mut events = Vec::new();
+        client_flop(&mut m, true, &mut events);
+        assert!(matches!(
+            &events[..],
+            [MobEvent::LocalSound(
+                "entity.elder_guardian.flop",
+                _,
+                1.0,
+                1.0
+            )]
+        ));
+    }
+}
+
 /// Guardian.aiStep's visual attack clock, also used by server clients.
 /// Does not run attack goals, movement, damage or random draws.
 pub fn client_tick(m: &mut Mob) {
     if m.extra.flag && m.extra.counter2 < attack_duration(m) {
         m.extra.counter2 += 1;
+    }
+}
+/// `Guardian.aiStep`'s client branch for the active attack target:
+/// `getLookControl().setLookAt(target, 90.0F, 90.0F)` and `tick()`, turning
+/// the head toward the target's eyes from this client's own positions — the
+/// synced head rotation only lerps the head afterwards. The body's yaw
+/// follows the head while the beam is active (`setYRot(yHeadRot)`).
+pub fn client_aim(m: &mut Mob, look_eye: [f64; 3]) {
+    m.look_at_speed(look_eye, 90.0, 90.0);
+    m.look_control_tick();
+    if m.extra.flag {
+        m.yaw = m.head_yaw;
     }
 }
 /// The beam's clock for rendering: (attack time with the partial tick,
@@ -598,9 +711,13 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     const Z: [f32; 12] = [
         8.0, -8.0, 0.0, 0.0, -8.0, -8.0, 8.0, 8.0, 8.0, -8.0, 0.0, 0.0,
     ];
+    const SPIKE_PARTS: [&str; 12] = [
+        "spike0", "spike1", "spike2", "spike3", "spike4", "spike5", "spike6", "spike7", "spike8",
+        "spike9", "spike10", "spike11",
+    ];
     for i in 0..12 {
         let offset = 1.0 + (s.age * 1.5 + i as f32).mcos() * 0.01 - withdrawal;
-        let part = p.get(&format!("spike{i}"));
+        let part = p.get(SPIKE_PARTS[i]);
         part[0] = X[i] * offset;
         part[1] = 16.0 + Y[i] * offset;
         part[2] = Z[i] * offset;
@@ -626,34 +743,57 @@ pub fn attack_scale(m: &Mob) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mobs::world::with_test_world;
+    use crate::mobs::world::with_built_test_world;
     use std::sync::Arc;
 
-    fn flop(kind: &str, silent: bool) -> Option<(Mob, Vec<MobEvent>)> {
+    fn flop(kind: &str, silent: bool) -> Option<(Mob, Vec<MobEvent>, Vec<MobEvent>)> {
         let mut result = None;
-        let ran = with_test_world(&[], |w, types| {
-            let mut mob = Mob::new(
-                1,
-                Arc::new(types.types[kind].clone()),
-                Vec3::new(0.5, 64.0, 0.5),
-                0.0,
-            );
-            register(&mut mob);
-            mob.on_ground = true;
-            mob.fluids.in_water = false;
-            mob.silent = silent;
-            let mut events = Vec::new();
-            ai_step(&mut mob, w, &mut events);
-            result = Some((mob, events));
-        });
-        if !ran {
-            return None;
-        }
+        let ran = with_built_test_world(
+            &[],
+            |world, registry| {
+                world
+                    .chunks
+                    .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                world.set(0, 63, 0, stone).unwrap();
+            },
+            |w, types| {
+                let mut mob = Mob::new(
+                    1,
+                    Arc::new(types.types[kind].clone()),
+                    Vec3::new(0.5, 64.0, 0.5),
+                    0.0,
+                );
+                register(&mut mob);
+                mob.on_ground = true;
+                mob.fluids.in_water = false;
+                mob.velocity = Vec3::new(0.0, -0.1, 0.0);
+                mob.silent = silent;
+                let mut first = Vec::new();
+                ai_step(&mut mob, w, &mut first);
+                // The bounce is the premise this fixture exists for: a
+                // guardian that stops bouncing must fail here, never pass
+                // by having no result to assert on.
+                assert!(
+                    mob.velocity.y > 0.0 && !mob.on_ground,
+                    "{kind} silent={silent} did not bounce off the ground \
+                     (velocity.y={}, on_ground={})",
+                    mob.velocity.y,
+                    mob.on_ground
+                );
+                let mut second = Vec::new();
+                ai_step(&mut mob, w, &mut second);
+                result = Some((mob, first, second));
+            },
+        );
+        assert!(ran, "{kind} silent={silent} fixture world did not build");
         result
     }
 
-    /// `Guardian.aiStep`: a guardian out of water flops, and the flop is heard
-    /// (the elder's own sound) unless the guardian is silent (`!isSilent()`).
+    /// `Guardian.aiStep`: falling onto the ground bounces, and the tick
+    /// after, moving up with the ground touched, the flop plays as a local
+    /// sound (the elder's own) unless the guardian is silent (`!isSilent()`
+    /// at the client call site). No flop rides the bounce tick itself.
     #[test]
     #[ignore = "daily"]
     fn a_silent_guardian_flops_without_a_sound() {
@@ -662,20 +802,65 @@ mod tests {
             ("minecraft:elder_guardian", "entity.elder_guardian.flop"),
         ] {
             for silent in [false, true] {
-                let Some((mob, events)) = flop(kind, silent) else {
-                    return;
+                let (_, first, second) =
+                    flop(kind, silent).expect("the flop fixture must run and bounce");
+                let flops = |events: &[MobEvent]| {
+                    events
+                        .iter()
+                        .filter_map(|e| match e {
+                            MobEvent::LocalSound(s, ..) => Some(*s),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
                 };
-                assert!(!mob.on_ground && mob.velocity.y > 0.0, "{kind} flops");
-                let sounds: Vec<_> = events
-                    .iter()
-                    .filter_map(|e| match e {
-                        MobEvent::Sound(s, ..) => Some(*s),
-                        _ => None,
-                    })
-                    .collect();
+                assert!(
+                    flops(&first).is_empty(),
+                    "{kind} silent={silent} bounce tick"
+                );
                 let heard: &[&str] = if silent { &[] } else { &[sound] };
-                assert_eq!(sounds, heard, "{kind} silent={silent}");
+                assert_eq!(flops(&second), heard, "{kind} silent={silent}");
             }
         }
+    }
+
+    /// `Guardian.aiStep`'s client branch: with an active attack target the
+    /// client's own look control turns the head toward the target's eyes
+    /// (90 degrees a tick, either axis), whatever the synced head rotation
+    /// says, and the body yaw follows the head while the beam is active.
+    #[test]
+    fn a_remote_guardian_aims_its_head_at_the_target_eye_locally() {
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.species = Species::Guardian;
+        let kind = Arc::new(kind);
+        // The test kind's eye height is 1.3: at (0, 64, 0) the eyes are 65.3.
+        let mut m = Mob::new(1, kind.clone(), Vec3::new(0.0, 64.0, 0.0), 10.0);
+        m.head_yaw = 80.0;
+        m.head_pitch = 30.0;
+        m.extra.flag = true;
+        // Ten ahead and ten above: yaw direction 0, pitch direction -45.
+        client_aim(&mut m, [0.0, 75.3, 10.0]);
+        assert!((m.head_yaw - 0.0).abs() < 0.01, "head yaw {}", m.head_yaw);
+        assert!(
+            (m.head_pitch + 45.0).abs() < 0.01,
+            "head pitch {}",
+            m.head_pitch
+        );
+        assert!(
+            (m.yaw - m.head_yaw).abs() < 0.01,
+            "body yaw follows the head"
+        );
+
+        // Ten to the side level with the eyes: yaw direction -90 (a full
+        // 90-degree turn in one tick), pitch direction 0.
+        let mut m = Mob::new(2, kind.clone(), Vec3::new(0.0, 64.0, 0.0), 0.0);
+        m.extra.flag = true;
+        client_aim(&mut m, [10.0, 65.3, 0.0]);
+        assert!((m.head_yaw + 90.0).abs() < 0.01, "head yaw {}", m.head_yaw);
+        assert!(m.head_pitch.abs() < 0.01, "head pitch {}", m.head_pitch);
+
+        // Without an active target the body yaw is left alone.
+        let mut m = Mob::new(3, kind, Vec3::new(0.0, 64.0, 0.0), 42.0);
+        client_aim(&mut m, [10.0, 65.3, 0.0]);
+        assert_eq!(m.yaw, 42.0, "body yaw without an active target");
     }
 }

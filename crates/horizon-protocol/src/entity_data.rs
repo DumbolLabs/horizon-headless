@@ -9,6 +9,7 @@ use crate::{
     item::{Slot, Stack, Template},
 };
 use horizon_core::nbt::Tag;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -25,10 +26,13 @@ pub enum Value {
     Pos([i32; 3]),
     OptPos(Option<[i32; 3]>),
     OptUuid(Option<u128>),
+    OptGlobalPos(Option<crate::packets::play::GlobalPos>),
     /// Any VarInt-valued serializer (direction, block state, pose, variants ...).
     Id(i32),
     /// Several VarInts (VillagerData).
     Ids(Vec<i32>),
+    /// A named outfit override at [`HORIZON_VILLAGER_TYPE`]; `None` clears it.
+    VillagerType(Option<Arc<str>>),
     /// A particle choice: the `minecraft:particle_type` id plus its data.
     /// Rendered nowhere (the client spawns no world particles yet); decoded
     /// so the rest of an entry list survives a particle slot.
@@ -58,10 +62,7 @@ pub struct Profile {
 /// `ByteBufCodecs.GAME_PROFILE_PROPERTIES`.
 fn read_properties(r: &mut Reader) -> Result<Vec<crate::packets::login::Property>> {
     use crate::buf::Codec;
-    let n = r.count(16)?;
-    (0..n)
-        .map(|_| crate::packets::login::Property::read(r))
-        .collect()
+    r.collect(16, crate::packets::login::Property::read)
 }
 fn write_properties(p: &[crate::packets::login::Property], w: &mut Writer) {
     use crate::buf::Codec;
@@ -386,13 +387,24 @@ impl Particle {
             ParticleData::Item(s) => Template::write(s, w),
             ParticleData::Mod(name) => w.string(name),
             ParticleData::Vibration { source, ticks } => {
+                // Before 1.20.3 the source kind is a resource identifier, not a VarInt
+                // (`vibration_source_identifier` quirk, the read side's mirror).
+                let legacy = ids::quirks_written().vibration_source_identifier;
                 match source {
                     PositionSource::Block(pos) => {
-                        w.varint(0);
+                        if legacy {
+                            w.string("minecraft:block");
+                        } else {
+                            w.varint(0);
+                        }
                         crate::buf::Pos::write(pos, w);
                     }
                     PositionSource::Entity { id, y_offset } => {
-                        w.varint(1);
+                        if legacy {
+                            w.string("minecraft:entity");
+                        } else {
+                            w.varint(1);
+                        }
                         w.varint(*id);
                         w.f32(*y_offset);
                     }
@@ -475,13 +487,13 @@ fn read_value(kind: i32, r: &mut Reader) -> Result<Option<Value>> {
         COMPONENT => Value::Text(if ids::quirks().components_as_json {
             crate::adapter::read_legacy_component(r)?
         } else {
-            r.nbt()?
+            r.nbt_trusted()?
         }),
         OPTIONAL_COMPONENT => Value::OptText(if r.bool()? {
             Some(if ids::quirks().components_as_json {
                 crate::adapter::read_legacy_component(r)?
             } else {
-                r.nbt()?
+                r.nbt_trusted()?
             })
         } else {
             None
@@ -499,6 +511,11 @@ fn read_value(kind: i32, r: &mut Reader) -> Result<Option<Value>> {
         OPTIONAL_LIVING_ENTITY_REFERENCE => {
             Value::OptUuid(if r.bool()? { Some(r.uuid()?) } else { None })
         }
+        OPTIONAL_GLOBAL_POS => Value::OptGlobalPos(if r.bool()? {
+            Some(crate::packets::play::GlobalPos::read(r)?)
+        } else {
+            None
+        }),
         // VillagerData: type, profession and level.
         VILLAGER_DATA => Value::Ids(vec![r.varint()?, r.varint()?, r.varint()?]),
         WOLF_VARIANT if ids::quirks().wolf_variant_holder => {
@@ -519,6 +536,16 @@ fn read_value(kind: i32, r: &mut Reader) -> Result<Option<Value>> {
                     .ok_or_else(|| crate::Error::new("invalid legacy variant id"))?,
             )
         }
+        PAINTING_VARIANT if !ids::quirks().components_before_1_21 => {
+            // A holder (id + 1); 0 is a direct variant whose inline payload this
+            // reader does not model — refuse it like the legacy wolf case instead
+            // of misreading the payload as further entries.
+            let holder = r.varint()?;
+            if holder <= 0 {
+                return Err(crate::Error::new("inline painting variant is unsupported"));
+            }
+            Value::Id(holder)
+        }
         // VarInt-encoded: direction, block states, optional ints, pose, the
         // holder-registry variants (cat to zombie nautilus, painting) and the
         // enum states (sniffer to weathering copper), arm, dye.
@@ -535,8 +562,9 @@ fn read_value(kind: i32, r: &mut Reader) -> Result<Option<Value>> {
         RESOLVABLE_PROFILE => Value::Profile(read_profile(r)?),
         PARTICLES => {
             let n = r.count(65536)?;
-            let mut list = Vec::with_capacity(n.min(64));
+            let mut list = r.vec_for(n)?;
             for _ in 0..n {
+                Reader::grow_charged(&mut list, n);
                 list.push(Particle::read(r)?);
             }
             Value::Particles(list)
@@ -544,6 +572,48 @@ fn read_value(kind: i32, r: &mut Reader) -> Result<Option<Value>> {
         _ => return Ok(None),
     }))
 }
+/// A text component as written on this thread: as JSON before 1.20.3
+/// (`components_as_json`, the read side's mirror), as NBT otherwise. A tag
+/// with no JSON form goes as an empty component.
+fn write_component(t: &Tag, w: &mut Writer) {
+    if ids::quirks_written().components_as_json {
+        let json = horizon_core::json_nbt::tag_to_json(t).map(|mut v| {
+            style_flags_to_bools(&mut v);
+            v.to_string()
+        });
+        w.string(&json.unwrap_or_else(|_| "\"\"".to_string()));
+    } else {
+        w.nbt(t);
+    }
+}
+
+/// The legacy component decoder reads style flags only from JSON booleans
+/// (a numeric `1` is false there), while `tag_to_json` renders NBT bytes as
+/// numbers: restate the flags as booleans, recursively (nested components
+/// included), leaving other numeric fields alone.
+fn style_flags_to_bools(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                if matches!(
+                    key.as_str(),
+                    "bold" | "italic" | "underlined" | "strikethrough" | "obfuscated"
+                ) && let Some(n) = v.as_f64()
+                {
+                    *v = serde_json::Value::Bool(n != 0.0);
+                }
+                style_flags_to_bools(v);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                style_flags_to_bools(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn write_value(kind: i32, v: &Value, w: &mut Writer) {
     match v {
         Value::Byte(b) => w.i8(*b),
@@ -552,11 +622,12 @@ fn write_value(kind: i32, v: &Value, w: &mut Writer) {
         Value::Long(l) => w.varlong(*l),
         Value::Float(f) => w.f32(*f),
         Value::String(s) => w.string(s),
-        Value::Text(t) => w.nbt(t),
+        Value::VillagerType(name) => w.string(name.as_deref().unwrap_or_default()),
+        Value::Text(t) => write_component(t, w),
         Value::OptText(t) => {
             w.bool(t.is_some());
             if let Some(t) = t {
-                w.nbt(t);
+                write_component(t, w);
             }
         }
         Value::Item(s) => Slot::write(s, w),
@@ -575,6 +646,12 @@ fn write_value(kind: i32, v: &Value, w: &mut Writer) {
                 w.uuid(*u);
             }
         }
+        Value::OptGlobalPos(g) => {
+            w.bool(g.is_some());
+            if let Some(g) = g {
+                crate::packets::play::GlobalPos::write(g, w);
+            }
+        }
         Value::Particle(p) => p.write(w),
         Value::Particles(list) => {
             w.varint(list.len() as i32);
@@ -583,6 +660,22 @@ fn write_value(kind: i32, v: &Value, w: &mut Writer) {
         Value::Profile(p) => write_profile(p, w),
     }
     let _ = kind;
+}
+
+/// `EntityDataSerializers.OPTIONAL_UNSIGNED_INT_CODEC.encode`: Java writes
+/// `value.orElse(-1) + 1` as a VarInt, in wrapping `int` arithmetic, so the
+/// wire value is 0 for none and the value plus one otherwise. An id of -1
+/// (the bit pattern `u32::MAX`) wraps to the wire value 0 and reads back as
+/// none, exactly as vanilla loses it.
+pub fn encode_optional_unsigned_int(value: Option<i32>) -> i32 {
+    value.map_or(0, |v| v.wrapping_add(1))
+}
+
+/// The codec's decode: wire 0 is none, anything else is the value minus one,
+/// wrapping — so wire `i32::MIN` (written for the value `i32::MAX`) reads
+/// back as `i32::MAX`, and wire -1 as -2.
+pub fn decode_optional_unsigned_int(wire: i32) -> Option<i32> {
+    (wire != 0).then(|| wire.wrapping_sub(1))
 }
 
 /// (index, serializer id, value) entries.
@@ -613,6 +706,19 @@ impl Codec<Vec<(u8, i32, Value)>> for EntityData {
                 continue;
             }
             let kind = ids::entity_data_serializer(wire_kind);
+            if index == HORIZON_VILLAGER_TYPE && kind == serializer::STRING {
+                // Resource identifiers use only ASCII, so the regular STRING limit
+                // also bounds the number of bytes here.
+                let len = r.count(32767)?;
+                let name = std::str::from_utf8(r.bytes(len)?)
+                    .map_err(|_| crate::Error::new("villager type is not UTF-8"))?;
+                out.push((
+                    index,
+                    kind,
+                    Value::VillagerType((!name.is_empty()).then(|| Arc::from(name))),
+                ));
+                continue;
+            }
             match read_value(kind, r)? {
                 Some(v) => out.push((index, kind, v)),
                 None => {
@@ -626,6 +732,15 @@ impl Codec<Vec<(u8, i32, Value)>> for EntityData {
         for (index, kind, value) in v {
             // Written for an older client: its serializer ids, and nothing it has no serializer for.
             let wire = match ids::active() {
+                // A player's shoulder parrot for 1.21.8 and older: the compound tag that serializer 16 reads.
+                Some((_, ids::Way::Down))
+                    if matches!(*index, SHOULDER_LEFT_MARK | SHOULDER_RIGHT_MARK) =>
+                {
+                    w.u8(if *index == SHOULDER_LEFT_MARK { 19 } else { 20 });
+                    w.varint(COMPOUND_TAG_ID);
+                    w.nbt(&shoulder_parrot(value));
+                    continue;
+                }
                 Some((ids, ids::Way::Down)) => match ids.entity_data_serializer.down(*kind) {
                     Some(wire) => wire,
                     None => continue,
@@ -642,6 +757,32 @@ impl Codec<Vec<(u8, i32, Value)>> for EntityData {
 
 /// ItemEntity.DATA_ITEM (after the eight Entity data entries).
 pub const ITEM_ENTITY_ITEM: u8 = 8;
+
+/// Player.DATA_SHOULDER_LEFT and DATA_SHOULDER_RIGHT are 19 and 20 in the pinned layout. Through 1.21.8 a client reads
+/// them as compound tags (serializer 16), so step_1_21_8 moves them to these indexes, which no entity data reaches, and
+/// [`EntityData::write`] writes each one as that compound. Until then the value stays an optional variant, which is
+/// what the pinned encoder and decoder between the two steps read.
+pub const SHOULDER_LEFT_MARK: u8 = 0xFE;
+pub const SHOULDER_RIGHT_MARK: u8 = 0xFD;
+/// COMPOUND_TAG's serializer id through 1.21.8: 16 in the registration orders of 1.20.2, 1.20.4, 1.21.4 and 1.21.8.
+const COMPOUND_TAG_ID: i32 = 16;
+
+/// The compound 1.21.8 reads a shoulder parrot as, from its optional variant (`Value::Id`: 0 for none, else the variant
+/// plus one): `{id: "minecraft:parrot", Variant: variant}`, or an empty compound for none.
+fn shoulder_parrot(value: &Value) -> Tag {
+    match value {
+        Value::Id(variant) if *variant > 0 => Tag::compound([
+            ("id", Tag::String("minecraft:parrot".into())),
+            ("Variant", Tag::Int(*variant - 1)),
+        ]),
+        _ => Tag::Compound(Default::default()),
+    }
+}
+
+/// Horizon-only STRING entry carrying a villager or zombie villager's custom outfit
+/// name. An empty string drops the override; the normal VillagerData still carries a
+/// vanilla type. Keep it below both shoulder markers and off non-Horizon connections.
+pub const HORIZON_VILLAGER_TYPE: u8 = 0xFC;
 
 // Generated retained-allocation traversals; regenerate with protocol-retained-gen.
 impl crate::retained::OwnedHeap for Value {
@@ -686,10 +827,16 @@ impl crate::retained::OwnedHeap for Value {
             Self::OptUuid(field_0) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
+            Self::OptGlobalPos(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
             Self::Id(field_0) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
             Self::Ids(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::VillagerType(field_0) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
             Self::Particle(field_0) => {
@@ -805,6 +952,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_direct_painting_holder_is_refused_not_misread() {
+        let mut w = Writer::new();
+        w.u8(5);
+        w.varint(serializer::PAINTING_VARIANT);
+        w.varint(6);
+        w.u8(0xFF);
+        let values = EntityData::read(&mut Reader::new(&w.data)).unwrap();
+        assert_eq!(values, [(5, serializer::PAINTING_VARIANT, Value::Id(6))]);
+        let mut w = Writer::new();
+        w.u8(5);
+        w.varint(serializer::PAINTING_VARIANT);
+        w.varint(0);
+        w.varint(3);
+        w.u8(0xFF);
+        let mut r = Reader::new(&w.data);
+        assert!(EntityData::read(&mut r).is_err());
+        // Rejected at the holder itself (the old path read on into the payload):
+        // the trailing bytes are still unread.
+        assert_eq!(r.remaining(), 2);
+    }
+
+    #[test]
+    fn an_optional_global_pos_round_trips_without_truncating_the_rest() {
+        let values = vec![
+            (
+                5,
+                serializer::OPTIONAL_GLOBAL_POS,
+                Value::OptGlobalPos(Some(crate::packets::play::GlobalPos {
+                    dimension: "minecraft:overworld".into(),
+                    pos: [1, 2, 3],
+                })),
+            ),
+            (
+                6,
+                serializer::OPTIONAL_GLOBAL_POS,
+                Value::OptGlobalPos(None),
+            ),
+            (7, serializer::INT, Value::Int(42)),
+        ];
+        let mut w = Writer::new();
+        EntityData::write(&values, &mut w);
+        let back = EntityData::read(&mut Reader::new(&w.data)).unwrap();
+        assert_eq!(back, values);
+    }
+
+    #[test]
     fn an_old_particle_with_no_pinned_counterpart_is_refused() {
         use crate::adapter::{ServerVersion, ids::Way};
         let _up = ids::renumbering(ServerVersion::V1_20_3.ids().unwrap(), Way::Up);
@@ -852,6 +1045,39 @@ mod tests {
     }
 
     #[test]
+    fn a_shoulder_parrot_is_written_as_the_compound_1_21_8_reads() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let data = vec![
+            (
+                SHOULDER_LEFT_MARK,
+                serializer::OPTIONAL_UNSIGNED_INT,
+                Value::Id(2),
+            ),
+            (
+                SHOULDER_RIGHT_MARK,
+                serializer::OPTIONAL_UNSIGNED_INT,
+                Value::Id(0),
+            ),
+        ];
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Down);
+            EntityData::write(&data, &mut w);
+        }
+        // Left: index 19, serializer 16, then the compound with its keys in order (Variant before id): Variant 1
+        // (the variant 2 less one), id "minecraft:parrot" (16 bytes), and the end tag. Right: index 20, serializer
+        // 16, an empty compound (its end tag only).
+        let mut want: Vec<u8> = vec![19, 16, 0x0a, 0x03, 0x00, 0x07];
+        want.extend_from_slice(b"Variant");
+        want.extend_from_slice(&[0, 0, 0, 1, 0x08, 0x00, 0x02]);
+        want.extend_from_slice(b"id");
+        want.extend_from_slice(&[0x00, 0x10]);
+        want.extend_from_slice(b"minecraft:parrot");
+        want.extend_from_slice(&[0x00, 20, 16, 0x0a, 0x00, 0xff]);
+        assert_eq!(w.data, want);
+    }
+
+    #[test]
     fn vanilla_vibration_sources_cross_the_identifier_boundary() {
         use crate::adapter::{ServerVersion, ids::Way};
         // Actual ParticleOptions writers in the official 1.20.2 and 1.20.3 jars.
@@ -896,6 +1122,73 @@ mod tests {
                 assert_eq!(Particle::read(&mut Reader::new(&w.data)).unwrap(), p);
             }
         }
+    }
+
+    #[test]
+    fn a_vibration_particle_writes_its_source_identifier_for_1_20_2() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        let old = ServerVersion::V1_20_2.ids().unwrap();
+        let particle = Particle {
+            id: 58,
+            data: Some(ParticleData::Vibration {
+                source: PositionSource::Block([1, 2, 3]),
+                ticks: 20,
+            }),
+        };
+        // As a 1.20.2 peer holds it: vibration is particle 41 there (58 pinned).
+        let mut wire_particle = particle.clone();
+        wire_particle.id = 41;
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(old, Way::Down);
+            wire_particle.write(&mut w);
+        }
+        // The source kind goes as its identifier, not a VarInt.
+        let text = b"minecraft:block";
+        assert!(
+            w.data.windows(text.len()).any(|win| win == text),
+            "{:?}",
+            w.data
+        );
+        let _up = ids::renumbering(old, Way::Up);
+        assert_eq!(Particle::read(&mut Reader::new(&w.data)).unwrap(), particle);
+    }
+
+    #[test]
+    fn a_text_component_writes_as_json_for_1_20_2() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        let old = ServerVersion::V1_20_2.ids().unwrap();
+        let tag = Tag::compound([
+            ("text", Tag::String("hi".into())),
+            ("bold", Tag::Byte(1)),
+            (
+                "extra",
+                Tag::List(vec![Tag::compound([
+                    ("text", Tag::String("x".into())),
+                    ("italic", Tag::Byte(1)),
+                ])]),
+            ),
+        ]);
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(old, Way::Down);
+            write_value(serializer::COMPONENT, &Value::Text(tag.clone()), &mut w);
+        }
+        let mut r = Reader::new(&w.data);
+        let text = r.string(32767).unwrap();
+        assert!(text.contains("\"text\":\"hi\""), "{text}");
+        assert!(text.contains("\"bold\":true"), "{text}");
+        assert!(text.contains("\"italic\":true"), "{text}");
+        assert_eq!(r.remaining(), 0);
+        let _up = ids::renumbering(old, Way::Up);
+        let back = read_value(serializer::COMPONENT, &mut Reader::new(&w.data)).unwrap();
+        assert_eq!(back, Some(Value::Text(tag)));
     }
 
     #[test]
@@ -1166,6 +1459,39 @@ mod tests {
             EntityData::read(&mut Reader::new(&w.data)).unwrap(),
             entries
         );
+    }
+
+    /// Vanilla 26.3 `OPTIONAL_UNSIGNED_INT_CODEC`: encode is
+    /// `value.orElse(-1) + 1`, decode is `v - 1` unless `v` is 0, both in
+    /// wrapping Java `int` arithmetic. Over entity ids (read as the same
+    /// 32 bits): `0x7FFF_FFFF` wraps to wire `i32::MIN`, `0x8000_0000` stays
+    /// high-bit, and `u32::MAX` (Java -1) wraps to wire 0, which decodes
+    /// back to none — vanilla loses that one id, and so does this.
+    #[test]
+    fn optional_unsigned_int_wraps_like_vanilla() {
+        for (id, wire) in [
+            (0u32, 1),
+            (42, 43),
+            (0x7FFF_FFFF, i32::MIN),
+            (0x8000_0000, 0x8000_0001u32 as i32),
+            (0xFFFF_FFFE, -1),
+            (u32::MAX, 0),
+        ] {
+            let encoded = encode_optional_unsigned_int(Some(id as i32));
+            assert_eq!(encoded, wire, "{id:#010x}");
+            let expected = (id != u32::MAX).then_some(id);
+            assert_eq!(
+                decode_optional_unsigned_int(encoded).map(|v| v as u32),
+                expected,
+                "{id:#010x}"
+            );
+            // The wire value itself survives the VarInt codec bit-exactly.
+            let mut w = Writer::new();
+            w.varint(encoded);
+            assert_eq!(Reader::new(&w.data).varint().unwrap(), wire, "{id:#010x}");
+        }
+        assert_eq!(encode_optional_unsigned_int(None), 0);
+        assert_eq!(decode_optional_unsigned_int(0), None);
     }
 
     /// `EntityDataSerializers.VECTOR3` and `QUATERNION`

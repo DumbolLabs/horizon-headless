@@ -375,6 +375,10 @@ impl Columns {
     fn clear(&mut self) {
         let had_columns = !self.map.is_empty();
         self.map.clear();
+        // The worker's own copy keeps the peak view's capacity otherwise, the same way the
+        // render-side map did before `Occlusion::shrink_to_fit` (#19332): a clear happens on a
+        // world close or a dimension change, so paying for the reallocation here is free.
+        self.map.shrink_to_fit();
         self.slab.clear();
         if self.grid.len() > KEEP_GRID_MAX_LEN {
             self.grid = Box::new([]);
@@ -1082,7 +1086,17 @@ impl Worker {
             .spawn(move || {
                 let mut columns = Columns::new(min_y, sections);
                 let mut scratch = SearchScratch::default();
-                while let Ok(mut job) = job_rx.recv() {
+                loop {
+                    let mut job = match job_rx.recv_timeout(horizon_threads::RELEASE_POLL) {
+                        Ok(job) => job,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            // Between jobs is when this worker can give the peak's pages back
+                            // (#19332); the scratch and the columns are kept across the ask.
+                            horizon_threads::release_if_asked();
+                            continue;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
                     for edit in job.edits.drain(..) {
                         columns.apply(edit);
                     }
@@ -1091,6 +1105,10 @@ impl Worker {
                     if done_tx.send((job.graph, job.edits)).is_err() {
                         break;
                     }
+                    // Asked to give memory back between jobs: this worker keeps the columns and
+                    // the search's scratch, and holds them for a whole render distance cycle
+                    // otherwise (#19332).
+                    horizon_threads::release_if_asked();
                 }
             })
             .ok()?;
@@ -1238,6 +1256,20 @@ impl Occlusion {
         self.discard = self.running.is_some();
         self.changed.clear();
         self.changed_late.clear();
+    }
+    /// Gives back the capacity the columns map and lists grew to but no
+    /// longer use (`Renderer::clear_sections` on a world close or a section
+    /// reload, #19332).
+    pub fn shrink_to_fit(&mut self) {
+        self.columns.map.shrink_to_fit();
+        self.edits.shrink_to_fit();
+        self.changed.shrink_to_fit();
+        self.changed_late.shrink_to_fit();
+        // The search buffers are sized by the box the peak view searched (`SearchScratch`):
+        // after the store is cleared they hold the old box's capacity (#19332).
+        self.scratch.col_slots.shrink_to_fit();
+        self.scratch.seeds.shrink_to_fit();
+        self.scratch.queue.shrink_to_fit();
     }
     /// Whether `key` is visible from the camera. Without a usable graph
     /// (before the first search lands, or with the camera somewhere the graph
@@ -1395,6 +1427,26 @@ impl Occlusion {
     }
     /// Vanilla's `runPartialUpdate`: what changed sections now connect to.
     fn propagate_changes(&mut self, camera: DVec3) {
+        // A section that arrived above the graph's clamped top (tall columns
+        // still streaming in when the search snapshot was taken, e.g. an
+        // amplified world after a teleport) has no cell to seed from, and
+        // `contains_bit` would judge it by the sky flag alone: until a fresh
+        // search lands, keep every section rather than hide that geometry.
+        let stale_clamp = self.graph.as_ref().is_some_and(|graph| {
+            !graph.sky_reached
+                && self.changed.iter().any(|&(x, y, z)| {
+                    (x.wrapping_sub(graph.origin_x) as u32) < graph.side
+                        && (z.wrapping_sub(graph.origin_z) as u32) < graph.side
+                        && y >= graph.y0 + graph.height
+                        && (0..=graph.sections).contains(&y)
+                })
+        });
+        if stale_clamp && let Some(graph) = self.graph.take() {
+            self.spare = graph;
+            self.generation = next_generation();
+            self.changed.clear();
+            return;
+        }
         let Some(graph) = &mut self.graph else {
             self.changed.clear();
             return;

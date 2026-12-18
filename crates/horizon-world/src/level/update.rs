@@ -8,7 +8,7 @@ use crate::{fluid::FluidState, registry::BlockStateId};
 use horizon_core::{
     geometry::Direction,
     position::BlockPos,
-    random::{LegacyRandom, RandomSource},
+    random::LegacyRandom,
     ticks::{ScheduleResult, TickPriority},
 };
 
@@ -230,10 +230,21 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     pub fn emit(&mut self, event: LevelEvent) {
         self.level.emit(event);
     }
-    /// `TntBlock.prime` without a source: `new PrimedTnt` draws its push angle
-    /// from the level random, then the primed sound and `prime_fuse` event.
-    pub fn prime_tnt(&mut self, pos: BlockPos) {
-        let rot = self.random().next_double() * f64::from(std::f32::consts::TAU);
+    /// `TntBlock.prime` without a source: false on a client or with the
+    /// `tnt_explodes` rule off, before anything is emitted. Else it announces
+    /// the prime, then the primed sound and `prime_fuse` event, and answers
+    /// true. Only an accepted prime draws the push angle (`new PrimedTnt`), so
+    /// a refused prime leaves the level random untouched.
+    pub fn prime_tnt(&mut self, pos: BlockPos) -> bool {
+        if self.level.is_client_side() || !self.level.game_rules().tnt_explodes {
+            return false;
+        }
+        // `new PrimedTnt` draws the push angle as the prime happens, before the primed sound and
+        // whatever else this tick draws, so the draw belongs here and not to whoever handles the
+        // event later.
+        // `level.random.nextDouble() * (float) (Math.PI * 2)`.
+        let rot = horizon_core::random::RandomSource::next_double(self.random())
+            * f64::from(std::f32::consts::TAU);
         self.emit(LevelEvent::PrimeTnt { pos, rot });
         self.sound(
             pos,
@@ -241,7 +252,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             1.0,
             1.0,
         );
-        self.game_event(pos, "minecraft:prime_fuse");
+        // `prime(level, pos)` is `prime(level, pos, null)`: `gameEvent(null, PRIME_FUSE, pos)`.
+        self.sourceless(|sim| sim.game_event(pos, "minecraft:prime_fuse"));
+        true
     }
     pub fn level_event(&mut self, id: i32, pos: BlockPos, data: i32) {
         self.level_event_from(None, id, pos, data);
@@ -269,20 +282,42 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             pitch,
         });
     }
+    /// `Level.gameEvent`. Inside a neighbour or shape update, or [`Sim::sourceless`] code,
+    /// vanilla's source entity is null (`NoteBlock.neighborChanged` plays `playNote(null, …)`),
+    /// so the event is [`LevelEvent::GameEvent::sourceless`]; elsewhere the caller's actor
+    /// is its source.
     pub fn game_event(&mut self, pos: BlockPos, event: &'static str) {
+        let sourceless = self.posts_sourceless();
         self.level.emit(LevelEvent::GameEvent {
             pos,
             event,
             state: None,
+            sourceless,
         });
     }
     /// `Level.gameEvent(event, pos, Context.of(state))`.
     pub fn game_event_state(&mut self, pos: BlockPos, event: &'static str, state: BlockStateId) {
+        let sourceless = self.posts_sourceless();
         self.level.emit(LevelEvent::GameEvent {
             pos,
             event,
             state: Some(state),
+            sourceless,
         });
+    }
+    /// Whether a game event posted now has no source entity in vanilla: the neighbour
+    /// updater is running (`neighborChanged`, `updateShape` and what they call take no
+    /// entity), or [`Sim::sourceless`] code is.
+    fn posts_sourceless(&self) -> bool {
+        self.ticks.updater.count > 0 || self.ticks.sourceless > 0
+    }
+    /// Runs `f` as vanilla code that has no entity to name (`onPlace`,
+    /// `Level.destroyBlock(pos, drop)`): its game events are sourceless.
+    pub(crate) fn sourceless<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.ticks.sourceless += 1;
+        let out = f(self);
+        self.ticks.sourceless -= 1;
+        out
     }
     pub fn block_of(&self, state: BlockStateId) -> BlockId {
         self.b.table.block(state)
@@ -345,11 +380,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             {
                 self.level.send_block_updated(pos);
             }
-            // Level.setBlock's neighbour report is Level.blockUpdated, which
-            // does nothing on a client (Level.blockUpdated checks isClientSide);
-            // its analog-output report is guarded the same way. A client's level
-            // takes the state the server sent, and the shape updates below
-            // (which both sides run) keep it consistent.
+            // Level.updateNeighborsAt does nothing on a client. Only the server
+            // reports analog outputs, but both sides update neighbour shapes.
             if update_flags & flags::UPDATE_NEIGHBORS != 0 && !self.level.is_client_side() {
                 let old_block = self.block_of(old);
                 self.update_neighbors_at(pos, old_block);
@@ -398,18 +430,22 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         self.level.observe_block_changed(pos, old, state);
         let new_block = self.block_of(state);
         let block_changed = self.block_of(old) != new_block;
-        if block_changed && self.b.instance_of(old, super::classes::Class::Comparator) {
+        let client_side = self.level.is_client_side();
+        if !client_side && block_changed && self.b.instance_of(old, Class::Comparator) {
             // LevelChunk removes the old ComparatorBlockEntity with its output.
-            self.ticks.comparator_outputs.remove(&pos);
+            let key = self.ticks.stored(pos);
+            self.ticks.comparator_outputs.remove(&key);
         }
+        // Both sides remove the entity, but only the server runs preRemoveSideEffects.
+        let side_effects =
+            !client_side && update_flags & flags::UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS == 0;
         if block_changed && self.block_of(old) == self.b.named.moving_piston {
             // PistonMovingBlockEntity.preRemoveSideEffects -> finalTick; the
             // block is already replaced, so only the entity goes away. The
             // extended base is MovingPistonBlock.destroy's, which only the
             // player-break path calls (player_destroy). A block entity it
-            // carried (arismoko/horizon#3184) goes too, with its removal side effects.
+            // carried (arismoko/horizon#3184) goes too.
             if let Some(piston) = self.remove_moving_piston(pos) {
-                let side_effects = update_flags & flags::UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS == 0;
                 self.land_carried(pos, piston.moved_state, false, side_effects);
             }
         } else if block_changed
@@ -418,25 +454,21 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 || self.level.has_mod_block_entity(pos))
             && !self.keeps_block_entity(state, old)
         {
-            // BlockEntity.preRemoveSideEffects (unless UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS)
-            // and removeBlockEntity, before the neighbours hear of the removal.
-            let side_effects = update_flags & flags::UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS == 0;
             let updates = self.level.remove_block_entity(pos, old, side_effects);
-            for _ in 0..updates {
-                // JukeboxBlockEntity.onSongChanged.
-                let block = self.block_of(old);
-                self.update_neighbors_at(pos, block);
+            if !client_side {
+                for _ in 0..updates {
+                    // JukeboxBlockEntity.onSongChanged.
+                    let block = self.block_of(old);
+                    self.update_neighbors_at(pos, block);
+                }
             }
         }
         let moved = update_flags & flags::UPDATE_MOVE_BY_PISTON != 0;
-        if (block_changed
-            || self
-                .b
-                .block_data(new_block)
-                .is(super::classes::Class::BaseRail))
+        if !client_side
+            && (block_changed || self.b.block_data(new_block).is(Class::BaseRail))
             && (update_flags & flags::UPDATE_NEIGHBORS != 0 || moved)
         {
-            self.affect_neighbors_after_removal(old, pos, moved);
+            self.sourceless(|sim| sim.affect_neighbors_after_removal(old, pos, moved));
         }
         if self.block_of(self.state(pos)) != new_block {
             return None;
@@ -445,8 +477,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         // (!level.isClientSide && (flags & 512) == 0): a client's copy of the
         // level takes the state the server sent and waits for the server's
         // block events, so no onPlace tick, neighbour report or sound runs there.
-        if !self.level.is_client_side() && update_flags & flags::UPDATE_SKIP_ON_PLACE == 0 {
-            self.on_place(state, pos, old, moved);
+        if !client_side && update_flags & flags::UPDATE_SKIP_ON_PLACE == 0 {
+            self.sourceless(|sim| sim.on_place(state, pos, old, moved));
         }
         let landed = self.state(pos);
         if self.block_of(landed) == new_block {
@@ -489,6 +521,18 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
     /// `Level.destroyBlock(pos, dropResources, null, limit)`.
     pub fn destroy_block(&mut self, pos: BlockPos, drop: bool, limit: i32) -> bool {
+        self.destroy_block_with_entity(pos, drop, false, limit)
+    }
+    /// `Level.destroyBlock(pos, dropResources, entity, limit)`: when `has_entity` is true,
+    /// the `minecraft:block_destroy` game event is emitted with the caller's actor rather
+    /// than sourceless.
+    pub fn destroy_block_with_entity(
+        &mut self,
+        pos: BlockPos,
+        drop: bool,
+        has_entity: bool,
+        limit: i32,
+    ) -> bool {
         let state = self.state(pos);
         if self.b.is_air(state) {
             return false;
@@ -501,7 +545,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let legacy = self.b.legacy_block(fluid);
         let destroyed = self.set_block_limit(pos, legacy, 3, limit);
         if destroyed {
-            self.game_event_state(pos, "minecraft:block_destroy", state);
+            if has_entity {
+                self.game_event_state(pos, "minecraft:block_destroy", state);
+            } else {
+                // `Context.of(null, state)`: a torch that loses its support blames nobody.
+                self.sourceless(|sim| sim.game_event_state(pos, "minecraft:block_destroy", state));
+            }
         }
         destroyed
     }
@@ -595,7 +644,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
 
     // ---- neighbour updater ----
+    // Level's neighbour notifications are no-ops until ServerLevel overrides
+    // them. Guard the entry points, not the shared queue: shape updates still run.
     pub fn update_neighbors_at(&mut self, pos: BlockPos, block: BlockId) {
+        if self.level.is_client_side() {
+            return;
+        }
         // Mods are asked here and in the skipping variant, but not in the
         // oriented one.
         if self.level.neighbor_notify(pos, None) {
@@ -604,12 +658,16 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let orientation = self.initial_orientation(None, None);
         self.update_neighbors_at_oriented(pos, block, orientation);
     }
+    /// `Level.updateNeighborsAt`: only `ServerLevel` queues the six notifications.
     pub fn update_neighbors_at_oriented(
         &mut self,
         pos: BlockPos,
         block: BlockId,
         orientation: Option<Orientation>,
     ) {
+        if self.level.is_client_side() {
+            return;
+        }
         self.add_and_run(Update::Multi {
             source: pos,
             block,
@@ -619,9 +677,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         });
     }
     pub fn update_neighbors_at_except(&mut self, pos: BlockPos, block: BlockId, skip: Direction) {
+        if self.level.is_client_side() {
+            return;
+        }
         let orientation = self.initial_orientation(None, None);
         self.update_neighbors_at_except_oriented(pos, block, skip, orientation);
     }
+    /// `Level.updateNeighborsAtExceptFromFacing`: the server skips one face.
     pub fn update_neighbors_at_except_oriented(
         &mut self,
         pos: BlockPos,
@@ -629,6 +691,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         skip: Direction,
         orientation: Option<Orientation>,
     ) {
+        if self.level.is_client_side() {
+            return;
+        }
         if self.level.neighbor_notify(pos, Some(skip)) {
             return;
         }
@@ -644,12 +709,16 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     pub fn neighbor_changed_at(&mut self, pos: BlockPos, block: BlockId) {
         self.neighbor_changed_at_oriented(pos, block, None);
     }
+    /// `Level.neighborChanged` with the state read when the update runs.
     pub fn neighbor_changed_at_oriented(
         &mut self,
         pos: BlockPos,
         block: BlockId,
         orientation: Option<Orientation>,
     ) {
+        if self.level.is_client_side() {
+            return;
+        }
         self.add_and_run(Update::Simple {
             pos,
             block,
@@ -665,6 +734,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     ) {
         self.neighbor_changed_full_oriented(state, pos, block, None, moved);
     }
+    /// `Level.neighborChanged` with the state supplied by the caller.
     pub fn neighbor_changed_full_oriented(
         &mut self,
         state: BlockStateId,
@@ -673,6 +743,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         orientation: Option<Orientation>,
         moved: bool,
     ) {
+        if self.level.is_client_side() {
+            return;
+        }
         self.add_and_run(Update::Full {
             state,
             pos,
@@ -785,6 +858,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
     /// `Level.updateNeighbourForOutputSignal`.
     pub fn update_neighbour_for_output_signal(&mut self, pos: BlockPos, block: BlockId) {
+        if self.level.is_client_side() {
+            return;
+        }
         for direction in super::update::HORIZONTAL {
             let mut relative = rel(pos, direction);
             if !self.level.is_loaded(relative) {

@@ -1,7 +1,7 @@
 //! A player's cooldowns for native server mods, through a `PlayerRef`: item
 //! cooldowns (`Player.getCooldowns()`, vanilla's `ItemCooldowns`), the
 //! experience orb pickup delay (`Player.takeXpDelay`) and the warden warning
-//! cooldown (`WardenSpawnTracker.cooldownTicks`). A cooldown group
+//! tracker (`WardenSpawnTracker.cooldownTicks` and `warningLevel`). A cooldown group
 //! is an item id unless the item's `use_cooldown` component names another
 //! (`minecraft:ender_pearl`, a mod's `mymod:wands`...);
 //! `item_cooldown_group` gives a stack's. Reads return None for a stale
@@ -12,6 +12,7 @@
 use super::Game;
 use horizon_client::cooldowns::Cooldowns;
 use horizon_client::items::ItemStack;
+use horizon_client::sculk::WardenSpawnTracker;
 use mod_api::{ItemCooldown, PlayerRef};
 use std::sync::Arc;
 
@@ -113,34 +114,54 @@ impl Game<'_> {
         self.native_as_player_handle(player, |game| game.xp_delay = ticks)
     }
     /// Sets the player's `WardenSpawnTracker.cooldownTicks`: sculk shriekers
-    /// they set off don't warn for `ticks` ticks. The level's players share
-    /// one tracker here, the integrated server owner's (the shriekers read it
-    /// for whoever sets them off), so this is every player's.
-    /// False, changing nothing, for anyone but the tracker's owner until each player has their own.
+    /// they set off, or set off near them, don't warn for `ticks` ticks. Each
+    /// player has a tracker of their own, in place for their turn.
     pub(super) fn player_set_warden_warning_cooldown(
         &mut self,
         player: PlayerRef,
         ticks: u32,
     ) -> bool {
-        // The tracker loads from and saves to the level's player data, the
-        // owner's: in another player's turn theirs is in its place.
-        let owner = self
-            .lan
-            .as_ref()
-            .and_then(|host| host.owner.as_ref())
-            .map(|owner| owner.uuid);
-        if owner != Some(player.uuid())
-            || self
-                .lan_acting_uuid
-                .is_some_and(|acting| Some(acting) != owner)
-        {
-            return false;
-        }
         self.native_as_player_handle(player, |game| {
-            // Loaded first, or the next tick's load would overwrite it.
+            // Loaded first, or the next tick's load would overwrite the game's own.
             game.load_warden_tracker();
             game.sculk.tracker.cooldown_ticks = i32::try_from(ticks).unwrap_or(i32::MAX);
         })
+    }
+    /// The player's own `WardenSpawnTracker`, where it is kept now: swapped
+    /// into the game for the acting player's turn, on the guest record
+    /// while they rest. An acting player whose tracker has not loaded yet
+    /// answers from their saved player data, as `load_warden_tracker`
+    /// would read it, without loading it.
+    fn player_warden_tracker(&self, player: PlayerRef) -> Option<WardenSpawnTracker> {
+        match self.player_handle_read(player)? {
+            super::native_server::PlayerRead::Acting { .. } => {
+                if self.sculk.tracker_loaded {
+                    Some(self.sculk.tracker)
+                } else {
+                    Some(
+                        self.level
+                            .player_extra
+                            .as_ref()
+                            .and_then(|p| p.get("warden_spawn_tracker"))
+                            .map_or_else(WardenSpawnTracker::default, WardenSpawnTracker::from_nbt),
+                    )
+                }
+            }
+            super::native_server::PlayerRead::Guest(g) => Some(g.warden),
+        }
+    }
+    /// The player's `WardenSpawnTracker.cooldownTicks`: the ticks left
+    /// during which sculk shriekers they set off, or set off near them,
+    /// don't warn. `Some(0)` when no cooldown is running.
+    pub(super) fn player_warden_warning_cooldown(&self, player: PlayerRef) -> Option<u32> {
+        self.player_warden_tracker(player)
+            .map(|tracker| u32::try_from(tracker.cooldown_ticks).unwrap_or(0))
+    }
+    /// The player's `WardenSpawnTracker.warningLevel`: how close they are
+    /// to a warden spawn, as stored.
+    pub(super) fn player_warden_warning_level(&self, player: PlayerRef) -> Option<i32> {
+        self.player_warden_tracker(player)
+            .map(|tracker| tracker.warning_level)
     }
 }
 
@@ -220,74 +241,86 @@ mod tests {
     #[ignore = "daily"]
     fn the_warden_warning_cooldown_is_its_trackers_owners() {
         use horizon_client::sculk::WardenSpawnTracker;
-        let tracker = |warning_level: i32| {
-            Some(Tag::compound([(
-                "warden_spawn_tracker",
-                Tag::compound([
-                    ("ticks_since_last_warning", Tag::Int(0)),
-                    ("warning_level", Tag::Int(warning_level)),
-                    ("cooldown_ticks", Tag::Int(0)),
-                ]),
-            )]))
+        let level = |warning_level: i32| WardenSpawnTracker {
+            warning_level,
+            ..Default::default()
         };
-        let warns = |game: &mut super::super::Game<'_>| {
-            WardenSpawnTracker::try_warn(&mut [game.sculk.tracker], false)
+        let tracker = |game: &super::super::Game<'_>, conn: u32| {
+            let guests = &game.lan.as_ref().unwrap().hub.guests;
+            guests[guests.connection_index(conn).unwrap()].warden
         };
         super::super::native_guest_turn_tests::with_guests(|game| {
-            // Guest 12 owns the world: their data is the level's, and 13 has
-            // their own saved tracker (as `lan_guest_joined` loads them).
-            game.lan.as_mut().unwrap().owner = Some(super::super::lan::Owner {
-                uuid: 12,
-                saved: None,
-            });
-            game.level.player_extra = tracker(2);
+            // Each player's own saved tracker, as `playerdata::apply` loads it.
             game.lan.as_mut().unwrap().hub.guests.update_all(|guest| {
-                guest.saved = if guest.uuid == 12 {
-                    tracker(2)
-                } else {
-                    tracker(4)
-                };
+                guest.warden = level(if guest.uuid == 12 { 2 } else { 4 });
             });
             let (a, b) = (game.player(12).unwrap(), game.player(13).unwrap());
 
-            // Anyone else's write is refused and loads nothing, in or out of
-            // their turn; so is the owner's while another turn is in place.
-            assert!(!game.player_set_warden_warning_cooldown(b, 40));
-            game.as_guest(13, |game| {
-                assert!(!game.player_set_warden_warning_cooldown(b, 40));
-                assert!(!game.player_set_warden_warning_cooldown(a, 40));
-            })
-            .unwrap();
+            // Each player's saved warning level reads back as their own,
+            // with no cooldown running yet.
+            assert_eq!(game.player_warden_warning_level(a), Some(2));
+            assert_eq!(game.player_warden_warning_level(b), Some(4));
+            assert_eq!(game.player_warden_warning_cooldown(a), Some(0));
+            assert_eq!(game.player_warden_warning_cooldown(b), Some(0));
+
+            // A write reaches that player's tracker alone, out of their turn
+            // or inside another player's, and reads back from it alone.
+            assert!(game.player_set_warden_warning_cooldown(b, 40));
+            assert_eq!(tracker(game, 13).cooldown_ticks, 40);
+            assert_eq!(tracker(game, 12), level(2));
+            assert_eq!(game.player_warden_warning_cooldown(b), Some(40));
+            assert_eq!(game.player_warden_warning_cooldown(a), Some(0));
             game.as_guest(12, |game| {
+                assert!(game.player_set_warden_warning_cooldown(a, 5));
+                assert_eq!(game.sculk.tracker.cooldown_ticks, 5);
+                assert_eq!(game.player_warden_warning_cooldown(a), Some(5));
+                assert_eq!(game.player_warden_warning_level(a), Some(2));
+                assert!(game.player_set_warden_warning_cooldown(b, 30));
+                assert_eq!(game.sculk.tracker.cooldown_ticks, 5);
+                assert_eq!(game.player_warden_warning_cooldown(b), Some(30));
+                assert_eq!(game.player_warden_warning_level(b), Some(4));
+                // A's state is displaced while B's turn runs inside A's.
                 game.as_guest(13, |game| {
-                    assert!(!game.player_set_warden_warning_cooldown(a, 40));
+                    assert!(!game.player_set_warden_warning_cooldown(a, 1));
+                    assert_eq!(game.player_warden_warning_cooldown(a), None);
+                    assert_eq!(game.player_warden_warning_level(a), None);
                 })
                 .unwrap();
             })
             .unwrap();
             assert!(!game.player_set_warden_warning_cooldown(stale(a), 40));
+            assert_eq!(game.player_warden_warning_cooldown(stale(a)), None);
+            assert_eq!(game.player_warden_warning_level(stale(a)), None);
+            assert_eq!(game.player_warden_warning_cooldown(a), Some(5));
+            assert_eq!(game.player_warden_warning_level(a), Some(2));
+            let (a_now, b_now) = (tracker(game, 12), tracker(game, 13));
+            assert_eq!((a_now.warning_level, a_now.cooldown_ticks), (2, 5));
+            assert_eq!((b_now.warning_level, b_now.cooldown_ticks), (4, 30));
+            // The game's own tracker, a server's no one's, is left as it was.
             assert!(!game.sculk.tracker_loaded);
             assert_eq!(game.sculk.tracker, WardenSpawnTracker::default());
-            game.tick_sculk_entities();
-            assert_eq!(game.sculk.tracker.warning_level, 2);
-
-            // The owner's write keeps the shrieker from warning until it has
-            // run out, over the level's saved tracker.
-            game.sculk.tracker = WardenSpawnTracker::default();
-            game.sculk.tracker_loaded = false;
-            assert!(game.player_set_warden_warning_cooldown(a, 40));
-            for _ in 0..39 {
-                game.tick_sculk_entities();
-            }
-            assert_eq!(warns(game), None);
-            game.tick_sculk_entities();
-            assert_eq!(warns(game), Some(3));
-            // Also from the owner's own turn.
-            game.as_guest(12, |game| {
-                assert!(game.player_set_warden_warning_cooldown(a, 5));
-            })
-            .unwrap();
-            assert_eq!(game.sculk.tracker.cooldown_ticks, 5);
+        });
+        // An acting player whose tracker has not loaded yet reads from saved
+        // player data without loading it, and matches once loaded.
+        with_game(|game| {
+            crate::game::native_entity_refs::tests::bind_local_player(game, 20, 123);
+            let player = game.player(123).unwrap();
+            game.level.player_extra = Some(Tag::compound([(
+                "warden_spawn_tracker",
+                Tag::compound([
+                    ("ticks_since_last_warning", Tag::Int(0)),
+                    ("warning_level", Tag::Int(3)),
+                    ("cooldown_ticks", Tag::Int(37)),
+                ]),
+            )]));
+            assert!(!game.sculk.tracker_loaded);
+            assert_eq!(game.player_warden_warning_cooldown(player), Some(37));
+            assert_eq!(game.player_warden_warning_level(player), Some(3));
+            assert!(!game.sculk.tracker_loaded);
+            game.load_warden_tracker();
+            assert!(game.sculk.tracker_loaded);
+            assert_eq!(game.player_warden_warning_cooldown(player), Some(37));
+            assert_eq!(game.player_warden_warning_level(player), Some(3));
         });
     }
 }

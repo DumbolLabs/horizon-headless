@@ -9,6 +9,16 @@ use horizon_core::position::ChunkPos;
 use horizon_protocol::packets::configuration::ClientInformation;
 use std::sync::{Arc, atomic::AtomicI32, mpsc};
 
+fn say(game: &mut Game<'_>, command: &str) -> (bool, String) {
+    game.chat_capture = Some(Vec::new());
+    let ok = game.run_command(command);
+    let said = game.chat_capture.take().unwrap_or_default();
+    (
+        ok,
+        said.iter().map(horizon_client::text::Text::plain).collect(),
+    )
+}
+
 fn check(tag: &Tag, grace: i32, particles: bool, phase: &str, failures: &mut Vec<String>) {
     let expected = [
         (
@@ -54,7 +64,12 @@ fn actual_player_save_tracks_mutable_body_and_keeps_guest_context() {
         game.block_ticks
             .add_empty_chunk(ChunkPos::new(0, 0))
             .unwrap();
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 200.0, 8.5)).unwrap());
+        let mut owner = PlayerMotion::new(game.motion, Vec3::new(8.5, 200.0, 8.5)).unwrap();
+        // As `spawn_player` does: a body with a real entity id (0 is never resident), bound in
+        // the level, so the command paths (`/data get entity @s`) find it.
+        owner.entity_id = 1;
+        game.player = Some(owner);
+        game.bind_local_player_residency();
         game.build_registries();
         game.set_allow_commands(true);
         game.set_mode_id(1);
@@ -62,9 +77,16 @@ fn actual_player_save_tracks_mutable_body_and_keeps_guest_context() {
         assert!(game.run_command("tick freeze"));
         assert!(game.clock.frozen());
         let clock = game.world.game_time;
-        let tracker = (game.sculk.tracker, game.sculk.tracker_loaded);
         let mut failures = Vec::new();
         let initial = game.player_nbt().expect("actual owner getter");
+        // `ServerPlayer.addAdditionalSaveData` always stores the tracker (#16696): the owner's own
+        // getter loads it. From here on nothing (guest context, writer, store) may touch it.
+        assert!(
+            initial.get("warden_spawn_tracker").is_some(),
+            "the owner's getter stores its tracker"
+        );
+        assert!(game.sculk.tracker_loaded, "the owner's getter loaded its tracker");
+        let tracker = (game.sculk.tracker, game.sculk.tracker_loaded);
         assert_eq!(
             initial.get("UUID"),
             Some(&Tag::IntArray(owner_uuid.to_vec()))
@@ -89,6 +111,36 @@ fn actual_player_save_tracks_mutable_body_and_keeps_guest_context() {
             "actual saved writer",
             &mut failures,
         );
+        // The host's own sleep rides the same save projection.
+        game.sleeping = Some([8, 200, 8]);
+        assert_eq!(
+            game.player_nbt().unwrap().get("sleeping_pos"),
+            Some(&Tag::IntArray(vec![8, 200, 8]))
+        );
+        game.sleeping = None;
+        assert_eq!(game.player_nbt().unwrap().get("sleeping_pos"), None);
+        // LivingEntity.addAdditionalSaveData writes FallFlying from the
+        // live glide flag, so a gliding player reads 1b in `/data get`
+        // and `nbt=` selectors, and 0b again once the glide ends.
+        game.player.as_mut().unwrap().fall_flying = true;
+        assert_eq!(
+            game.player_nbt().unwrap().get("FallFlying"),
+            Some(&Tag::Byte(1))
+        );
+        // The same read through the command paths players use.
+        let (ok, said) = say(game, "data get entity @s FallFlying");
+        assert!(ok && said.ends_with(": 1b"), "gliding /data get: {said}");
+        assert!(game.run_command("execute if entity @s[nbt={FallFlying:1b}]"));
+        assert!(!game.run_command("execute if entity @s[nbt={FallFlying:0b}]"));
+        game.player.as_mut().unwrap().fall_flying = false;
+        assert_eq!(
+            game.player_nbt().unwrap().get("FallFlying"),
+            Some(&Tag::Byte(0))
+        );
+        let (ok, said) = say(game, "data get entity @s FallFlying");
+        assert!(ok && said.ends_with(": 0b"), "landed /data get: {said}");
+        assert!(game.run_command("execute if entity @s[nbt={FallFlying:0b}]"));
+        assert!(!game.run_command("execute if entity @s[nbt={FallFlying:1b}]"));
         assert_eq!(live.get("h157_marker"), Some(&Tag::String("owner".into())));
         {
             let body = game.player.as_mut().unwrap();
@@ -242,5 +294,25 @@ fn actual_player_save_tracks_mutable_body_and_keeps_guest_context() {
             failures.is_empty(),
             "actual saved-player projection failures: {failures:#?}"
         );
+    });
+}
+
+/// Entity.saveWithoutId: `putBoolean("OnGround", onGround())` writes the live flag, so a player
+/// standing reads 1b in `/data get` and in its save, and 0b in the air, whatever the world was
+/// loaded with (it used to keep the loaded value for good).
+#[test]
+#[ignore = "daily"]
+fn player_on_ground_is_saved_live() {
+    crate::game::native_entity_refs::tests::with_game(|game| {
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 200.0, 8.5)).unwrap());
+        game.level.on_ground = false;
+        game.player.as_mut().unwrap().ground.on_ground = true;
+        assert_eq!(game.player_nbt().unwrap().get("OnGround"), Some(&Tag::Byte(1)));
+        assert_eq!(game.level.player_tag().get("OnGround"), Some(&Tag::Byte(1)));
+        game.player.as_mut().unwrap().ground.on_ground = false;
+        assert_eq!(game.player_nbt().unwrap().get("OnGround"), Some(&Tag::Byte(0)));
     });
 }

@@ -285,3 +285,152 @@ fn an_allay_picks_up_wanted_item_in_reach_without_line_of_sight() {
     assert_eq!(allay::inventory(&game.mobs[i]).map(|s| s.count), Some(1));
     assert!(game.dropped.is_empty());
 }
+
+/// Taking its item back throws the pocket load from 0.3 below the allay's
+/// eyes toward its own position: zero velocity, default pickup delay
+/// (`BehaviorUtils.throwItem`).
+#[test]
+#[ignore = "daily"]
+fn taking_an_item_back_from_an_allay_throws_it_below_its_eyes() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    assert!(game.run_command(
+        "summon allay 4.5 101 8.5 {PersistenceRequired:1b,NoGravity:1b,UUID:[I;24726,0,0,5]}"
+    ));
+    let i = match game.target_with_uuid([24726, 0, 0, 5]) {
+        Some(super::commands::Target::Mob(id)) => {
+            game.mobs.iter().position(|m| m.id == id).unwrap()
+        }
+        other => panic!("{other:?}"),
+    };
+    let (at, eye_y) = (game.mobs[i].position, game.mobs[i].eye_y());
+    game.mobs[i]
+        .extra
+        .set_main_hand_stack(Some(ItemStack::new("minecraft:diamond", 1)));
+    game.mobs[i]
+        .extra
+        .allay
+        .as_mut()
+        .unwrap()
+        .add(ItemStack::new("minecraft:emerald", 1), 64);
+    game.hand = horizon_client::first_person::Hand::Main;
+    assert!(
+        game.interact_allay(i, None),
+        "the empty hand takes the item back"
+    );
+    let thrown = game
+        .dropped
+        .iter()
+        .find(|e| &*e.stack.item == "minecraft:emerald")
+        .expect("the pocket load is thrown into the level");
+    assert_eq!(
+        thrown.position,
+        horizon_core::geometry::Vec3::new(at.x, eye_y - f64::from(0.3f32), at.z),
+        "spawned 0.3 below the eyes"
+    );
+    assert_eq!(
+        thrown.velocity,
+        horizon_core::geometry::Vec3::ZERO,
+        "thrown toward its own position"
+    );
+    assert_eq!(thrown.pickup_delay, 10, "the default pickup delay");
+    // BehaviorUtils.throwItem sets the thrower: the allay itself, saved.
+    assert_eq!(thrown.thrower, Some([24726, 0, 0, 5]), "the allay threw it");
+    let saved = horizon_client::entity_nbt::item_entity_to_nbt(thrown, [0, 0, 0, 9], None);
+    assert_eq!(
+        saved.get("Thrower"),
+        Some(&Tag::IntArray(vec![24726, 0, 0, 5])),
+        "saved as Thrower"
+    );
+}
+
+/// `AllayAi.getLikedPlayer` accepts only a survival or creative player.
+#[test]
+#[ignore = "daily"]
+fn the_liked_player_lookup_only_accepts_survival_and_creative() {
+    crate::game::native_guest_turn_tests::with_guests(|game| {
+        let uuid = horizon_client::lan::playerdata::uuid_ints(12);
+        let gi = game.guest_index(12).unwrap();
+        for (mode, accepted) in [(0, true), (1, true), (2, false), (3, false)] {
+            game.lan.as_mut().unwrap().hub.guests.update(gi, |guest| {
+                guest.loaded = true;
+                guest.game_mode = mode;
+            });
+            assert_eq!(
+                game.player_by_uuid(uuid).is_some(),
+                accepted,
+                "game mode {mode}"
+            );
+        }
+    });
+}
+
+/// `Mob.aiStep` pickup reach (#20559): an allay's reach is its box grown by
+/// (1, 1, 1), so a matching drop whose box overlaps that grown box is taken
+/// with no AI even when its centre point lies outside it, one past the grow
+/// is left, and one whose box top reaches the grow from below is taken.
+#[test]
+#[ignore = "daily"]
+fn an_allay_takes_a_drop_by_its_box_within_one_grown_reach() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let held_allay = |game: &mut Game<'_>, tail: i32, at: &str| {
+        assert!(game.run_command(&format!(
+            "summon allay {at} {{NoAI:1b,PersistenceRequired:1b,NoGravity:1b,UUID:[I;24726,0,0,{tail}]}}"
+        )));
+        let i = match game.target_with_uuid([24726, 0, 0, tail]) {
+            Some(super::commands::Target::Mob(id)) => {
+                game.mobs.iter().position(|m| m.id == id).unwrap()
+            }
+            other => panic!("{other:?}"),
+        };
+        game.mobs[i]
+            .extra
+            .set_main_hand_stack(Some(ItemStack::new("minecraft:diamond", 1)));
+        game.creatures.ticked.insert(game.mobs[i].id);
+        i
+    };
+    let i = held_allay(&mut game, 6, "10.5 101 8.5");
+    // Past the grow: the drop's box (centre 1.45 away, box from 1.325) does
+    // not meet the grown box (edge at width/2 + 1 = 1.175 from the centre).
+    game.spawn_item(
+        ItemStack::new("minecraft:diamond", 1),
+        [11.95, 101.0, 8.5],
+        [0.0; 3],
+        0,
+    );
+    game.tick_allays();
+    assert_eq!(allay::inventory(&game.mobs[i]).map(|s| s.count), None);
+    assert_eq!(game.dropped.len(), 1);
+    game.dropped.clear();
+    // Centre 1.25 away: its point is outside the grown box, its box (from
+    // 1.125) overlaps it, so the allay takes it.
+    game.spawn_item(
+        ItemStack::new("minecraft:diamond", 1),
+        [11.75, 101.0, 8.5],
+        [0.0; 3],
+        0,
+    );
+    let reach = allay::pickup_reach(game.mobs[i].bounds());
+    let drop = &game.dropped[0];
+    assert!(!reach.contains(drop.position));
+    assert!(reach.intersects(drop.bounds()));
+    game.tick_allays();
+    assert_eq!(allay::inventory(&game.mobs[i]).map(|s| s.count), Some(1));
+    assert!(game.dropped.is_empty());
+    // The (1, 1, 1) grow reaches one block below the feet as well: a drop
+    // whose box top (feet - 0.95) crosses the grown box's bottom is taken.
+    let below = held_allay(&mut game, 7, "20.5 101 8.5");
+    game.spawn_item(
+        ItemStack::new("minecraft:diamond", 1),
+        [20.5, 99.8, 8.5],
+        [0.0; 3],
+        0,
+    );
+    game.tick_allays();
+    assert_eq!(
+        allay::inventory(&game.mobs[below]).map(|s| s.count),
+        Some(1)
+    );
+    assert!(game.dropped.is_empty());
+}

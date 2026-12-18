@@ -290,9 +290,9 @@ pub(super) fn analog_signal(world: &World, pos: Pos) -> Option<i32> {
 }
 
 impl Game<'_> {
-    /// `Player.canUseGameMasterBlocks`: creative with game master commands.
+    /// `Player.canUseGameMasterBlocks`: `abilities.instabuild` with game master commands.
     pub(super) fn can_use_game_master_blocks(&self) -> bool {
-        self.creative && self.ui.registries.permission >= 2
+        self.instabuild() && self.ui.registries.permission >= 2
     }
     /// `CommandBlock.useWithoutItem` on a server's client, which opens the
     /// screen itself (`Player.openCommandBlock`) while the server only
@@ -340,10 +340,13 @@ impl Game<'_> {
             return;
         };
         let (auto, powered) = (c.auto, c.powered);
-        let mode = self
+        let Some(mode) = self
             .block_state_at(pos)
-            .and_then(|s| Mode::of_block(&s.name));
-        if !was_auto && auto && !powered && mode.is_some_and(|m| m != Mode::Sequence) {
+            .and_then(|s| Mode::of_block(&s.name))
+        else {
+            return;
+        };
+        if command_block::automatic_first_tick(was_auto, auto, powered, mode) {
             self.schedule_command_block_tick(pos);
         }
     }
@@ -410,6 +413,15 @@ impl Game<'_> {
         if defaults && let Some(c) = command_block_mut(&mut self.world, pos) {
             c.track_output = feedback;
             c.auto = auto;
+        }
+        if !defaults {
+            // `updateCustomBlockEntityTag` loaded the carried data before the
+            // neighbour signal is taken: the fresh entity was not automatic, so
+            // carried automatic data takes the loaded-data first tick here,
+            // unless the carried `powered` flag or chain mode excludes it. An
+            // automatic block gets no rising-edge schedule below, so the two
+            // never stack.
+            self.command_block_loaded(pos, false);
         }
         let at = BlockPos::new(pos.0, pos.1, pos.2);
         let signal = self.with_level(|b, level, ticks| b.has_neighbor_signal(level, ticks, at));
@@ -541,25 +553,49 @@ impl Game<'_> {
             let Some(state) = self.block_state_at(pos) else {
                 return false;
             };
-            let source = Source {
-                entity: None,
-                pos: [
-                    f64::from(pos.0) + 0.5,
-                    f64::from(pos.1) + 0.5,
-                    f64::from(pos.2) + 0.5,
-                ],
-                rot: [facing_yaw(state), 0.0],
-                eyes: false,
-                silent: false,
-                store: None,
-                dimension: self.dim,
-                origin_dimension: self.dim,
-                origin_player: false,
-                level: None,
-                block: Some(pos),
-                cart: None,
+            // The mods' `command_block_command`: they may run the line themselves and answer.
+            let (run, replies) = self.command_block_command_answer([pos.0, pos.1, pos.2], &command);
+            for reply in replies {
+                self.command_block_output(pos, reply);
+            }
+            let successes = if run {
+                // `BaseCommandBlock.performCommand`: the source is created
+                // inside the guard, and `Name` is only `getName().getString()`.
+                let name = self
+                    .command_block(pos)
+                    .map(|c| Text::plain(&c.name()))
+                    .unwrap_or_default();
+                // The stack's names provider is the constant `getName()` from
+                // when it is created, so capture it with the source: the
+                // command may destroy or rename this block before it acts.
+                let block_name = self
+                    .command_block(pos)
+                    .map(|c| super::commands::execute::capture_block_name(c.name()));
+                Self::executing_command_block(name, &command, || {
+                    let source = Source {
+                        entity: None,
+                        pos: [
+                            f64::from(pos.0) + 0.5,
+                            f64::from(pos.1) + 0.5,
+                            f64::from(pos.2) + 0.5,
+                        ],
+                        rot: [facing_yaw(state), 0.0],
+                        eyes: false,
+                        silent: false,
+                        store: None,
+                        dimension: self.dim,
+                        origin_dimension: self.dim,
+                        origin_player: false,
+                        level: None,
+                        block: Some(pos),
+                        cart: None,
+                        block_name,
+                    };
+                    self.run_as_game_master(&command, source)
+                })
+            } else {
+                0
             };
-            let successes = self.run_as_game_master(&command, source);
             if let Some(c) = command_block_mut(&mut self.world, pos) {
                 c.success_count = successes;
             }
@@ -572,6 +608,32 @@ impl Game<'_> {
             };
         }
         true
+    }
+    /// `BaseCommandBlock.performCommand`'s guard: a command that throws is
+    /// rethrown as a `ReportedException` whose report is titled "Executing
+    /// command block" and carries the block's `Command` and `Name` details
+    /// (`CrashReport.forThrowable`). Horizon's crash flow is its panic hook,
+    /// which snapshots the report details when the panic begins — before
+    /// any `catch_unwind` here can run — so the two details are set before
+    /// the command runs and cleared when it returns normally; on a throw
+    /// they stay for the report the hook already wrote, and the panic
+    /// resumes unchanged. A command that merely fails returns its result
+    /// with no details left behind.
+    pub(super) fn executing_command_block<T>(
+        name: String,
+        command: &str,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        horizon_client::crash::set_detail("Command", command.to_owned());
+        horizon_client::crash::set_detail("Name", name);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+            Ok(done) => {
+                horizon_client::crash::clear_detail("Command");
+                horizon_client::crash::clear_detail("Name");
+                done
+            }
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
     /// `Commands.performPrefixedCommand` for a `BaseCommandBlock`: `command`
     /// from `source` at game master level, and how many of its results
@@ -595,12 +657,32 @@ impl Game<'_> {
         {
             let time = chrono::Local::now().format("[%H:%M:%S] ").to_string();
             c.last_output = Some(Text::literal(time).append(message));
+            // BaseCommandBlock.sendSystemMessage: onUpdated after stamping,
+            // so LAN guests see the new output live.
+            self.mark_block_entity_updated(pos);
+            // Keep an open edit screen for this block (never a minecart's,
+            // as in `command_block_data_arrived`) showing the new output.
+            if self
+                .command_block_screen
+                .as_ref()
+                .is_some_and(|s| s.cart.is_none() && s.pos == pos)
+                && let Some(block) = self.command_block(pos).cloned()
+                && let Some(screen) = self.command_block_screen.as_mut()
+            {
+                screen.show_previous(&block);
+            }
         }
     }
     /// `CommandSourceStack.sendSuccess` from a command block: its output when
     /// `send_command_feedback`, and `broadcastToAdmins` when `broadcast` and
     /// `command_block_output`.
-    pub(super) fn command_block_success(&mut self, pos: Pos, message: Text, broadcast: bool) {
+    pub(super) fn command_block_success(
+        &mut self,
+        pos: Pos,
+        message: Text,
+        broadcast: bool,
+        entity_name: Option<Text>,
+    ) {
         let Some(name) = self
             .command_block(pos)
             .filter(|c| c.track_output)
@@ -616,13 +698,12 @@ impl Game<'_> {
             self.command_block_output(pos, message.clone());
         }
         if broadcast
-            && feedback
             && self
                 .ui
                 .rules
                 .bool_at(horizon_client::gamerules::vanilla::COMMAND_BLOCK_OUTPUT)
         {
-            self.broadcast_source_to_admins(name, message);
+            self.broadcast_source_to_admins(entity_name.unwrap_or(name), message);
         }
     }
 
@@ -660,6 +741,7 @@ impl Game<'_> {
         previous.message = super::screen_info::tr("advMode.previousOutput", &[]);
         previous.max_length = 32500;
         previous.text_color = UNEDITABLE;
+        previous.editable = false;
         previous.focused = false;
         let mut screen = CommandBlockScreen {
             pos,
@@ -683,6 +765,7 @@ impl Game<'_> {
         self.capture(true);
     }
     pub(super) fn draw_command_block(&mut self, batch: &mut HudBatch) {
+        let cursor = self.cursor.pixel();
         let Some(s) = self.command_block_screen.as_ref() else {
             self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
             self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
@@ -737,7 +820,8 @@ impl Game<'_> {
             // 75 + 5 * 9 + 1 + getPreviousY() - 135, then the label's 4.
             let y = 125.0 + previous_y(s.cart.is_some()) - 135.0;
             batch.text_styled(atlas, &label, mid - 149.0, y, grey, true);
-            s.previous.draw(batch, atlas, None);
+            let hovered = s.previous.hovered_at(cursor);
+            s.previous.draw_hovered(batch, atlas, None, hovered);
         }
         let s = self.command_block_screen.as_ref().unwrap();
         let fallback;
@@ -749,7 +833,7 @@ impl Game<'_> {
             }
         };
         for &(b, x, y, bw) in buttons {
-            let hover = ui::hovered(self.cursor, x, y, bw, 20.0);
+            let hover = ui::hovered(cursor, x, y, bw, 20.0);
             let action = match b {
                 Button::Done => Some(horizon_client::widgets::Action::Done),
                 Button::Cancel => Some(horizon_client::widgets::Action::Cancel),
@@ -774,7 +858,7 @@ impl Game<'_> {
         // The command box, then its suggestions over the widgets: the build
         // made it at this size.
         let m = Measure(&atlas.font);
-        let mouse = (self.cursor.0.floor() as i32, self.cursor.1.floor() as i32);
+        let mouse = self.cursor.pixel_i32();
         let blink = s.opened.elapsed().as_millis() as u64;
         // The command box is added first.
         let mark = horizon_client::widgets::narratables_mark();
@@ -787,7 +871,10 @@ impl Game<'_> {
     }
     /// The wheel over the suggestion list (`CommandSuggestions.mouseScrolled`).
     pub(super) fn command_block_scroll(&mut self, amount: f32) {
-        let mouse = (self.cursor.0.floor() as i32, self.cursor.1.floor() as i32);
+        let mouse = (
+            self.cursor.input().0.floor() as i32,
+            self.cursor.input().1.floor() as i32,
+        );
         if let Some(s) = self.command_block_screen.as_mut() {
             s.command.scroll(mouse, f64::from(amount));
         }
@@ -825,7 +912,7 @@ impl Game<'_> {
                 dispatcher: super::chat::chat_tree(&self.remote),
                 registries: &self.ui.registries,
             };
-            let (x, y) = (f64::from(self.cursor.0), f64::from(self.cursor.1));
+            let (x, y) = (self.cursor.position.0, self.cursor.position.1);
             if s.command.click(&m, &c, x, y) {
                 self.command_block_screen = Some(s);
                 return;
@@ -846,7 +933,7 @@ impl Game<'_> {
         };
         let hit = buttons
             .iter()
-            .find(|(_, x, y, bw)| ui::hovered(self.cursor, *x, *y, *bw, 20.0))
+            .find(|(_, x, y, bw)| ui::hovered(self.cursor.input(), *x, *y, *bw, 20.0))
             .map(|b| b.0);
         if hit.is_some() {
             self.audio.play_button_click();
@@ -994,7 +1081,7 @@ impl Game<'_> {
         let Some(g) = self.lan.as_ref().and_then(|host| host.hub.guest(conn)) else {
             return;
         };
-        let allowed = g.creative() && g.permission >= 2;
+        let allowed = g.abilities.instabuild && g.permission >= 2;
         let edit = CommandBlockEdit {
             pos: (p.pos[0], p.pos[1], p.pos[2]),
             command: p.command,
@@ -1022,7 +1109,7 @@ impl Game<'_> {
         if !host
             .hub
             .guest(conn)
-            .is_some_and(|g| g.creative() && g.permission >= 2)
+            .is_some_and(|g| g.abilities.instabuild && g.permission >= 2)
         {
             return;
         }
@@ -1102,27 +1189,30 @@ impl Game<'_> {
         // CommandBlockEntity.setAutomatic, then onModeSwitch.
         let (was_auto, powered) = (c.auto, c.powered);
         c.auto = s.auto;
-        if !was_auto && s.auto && !powered && s.mode != Mode::Sequence {
+        if command_block::automatic_first_tick(was_auto, s.auto, powered, s.mode) {
             self.schedule_command_block_tick(pos);
         }
         if old_mode != s.mode && s.mode == Mode::Auto && (powered || s.auto) {
             self.schedule_command_block_tick(pos);
         }
+        let enabled = self
+            .ui
+            .rules
+            .bool_at(horizon_client::gamerules::vanilla::COMMAND_BLOCKS_WORK);
         if !command.is_empty() {
-            let key = if self
-                .ui
-                .rules
-                .bool_at(horizon_client::gamerules::vanilla::COMMAND_BLOCKS_WORK)
-            {
+            let key = if enabled {
                 "advMode.setCommand.success"
             } else {
                 "advMode.setCommand.disabled"
             };
             self.system_message(Text::translate(key, &[Text::literal(command)]));
         }
-        // `BaseCommandBlock.onUpdated`: the edited block entity is saved and
-        // its clients (and comparators) see the new command.
-        self.mark_block_entity_updated(pos);
+        // `BaseCommandBlock.onUpdated` (only when command blocks are enabled):
+        // the edited block entity is saved and its clients (and comparators)
+        // see the new command.
+        if enabled {
+            self.mark_block_entity_updated(pos);
+        }
     }
 }
 
@@ -1272,6 +1362,210 @@ mod tests {
                     conditional.to_string()
                 );
             }
+        });
+    }
+
+    /// `BaseCommandBlock.performCommand`: a command that throws reaches the
+    /// written crash report with `Command` and `Name` (only
+    /// `getName().getString()`) — the panic hook snapshots details when the
+    /// panic begins, so they must be set before the command runs — and the
+    /// throw resumes; a command that merely returns keeps its result and
+    /// clears both details.
+    #[test]
+    fn a_throwing_command_writes_its_name_and_command_to_the_crash_report() {
+        // The detail list is the crash backend's; entering a mod scope is
+        // what installs it outside a running game.
+        let _runtime =
+            mod_platform::content::crash::enter_native_mod(mod_api::content::crash::ModCall {
+                id: "command-block-test",
+                hook: "test",
+                part: None,
+            });
+        horizon_client::crash::clear_detail("Command");
+        horizon_client::crash::clear_detail("Name");
+        let successes = Game::executing_command_block("fine".to_owned(), "say fine", || 3);
+        assert_eq!(successes, 3);
+        let details = mod_platform::content::crash::details();
+        assert!(
+            !details.iter().any(|(k, _)| *k == "Command" || *k == "Name"),
+            "an ordinary result leaves no crash details: {details:?}"
+        );
+        // The installed panic hook, on a server thread, writing its report
+        // to a scratch home: the file the game would deliver.
+        static HOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _hook = HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().to_path_buf();
+        let previous = std::panic::take_hook();
+        horizon_client::crash::install(home.clone(), "client");
+        let joined = std::thread::Builder::new()
+            .name(horizon_client::crash::INTEGRATED_SERVER_THREAD.into())
+            .spawn(|| {
+                let _runtime = mod_platform::content::crash::enter_native_mod(
+                    mod_api::content::crash::ModCall {
+                        id: "command-block-test",
+                        hook: "test",
+                        part: None,
+                    },
+                );
+                Game::executing_command_block("@".to_owned(), "say boom", || {
+                    panic!("command exploded")
+                })
+            })
+            .unwrap()
+            .join();
+        std::panic::set_hook(previous);
+        assert!(joined.is_err(), "the throw resumes out of the guard");
+        horizon_client::crash::clear_detail("Command");
+        horizon_client::crash::clear_detail("Name");
+        let reports: Vec<_> = std::fs::read_dir(home.join("crash-reports"))
+            .unwrap()
+            .map(|p| p.unwrap().path())
+            .collect();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        let text = std::fs::read_to_string(&reports[0]).unwrap();
+        assert!(text.contains("command exploded"), "{text}");
+        assert!(text.contains("\tCommand: say boom"), "{text}");
+        assert!(text.contains("\tName: @"), "{text}");
+    }
+
+    /// `BaseCommandBlock.sendSystemMessage` stamps the output and calls
+    /// `onUpdated`: with output tracking on, the block enters the update
+    /// log LAN guests are sent; with it off, nothing is stamped or sent.
+    #[test]
+    #[ignore = "daily"]
+    fn command_block_output_marks_the_block_updated_for_guests() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            let state = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:command_block")
+                .unwrap();
+            let place = |game: &mut Game<'_>, pos: Pos, track_output: bool| {
+                game.world.set(pos.0, pos.1, pos.2, state).unwrap();
+                let command = CommandBlock {
+                    track_output,
+                    ..Default::default()
+                };
+                game.world
+                    .block_entities
+                    .insert(pos, BlockEntity::CommandBlock(Box::new(command)));
+            };
+            place(game, (1, 64, 1), true);
+            place(game, (2, 64, 1), false);
+            game.world.block_log = Some(Vec::new());
+            game.command_block_output((1, 64, 1), Text::literal("hello"));
+            game.command_block_output((2, 64, 1), Text::literal("ignored"));
+            let log = game.world.block_log.clone().unwrap();
+            assert_eq!(log, [(1, 64, 1)], "only the tracked block is sent");
+            let stamped = game.command_block((1, 64, 1)).unwrap();
+            assert!(
+                stamped.last_output_string().contains("hello"),
+                "the tracked block keeps its stamped output"
+            );
+            assert!(
+                game.command_block((2, 64, 1))
+                    .unwrap()
+                    .last_output
+                    .is_none(),
+                "the untracked block stamps nothing"
+            );
+        });
+    }
+
+    /// Placing a block whose item carried automatic data takes the loaded-data
+    /// path: an unpowered, non-chain automatic block schedules its first tick
+    /// before the neighbour signal is taken (a signal beside it schedules no
+    /// second tick), while a chain block and a carried-powered block stay
+    /// unscheduled. The scheduled tick then runs the command.
+    #[test]
+    #[ignore = "daily"]
+    fn a_placed_automatic_block_carrying_data_runs_on_the_next_tick() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            let place = |game: &mut Game<'_>, pos: Pos, block: &str, auto: bool, powered: bool| {
+                let state = game.pack.assets.registry.default_state(block).unwrap();
+                game.world.set(pos.0, pos.1, pos.2, state).unwrap();
+                let mut command = CommandBlock::default();
+                command.set_command("say placed");
+                command.auto = auto;
+                command.powered = powered;
+                game.world
+                    .block_entities
+                    .insert(pos, BlockEntity::CommandBlock(Box::new(command)));
+                game.command_block_placed(pos, false);
+            };
+            let pending = |game: &Game<'_>, pos: Pos| {
+                let state = game.world.block(pos.0, pos.1, pos.2);
+                let kind = horizon_core::ticks::TickTypeId(u32::from(
+                    game.res.behaviours().block(state).0,
+                ));
+                game.block_ticks
+                    .blocks
+                    .has_scheduled(BlockPos::new(pos.0, pos.1, pos.2), kind)
+            };
+            let auto_pos = (1, 64, 1);
+            let chain_pos = (3, 64, 1);
+            let powered_pos = (5, 64, 1);
+            let signalled_pos = (8, 64, 1);
+            place(game, auto_pos, "minecraft:command_block", true, false);
+            place(
+                game,
+                chain_pos,
+                "minecraft:chain_command_block",
+                true,
+                false,
+            );
+            place(game, powered_pos, "minecraft:command_block", true, true);
+            let redstone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:redstone_block")
+                .unwrap();
+            game.world.set(9, 64, 1, redstone).unwrap();
+            place(game, signalled_pos, "minecraft:command_block", true, false);
+            assert!(
+                pending(game, auto_pos),
+                "carried automatic data schedules a first tick"
+            );
+            assert!(!pending(game, chain_pos), "chain blocks stay unscheduled");
+            assert!(
+                !pending(game, powered_pos),
+                "carried-powered blocks stay unscheduled"
+            );
+            assert!(
+                pending(game, signalled_pos),
+                "an automatic block beside a signal still ticks"
+            );
+            let at_signalled = BlockPos::new(signalled_pos.0, signalled_pos.1, signalled_pos.2);
+            assert_eq!(
+                game.block_ticks
+                    .blocks
+                    .all_queued()
+                    .filter(|tick| tick.pos == at_signalled)
+                    .count(),
+                1,
+                "the rising signal does not double-schedule an automatic block"
+            );
+            // The tick placement scheduled runs the command on the next tick.
+            game.world.game_time += 1;
+            game.command_block_tick(BlockPos::new(auto_pos.0, auto_pos.1, auto_pos.2));
+            game.command_block_tick(at_signalled);
+            assert_eq!(game.command_block(auto_pos).unwrap().success_count, 1);
+            assert_eq!(game.command_block(signalled_pos).unwrap().success_count, 1);
+            assert_eq!(game.command_block(chain_pos).unwrap().success_count, 0);
+            assert_eq!(game.command_block(powered_pos).unwrap().success_count, 0);
         });
     }
 

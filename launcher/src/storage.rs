@@ -141,6 +141,9 @@ pub struct Storage {
     root: PathBuf,
     lease: Cache,
     directory: Dir,
+    /// The Cargo home a build folder on FAT32 or exFAT keeps outside it
+    /// (`rust_toolchain::moved_cargo_home`, #16702), listed in the Rust compiler row.
+    moved_cargo: Option<PathBuf>,
 }
 
 impl Storage {
@@ -157,6 +160,7 @@ impl Storage {
             root: root.canonicalize()?,
             directory,
             lease,
+            moved_cargo: crate::rust_toolchain::moved_cargo_home(),
         };
         storage.validate_root()?;
         Ok(storage)
@@ -488,7 +492,10 @@ impl crate::backend::Settings {
     /// save leaves the permission as it was, with Turn off still there to try again.
     pub fn revoke_native_mods(&mut self) -> Result<(), String> {
         let allowed = self.native_mods_allowed_at.take();
-        self.save()
-            .inspect_err(|_| self.native_mods_allowed_at = allowed)
+        let consents = std::mem::take(&mut self.native_mod_consents);
+        self.save().inspect_err(|_| {
+            self.native_mods_allowed_at = allowed;
+            self.native_mod_consents = consents;
+        })
     }
 }

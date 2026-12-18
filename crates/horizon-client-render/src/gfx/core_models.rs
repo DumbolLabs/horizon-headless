@@ -247,6 +247,7 @@ pub(crate) fn texture(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -497,7 +498,7 @@ pub(super) struct World {
 
 fn ordinary(layer: u32) -> bool {
     // Glows, OIT, enchantments and other special pipelines aren't equivalent to ENTITY_CUTOUT.
-    layer & !0xffff == 0 && matches!(layer & 65535, 0 | 1 | 5 | 16..=31)
+    layer & !(0xffff | super::BANNER_PATTERN) == 0 && matches!(layer & 65535, 0 | 1 | 5 | 16..=31)
 }
 
 impl World {

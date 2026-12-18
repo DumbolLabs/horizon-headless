@@ -66,6 +66,14 @@ impl Behaviours {
     pub(crate) fn in_set(&self, state: BlockStateId, set: &BlockSet) -> bool {
         set.contains(self.table.block(state))
     }
+    /// `BlockState.is(TagKey)` against the open world's block tags: the tags its data packs
+    /// merged over vanilla's once a world installed them (`set_live_features`), else vanilla's.
+    pub(crate) fn in_world_tag(&self, state: BlockStateId, tag: &str) -> bool {
+        match self.live_features() {
+            Some(features) => features.block_tag_contains(tag, self.table.name(state)),
+            None => self.tag(tag).is_some_and(|set| self.in_set(state, set)),
+        }
+    }
     pub(crate) fn is_block(&self, state: BlockStateId, block: BlockId) -> bool {
         self.table.is(state, block)
     }
@@ -199,17 +207,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         state: BlockStateId,
         pos: BlockPos,
     ) -> super::data::ShapeInfo {
-        if self.b.facts(state).shape >= 0 {
-            return self.b.shape_info(state);
-        }
-        match self.b.dynamic.get(&state) {
-            Some(support) => support
-                .collision_shape(&mut NoBlockEntities, [pos.x, pos.y, pos.z])
-                .ok()
-                .and_then(|shape| super::data::analyse_shape(&shape).ok())
-                .unwrap_or_default(),
-            None => super::data::ShapeInfo::default(),
-        }
+        self.signals().shape_info_at(state, pos)
     }
     /// `Block.canSupportRigidBlock(level, below)`.
     pub fn can_support_rigid_block(&self, pos: BlockPos) -> bool {
@@ -221,6 +219,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         self.signals().can_support_rigid_block_on(pos, state)
     }
     /// `Block.canSupportCenter(level, pos, direction)`.
+    #[cfg(test)]
     pub fn can_support_center(&self, pos: BlockPos, direction: Direction) -> bool {
         self.signals().can_support_center(pos, direction)
     }
@@ -281,6 +280,25 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
         if self.b.is_block(state, self.b.named.moving_piston)
             && let Some(piston) = self.moving_piston(pos)
         {
+            // A finished source supports like the block it is about to place,
+            // as the non-source case below: at progress 1.0 the extended
+            // progress is 0, so an extending head sits in its cell (its front
+            // plate face is full) and a retracting base is home as its
+            // retracted full cube.
+            if piston.source
+                && piston.progress >= 1.0
+                && ((!piston.extending
+                    && (self.b.is_block(piston.moved_state, self.b.named.piston)
+                        || self
+                            .b
+                            .is_block(piston.moved_state, self.b.named.sticky_piston)))
+                    || (piston.extending
+                        && self
+                            .b
+                            .is_block(piston.moved_state, self.b.named.piston_head)))
+            {
+                return piston.moved_state;
+            }
             // `PistonMovingBlockEntity.getCollisionShape`: only a piston base.
             if piston.source
                 && !piston.extending
@@ -437,6 +455,34 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
 }
 
 impl<L: LevelAccess + ?Sized> Signals<'_, L> {
+    /// Shape queries over `getCollisionShape(level, pos)`, including the
+    /// position-dependent shapes (bamboo, speleothems, shulker boxes).
+    pub(crate) fn shape_info_at(
+        &self,
+        state: BlockStateId,
+        pos: BlockPos,
+    ) -> super::data::ShapeInfo {
+        if self.b.facts(state).shape >= 0 {
+            return self.b.shape_info(state);
+        }
+        match self.b.dynamic.get(&state) {
+            Some(support) => support
+                .collision_shape(&mut NoBlockEntities, [pos.x, pos.y, pos.z])
+                .ok()
+                .and_then(|shape| super::data::analyse_shape(&shape).ok())
+                .unwrap_or_default(),
+            None => super::data::ShapeInfo::default(),
+        }
+    }
+    pub(crate) fn below_state(&self, pos: BlockPos) -> BlockStateId {
+        self.state(below(pos))
+    }
+    pub(crate) fn rel_state(&self, pos: BlockPos, direction: Direction) -> BlockStateId {
+        self.state(rel(pos, direction))
+    }
+    pub(crate) fn fluid_at(&self, pos: BlockPos) -> crate::fluid::FluidState {
+        self.b.fluid(self.state(pos))
+    }
     /// `Level.getRawBrightness(pos, darken)`.
     pub fn raw_brightness(&self, pos: BlockPos, darken: i32) -> i32 {
         super::raw_brightness(self.level, pos, darken)

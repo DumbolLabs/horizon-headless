@@ -56,7 +56,7 @@ impl Game<'_> {
                 Some(Team {
                     name: comp_text(&team.display_name),
                     color: team.color.as_deref().and_then(team_color_rgb),
-                    icon: members[pick].skin.clone(),
+                    icon_uuid: members[pick].uuid,
                     players: members,
                 })
             })
@@ -73,14 +73,26 @@ impl Game<'_> {
     pub(super) fn spectator_hotbar_key(&mut self, slot: i32) {
         let now = self.spectator_now();
         let menu = self.spectator_menu_if_needed();
-        let outcome = self.spectator_gui.on_hotbar_selected(slot, now, menu);
+        let live = Self::spectator_live_parts(
+            self.remote.as_ref(),
+            &self.skin_downloads,
+            &self.skin_slots,
+            &self.gui.atlas,
+        );
+        let outcome = self.spectator_gui.on_hotbar_selected(slot, now, menu, &live);
         self.spectator_outcome(outcome);
     }
     /// `key.spectatorHotbar`: opens the menu, or uses the selected item.
     pub(super) fn spectator_action_key(&mut self) {
         let now = self.spectator_now();
         let menu = self.spectator_menu_if_needed();
-        let outcome = self.spectator_gui.on_action_key(now, menu);
+        let live = Self::spectator_live_parts(
+            self.remote.as_ref(),
+            &self.skin_downloads,
+            &self.skin_slots,
+            &self.gui.atlas,
+        );
+        let outcome = self.spectator_gui.on_action_key(now, menu, &live);
         self.spectator_outcome(outcome);
     }
     /// The menu a press would open, built only when none is up.
@@ -90,7 +102,13 @@ impl Game<'_> {
     /// `MouseHandler.onScroll` in spectator mode with the menu up.
     pub(super) fn spectator_scroll(&mut self, wheel: i32) {
         let now = self.spectator_now();
-        self.spectator_gui.on_mouse_scrolled(wheel, now);
+        let live = Self::spectator_live_parts(
+            self.remote.as_ref(),
+            &self.skin_downloads,
+            &self.skin_slots,
+            &self.gui.atlas,
+        );
+        self.spectator_gui.on_mouse_scrolled(wheel, now, &live);
     }
     /// `Hud.extractHotbar` for a spectator.
     pub(super) fn draw_spectator_hotbar(&mut self, batch: &mut HudBatch) {
@@ -100,21 +118,34 @@ impl Game<'_> {
             .map(|n| keybinds::display_name(self.settings.keys.get(&format!("key.hotbar.{n}"))))
             .collect();
         let font = &self.gui.atlas.font;
+        let live = Self::spectator_live_parts(
+            self.remote.as_ref(),
+            &self.skin_downloads,
+            &self.skin_slots,
+            &self.gui.atlas,
+        );
         let draws = self
             .spectator_gui
-            .hotbar(w, h, now, &|slot| labels[slot].clone(), font);
+            .hotbar(w, h, now, &|slot| labels[slot].clone(), font, &live);
         hud_layout::paint(batch, &self.gui.atlas, &draws);
     }
 
     /// `SpectatorGui.extractAction`: the prompt or selected name above the contextual bar.
     pub(super) fn draw_spectator_action(&self, batch: &mut HudBatch) {
         let (w, h) = (batch.width as i32, batch.height as i32);
+        let live = Self::spectator_live_parts(
+            self.remote.as_ref(),
+            &self.skin_downloads,
+            &self.skin_slots,
+            &self.gui.atlas,
+        );
         let draws = self.spectator_gui.action(
             w,
             h,
             self.spectator_now(),
             &self.gui.atlas.font,
             self.settings.text_background(0.0),
+            &live,
         );
         hud_layout::paint(batch, &self.gui.atlas, &draws);
     }
@@ -157,22 +188,26 @@ mod tests {
             game.mode = GameMode::Spectator;
             game.spectator_action_key();
             assert!(game.spectator_gui.is_menu_active());
-            with_mods(vec![ModEntry::new("layers", Box::new(Layers))].into(), || {
-                let mut frame = |hidden: &'static str| {
-                    *HIDDEN.lock().unwrap() = hidden;
-                    FIRED.lock().unwrap().clear();
-                    game.hud_layers([320, 240]).vertices.len()
-                };
-                let shown = frame("");
-                let fired = FIRED.lock().unwrap().clone();
-                let at = |layer: &str| fired.iter().position(|fired| fired == layer);
-                let prompt = at("minecraft:spectator_tooltip").expect("the prompt's layer fired");
-                assert!(at("minecraft:contextual_info_bar").unwrap() < prompt);
-                assert!(prompt < at("minecraft:sleep_overlay").unwrap());
-                assert_eq!(at("minecraft:selected_item_name"), None);
-                assert_eq!(frame("minecraft:selected_item_name"), shown);
-                assert!(frame("minecraft:spectator_tooltip") < shown);
-            });
+            with_mods(
+                vec![ModEntry::new("layers", Box::new(Layers))].into(),
+                || {
+                    let mut frame = |hidden: &'static str| {
+                        *HIDDEN.lock().unwrap() = hidden;
+                        FIRED.lock().unwrap().clear();
+                        game.hud_layers([320, 240]).vertices.len()
+                    };
+                    let shown = frame("");
+                    let fired = FIRED.lock().unwrap().clone();
+                    let at = |layer: &str| fired.iter().position(|fired| fired == layer);
+                    let prompt =
+                        at("minecraft:spectator_tooltip").expect("the prompt's layer fired");
+                    assert!(at("minecraft:contextual_info_bar").unwrap() < prompt);
+                    assert!(prompt < at("minecraft:sleep_overlay").unwrap());
+                    assert_eq!(at("minecraft:selected_item_name"), None);
+                    assert_eq!(frame("minecraft:selected_item_name"), shown);
+                    assert!(frame("minecraft:spectator_tooltip") < shown);
+                },
+            );
         });
     }
 }

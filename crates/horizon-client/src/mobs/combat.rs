@@ -2,7 +2,7 @@
 //! is built from (`TamableAnimal.die` sends it to the owner).
 use super::{Damage, Mob, MobEvent, Species, Who, goals::Cx};
 use crate::blocks::Fluid;
-use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_core::random::RandomSource;
 
 /// `CombatEntry`: one hit, with where the mob was falling from when it landed.
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +61,23 @@ impl Tracker {
             self.entries.clear();
         }
     }
+}
+
+/// `Mob.doHurtTarget` with species overrides (`Creeper.doHurtTarget` returns `true` without
+/// hurting; `Warden.doHurtTarget` plays its impact animation/sound and sets sonic-boom cooldown
+/// before calling `Mob.doHurtTarget`). Returns `true` when the species override answered `true`
+/// immediately without emitting a hit event; otherwise the caller reads `combat.hit_landed` after
+/// dispatching `cx.events`.
+pub fn do_hurt_target_any(m: &mut Mob, who: Who, cx: &mut Cx) -> bool {
+    if m.species() == Species::Creeper {
+        return true;
+    }
+    if m.species() == Species::Warden {
+        super::warden::do_hurt_target(m, who, cx.w, cx.level, cx.events);
+        return false;
+    }
+    do_hurt_target(m, who, cx);
+    false
 }
 
 pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
@@ -127,28 +144,6 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
         Who::Player => None,
     };
     amount += super::gear::melee_bonus(m, target_species);
-    let burn = super::gear::fire_aspect(m);
-    if burn > 0 {
-        cx.events
-            .push(cx.w.route_player_event(MobEvent::Ignite(who, burn)));
-    }
-    // `Mob.doHurtTarget`: `causeExtraKnockback(target, getKnockback(...))`. `getKnockback` is the
-    // `attack_knockback` attribute plus the Knockback enchantment, halved; the push goes along the
-    // attacker's facing through `LivingEntity.knockback` (so the target's resistance applies), and
-    // slows the attacker.
-    let power = (m.attrs.attack_knockback as f32 + super::gear::knockback(m) as f32) / 2.0;
-    if power > 0.0 {
-        use horizon_core::geometry::trig::Mth;
-        cx.events.push(cx.w.route_player_event(MobEvent::Knockback {
-            target: who,
-            power: f64::from(power),
-            x: f64::from(m.yaw.to_radians().msin()),
-            z: f64::from(-m.yaw.to_radians().mcos()),
-            source,
-            apply_blocking: None,
-        }));
-        m.velocity = Vec3::new(m.velocity.x * 0.6, m.velocity.y, m.velocity.z * 0.6);
-    }
     // The effect picked above goes with the hit: it applies only when the
     // target takes damage (a shield-blocked hit gives none), for a mob as for
     // the player, since those `doHurtTarget`s take any `LivingEntity`.
@@ -167,13 +162,14 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
     match who {
         Who::Player => cx.events.push(cx.w.route_player_event(match effect {
             Some((effect, ticks, amplifier)) => MobEvent::AttackPlayerWithEffect {
+                attacker: m.id,
                 amount,
                 from,
                 effect,
                 ticks,
                 amplifier,
             },
-            None => MobEvent::AttackPlayer(amount, from),
+            None => MobEvent::AttackPlayer(amount, from, m.id),
         })),
         Who::Mob(id) => cx.events.push(match effect {
             Some((effect, ticks, amplifier)) => MobEvent::AttackMobWithEffect {
@@ -190,6 +186,36 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
                 source,
             },
         }),
+    }
+    // `Mob.doHurtTarget`, once `hurtServer` accepted the hit (`if (wasHurt)`):
+    // `causeExtraKnockback(target, getKnockback(...))`, then
+    // `EnchantmentHelper.doPostAttackEffects` (Fire Aspect's ignite). Both
+    // follow the attack event and run only if it hurt. `getKnockback` is the
+    // `attack_knockback` attribute plus the Knockback enchantment, halved; the
+    // push goes along the attacker's facing through `LivingEntity.knockback`
+    // (so the target's resistance applies), and slows the attacker.
+    let power = (m.attrs.attack_knockback as f32 + super::gear::knockback(m) as f32) / 2.0;
+    if power > 0.0 {
+        use horizon_core::geometry::trig::Mth;
+        cx.events
+            .push(cx.w.route_player_event(MobEvent::KnockbackIfHit {
+                attacker: m.id,
+                target: who,
+                power: f64::from(power),
+                x: f64::from(m.yaw.to_radians().msin()),
+                z: f64::from(-m.yaw.to_radians().mcos()),
+                source,
+            }));
+    }
+    let burn = super::gear::fire_aspect(m);
+    if burn > 0 {
+        cx.events
+            .push(cx.w.route_player_event(MobEvent::IgniteIfHit(who, burn)));
+    }
+    // Overrides that don't call super (sting, ram, etc.) don't set this.
+    // Creeper.doHurtTarget just returns true.
+    if m.species() != Species::Creeper {
+        cx.events.push(cx.w.set_last_hurt_mob(m.id, who, true));
     }
     // Mob.doHurtTarget ends with playAttackSound once the hit landed.
     if super::creaking::is_creaking(m) {
@@ -228,7 +254,7 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
         && m.random.next_float() < difficulty * 0.3
     {
         cx.events
-            .push(cx.w.route_player_event(MobEvent::ZombieIgnite(who, 2 * difficulty as i32)));
+            .push(cx.w.route_player_event(MobEvent::IgniteIfHit(who, 2 * difficulty as i32)));
     }
     let _ = Fluid::None;
 }
@@ -245,6 +271,8 @@ mod tests {
                 attacker,
                 from: None,
                 attacker_species: None,
+                direct: false,
+                direct_on_fire: false,
             },
             damage: 2.0,
             in_water: false,

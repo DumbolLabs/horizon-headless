@@ -4,11 +4,14 @@
 //! and a failing layer is dropped until a resource reload adds it again.
 use super::Game;
 use super::entity_type_rows::EntityTypeRows;
-use super::native_entity_layers::LayerRegistration;
-use horizon_client::{mesher::Vertex, mobs::Mob};
+use super::native_entity_layers::{LayerRegistration, StockLayerContext};
+use horizon_client::{
+    mesher::Vertex,
+    mobs::{Mob, Species},
+};
 use mod_api::{
-    BlockEntityDrawContext, EntityLayers, EntityRenderLayer, EntityRenderState, EntityRenderer,
-    LayerTarget, PlayerModel, PosedParts,
+    ArmorLayerPass, ArmorLayerSlot, BlockEntityDrawContext, EntityLayers, EntityRenderLayer,
+    EntityRenderState, EntityRenderer, Hand, LayerTarget, PlayerModel, PosedParts, StockLayer,
 };
 use std::{
     collections::BTreeMap,
@@ -24,6 +27,8 @@ fn rows() -> EntityTypeRows {
     EntityTypeRows::parse(
         br#"{"minecraft:oak_boat": {"width": 1.375},
              "minecraft:zombie": {"attributes": {}},
+             "minecraft:snow_golem": {"attributes": {}},
+             "minecraft:cow": {"attributes": {}},
              "minecraft:armor_stand": {"attributes": {}},
              "minecraft:ender_dragon": {"attributes": {}},
              "minecraft:player": {"attributes": {}},
@@ -31,15 +36,23 @@ fn rows() -> EntityTypeRows {
     )
 }
 
-/// The living types drawn as mobs, where layers run: not the armour stand or the ender dragon.
-fn routed(id: &str) -> bool {
-    ["minecraft:zombie", "ruby:golem"].contains(&id)
+/// The species of each living type drawn as a mob, where layers run: not the armour stand or the
+/// ender dragon.
+fn species_of(id: &str) -> Option<Species> {
+    match id {
+        "minecraft:zombie" | "ruby:golem" => Some(Species::Zombie),
+        "minecraft:snow_golem" => Some(Species::SnowGolem),
+        "minecraft:cow" => Some(Species::Cow),
+        _ => None,
+    }
 }
 
-/// Draws one stone quad a block wide, `height` blocks above the entity's feet; refuses its first
-/// `refuse` calls with an `Err`. `calls` counts the calls.
+/// Draws one stone quad a block wide, `height` blocks above the entity's feet (when `framed`,
+/// `height` blocks below the model's root, in vanilla's model frame, `draw.model_frame()`);
+/// refuses its first `refuse` calls with an `Err`. `calls` counts the calls.
 struct Raised {
     height: f32,
+    framed: bool,
     refuse: u32,
     calls: AtomicU32,
     /// The entity id of the last call.
@@ -52,7 +65,17 @@ impl Raised {
     fn refusing(height: f32, refuse: u32) -> Arc<Self> {
         Arc::new(Self {
             height,
+            framed: false,
             refuse,
+            calls: AtomicU32::new(0),
+            id: AtomicU32::new(u32::MAX),
+        })
+    }
+    fn framed(height: f32) -> Arc<Self> {
+        Arc::new(Self {
+            height,
+            framed: true,
+            refuse: 0,
             calls: AtomicU32::new(0),
             id: AtomicU32::new(u32::MAX),
         })
@@ -70,6 +93,9 @@ impl EntityRenderLayer for Raised {
     ) -> Result<(), String> {
         let call = self.calls.fetch_add(1, Ordering::Relaxed);
         self.id.store(entity.id, Ordering::Relaxed);
+        if self.framed && !draw.model_frame() {
+            return Err("no model frame in a layer".into());
+        }
         let (low, high) = (self.height, self.height + 1.0);
         let corners = [
             [0.0, high, 0.0],
@@ -101,13 +127,15 @@ fn the_event_tells_the_renderers_this_load_built() {
     }
     renderers.insert("ruby:golem".into(), Arc::new(Nothing));
     renderers.insert("nope:ghost".into(), Arc::new(Nothing));
-    let event = LayerRegistration::new(&rows, &renderers, &routed);
+    let event = LayerRegistration::new(&rows, &renderers, &species_of);
     assert_eq!(
         event.entity_types(),
         [
             "minecraft:armor_stand",
+            "minecraft:cow",
             "minecraft:ender_dragon",
             "minecraft:oak_boat",
+            "minecraft:snow_golem",
             "minecraft:zombie",
             "ruby:golem"
         ]
@@ -134,7 +162,7 @@ fn the_event_tells_the_renderers_this_load_built() {
 fn a_target_that_is_no_living_entity_type_is_refused_by_name() {
     let rows = rows();
     let renderers = BTreeMap::new();
-    let mut event = LayerRegistration::new(&rows, &renderers, &routed);
+    let mut event = LayerRegistration::new(&rows, &renderers, &species_of);
     let mut add = |target: &str| event.add(LayerTarget::Entity(target.into()), Raised::new(1.0));
     assert_eq!(
         add("minecraft:oak_boat"),
@@ -164,6 +192,131 @@ fn a_target_that_is_no_living_entity_type_is_refused_by_name() {
     );
 }
 
+#[test]
+fn hiding_stock_layers_validates_target_and_supported_layers() {
+    let rows = rows();
+    let mut renderers: BTreeMap<String, Arc<dyn EntityRenderer>> = BTreeMap::new();
+    struct Nothing;
+    impl EntityRenderer for Nothing {
+        fn submit(
+            &self,
+            _: &EntityRenderState,
+            _: &mut dyn BlockEntityDrawContext,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    renderers.insert("ruby:golem".into(), Arc::new(Nothing));
+    let mut event = LayerRegistration::new(&rows, &renderers, &species_of);
+
+    // Stock layer inspection.
+    let wide_layers = event.stock_layers(&LayerTarget::Player(PlayerModel::Wide));
+    assert!(wide_layers.contains(&StockLayer::Cape));
+    assert!(wide_layers.contains(&StockLayer::Wings));
+    assert!(wide_layers.contains(&StockLayer::Armor(
+        ArmorLayerSlot::Chest,
+        ArmorLayerPass::Base
+    )));
+    assert!(!wide_layers.contains(&StockLayer::SnowGolemHead));
+
+    assert_eq!(
+        event.stock_layers(&LayerTarget::Entity("minecraft:snow_golem".into())),
+        vec![StockLayer::SnowGolemHead]
+    );
+    assert!(
+        event
+            .stock_layers(&LayerTarget::Entity("minecraft:zombie".into()))
+            .contains(&StockLayer::HeldItem(Hand::Main))
+    );
+    assert!(
+        event
+            .stock_layers(&LayerTarget::Entity("minecraft:cow".into()))
+            .is_empty()
+    );
+    assert!(
+        event
+            .stock_layers(&LayerTarget::Entity("ruby:golem".into()))
+            .is_empty(),
+        "mod-replaced renderer has no stock layers"
+    );
+    assert!(
+        event
+            .stock_layers(&LayerTarget::Entity("minecraft:oak_boat".into()))
+            .is_empty()
+    );
+
+    // Valid hides, including duplicate hide as harmless.
+    assert_eq!(
+        event.hide(
+            LayerTarget::Player(PlayerModel::Wide),
+            StockLayer::Armor(ArmorLayerSlot::Chest, ArmorLayerPass::Base)
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        event.hide(
+            LayerTarget::Player(PlayerModel::Wide),
+            StockLayer::Armor(ArmorLayerSlot::Chest, ArmorLayerPass::Base)
+        ),
+        Ok(()),
+        "duplicate hide is harmless"
+    );
+    assert_eq!(
+        event.hide(
+            LayerTarget::Entity("minecraft:snow_golem".into()),
+            StockLayer::SnowGolemHead
+        ),
+        Ok(())
+    );
+
+    // Refusals by target and unsupported stock layer.
+    assert!(
+        event
+            .hide(
+                LayerTarget::Entity("ruby:golem".into()),
+                StockLayer::HeldItem(Hand::Main)
+            )
+            .unwrap_err()
+            .contains("a mod replaced its renderer")
+    );
+    assert!(
+        event
+            .hide(
+                LayerTarget::Entity("minecraft:snow_golem".into()),
+                StockLayer::Cape
+            )
+            .unwrap_err()
+            .contains("does not have that stock layer")
+    );
+    assert!(
+        event
+            .hide(
+                LayerTarget::Player(PlayerModel::Slim),
+                StockLayer::SnowGolemHead
+            )
+            .unwrap_err()
+            .contains("does not have that stock layer")
+    );
+    assert!(
+        event
+            .hide(
+                LayerTarget::Entity("minecraft:oak_boat".into()),
+                StockLayer::Cape
+            )
+            .unwrap_err()
+            .contains("minecraft:oak_boat")
+    );
+    assert!(
+        event
+            .hide(
+                LayerTarget::Entity("minecraft:player".into()),
+                StockLayer::Cape
+            )
+            .unwrap_err()
+            .contains("wide or slim")
+    );
+}
+
 /// The layers the scene's mods add on every load: the first mod `zombie` 100 blocks up, `wide`
 /// 300 up, `slim` 400 up and `pig` (refusing its first call) 500 up; the second mod `second`, on
 /// the zombie too, 200 up.
@@ -173,6 +326,8 @@ struct Scene {
     wide: Arc<Raised>,
     slim: Arc<Raised>,
     pig: Arc<Raised>,
+    /// On the skeleton, in vanilla's model frame: from the model's root down to a block below it.
+    framed: Arc<Raised>,
 }
 
 /// The camera, south of the entity and looking at it.
@@ -213,7 +368,17 @@ fn layer_frame(game: &Game<'_>, kind: &str, slim: bool) -> Vec<Vertex> {
     let mut out = Vec::new();
     let mob = mob(game, kind, slim);
     let layers = game.mod_layers(&mob);
-    game.mod_layer_geometry(&mob, None, None, layers, 1.0, CAMERA, LIGHT, &mut out);
+    game.mod_layer_geometry(
+        &mob,
+        None,
+        None,
+        layers,
+        StockLayerContext::none(),
+        1.0,
+        CAMERA,
+        LIGHT,
+        &mut out,
+    );
     out
 }
 
@@ -242,6 +407,7 @@ fn in_scene(test: &str, check: impl FnOnce(&mut Game<'_>, &Scene)) {
         wide: Raised::new(300.0),
         slim: Raised::new(400.0),
         pig: Raised::refusing(500.0, 1),
+        framed: Raised::framed(0.0),
     };
     /// A mod adding `layers` on every load.
     struct Layers(Vec<(LayerTarget, Arc<Raised>)>);
@@ -263,6 +429,7 @@ fn in_scene(test: &str, check: impl FnOnce(&mut Game<'_>, &Scene)) {
         (LayerTarget::Player(PlayerModel::Wide), scene.wide.clone()),
         (LayerTarget::Player(PlayerModel::Slim), scene.slim.clone()),
         (entity("minecraft:pig"), scene.pig.clone()),
+        (entity("minecraft:skeleton"), scene.framed.clone()),
     ]);
     let second = Layers(vec![(entity("minecraft:zombie"), scene.second.clone())]);
     let mods = vec![
@@ -378,6 +545,7 @@ fn this_windows_player_is_told_its_own_entity_id() {
                 Some(who),
                 None,
                 layers,
+                StockLayerContext::none(),
                 1.0,
                 CAMERA,
                 LIGHT,
@@ -396,6 +564,7 @@ fn this_windows_player_is_told_its_own_entity_id() {
                 Some(who),
                 None,
                 layers,
+                StockLayerContext::none(),
                 1.0,
                 CAMERA,
                 LIGHT,
@@ -422,6 +591,27 @@ fn a_failing_layer_is_dropped_until_a_resource_reload_adds_it_again() {
             super::model_baking_completed_tests::reload(game);
             assert_eq!(quads(&layer_frame(game, "minecraft:pig", false)), [500.0]);
             assert_eq!(scene.pig.calls(), 2, "the reload added it again");
+        },
+    );
+}
+
+/// A layer that asks for vanilla's model frame draws under the model's pose: +y down from the
+/// model's root, 1.501 blocks above the feet of a standing skeleton.
+#[test]
+#[ignore = "daily"]
+fn a_layer_in_the_model_frame_draws_from_the_models_root() {
+    in_scene(
+        "a_layer_in_the_model_frame_draws_from_the_models_root",
+        |game, scene| {
+            let out = layer_frame(game, "minecraft:skeleton", false);
+            assert_eq!(scene.framed.calls(), 1);
+            assert_eq!(out.len(), 4, "one quad");
+            let heights: Vec<f32> = out.iter().map(above).collect();
+            let (low, high) = heights
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(l, h), &y| (l.min(y), h.max(y)));
+            assert!((high - 1.501).abs() < 1.0e-3, "the root: {high}");
+            assert!((low - 0.501).abs() < 1.0e-3, "a block below it: {low}");
         },
     );
 }

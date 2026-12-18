@@ -77,6 +77,9 @@ pub struct VanillaTerrain {
     saved_checked: std::sync::Mutex<
         crate::fast_hash::FxHashMap<String, crate::fast_hash::FxHashMap<(i32, i32), i32>>,
     >,
+    /// Held by an exploration map's search from its skip check to the reference it adds: two regions that make a
+    /// map at once never point both at the same start (`getMaxReferences` is one).
+    map_search: std::sync::Mutex<()>,
     /// The world preset the terrain was generated with (`minecraft:normal`
     /// unless a saved world says otherwise); far decoration uses it too.
     preset: String,
@@ -89,6 +92,29 @@ pub struct VanillaTerrain {
     flat: bool,
     /// A mod's chunk generator with vanilla stages: its terrain is no noise to draw far away.
     mod_terrain: bool,
+    /// The last generator built for another seed by [`generate_scratch`](Self::generate_scratch),
+    /// so a command that asks chunk after chunk builds the pipeline once.
+    scratch_generator: std::sync::Mutex<Option<(i64, OverworldGenerator)>>,
+}
+
+/// One 16-high section of a chunk generated on the side by [`VanillaTerrain::generate_scratch`].
+pub struct ScratchSection {
+    /// The section's index: block y `section_y * 16` to `section_y * 16 + 15`.
+    pub section_y: i32,
+    /// The 4096 block states, index `(y << 8) | (z << 4) | x` inside the section.
+    pub blocks: Vec<horizon_world::registry::BlockStateId>,
+    /// The 64 biome cells (4x4x4 blocks), index `(y << 4) | (z << 2) | x` inside the section.
+    pub biomes: Vec<String>,
+}
+
+/// Why [`VanillaTerrain::generate_scratch`] built nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ScratchError {
+    /// A seed other than the level's was asked of a generator that cannot be built again from
+    /// its level (a superflat world, a mod's chunk generator).
+    SeedUnsupported,
+    /// The generator failed on a chunk of the ring, with its message.
+    Failed(String),
 }
 /// The far ring of a mod's terrain: none, as for the mod's terrain alone.
 struct NoFarGround;
@@ -271,9 +297,12 @@ impl VanillaTerrain {
         regions: Option<Arc<RegionLayout>>,
     ) -> crate::Result<Self> {
         let data: Arc<GeneratorData> = shared_resource_data(resources, overrides)?;
-        let generator = OverworldGenerator::for_world_with_settings(
-            data, seed, preset, dimension, structures, saved_stem, regions,
-        )?;
+        // Its decoration too, the first time a biome source asks for it.
+        let generator = crate::spans::startup::time("worldgen.generator", || {
+            OverworldGenerator::for_world_with_settings(
+                data, seed, preset, dimension, structures, saved_stem, regions,
+            )
+        })?;
         Self::assemble(resources, generator, seed, preset, dimension)
     }
     /// A superflat overworld with the structures its settings allow
@@ -321,11 +350,110 @@ impl VanillaTerrain {
     pub fn sea_level(&self) -> i32 {
         self.generator.sea_level()
     }
+    /// Whether this terrain was built by `FlatLevelSource` (`minecraft:flat`).
+    pub fn is_flat(&self) -> bool {
+        self.flat
+    }
     /// Whether the terrain is the noise's: not a superflat world's layers or a mod's chunk
     /// generator's terrain, whose `spawnOriginalMobs` places nothing and whose far ring is not
     /// the noise's.
     pub fn noise_ground(&self) -> bool {
         !self.flat && !self.mod_terrain
+    }
+    /// Whether a freshly generated chunk at `chunk` gets vanilla's creature packs
+    /// (`spawnOriginalMobs`): the noise terrain's always (the settings may still turn them off,
+    /// [`disable_mob_generation`](Self::disable_mob_generation)), a superflat world's never, and a
+    /// mod's chunk generator's as it asks per chunk (`ChunkGenerator.vanilla_mobs_at`; a chunk it
+    /// declines is vanilla's).
+    pub fn spawns_original_mobs_at(&self, chunk: ChunkPos) -> bool {
+        if self.flat {
+            return false;
+        }
+        self.generator.mod_mobs_at(chunk).unwrap_or(true)
+    }
+    /// Generate the chunk `chunk` as the level's generator makes a new one (terrain, then
+    /// decoration over its 3x3, which may spill into the ring but is not kept) and read it out as
+    /// sections, bottom to top, touching nothing else. `seed` builds the level's noise pipeline
+    /// again under another seed ([`OverworldGenerator::reseeded`]); None keeps the level's.
+    pub fn generate_scratch(
+        &self,
+        chunk: [i32; 2],
+        seed: Option<i64>,
+    ) -> Result<Vec<ScratchSection>, ScratchError> {
+        let generator = match seed.filter(|&seed| seed != self.seed) {
+            None => self.generator.clone(),
+            Some(seed) => {
+                let mut cached = self.scratch_generator.lock().unwrap();
+                match cached.as_ref() {
+                    Some((have, generator)) if *have == seed => generator.clone(),
+                    _ => {
+                        let generator = self
+                            .generator
+                            .reseeded(seed)
+                            .ok_or(ScratchError::SeedUnsupported)?
+                            .map_err(|e| ScratchError::Failed(e.to_string()))?;
+                        *cached = Some((seed, generator.clone()));
+                        generator
+                    }
+                }
+            }
+        };
+        let mut worker = generator.worker();
+        let [cx, cz] = chunk;
+        let mut ring = Vec::with_capacity(9);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let mut proto = worker
+                    .generate_proto(ChunkPos::new(cx + dx, cz + dz))
+                    .map_err(|e| ScratchError::Failed(e.to_string()))?;
+                // As generation does: the level's shape goes on the terrain before decoration
+                // reads it, and on the centre again over what decoration wrote.
+                if let Some(shaper) = generator.chunk_shaper() {
+                    proto.shape(&**shaper);
+                }
+                ring.push(proto);
+            }
+        }
+        let mut ring: [_; 9] = ring.try_into().unwrap_or_else(|_| unreachable!());
+        worker
+            .decorate(&mut ring)
+            .map_err(|e| ScratchError::Failed(e.to_string()))?;
+        if let Some(shaper) = generator.chunk_shaper() {
+            ring[4].shape(&**shaper);
+        }
+        let centre = &ring[4];
+        let (min_y, height) = (centre.terrain.min_y(), centre.terrain.height());
+        let (x0, z0) = (cx * 16, cz * 16);
+        Ok((0..height / 16)
+            .map(|section| {
+                let base = min_y + section * 16;
+                let mut blocks = Vec::with_capacity(4096);
+                for y in base..base + 16 {
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            blocks.push(centre.block(x0 + x, y, z0 + z));
+                        }
+                    }
+                }
+                let mut biomes = Vec::with_capacity(64);
+                for qy in 0..4 {
+                    for qz in 0..4 {
+                        for qx in 0..4 {
+                            biomes.push(
+                                centre
+                                    .biome_at(x0 + qx * 4, base + qy * 4, z0 + qz * 4)
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+                ScratchSection {
+                    section_y: base >> 4,
+                    blocks,
+                    biomes,
+                }
+            })
+            .collect())
     }
     /// `NoiseGeneratorSettings.disableMobGeneration`: whether the generator
     /// adds the creature packs of a freshly generated chunk. The End's preset
@@ -341,6 +469,7 @@ impl VanillaTerrain {
         preset: &str,
         dimension: &str,
     ) -> crate::Result<Self> {
+        let flat = generator.is_flat();
         let TerrainResources {
             data: _,
             dir,
@@ -422,14 +551,16 @@ impl VanillaTerrain {
             seed,
             referenced: Default::default(),
             saved_checked: Default::default(),
+            map_search: Default::default(),
             reference_file: Default::default(),
             saved_references: Default::default(),
             preset: preset.to_owned(),
             dimension: dimension.to_owned(),
             last_proto: std::sync::atomic::AtomicU64::new(0),
             created: std::time::Instant::now(),
-            flat: false,
+            flat,
             mod_terrain: false,
+            scratch_generator: Default::default(),
         })
     }
     /// The column the dimension's chunks hold (its build range's).
@@ -445,6 +576,10 @@ impl VanillaTerrain {
     /// Publish this world's builtin generation to future structure finalizations.
     pub fn set_mob_maps(&self, snapshot: &Arc<crate::neoforge_mob_maps::NeoForgeMobMaps>) {
         self.structure_mobs.set_mob_maps(snapshot);
+    }
+    /// Publish this world's variant registries to future structure finalizations.
+    pub fn set_spawn_registries(&self, registries: &Arc<crate::mobs::finalize::SpawnRegistries>) {
+        self.structure_mobs.set_spawn_registries(registries);
     }
     /// Reads what generated mobs are finalized with on a thread of its own
     /// (`StructureMobFinalizer::load_behind`).
@@ -594,6 +729,12 @@ impl VanillaTerrain {
         x: i32,
         z: i32,
     ) -> Vec<Arc<horizon_world::worldgen::structure::start::StructureStart>> {
+        // The cache the building path reads first, without the query lock
+        // or a worker checkout: spawning asks for the starts of the chunks
+        // around its players every attempt, and they are held already.
+        if let Some(cached) = self.cached_starts_at(x, z) {
+            return cached;
+        }
         let mut worker = self.query.lock().unwrap_or_else(|e| e.into_inner());
         let worker = worker.get_or_insert_with(|| self.generator.worker());
         worker.structure_starts(ChunkPos::new(x, z))
@@ -644,6 +785,11 @@ impl VanillaTerrain {
     pub fn density_debug_line(&self, feet: [i32; 3]) -> Option<String> {
         self.generator.debug_density_line(feet)
     }
+    /// `BiomeSource.addDebugInfo`: F3's `Biome builder` line at the feet,
+    /// for a multi-noise biome source; nothing for the others.
+    pub fn climate_debug_line(&self, feet: [i32; 3]) -> Option<String> {
+        self.generator.debug_climate_line(feet)
+    }
     /// `ChunkGenerator.findNearestMapStructure` for an exploration map: with
     /// `skip_known` (`skip_existing_chunks`) the nearest start no map pointed
     /// at yet, which then counts as pointed at (`StructureStart.addReference`,
@@ -658,6 +804,7 @@ impl VanillaTerrain {
         if !skip_known {
             return self.locate(names, from, radius);
         }
+        let _search = self.map_search.lock().unwrap_or_else(|e| e.into_inner());
         let saved = self
             .saved_references
             .lock()
@@ -796,12 +943,12 @@ impl VanillaTerrain {
     /// (at the latest a minute after the world opens) and in the idle
     /// class: on a laptop's few cores, sharing them with the first chunks,
     /// which don't need the rings, made those 3 s slower. An eye of ender
-    /// thrown later finds the rings ready, and a chunk or a query that
-    /// needs them first shares the remaining searches with this thread.
+    /// thrown later finds the rings ready. Chunks can resolve individual
+    /// searches in the meantime. Stop warming a world that has closed.
     pub fn search_rings_behind(self: &Arc<Self>) {
         const QUIET: u64 = 2_000;
         const LATEST: u64 = 60_000;
-        let terrain = Arc::downgrade(self);
+        let world = Arc::downgrade(self);
         let spawned = horizon_guest_stack::builder()
             .name("Ring search".into())
             .spawn(move || {
@@ -809,7 +956,7 @@ impl VanillaTerrain {
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(500));
                     // The world closed: nothing to search for.
-                    let Some(terrain) = terrain.upgrade() else {
+                    let Some(terrain) = world.upgrade() else {
                         return;
                     };
                     let now = terrain.elapsed_ms();
@@ -817,10 +964,11 @@ impl VanillaTerrain {
                         .last_proto
                         .load(std::sync::atomic::Ordering::Relaxed);
                     if now >= LATEST || (last > 0 && now - last >= QUIET) {
-                        let _ = terrain
-                            .generator
-                            .worker()
-                            .ring_positions("minecraft:strongholds");
+                        let mut worker = terrain.generator.worker();
+                        drop(terrain);
+                        let _ = worker.ring_positions_while("minecraft:strongholds", &|| {
+                            world.strong_count() != 0
+                        });
                         return;
                     }
                 }
@@ -927,6 +1075,7 @@ pub fn shared_data_with(
     }) {
         return Ok(data.clone());
     }
+    let _step = crate::spans::startup::step("worldgen.data");
     let started = std::time::Instant::now();
     let modified = biome_modifiers_over_packs(dir, overrides);
     let data = GeneratorData::load_with(dir, registry, modified.as_ref().unwrap_or(overrides))?;
@@ -968,6 +1117,9 @@ impl ChunkGenerator for VanillaTerrain {
     fn all_idle(&self) {
         self.generator.release_caches();
     }
+    fn forget_kept_starts(&self) {
+        self.generator.forget_structure_starts();
+    }
     fn lod_surface(
         &self,
         worker: &mut GeneratorWorker,
@@ -977,7 +1129,9 @@ impl ChunkGenerator for VanillaTerrain {
         if self.mod_terrain {
             return None;
         }
-        Some(self.client_surface(worker.surface_sample(x, z)?))
+        // A mod's shape is on the finished chunks, so it is on their surface too.
+        let sample = worker.surface_sample(x, z)?;
+        Some(self.client_surface(self.generator.shaped_surface(x, z, sample)?))
     }
     /// The structure starts a saved chunk references, as vanilla reads them
     /// with the chunk: read from the owning chunk's save (or regenerated for
@@ -999,10 +1153,17 @@ impl ChunkGenerator for VanillaTerrain {
             std::sync::atomic::Ordering::Relaxed,
         );
         match worker.generate_proto(ChunkPos::new(x, z)) {
-            Ok(chunk) => Box::new(VanillaProto::Ready(Box::new(ResidentProto {
-                terrain_chunk: chunk,
-                saved_biomes: None,
-            }))),
+            Ok(mut chunk) => {
+                // A mod's shape goes on the terrain before anything reads it (far terrain samples
+                // proto chunks) or decorates it; `finish` lays it again over what features wrote.
+                if let Some(shaper) = self.generator.chunk_shaper() {
+                    chunk.shape(&**shaper);
+                }
+                Box::new(VanillaProto::Ready(Box::new(ResidentProto {
+                    terrain_chunk: chunk,
+                    saved_biomes: None,
+                })))
+            }
             Err(e) => {
                 log::warn!("Horizon: generating chunk {x} {z} failed: {e}");
                 Box::new(VanillaProto::Failed(x, z))
@@ -1045,12 +1206,40 @@ impl ChunkGenerator for VanillaTerrain {
             chunk.terrain.min_y().max(snapshot.min_y()),
             (chunk.terrain.min_y() + chunk.terrain.height()).min(snapshot.max_y()),
         );
+        // The finished chunk was shaped in `finish`; what decoration wrote into it since (an ore
+        // vein reaching over) is shaped again, so it can't undo the shape: each column's runs,
+        // later ones over earlier ones. Only cells decoration changed are shaped: a cell it left
+        // as the snapshot has it (a block a player mined, say) stays as it is.
+        let mut shaped: Vec<Vec<(i32, i32, u32)>> = vec![Vec::new(); 256];
+        if let Some(shaper) = self.generator.chunk_shaper() {
+            let registry = chunk.data().registry();
+            shaper.shape(snapshot.x, snapshot.z, &mut |run| {
+                let (x, z) = (run.x - bx, run.z - bz);
+                let Some(state) = registry.default_state(run.block) else {
+                    return;
+                };
+                if (0..16).contains(&x) && (0..16).contains(&z) {
+                    let top = (i64::from(run.y) + i64::from(run.height)).min(i64::from(i32::MAX));
+                    shaped[(z * 16 + x) as usize].push((run.y, top as i32, state.0));
+                }
+            });
+        }
         let mut writes = Vec::new();
         for y in lo..hi {
             for z in 0..16 {
                 for x in 0..16 {
-                    let state = chunk.block(bx + x, y, bz + z).0;
-                    if state != snapshot.get(x, y, z) {
+                    let decorated = chunk.block(bx + x, y, bz + z).0;
+                    let was = snapshot.get(x, y, z);
+                    if decorated == was {
+                        continue;
+                    }
+                    let runs = &shaped[(z * 16 + x) as usize];
+                    let state = runs
+                        .iter()
+                        .rev()
+                        .find(|(bottom, top, _)| (*bottom..*top).contains(&y))
+                        .map_or(decorated, |run| run.2);
+                    if state != was {
                         writes.push(([bx + x, y, bz + z], state));
                     }
                 }
@@ -1119,6 +1308,14 @@ impl ChunkGenerator for VanillaTerrain {
     }
     fn is_decorated(&self, proto: &Proto) -> bool {
         matches!(proto.downcast_ref::<VanillaProto>(), Some(VanillaProto::Ready(c)) if c.is_decorated())
+    }
+    /// A chunk whose generation threw (`proto`): the streamer keeps the column
+    /// ungenerated and asks for it again rather than writing an empty one.
+    fn generated(&self, proto: &Proto) -> bool {
+        matches!(
+            proto.downcast_ref::<VanillaProto>(),
+            Some(VanillaProto::Ready(_))
+        )
     }
     fn proto_status(&self, proto: &Proto) -> Option<horizon_world::chunk_status::ChunkStatus> {
         let VanillaProto::Ready(chunk) = proto.downcast_ref::<VanillaProto>()? else {
@@ -1299,43 +1496,39 @@ impl ChunkGenerator for VanillaTerrain {
         let proto = proto.downcast::<VanillaProto>().expect("vanilla proto");
         let mut chunk = match *proto {
             VanillaProto::Ready(c) => c,
+            // Unreachable since failed proto chunks stopped reaching a finish
+            // job (`ChunkGenerator::generated`): the empty column this makes is
+            // what used to be saved for a chunk whose generation failed. Kept as
+            // the last resort of a generator bound to this method alone.
             VanillaProto::Failed(x, z) => return Chunk::with_layout(x, z, self.layout()),
         };
+        // A mod's shape goes on before the chunk is lit, saved or sent: nobody sees it without.
+        if let Some(shaper) = self.generator.chunk_shaper() {
+            chunk.shape(&**shaper);
+        }
         let mut out = chunk.column(self);
-        let (block_entities, pending_loot) = crate::structure_blocks::block_entities(&chunk);
-        out.block_entities = block_entities;
-        // The block entities Horizon does not model (decorated pots with their
-        // sherds and loot table) stay as placed, like a
-        // loaded chunk's.
-        let mut unmodelled: Vec<Tag> = chunk
-            .block_entities
-            .iter()
-            .filter(|(pos, _)| {
-                !out.block_entities
-                    .iter()
-                    .any(|(p, _)| *p == (pos[0], pos[1], pos[2]))
-            })
-            .filter_map(|(pos, nbt)| {
-                let id = crate::lan::chunks::block_entity_type(
-                    chunk.block_name(pos[0], pos[1], pos[2]),
-                )?;
-                let mut nbt = nbt.clone();
-                nbt.insert("id".into(), Tag::String(id.into()));
-                for (key, v) in ["x", "y", "z"].into_iter().zip(pos) {
-                    nbt.insert(key.into(), Tag::Int(*v));
-                }
-                Some(Tag::Compound(nbt))
-            })
-            .collect();
-        add_default_block_entities(&self.block_entity_types, &mut out, &mut unmodelled);
-        if !unmodelled.is_empty() || !pending_loot.is_empty() {
-            let mut extras = out
-                .saved
-                .take()
-                .map(Arc::unwrap_or_clone)
-                .unwrap_or_default();
-            extras.block_entities = unmodelled;
-            extras.pending_loot = pending_loot;
+        let had_saved = out.saved.is_some();
+        let mut extras = out
+            .saved
+            .take()
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default();
+        out.block_entities = crate::structure_blocks::promote(
+            &chunk.block_entities,
+            |x, y, z| chunk.block_name(x, y, z),
+            &mut out.block_names,
+            &mut extras,
+        );
+        add_default_block_entities(
+            &self.block_entity_types,
+            &mut out,
+            &mut extras.block_entities,
+        );
+        if had_saved
+            || !extras.block_entities.is_empty()
+            || !extras.block_entity_sources.is_empty()
+            || !extras.pending_loot.is_empty()
+        {
             out.saved = Some(Arc::new(extras));
         }
         let entities = std::mem::take(&mut chunk.entities);

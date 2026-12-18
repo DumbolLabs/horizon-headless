@@ -6,6 +6,7 @@
 //! signed and what it may do), install it with its checksum checked, turn Horizon mods on and
 //! off, and update or remove what was installed (`horizon_launcher::browser`). Imported modpacks
 //! are listed on its Modpacks tab.
+mod installed_cull;
 use super::line_edit::{self, Key, LineEdit};
 use super::*;
 use horizon_launcher::browser::{
@@ -55,7 +56,7 @@ pub(super) enum Event {
     /// A Java mod's check: its jar read, or why it couldn't be.
     Checked((SourceId, String), Result<Box<Check>, String>),
     /// What a Horizon registry project says before install: signed or not, what it may do.
-    About(HashMap<String, Vec<String>>),
+    About(u64, HashMap<String, Vec<String>>),
     /// Registry files taken down that the launcher turned off.
     TakenDown(Vec<String>),
     /// What the automatic updates did (`horizon::auto`).
@@ -136,6 +137,9 @@ pub(super) enum Checking {
 
 pub(super) enum InstallRequest {
     Browse(Box<Project>),
+    /// A companion package reached from its primary's page: installed as its
+    /// own kind, whatever tab is open.
+    Companion(Box<Project>),
     Palette(Box<Project>),
     Installed(SourceId, String),
 }
@@ -143,8 +147,20 @@ pub(super) enum InstallRequest {
 impl InstallRequest {
     pub(super) fn item(&self) -> (SourceId, &str) {
         match self {
-            Self::Browse(p) | Self::Palette(p) => (p.source, &p.id),
+            Self::Browse(p) | Self::Companion(p) | Self::Palette(p) => (p.source, &p.id),
             Self::Installed(source, id) => (*source, id),
+        }
+    }
+
+    pub(super) fn display_name(&self) -> &str {
+        match self {
+            Self::Browse(p) | Self::Companion(p) | Self::Palette(p)
+                if !p.title.trim().is_empty() =>
+            {
+                p.title.trim()
+            }
+            Self::Browse(p) | Self::Companion(p) | Self::Palette(p) => &p.id,
+            Self::Installed(_, id) => id,
         }
     }
 }
@@ -166,7 +182,12 @@ pub(super) struct Mods {
     results_list: cull::Cull,
     installed_list: cull::Cull,
     pub(super) report_list: cull::Cull,
+    pub(super) page: usize,
+    pub(super) total: Option<usize>,
     next_offset: Option<usize>,
+    /// True only while a fresh default search is scanning past empty pages;
+    /// cleared once results land or the user chooses an explicit page.
+    auto_scan: bool,
     error: Option<String>,
     /// The failed search's own words are shown under its plain message.
     pub(super) error_details: bool,
@@ -194,6 +215,12 @@ pub(super) struct Mods {
     pub(super) message: Option<Result<String, String>>,
     pub(super) updates: HashMap<(SourceId, String), String>,
     update_check: u64,
+    /// Generation of the latest background installed-list reload: results
+    /// of older reloads are dropped.
+    reload_gen: u64,
+    /// A reload was asked for while the home lock was busy: the next tick
+    /// runs it in the background instead of blocking the draw on it.
+    reload_pending: bool,
     confirm_remove: Option<String>,
     /// The project the glass look's detail card shows; the first result when none is.
     pub(super) picked: Option<String>,
@@ -239,9 +266,18 @@ impl Mods {
 
     /// The game folder installs go into: the selected instance's, once the page has read it.
     /// Reads what the browser installed in the game folder again, with the versions picked.
+    /// Callers that already hold `try_lock_home` on this thread may use this
+    /// directly (the load's lock is then re-entrant and cannot block);
+    /// everyone else goes through `Launcher::reload_installed_async`.
     pub(super) fn reload_installed(&mut self) {
         let home = self.home();
-        self.installed = installed::Installed::load(&home).entries;
+        match installed::Installed::load(&home) {
+            Ok(list) => self.installed = list.entries,
+            Err(e) => {
+                self.installed.clear();
+                self.message = Some(Err(e));
+            }
+        }
         self.chosen = horizon::chosen(&home);
     }
 
@@ -300,7 +336,10 @@ impl Mods {
             results_list: cull::Cull::default(),
             installed_list: cull::Cull::default(),
             report_list: cull::Cull::default(),
+            page: 0,
+            total: None,
             next_offset: None,
+            auto_scan: true,
             error: None,
             error_details: false,
             installed: Vec::new(),
@@ -326,6 +365,8 @@ impl Mods {
             tracked_native: Default::default(),
             updates: HashMap::new(),
             update_check: 0,
+            reload_gen: 0,
+            reload_pending: false,
             confirm_remove: None,
             picked: None,
             shown: None,
@@ -366,6 +407,9 @@ impl Mods {
             {
                 Some(p.kind)
             }
+            // A companion installs as its own kind (a shader companion of a
+            // mod, say), from its primary's page: the open tab is not its.
+            InstallRequest::Companion(p) if p.source == SourceId::Horizon => Some(p.kind),
             InstallRequest::Installed(source, id) => self
                 .installed
                 .iter()
@@ -412,7 +456,54 @@ impl Mods {
                 .is_some_and(|query| query.text.is_empty() && !query.everything)
     }
 
+    fn start_search(&mut self, keep: bool) {
+        let query = self.new_query();
+        self.page = 0;
+        self.auto_scan = true;
+        if !keep {
+            self.results.clear();
+            self.total = None;
+            self.next_offset = None;
+            self.results_list.reset();
+        }
+        self.installed_list.reset();
+        self.submitted = Some(query);
+    }
+
+    fn select_page(&mut self, page: usize) -> usize {
+        self.page = page;
+        self.auto_scan = false;
+        self.picked = None;
+        if self.submitted.is_none() {
+            let query = self.new_query();
+            self.submitted = Some(query);
+        }
+        page.saturating_mul(PAGE)
+    }
+
+    fn finish_page(
+        &mut self,
+        offset: usize,
+        page: browser::SearchPage,
+    ) -> (Option<usize>, Vec<Project>) {
+        let found = page.projects;
+        self.next_offset = page.next_offset;
+        self.total = page.total;
+        self.page = offset / PAGE;
+        self.results = found.clone();
+        self.results_list.reset();
+        self.error = None;
+        let next = self.next_default_page();
+        if next.is_none() {
+            self.auto_scan = false;
+        }
+        (next, found)
+    }
+
     fn next_default_page(&self) -> Option<usize> {
+        if !self.auto_scan {
+            return None;
+        }
         let offset = self.next_offset?;
         (offset < PAGE * DEFAULT_SCAN_PAGES
             && self.filtered_pack_defaults()
@@ -421,9 +512,14 @@ impl Mods {
     }
 
     fn reset_browse_context(&mut self) {
-        self.asked = false;
         self.everything = false;
         self.browse.filters = Default::default();
+        self.reset_search();
+    }
+
+    fn reset_search(&mut self) {
+        self.asked = false;
+        self.about.clear();
         self.browse.open = None;
         self.world_picker_open = false;
         self.picked = None;
@@ -433,7 +529,10 @@ impl Mods {
         self.searching = false;
         self.searched = false;
         self.error = None;
+        self.page = 0;
+        self.total = None;
         self.next_offset = None;
+        self.auto_scan = true;
         self.results.clear();
         self.results_list.reset();
     }
@@ -468,6 +567,17 @@ impl Mods {
         true
     }
 
+    fn set_build(&mut self, plays: Option<String>) -> bool {
+        if self.checked_for == plays {
+            return false;
+        }
+        self.checked_for = plays;
+        if self.can_filter_build() {
+            self.reset_search();
+        }
+        true
+    }
+
     /// Keep the last card across an empty search within the current browse context.
     fn picked_project(&mut self) -> Option<Project> {
         let shown = self.shown();
@@ -496,6 +606,12 @@ impl Mods {
         self.source() == SourceId::Modrinth && self.java.is_none() && self.kind != PackKind::Shader
     }
 
+    fn can_filter_build(&self) -> bool {
+        self.source() == SourceId::Horizon
+            && self.java.is_none()
+            && matches!(self.kind, PackKind::Mod | PackKind::Shader)
+    }
+
     /// Whether a Java mod's check is still to come before it can be installed.
     pub(super) fn checking(&self, p: &Project) -> bool {
         self.java_for(p.kind).is_none()
@@ -510,7 +626,12 @@ impl Mods {
 
     /// The results listed, by index into `results` (#18071).
     pub(super) fn shown(&self) -> Vec<usize> {
-        shown(&self.results, self.everything, |p| self.support(p))
+        let show_other_apis = self.can_filter_build()
+            && self.kind == PackKind::Shader
+            && !self.browse.filters.works_on;
+        shown(&self.results, self.everything || show_other_apis, |p| {
+            self.support(p)
+        })
     }
 
     /// Flips Show everything. Its checks go too: `everything` picks which file a check reads.
@@ -551,6 +672,113 @@ impl Mods {
 
     pub(super) fn needs_pack_review(&self, p: &Project) -> bool {
         reviews_resource_pack(p.kind, p.source, self.java.as_ref())
+    }
+
+    pub(super) fn pagination(&self) -> Option<Pagination> {
+        let pages = total_pages(self.total, PAGE);
+        let has_next = self.next_offset.is_some();
+        let show = self.page > 0 || has_next || pages.is_some_and(|n| n > 1);
+        if !show {
+            return None;
+        }
+        let can_prev = self.page > 0 && !self.searching;
+        let can_next = !self.searching && has_next && pages.is_none_or(|n| self.page + 1 < n);
+        let items = pages.map(|n| page_items(self.page, n)).unwrap_or_default();
+        let indicator = pagination_indicator(self.page, pages, self.total);
+        Some(Pagination {
+            page: self.page,
+            can_prev,
+            can_next,
+            items,
+            indicator,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PageItem {
+    /// 0-indexed page number.
+    Page(usize),
+    Ellipsis,
+}
+
+pub(super) struct Pagination {
+    pub(super) page: usize,
+    pub(super) can_prev: bool,
+    pub(super) can_next: bool,
+    pub(super) items: Vec<PageItem>,
+    pub(super) indicator: String,
+}
+
+/// Total number of pages for `total` items at `page_size` items per page.
+pub(super) fn total_pages(total: Option<usize>, page_size: usize) -> Option<usize> {
+    let total = total?;
+    if page_size == 0 {
+        return None;
+    }
+    Some(total.div_ceil(page_size).max(1))
+}
+
+/// Smart ellipsis page window for 0-indexed `current` out of `total_pages`.
+/// Produces at most 7 items (e.g. `1 … 4 [5] 6 … 12`) and never replaces a single page with `…`.
+pub(super) fn page_items(current: usize, total_pages: usize) -> Vec<PageItem> {
+    if total_pages == 0 {
+        return Vec::new();
+    }
+    if total_pages <= 7 {
+        return (0..total_pages).map(PageItem::Page).collect();
+    }
+    let current = current.min(total_pages - 1);
+    let last = total_pages - 1;
+    let mut out = Vec::with_capacity(7);
+    if current <= 2 {
+        out.extend([0, 1, 2, 3].into_iter().map(PageItem::Page));
+        out.push(PageItem::Ellipsis);
+        out.push(PageItem::Page(last));
+    } else if current >= total_pages - 3 {
+        out.push(PageItem::Page(0));
+        out.push(PageItem::Ellipsis);
+        out.extend((total_pages - 4..total_pages).map(PageItem::Page));
+    } else {
+        out.push(PageItem::Page(0));
+        if current == 3 {
+            out.push(PageItem::Page(1));
+        } else {
+            out.push(PageItem::Ellipsis);
+        }
+        out.push(PageItem::Page(current - 1));
+        out.push(PageItem::Page(current));
+        out.push(PageItem::Page(current + 1));
+        if current == total_pages - 4 {
+            out.push(PageItem::Page(total_pages - 2));
+        } else {
+            out.push(PageItem::Ellipsis);
+        }
+        out.push(PageItem::Page(last));
+    }
+    out
+}
+
+pub(super) fn pagination_indicator(
+    page: usize,
+    total_pages: Option<usize>,
+    total: Option<usize>,
+) -> String {
+    let current = (page + 1).to_string();
+    match (total_pages, total) {
+        (Some(pages), Some(total)) if total > 0 => trf(
+            "Page {page} of {pages} ({total})",
+            &[
+                ("page", &current),
+                ("pages", &pages.to_string()),
+                ("total", &total.to_string()),
+            ],
+        ),
+        (Some(pages), _) => trf(
+            "Page {page} of {pages}",
+            &[("page", &current), ("pages", &pages.to_string())],
+        ),
+        (None, _) => trf("Page {page}", &[("page", &current)]),
     }
 }
 
@@ -663,6 +891,9 @@ impl Launcher {
         let mut to_check = Vec::new();
         let mut loaded = Vec::new();
         let mut done = false;
+        if self.mods.reload_pending {
+            self.reload_installed_async(cx);
+        }
         while let Ok(event) = self.mods.rx.try_recv() {
             changed = true;
             let m = &mut self.mods;
@@ -677,21 +908,15 @@ impl Launcher {
                     m.searched = true;
                     match result {
                         Ok(page) => {
-                            let found = page.projects;
-                            m.next_offset = page.next_offset;
-                            if offset == 0 {
-                                m.results.clear();
-                                m.results_list.reset();
-                            }
-                            m.results.extend(found.iter().cloned());
-                            m.error = None;
-                            next_page = m.next_default_page();
+                            let (next, found) = m.finish_page(offset, page);
+                            next_page = next;
                             to_check.extend(found);
                         }
                         Err(e) => {
                             if offset == 0 {
                                 m.results.clear();
                                 m.next_offset = None;
+                                m.total = None;
                                 m.results_list.reset();
                             }
                             m.error = Some(e);
@@ -712,7 +937,7 @@ impl Launcher {
                         crate::glass_toast::say(said.clone());
                     }
                     m.message = Some(result);
-                    m.reload_installed();
+                    m.reload_pending = true;
                     m.installed_list.reset();
                     if modpack {
                         // The Modpacks page reads its list again.
@@ -750,8 +975,28 @@ impl Launcher {
                     }
                 }
                 Event::Updates(check, found) if check == m.update_check => {
-                    let current = installed::Installed::load(&m.home());
-                    m.updates = current_offers(found, &current);
+                    // The checked load waits for the home lock, which an
+                    // install holds across its download: read it in the
+                    // background and apply only if home and generation
+                    // are still the ones this check was made for.
+                    let home = m.home();
+                    let task = cx.background_executor().spawn(async move {
+                        let current = installed::Installed::load(&home).unwrap_or_else(|e| {
+                            eprintln!("{e}");
+                            installed::Installed::default()
+                        });
+                        (home, current)
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let (home, current) = task.await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.mods.update_check == check && this.mods.home() == home {
+                                this.mods.updates = current_offers(found, &current);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
                 }
                 Event::Updates(..) => {}
                 Event::Checked(key, result) => {
@@ -764,21 +1009,22 @@ impl Launcher {
                     m.results_list.reset();
                 }
                 Event::Loaded(l) => loaded.push(l),
-                Event::About(about) => {
+                Event::About(search, about) if search == m.search => {
                     // Rows grow by a line: measure them again (`cull`).
                     m.about.extend(about);
                     m.results_list.reset();
                 }
+                Event::About(..) => {}
                 Event::AutoUpdated(lines) => {
                     if !lines.is_empty() {
                         m.message = Some(Ok(lines.join("\n")));
-                        m.reload_installed();
+                        m.reload_pending = true;
                         m.installed_list.reset();
                     }
                 }
                 Event::TakenDown(lines) => {
                     m.message = Some(Ok(lines.join("\n")));
-                    m.reload_installed();
+                    m.reload_pending = true;
                     m.installed_list.reset();
                 }
             }
@@ -817,6 +1063,9 @@ impl Launcher {
         for l in loaded {
             self.mods_loaded(l);
         }
+        if self.mods.reload_pending {
+            self.reload_installed_async(cx);
+        }
         changed
     }
 
@@ -828,15 +1077,17 @@ impl Launcher {
     /// so the page doesn't shrink (and the scroll doesn't jump to the top) while it waits.
     pub(super) fn mods_search_keeping(&mut self, offset: usize, keep: bool) {
         if offset == 0 {
-            let query = self.mods.new_query();
-            if !keep {
-                self.mods.results.clear();
-                self.mods.next_offset = None;
-                self.mods.results_list.reset();
-            }
-            self.mods.installed_list.reset();
-            self.mods.submitted = Some(query);
+            self.mods.start_search(keep);
         }
+        self.fetch_mods_page(offset);
+    }
+
+    /// Switches to 0-indexed `page`, replacing the current results and resetting the scroll to top.
+    pub(super) fn mods_go_page(&mut self, page: usize) {
+        let offset = self.mods.select_page(page);
+        self.content_scroll
+            .handle
+            .set_offset(gpui::point(px(0.), px(0.)));
         self.fetch_mods_page(offset);
     }
 
@@ -849,30 +1100,33 @@ impl Launcher {
     fn fetch_mods_page(&mut self, offset: usize) {
         let m = &mut self.mods;
         let source = m.source();
-        let Some(query) = m.begin_page(offset) else {
+        let Some(mut query) = m.begin_page(offset) else {
             return;
         };
         let (tx, search) = (m.tx.clone(), m.search);
         std::thread::spawn(move || {
+            let instance =
+                (source == SourceId::Horizon).then(horizon_launcher::instances::selected);
+            if let Some(i) = &instance {
+                query.for_instance(source, i);
+            }
             let result = browser::source(source)
                 .ok_or_else(|| trf("{source} isn't set up.", &[("source", source.label())]))
                 .and_then(|s| s.search_page(&query));
-            let about: HashMap<String, Vec<String>> = match (&result, source) {
-                (Ok(page), SourceId::Horizon) => {
-                    let instance = horizon_launcher::instances::selected();
-                    page.projects
-                        .iter()
-                        .map(|p| {
-                            let lines = horizon::trust_and_capabilities(&p.id, Some(&instance));
-                            (p.id.clone(), lines)
-                        })
-                        .collect()
-                }
+            let about: HashMap<String, Vec<String>> = match (&result, &instance) {
+                (Ok(page), Some(instance)) => page
+                    .projects
+                    .iter()
+                    .map(|p| {
+                        let lines = horizon::trust_and_capabilities(&p.id, Some(instance));
+                        (p.id.clone(), lines)
+                    })
+                    .collect(),
                 _ => HashMap::new(),
             };
             let _ = tx.send(Event::Found(search, offset, result));
             if !about.is_empty() {
-                let _ = tx.send(Event::About(about));
+                let _ = tx.send(Event::About(search, about));
             }
         });
     }
@@ -998,7 +1252,7 @@ impl Launcher {
             std::thread::scope(|s| {
                 for _ in 0..CHECKING {
                     s.spawn(|| {
-                        while let Some(p) = queue.lock().ok().and_then(|mut q| q.next()) {
+                        while let Some(p) = queue.lock().unwrap_or_else(|e| e.into_inner()).next() {
                             let result = browser::source(p.source)
                                 .ok_or_else(|| {
                                     trf("{source} isn't set up.", &[("source", p.source.label())])
@@ -1023,6 +1277,39 @@ impl Launcher {
                 }
             });
         });
+    }
+
+    /// Reloads the installed list in the background: the checked load waits
+    /// for the home lock there, not on the draw. The result applies only if
+    /// the home and the reload generation are still current.
+    fn reload_installed_async(&mut self, cx: &mut Context<Self>) {
+        let home = self.mods.home();
+        self.mods.reload_pending = false;
+        self.mods.reload_gen += 1;
+        let gen = self.mods.reload_gen;
+        let task = cx.background_executor().spawn(async move {
+            let list = installed::Installed::load(&home);
+            let chosen = horizon::chosen(&home);
+            (home, list, chosen)
+        });
+        cx.spawn(async move |this, cx| {
+            let (home, list, chosen) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.mods.home() != home || this.mods.reload_gen != gen {
+                    return;
+                }
+                match list {
+                    Ok(list) => this.mods.installed = list.entries,
+                    Err(e) => {
+                        this.mods.installed.clear();
+                        this.mods.message = Some(Err(e));
+                    }
+                }
+                this.mods.chosen = chosen;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Looks for newer versions of what the browser installed.
@@ -1272,7 +1559,9 @@ impl Launcher {
         }
         let id = id.to_owned();
         let known = match request {
-            InstallRequest::Browse(p) | InstallRequest::Palette(p) => Some(*p),
+            InstallRequest::Browse(p)
+            | InstallRequest::Companion(p)
+            | InstallRequest::Palette(p) => Some(*p),
             InstallRequest::Installed(..) => None,
         };
         self.mods.message = None;
@@ -1355,7 +1644,7 @@ impl Launcher {
                                 url,
                             );
                         }
-                        return Ok(trf(
+                        let mut text = trf(
                             "Installed {pack} {version} as its own profile with {mods}, each \
                              checked. Play it from the list above.",
                             &[
@@ -1363,7 +1652,18 @@ impl Launcher {
                                 ("version", &pack.version),
                                 ("mods", &pack.mods.join(", ")),
                             ],
-                        ));
+                        )
+                        .to_string();
+                        if !pack.held_off.is_empty() {
+                            text.push_str(&format!(
+                                " {}",
+                                trf(
+                                    "Native mods left off until you allow them: {mods}.",
+                                    &[("mods", &pack.held_off.join(", "))]
+                                )
+                            ));
+                        }
+                        return Ok(text);
                     }
                     if modpack {
                         let folder = modpacks::downloads()?;
@@ -1457,6 +1757,7 @@ impl Launcher {
         let field = div()
             .id("mods-search")
             .track_focus(&m.focus)
+            .child(crate::pad_nav::field(&m.focus))
             .flex()
             .items_center()
             .gap(px(10.))
@@ -1536,22 +1837,21 @@ impl Launcher {
         let target_changed = self.mods.set_target(id, home, java);
         // The instance moved to another Horizon (picked, or an update it follows): the versions
         // that fit change, so look for updates again.
-        let plays = self
-            .selected_instance()
-            .and_then(|i| i.version.clone())
-            .or_else(|| self.installed.first().cloned());
-        if self.mods.loaded
-            && !target_changed
-            && self.mods.java.is_none()
-            && plays != self.mods.checked_for
-        {
-            self.mods.checked_for = plays.clone();
+        let plays = self.selected().cloned();
+        let build_changed = self.mods.set_build(plays);
+        if self.mods.loaded && !target_changed && self.mods.java.is_none() && build_changed {
             self.mods.updates.clear();
             self.mods_check_updates();
         }
         if !self.mods.loaded || target_changed {
-            self.mods.checked_for = plays;
-            self.mods.reload_installed();
+            // Never wait on the draw's thread: hold a try-lock through the
+            // (re-entrant) reload, or let the next tick reload in the
+            // background if an install holds the lock.
+            if let Some(_lock) = browser::try_lock_home(&self.mods.home()) {
+                self.mods.reload_installed();
+            } else {
+                self.mods.reload_pending = true;
+            }
             self.mods.installed_list.reset();
             self.mods.updates.clear();
             self.mods.confirm_remove = None;
@@ -1592,8 +1892,14 @@ impl Launcher {
         })
     }
 
-    fn mods_everything_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn mods_compatibility_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = self.theme;
+        let build = self.mods.can_filter_build();
+        let (active, caption) = if build {
+            (self.mods.browse.filters.works_on, tr("Works with my build"))
+        } else {
+            (self.mods.everything, tr("Show everything"))
+        };
         let label = if t.glass {
             crate::glass_ui::text(13., FontWeight::NORMAL, 0.7)
         } else {
@@ -1604,14 +1910,16 @@ impl Launcher {
             .items_center()
             .gap(px(if t.glass { 10. } else { 8. }))
             .cursor_pointer()
-            .child(widgets::switch_face(
-                "mods-everything-switch",
-                self.mods.everything,
-                &t,
-            ))
-            .child(label.child(tr("Show everything")))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.mods.toggle_everything();
+            .child(widgets::switch_face("mods-everything-switch", active, &t))
+            .child(label.child(caption))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if build {
+                    let filters = &mut this.mods.browse.filters;
+                    filters.works_on = !filters.works_on;
+                    this.mods.shown = None;
+                } else {
+                    this.mods.toggle_everything();
+                }
                 this.mods_search(0);
                 cx.notify();
             }))
@@ -1659,11 +1967,12 @@ impl Launcher {
             return;
         }
         let tx = self.mods.tx.clone();
-        let query = Query {
+        let mut query = Query {
             limit: 4,
             ..Query::new(text, PackKind::Mod)
         };
         std::thread::spawn(move || {
+            query.for_instance(SourceId::Horizon, &horizon_launcher::instances::selected());
             let found = browser::source(SourceId::Horizon)
                 .ok_or_else(|| "not set up".to_string())
                 .and_then(|s| s.search(&query))
@@ -1719,9 +2028,10 @@ impl Launcher {
                     .items_center()
                     .gap(px(12.))
                     .child(self.mods_field(cx))
-                    .when(self.mods.can_show_everything(), |d| {
-                        d.child(self.mods_everything_toggle(cx))
-                    }),
+                    .when(
+                        self.mods.can_show_everything() || self.mods.can_filter_build(),
+                        |d| d.child(self.mods_compatibility_toggle(cx)),
+                    ),
             )
             .children(
                 self.mods_source_switch(cx)
@@ -2099,8 +2409,11 @@ impl Launcher {
                         .items_center()
                         .gap(px(8.))
                         .cursor_pointer()
-                        // Its id sits under the row's own, so one name serves every row.
-                        .child(switch("mods-switch-knob", on, &t))
+                        // Each row's switch needs its own id: a knob's slide is tracked by id
+                        // alone, so one shared name would slide every row's knob for another
+                        // row's change, leaving on knobs on the left and the off knob on the
+                        // right (#21308).
+                        .child(switch(format!("mods-switch-knob-{}", e.project), on, &t))
                         .child(text(theme::LABEL).text_color(t.ink_soft).child(if on {
                             tr("On")
                         } else {
@@ -2161,7 +2474,30 @@ impl Launcher {
                     let needed = e
                         .dependency
                         .then(|| tr("needed by another pack").to_string());
-                    let origin: Vec<String> = from.into_iter().chain(needed).collect();
+                    let part = (e.source == SourceId::Horizon)
+                        .then(|| horizon::primary_title(&e.project))
+                        .flatten()
+                        .map(|title| trf("part of {title}", &[("title", &title)]));
+                    let with = (e.source == SourceId::Horizon)
+                        .then(|| {
+                            let n = horizon::companion_projects(&e.project)
+                                .iter()
+                                .filter(|c| self.mods.installed.iter().any(|x| x.project == c.id))
+                                .count();
+                            (n > 0).then(|| {
+                                trf(
+                                    "with {count} companion packages installed",
+                                    &[("count", &n.to_string())],
+                                )
+                            })
+                        })
+                        .flatten();
+                    let origin: Vec<String> = from
+                        .into_iter()
+                        .chain(needed)
+                        .chain(part)
+                        .chain(with)
+                        .collect();
                     e.verdict
                         .iter()
                         .map(|v| tr(v).to_string())
@@ -2216,15 +2552,13 @@ impl Launcher {
                 }))
             }
         });
-        let list = self.mods.installed_list.column(
+        let list = installed_cull::column(
+            &self.mods.installed_list,
             &self.content_scroll.handle,
-            entries.len() + native_entries.len(),
-            8.,
-            |index| {
-                entries
-                    .get(index)
-                    .is_some_and(|e| self.mods.confirm_remove.as_ref() == Some(&e.project))
-            },
+            &entries,
+            &native_entries,
+            self.mods.confirm_remove.as_deref(),
+            self.github.confirm_remove.as_deref(),
             row,
         );
         Some(
@@ -2269,29 +2603,28 @@ impl Launcher {
         }
         let shown = m.shown();
         if shown.is_empty() {
-            let line = if m.kind == PackKind::Shader && m.java.is_some() {
-                tr("Shader packs for Java instances aren't supported yet.")
+            let line: std::borrow::Cow<'_, str> = if m.kind == PackKind::Shader && m.java.is_some()
+            {
+                tr("Shader packs for Java instances aren't supported yet.").into()
             } else if m.searching || !m.searched {
-                tr("Searching…")
+                tr("Searching…").into()
             } else if !m.results.is_empty() {
-                tr("Nothing found that runs in Horizon. Show everything lists the rest.")
+                tr("Nothing found that runs in Horizon. Show everything lists the rest.").into()
             } else if let Some(target) = m.java_for(m.kind) {
-                return centered(
-                    &trf(
-                        "Nothing found for {target}.",
-                        &[("target", &target.describe(m.kind))],
-                    ),
-                    &t,
-                );
+                trf(
+                    "Nothing found for {target}.",
+                    &[("target", &target.describe(m.kind))],
+                )
+                .into()
             } else if m.source() == SourceId::Horizon {
-                tr("Nothing in Horizon's registry matches yet.")
+                tr("Nothing in Horizon's registry matches yet.").into()
             } else if m.everything || !m.can_show_everything() {
-                tr("Nothing found.")
+                tr("Nothing found.").into()
             } else {
-                tr("Nothing found that runs in Horizon. Show everything lists the rest.")
+                tr("Nothing found that runs in Horizon. Show everything lists the rest.").into()
             };
-            let out = div().flex().flex_col().child(centered(line, &t));
-            return self.mods_more(out, cx);
+            let out = div().flex().flex_col().child(centered(&line, &t));
+            return self.mods_pagination(out, cx);
         }
         let result_count = shown.len();
         let rows = m.results_list.clone();
@@ -2356,10 +2689,20 @@ impl Launcher {
                 right = right.child(install);
             }
             let mut by = Vec::new();
+            by.extend(p.built_for.clone());
             if !p.author.is_empty() {
                 by.push(trf("by {author}", &[("author", &p.author)]));
             }
             by.push(trf("{count} downloads", &[("count", &count(p.downloads))]));
+            if p.source == SourceId::Horizon {
+                let n = horizon::companion_titles(&p.id).len();
+                if n > 0 {
+                    by.push(trf(
+                        "{count} companion packages",
+                        &[("count", &n.to_string())],
+                    ));
+                }
+            }
             if let Some(source) = p.source.shown_for(&p.id) {
                 by.push(trf("from {source}", &[("source", source)]));
             }
@@ -2401,7 +2744,7 @@ impl Launcher {
                     cx.notify();
                 }));
             index_row(
-                i + 1,
+                m.page * PAGE + i + 1,
                 name,
                 Some(detail.into_any_element()),
                 Some(right.into_any_element()),
@@ -2409,25 +2752,90 @@ impl Launcher {
             )
         };
         let list = rows.column(&scroll, result_count, 8., |_| false, row);
-        self.mods_more(div().flex().flex_col().child(list), cx)
+        self.mods_pagination(div().flex().flex_col().child(list), cx)
     }
 
-    /// The list's More, under `out` while the source has more pages.
-    fn mods_more(&self, mut out: Div, cx: &mut Context<Self>) -> Div {
+    /// Pagination controls under `out` when results span multiple pages.
+    fn mods_pagination(&self, mut out: Div, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let m = &self.mods;
-        if let Some(offset) = m.next_offset {
-            let mut more = button("mods-more", "More", Kind::Ghost, &t);
-            if m.searching {
-                more = disabled(more);
-            } else {
-                more = more.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.mods_search(offset);
-                    cx.notify();
-                }));
-            }
-            out = out.child(div().flex().pt(px(16.)).child(more));
+        let Some(p) = self.mods.pagination() else {
+            return out;
+        };
+        let searching = self.mods.searching;
+        let current = p.page;
+
+        let mut prev = button("mods-page-prev", tr("Previous"), Kind::Ghost, &t);
+        if p.can_prev {
+            prev = prev.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.mods_go_page(current.saturating_sub(1));
+                cx.notify();
+            }));
+        } else {
+            prev = disabled(prev);
         }
+
+        let mut controls = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .child(prev);
+
+        for item in p.items {
+            match item {
+                PageItem::Ellipsis => {
+                    controls = controls
+                        .child(text(theme::LABEL).text_color(t.muted).px(px(4.)).child("…"));
+                }
+                PageItem::Page(target) => {
+                    let label = (target + 1).to_string();
+                    let id = SharedString::from(format!("mods-page-{target}"));
+                    if target == current {
+                        controls =
+                            controls.child(button(id, label, Kind::Secondary, &t).cursor_default());
+                    } else {
+                        let mut btn = button(id, label, Kind::Ghost, &t);
+                        if searching {
+                            btn = disabled(btn);
+                        } else {
+                            btn = btn.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.mods_go_page(target);
+                                cx.notify();
+                            }));
+                        }
+                        controls = controls.child(btn);
+                    }
+                }
+            }
+        }
+
+        let mut next = button("mods-page-next", tr("Next"), Kind::Ghost, &t);
+        if p.can_next {
+            next = next.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.mods_go_page(current + 1);
+                cx.notify();
+            }));
+        } else {
+            next = disabled(next);
+        }
+        controls = controls.child(next);
+
+        let indicator = text(theme::CAPTION)
+            .font_family(theme::MONO)
+            .text_color(t.muted)
+            .child(p.indicator);
+
+        out = out.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .pt(px(16.))
+                .child(controls)
+                .child(indicator),
+        );
         out
     }
 }
@@ -2588,8 +2996,29 @@ mod tests {
             kind,
             game_versions: Vec::new(),
             loaders: Vec::new(),
+            built_for: None,
             blocked: None,
         }
+    }
+
+    #[gpui::test]
+    fn shader_filter_can_reveal_other_apis_only_in_the_registry(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut mods = Mods::new(cx);
+            mods.set_kind(PackKind::Shader);
+            let mut shader = project(PackKind::Shader, SourceId::Horizon);
+            shader.blocked = Some("Needs another shader API".into());
+            mods.results.push(shader);
+            assert!(mods.can_filter_build());
+            assert!(mods.new_query().filters.works_on);
+            assert!(mods.shown().is_empty());
+            mods.browse.filters.works_on = false;
+            assert_eq!(mods.shown(), [0]);
+            assert!(!mods.support(&mods.results[0]).installable());
+            mods.source = SourceId::Modrinth;
+            assert!(!mods.can_filter_build());
+            assert!(mods.shown().is_empty());
+        });
     }
 
     #[gpui::test]
@@ -2602,7 +3031,7 @@ mod tests {
             assert_eq!(mods.source(), SourceId::Modrinth);
             mods.text.set("stone".into());
             mods.browse.filters.categories.push("realistic".into());
-            mods.submitted = Some(mods.new_query());
+            mods.start_search(false);
             let mut rejected = project(mods.kind, mods.source());
             rejected.blocked = Some("Incompatible".into());
             mods.results = vec![rejected.clone(); PAGE];
@@ -2610,7 +3039,7 @@ mod tests {
             assert_eq!(mods.next_default_page(), None);
 
             mods.text.set(String::new());
-            mods.submitted = Some(mods.new_query());
+            mods.start_search(true);
             assert_eq!(mods.next_default_page(), Some(PAGE));
             let submitted = mods.begin_page(PAGE).unwrap();
             mods.text.set("unsubmitted edit".into());
@@ -2687,6 +3116,44 @@ mod tests {
                 loader: Some("fabric".into()),
             };
             assert!(!can_install_in(kind, source, Some(&java)));
+        });
+    }
+
+    #[gpui::test]
+    fn changing_build_on_the_same_instance_refreshes_the_registry(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut mods = Mods::new(cx);
+            mods.set_target(Some("home".into()), None, None);
+            for kind in [PackKind::Mod, PackKind::Shader] {
+                mods.set_kind(kind);
+                mods.set_build(Some("build-a".into()));
+                mods.text.set("glow".into());
+                mods.browse.filters.tags = vec!["bright".into()];
+                mods.submitted = Some(mods.new_query());
+                mods.begin_page(PAGE).unwrap();
+                let mut row = project(kind, SourceId::Horizon);
+                row.loaders.push(horizon::LOADER.into());
+                row.game_versions.push(browser::GAME.into());
+                mods.results.push(row);
+                mods.about.insert("example".into(), vec!["old".into()]);
+                mods.next_offset = Some(2 * PAGE);
+                assert!(mods.picked_project().is_some());
+                let search = mods.search;
+                mods.set_build(Some("build-a".into()));
+                assert!(mods.asked && !mods.results.is_empty());
+
+                mods.set_build(Some("build-b".into()));
+                assert!(!mods.asked);
+                assert_ne!(mods.search, search);
+                assert!(mods.submitted.is_none() && !mods.searching && mods.about.is_empty());
+                assert!(mods.results.is_empty() && mods.next_offset.is_none());
+                mods.searched = true;
+                assert!(mods.picked_project().is_none());
+                let next = mods.new_query();
+                assert_eq!(next.offset, 0);
+                assert_eq!(next.text, "glow");
+                assert_eq!(next.filters.tags, ["bright"]);
+            }
         });
     }
 
@@ -2873,6 +3340,7 @@ mod tests {
             kind: PackKind::Mod,
             game_versions: vec!["26.3".into()],
             loaders: vec!["fabric".into()],
+            built_for: None,
             blocked: None,
         };
         let results: Vec<Project> = ["fabric-api", "ferrite-core", "sodium", "fresh"]
@@ -2887,5 +3355,113 @@ mod tests {
         };
         assert_eq!(shown(&results, false, support), [1, 3]);
         assert_eq!(shown(&results, true, support), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn pagination_windowing_and_totals() {
+        use PageItem::{Ellipsis as E, Page as P};
+
+        assert_eq!(total_pages(None, PAGE), None);
+        assert_eq!(total_pages(Some(0), PAGE), Some(1));
+        assert_eq!(total_pages(Some(20), PAGE), Some(1));
+        assert_eq!(total_pages(Some(21), PAGE), Some(2));
+        assert_eq!(total_pages(Some(234), PAGE), Some(12));
+
+        assert_eq!(page_items(0, 0), vec![]);
+        assert_eq!(page_items(0, 1), vec![P(0)]);
+        assert_eq!(
+            page_items(2, 7),
+            vec![P(0), P(1), P(2), P(3), P(4), P(5), P(6)]
+        );
+        // Near start (12 pages, 0-indexed 0..=11)
+        assert_eq!(page_items(0, 12), vec![P(0), P(1), P(2), P(3), E, P(11)]);
+        assert_eq!(page_items(2, 12), vec![P(0), P(1), P(2), P(3), E, P(11)]);
+        // Page 4 (index 3): no degenerate ellipsis for single page 2
+        assert_eq!(
+            page_items(3, 12),
+            vec![P(0), P(1), P(2), P(3), P(4), E, P(11)]
+        );
+        // Middle: `1 … 4 [5] 6 … 12` (0-indexed: `0 … 3 [4] 5 … 11`)
+        assert_eq!(page_items(4, 12), vec![P(0), E, P(3), P(4), P(5), E, P(11)]);
+        // Page 9 (index 8): no degenerate ellipsis for single page 11
+        assert_eq!(
+            page_items(8, 12),
+            vec![P(0), E, P(7), P(8), P(9), P(10), P(11)]
+        );
+        // Near end
+        assert_eq!(page_items(11, 12), vec![P(0), E, P(8), P(9), P(10), P(11)]);
+
+        assert_eq!(
+            pagination_indicator(0, Some(12), Some(234)),
+            "Page 1 of 12 (234)"
+        );
+        assert_eq!(pagination_indicator(2, None, None), "Page 3");
+    }
+
+    #[gpui::test]
+    fn explicit_page_choice_does_not_auto_scan_past_empty_page(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut mods = Mods::new(cx);
+            mods.kind = PackKind::ResourcePack;
+            mods.source = SourceId::Modrinth;
+
+            let compatible = Project {
+                source: SourceId::Modrinth,
+                id: "faithful".into(),
+                slug: "faithful".into(),
+                title: "Faithful".into(),
+                summary: String::new(),
+                author: String::new(),
+                downloads: 0,
+                page: String::new(),
+                icon: None,
+                license: String::new(),
+                kind: PackKind::ResourcePack,
+                game_versions: vec!["26.3".into()],
+                loaders: vec!["minecraft".into()],
+                blocked: None,
+                built_for: None,
+            };
+
+            // Fresh default search on page 1 (offset 0) with no compatible results
+            // auto-scans forward to page 2 (offset PAGE).
+            mods.start_search(false);
+            let (next, _) = mods.finish_page(
+                0,
+                browser::SearchPage {
+                    projects: Vec::new(),
+                    next_offset: Some(PAGE),
+                    total: Some(PAGE * 2),
+                },
+            );
+            assert_eq!(next, Some(PAGE));
+
+            // Page 2 has compatible results, ending the auto-scan.
+            let (next, _) = mods.finish_page(
+                PAGE,
+                browser::SearchPage {
+                    projects: vec![compatible],
+                    next_offset: None,
+                    total: Some(PAGE * 2),
+                },
+            );
+            assert_eq!(next, None);
+            assert_eq!(mods.page, 1);
+
+            // Explicitly choosing Previous (page 1 / offset 0) must stay on page 1
+            // even when its response is empty, instead of bouncing back to page 2.
+            let offset = mods.select_page(0);
+            assert_eq!(offset, 0);
+            let (next, _) = mods.finish_page(
+                offset,
+                browser::SearchPage {
+                    projects: Vec::new(),
+                    next_offset: Some(PAGE),
+                    total: Some(PAGE * 2),
+                },
+            );
+            assert_eq!(next, None);
+            assert_eq!(mods.page, 0);
+        });
     }
 }

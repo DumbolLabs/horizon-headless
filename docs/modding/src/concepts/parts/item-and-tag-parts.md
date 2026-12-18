@@ -138,22 +138,31 @@ change it for particular items, vanilla's or another mod's included, attach a pa
 
 ## Enchanting and pick block
 
-Three server-side methods, each with a read-only `Host`, whose `event` field arrives holding vanilla's answer:
+Four methods, each with a read-only `Host`:
 
-- `ItemPart::is_primary_item_for` is `IItemExtension.isPrimaryItemFor`: whether enchantment selection may offer
-  `event.enchantment` to the part's item. `event.primary` arrives as `Enchantment.isPrimaryItem` (in the
-  enchantment's `supported_items`, and in its `primary_items` when that is set). Selection chooses the enchanting
-  table's offers and clues, loot `enchant_with_levels`, trades and spawn gear, all inside a roll. So the part is
-  asked once per registered enchantment when parts install (world open and `/reload`), with the item's default
-  stack, and selection reads the answers stored on that server's enchantment registry until the next install
-  or the world closing: answer from the item and the enchantment alone. A book is
-  offered every enchantment and never asks.
-- `ItemPart::apply_enchantments` is `IItemExtension.applyEnchantments`: the enchanting table's result for the
+- `ItemPart::supports_enchantment` is `IItemExtension.supportsEnchantment` (both sides, `replace` contract): whether
+  `event.enchantment` can be applied to the part's item (anvils, `/enchant`, compatibility-filtered `enchant_randomly`
+  in loot and merchant offers, and the support check of `is_primary_item_for`). Each part returns `Option<bool>`: the
+  first `Some(answer)` wins, and `None` falls through to the next part and then the enchantment's `supported_items`.
+  Asked once per registered enchantment when parts install (world open, `/reload`, and client tag sync after
+  `tags_updated`), with the item's default stack, and stored on the active enchantment and loot snapshots until the
+  next install or the world closing: answer from the item and the enchantment alone. Creative anvil bypass,
+  enchanted-book combining, enchantment conflicts, and `Host::enchantment_supports` (stock `supported_items`
+  membership) keep their existing behaviour.
+- `ItemPart::is_primary_item_for` is `IItemExtension.isPrimaryItemFor` (server-side, version 2): whether enchantment
+  selection may offer `event.enchantment` to the part's item. `event.primary` arrives with enchantment support
+  (`supports_enchantment` / `supported_items`) checked before `primary_items`; a plain `minecraft:book` arrives with
+  `event.primary == true` and is asked so a listener may refuse it. Selection chooses the enchanting table's offers
+  and clues, loot `enchant_with_levels`, trades and spawn gear, all inside a roll. So the part is asked once per
+  registered enchantment on the server after `supports_enchantment` when parts install (world open and `/reload`),
+  with the item's default stack, and selection reads the answers stored on that server's enchantment and loot
+  snapshots until the next install or the world closing: answer from the item and the enchantment alone.
+- `ItemPart::apply_enchantments` is `IItemExtension.applyEnchantments` (server-side): the enchanting table's result for the
   input stack and the list it chose (`event.enchantments`). `event.result` arrives as vanilla's (a book becomes
   an enchanted book, then each level is added). The input slot holds what the part leaves, and
   `player_enchant_item`, the `enchanted_item` trigger and `enchant_item` see it; the levels and lapis paid don't
   change. An invalid stack, or a count other than the input's, is refused, and vanilla's result is kept.
-- `ItemPart::is_not_replaceable_by_pick_action` is `IItemExtension.isNotReplaceableByPickAction`: when a pick
+- `ItemPart::is_not_replaceable_by_pick_action` is `IItemExtension.isNotReplaceableByPickAction` (server-side): when a pick
   moves an item into a full hotbar, whether the stack in `event.slot` must stay. `event.not_replaceable` arrives
   as vanilla's (the stack is enchanted). The hotbar is asked from the selected slot on until a stack answers
   `false`, and the pick uses that slot; with every stack kept, it uses the selected one.
@@ -179,6 +188,23 @@ lookup.
   left out). `false` keeps the break and its progress; `true` sends the abort and a new start, from 0. It is asked on
   each tick of a break of the same block, in single player and on a server's client. A `true` for an unchanged stack
   restarts the break every tick, so it never finishes.
+- `ItemPart::item_name` is vanilla's `Item.getName(ItemStack)`: the display name of a stack computed from its
+  components on both sides, read across hover names (`Host::hover_name`), tooltips, the hotbar highlight, command
+  feedback, and anvil rename comparisons. `event.name` starts as `None`, which keeps the default
+  (`minecraft:item_name` or the item's own name); setting `Some(text)` replaces that default. `minecraft:custom_name`
+  still wins over both everywhere. Only parts attached to the stack's item are asked, with a read-only `Host`.
+
+```rust,ignore
+#[mod_api::horizon_part]
+impl ItemPart for DataModel {
+    fn item_name(&self, _: &dyn mod_api::Host, event: &mut mod_api::ItemNameEvent<'_>) {
+        if event.stack.count() > 1 {
+            *event.name = Some(mod_api::Text::literal("Zombie Data Model"));
+        }
+    }
+}
+```
+
 - `ItemPart::highlight_tip` is `IItemExtension.getHighlightTip`: the name drawn above the hotbar for the selected
   stack. `event.name` arrives as vanilla draws it (the hover name in its rarity colour, italic when renamed), and the
   text the part leaves is drawn at the same place and fade. It is asked once a client tick while the name shows. The
@@ -208,3 +234,14 @@ the part may set either way, and an item with no such part costs one table looku
 
 Global events cover the rest of these menus: `grindstone_place` and `grindstone_take` change a grindstone's result
 after it is made, and `MenuPart::menu_slot_rules` answers per menu type and slot.
+
+## Stopping a use
+
+`ItemPart::on_stop_using` is `IItemExtension.onStopUsing`: it fires once on both sides (`HostSide`) whenever a use of
+the part's item ends — whether the player released the button, switched hotbar slots, had the stack replaced, swapped
+hands, finished using the item naturally, or a mob released its use. `event.stack` is the stack that was being used,
+`event.entity` is `None` for a player or `Some(id)` for a mob, `event.hand` is the hand that held it, and
+`event.time_left` is the remaining ticks (`0` when the use finished naturally). It fires after the active use state is
+cleared (and after `release_using`, `living_entity_use_item_finish`, and the finish interaction vibration), so a
+listener sees no use in progress. An emptied hand (such as `/clear` or a broken shield) ends silently without firing
+`on_stop_using`.

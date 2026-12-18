@@ -28,6 +28,7 @@ pub(super) struct NameTagLayouts {
     epoch: (u64, u64, bool),
     next: usize,
     lines: Vec<Option<NameTagLine>>,
+    batch: Option<HudBatch>,
 }
 
 struct NameTagLine {
@@ -268,10 +269,10 @@ impl Game<'_> {
                 hooks && mod_api::__private::listened(mod_api::HookId::PlayerNameFormat);
             let viewer = self.player_team();
             let player_ids = named_by_player_list(&players);
-            let named = self.mobs.iter().filter_map(|m| {
+            let named = self.drawn_mobs().filter_map(|m| {
                 // Already named by the player list: a second tag would sit on the
-                // first (`named_by_player_list`). A mob a mod's pre hook canceled has none.
-                if player_ids.contains(&m.id) || self.render_canceled(m.id) {
+                // first (`named_by_player_list`).
+                if player_ids.contains(&m.id) {
                     return None;
                 }
                 // A mannequin with no name still shows its description.
@@ -370,17 +371,20 @@ impl Game<'_> {
                     && (player || m.custom_name.is_some());
                 let mut visible = name_shown;
                 let mut text = None;
+                let mut faded_alpha = None;
+                let mut exact_light = false;
                 if hooks {
-                    self.native_render_name_tag(
+                    let kind = if player {
+                        "minecraft:player"
+                    } else {
+                        &m.kind.id
+                    };
+                    self.native_render_name_tag(m.id, kind, name_shown, &mut visible, &mut text);
+                    self.native_render_name_tag_style(
                         m.id,
-                        if player {
-                            "minecraft:player"
-                        } else {
-                            &m.kind.id
-                        },
-                        name_shown,
-                        &mut visible,
-                        &mut text,
+                        kind,
+                        &mut faded_alpha,
+                        &mut exact_light,
                     );
                 }
                 if !visible {
@@ -396,6 +400,8 @@ impl Game<'_> {
                             light: l,
                             discrete,
                             marks: Marks::default(),
+                            faded_alpha,
+                            exact_light,
                         });
                     }
                     continue;
@@ -452,6 +458,8 @@ impl Game<'_> {
                     light: l,
                     discrete,
                     marks,
+                    faded_alpha,
+                    exact_light,
                 });
             }
             drop(player_ids);
@@ -496,6 +504,8 @@ impl Game<'_> {
                 let name_shown = a.custom_name.is_some() && a.name_visible;
                 let mut visible = name_shown;
                 let mut text = None;
+                let mut faded_alpha = None;
+                let mut exact_light = false;
                 if hooks {
                     self.native_render_name_tag(
                         a.id,
@@ -503,6 +513,12 @@ impl Game<'_> {
                         name_shown,
                         &mut visible,
                         &mut text,
+                    );
+                    self.native_render_name_tag_style(
+                        a.id,
+                        "minecraft:armor_stand",
+                        &mut faded_alpha,
+                        &mut exact_light,
                     );
                 }
                 if !visible {
@@ -540,6 +556,8 @@ impl Game<'_> {
                     light: l,
                     discrete: false,
                     marks: Marks::default(),
+                    faded_alpha,
+                    exact_light,
                 });
             }
         }
@@ -573,6 +591,8 @@ impl Game<'_> {
                         !self.ui.hide_gui && targeted_frame == Some(index) && name.is_some();
                     let mut visible = name_shown;
                     let mut text = None;
+                    let mut faded_alpha = None;
+                    let mut exact_light = false;
                     if hooks {
                         self.native_render_name_tag(
                             frame.id,
@@ -580,6 +600,12 @@ impl Game<'_> {
                             name_shown,
                             &mut visible,
                             &mut text,
+                        );
+                        self.native_render_name_tag_style(
+                            frame.id,
+                            frame.kind(),
+                            &mut faded_alpha,
+                            &mut exact_light,
                         );
                     }
                     if !visible {
@@ -607,6 +633,8 @@ impl Game<'_> {
                         ),
                         discrete: false,
                         marks: Marks::default(),
+                        faded_alpha,
+                        exact_light,
                     });
                 }
             }
@@ -623,9 +651,6 @@ impl Game<'_> {
         out: &mut Vec<Vertex>,
         see_through: &mut Vec<Vertex>,
     ) {
-        // The text alpha that goes with getBackgroundOpacity(0.25):
-        // max((0.25 + 0.75) / 2, 0.5), as ARGB.color (the floor of 255 times it).
-        const FADED: u32 = 0x7F;
         let tags = self.collect_name_tags(
             camera,
             alpha,
@@ -642,17 +667,27 @@ impl Game<'_> {
         let mut patches = Vec::new();
         let mut layouts = std::mem::take(&mut self.name_tag_layouts);
         layouts.begin_frame(&self.gui.atlas);
+        let mut batch = layouts.batch.take().unwrap_or_else(|| {
+            HudBatch::new(
+                [1, 1],
+                horizon_client::hud::GuiScale {
+                    requested: 1,
+                    unicode: false,
+                },
+            )
+        });
         for tag in tags {
             let o = tag.at - camera;
+            let faded = faded_name_tag_alpha(tag.faded_alpha);
             // `gbuffers_entities` draws name tag text (2.3); a sneaking player's faded tag, on its
             // background, blends.
             if tag.discrete {
                 self.mark_translucent_entity(out.len(), "minecraft:name_tag");
                 let light = vertex_light(tag.light);
-                patches.extend(self.styled_name_tag_quads(
+                self.styled_name_tag_quads_into(
                     o,
                     &tag.lines,
-                    FADED,
+                    faded,
                     true,
                     0,
                     light,
@@ -660,14 +695,15 @@ impl Game<'_> {
                     out,
                     tag.marks,
                     Some(&mut layouts),
-                ));
+                    &mut batch,
+                    &mut patches,
+                );
                 continue;
             }
-            // LightCoordsUtil.lightCoordsWithEmission(lightCoords, 2).
-            let lit = (tag.light >> 4).max(2) << 4 | (tag.light & 15).max(2);
+            let lit = see_through_name_tag_light(tag.light, tag.exact_light);
             self.mark_entity(out.len(), "minecraft:name_tag");
             let light = vertex_light(lit);
-            patches.extend(self.styled_name_tag_quads(
+            self.styled_name_tag_quads_into(
                 o,
                 &tag.lines,
                 0xFF,
@@ -678,12 +714,14 @@ impl Game<'_> {
                 out,
                 tag.marks,
                 Some(&mut layouts),
-            ));
+                &mut batch,
+                &mut patches,
+            );
             // RenderPipelines.TEXT_SEE_THROUGH: no depth test, no lightmap.
-            patches.extend(self.styled_name_tag_quads(
+            self.styled_name_tag_quads_into(
                 o,
                 &tag.lines,
-                FADED,
+                faded,
                 true,
                 2,
                 0,
@@ -691,8 +729,14 @@ impl Game<'_> {
                 see_through,
                 tag.marks,
                 Some(&mut layouts),
-            ));
+                &mut batch,
+                &mut patches,
+            );
         }
+        batch.vertices.clear();
+        batch.patches.clear();
+        batch.blends.clear();
+        layouts.batch = Some(batch);
         layouts.end_frame();
         self.name_tag_layouts = layouts;
         self.map_patches.extend(patches);
@@ -713,7 +757,15 @@ impl Game<'_> {
         unit: f32,
         out: &mut Vec<Vertex>,
     ) -> Vec<horizon_client::font::Patch> {
-        self.styled_name_tag_quads(
+        let mut batch = HudBatch::new(
+            [1, 1],
+            horizon_client::hud::GuiScale {
+                requested: 1,
+                unicode: false,
+            },
+        );
+        let mut patches = Vec::new();
+        self.styled_name_tag_quads_into(
             o,
             lines,
             text_alpha,
@@ -724,33 +776,15 @@ impl Game<'_> {
             out,
             Marks::default(),
             None,
-        )
+            &mut batch,
+            &mut patches,
+        );
+        patches
     }
 
-    /// [`Self::name_tag_quads`], with Horizon's marks on the last line (the name): the Horizon
-    /// player's mark before the text, a name tag style's badge after it and its line under the
-    /// background.
-    #[allow(clippy::too_many_arguments)]
-    fn styled_name_tag_quads(
-        &self,
-        o: glam::DVec3,
-        lines: &[(Text, f64)],
-        text_alpha: u32,
-        background: bool,
-        text_layer: u32,
-        light: u32,
-        unit: f32,
-        out: &mut Vec<Vertex>,
-        marks: Marks,
-        mut layouts: Option<&mut NameTagLayouts>,
-    ) -> Vec<horizon_client::font::Patch> {
-        let text_layer = if text_layer == 0 && self.gui.atlas.text_shaders.has_normal() {
-            horizon_client::gfx::WORLD_TEXT_OVERLAY
-        } else {
-            text_layer
-        };
-        // Options.getBackgroundOpacity(0.25) black, as ARGB.color.
-        const BACKGROUND: u32 = 0x3F00_0000;
+    /// Camera basis `(right, up, away)` for camera-facing world text billboards, honoring
+    /// posed rotation, third-person front view, and camera roll.
+    fn name_tag_camera_basis(&self) -> (glam::DVec3, glam::DVec3, glam::Vec3) {
         // The camera's facing (Camera.rotation()), turned round in third-person
         // front view, so the text reads the right way from where it is seen.
         let (view_yaw, view_pitch) = match self.posed_rotation {
@@ -775,20 +809,84 @@ impl Game<'_> {
             (right * cos - up * sin, right * sin + up * cos)
         };
         let away = forward.as_vec3() * 0.002;
-        let mut batch = HudBatch::new(
-            [1, 1],
-            horizon_client::hud::GuiScale {
-                requested: 1,
-                unicode: false,
-            },
-        );
+        (right, up, away)
+    }
+
+    /// Project pre-laid-out 2D name-tag HUD vertices (6 per quad) into camera-facing 3D world
+    /// quads, using the same basis and text shader layer as [`Self::name_tag_quads`].
+    pub(super) fn project_name_tag_quads(
+        &self,
+        o: glam::DVec3,
+        lift: f64,
+        unit: f32,
+        vertices: &[HudVertex],
+        behind: usize,
+        out: &mut Vec<Vertex>,
+    ) {
+        let text_layer = if self.gui.atlas.text_shaders.has_normal() {
+            horizon_client::gfx::WORLD_TEXT_OVERLAY
+        } else {
+            0
+        };
+        let (right, up, away) = self.name_tag_camera_basis();
+        let origin = (o + glam::DVec3::new(0.0, lift, 0.0)).as_vec3();
+        let (r, u) = (right.as_vec3() * unit, up.as_vec3() * unit);
+        // Text space: x right, y down (scale 0.025, -0.025).
+        let at = |x: f32, y: f32| origin + r * x - u * y;
+        let quads = vertices.as_chunks::<6>().0;
+        out.reserve(quads.len() * 4);
+        for (i, quad) in quads.iter().enumerate() {
+            let shift = if i * 6 < behind {
+                away
+            } else {
+                glam::Vec3::ZERO
+            };
+            // The corners from the bottom left, as the world draws quads.
+            for v in [quad[5], quad[2], quad[1], quad[0]] {
+                out.push(v.world_text_vertex(
+                    (at(v.pos[0], v.pos[1]) + shift).to_array(),
+                    text_layer,
+                    0,
+                ));
+            }
+        }
+    }
+
+    /// [`Self::name_tag_quads`], with Horizon's marks on the last line (the name): the Horizon
+    /// player's mark before the text, a name tag style's badge after it and its line under the
+    /// background.
+    #[allow(clippy::too_many_arguments)]
+    fn styled_name_tag_quads_into(
+        &self,
+        o: glam::DVec3,
+        lines: &[(Text, f64)],
+        text_alpha: u32,
+        background: bool,
+        text_layer: u32,
+        light: u32,
+        unit: f32,
+        out: &mut Vec<Vertex>,
+        marks: Marks,
+        mut layouts: Option<&mut NameTagLayouts>,
+        batch: &mut HudBatch,
+        patches: &mut Vec<horizon_client::font::Patch>,
+    ) {
+        let text_layer = if text_layer == 0 && self.gui.atlas.text_shaders.has_normal() {
+            horizon_client::gfx::WORLD_TEXT_OVERLAY
+        } else {
+            text_layer
+        };
+        // Options.getBackgroundOpacity(0.25) black, as ARGB.color.
+        const BACKGROUND: u32 = 0x3F00_0000;
+        let (right, up, away) = self.name_tag_camera_basis();
+        batch.patches.clear();
         let last = lines.len().saturating_sub(1);
         for (n, (text, lift)) in lines.iter().enumerate() {
             let o = (o + glam::DVec3::new(0.0, *lift, 0.0)).as_vec3();
             let (r, u) = (right.as_vec3() * unit, up.as_vec3() * unit);
             // Text space: x right, y down (scale 0.025, -0.025).
             let at = |x: f32, y: f32| o + r * x - u * y;
-            let y0 = if text.plain() == "deadmau5" {
+            let y0 = if text.eq_plain("deadmau5") {
                 -10.0
             } else {
                 0.0
@@ -797,14 +895,9 @@ impl Game<'_> {
             // Font.prepareText, as any text: bold, italic, fonts and each
             // glyph's own box (accented.png's are 12 pixels tall).
             let behind = match layouts.as_deref_mut() {
-                Some(layouts) => layouts.name_tag(
-                    &mut batch,
-                    &self.gui.atlas,
-                    text,
-                    y0,
-                    text_alpha,
-                    background,
-                ),
+                Some(layouts) => {
+                    layouts.name_tag(batch, &self.gui.atlas, text, y0, text_alpha, background)
+                }
                 None => batch.name_tag(
                     &self.gui.atlas,
                     text,
@@ -863,7 +956,7 @@ impl Game<'_> {
             }
         }
         // Glyphs rasterized on first use (Unifont's) upload with the frame.
-        batch.patches
+        patches.append(&mut batch.patches);
     }
 }
 
@@ -970,14 +1063,34 @@ pub(super) fn cosmetic_lift(top: f32, scale: f32) -> f64 {
     (item + unit - bottom).max(0.0)
 }
 
+/// The alpha byte used for faded name tag text: a mod's override, or vanilla's `0x7F`
+/// (`max((0.25 + 0.75) / 2, 0.5)` from `getBackgroundOpacity(0.25)`, as `ARGB.color`).
+fn faded_name_tag_alpha(faded_alpha: Option<u8>) -> u32 {
+    const FADED: u32 = 0x7F;
+    faded_alpha.map_or(FADED, u32::from)
+}
+
+/// The packed light used for the opaque pass of a see-through (non-discrete) name tag:
+/// exact light coordinates when `exact_light` is `true`, otherwise vanilla's floor of 2 on both
+/// sky and block light (`LightCoordsUtil.lightCoordsWithEmission(lightCoords, 2)`).
+fn see_through_name_tag_light(light: u8, exact_light: bool) -> u8 {
+    if exact_light {
+        light
+    } else {
+        (light >> 4).max(2) << 4 | (light & 15).max(2)
+    }
+}
+
 /// A name tag: where it hangs, its lines (text, lift), the packed light at
-/// the entity and whether it is discrete.
+/// the entity, whether it is discrete, and optional mod-supplied overrides.
 struct NameTag {
     at: glam::DVec3,
     lines: Vec<(Text, f64)>,
     light: u8,
     discrete: bool,
     marks: Marks,
+    faded_alpha: Option<u8>,
+    exact_light: bool,
 }
 
 /// What a hook draws by a player's name (`horizon_hooks::players::NameDecoration`): a mark
@@ -1020,6 +1133,29 @@ mod tests {
     use horizon_client::pose::Pose;
     use horizon_core::geometry::Vec3;
     use std::sync::Arc;
+
+    #[test]
+    fn faded_alpha_and_exact_light_options_preserve_defaults_and_apply_overrides() {
+        // Default faded alpha matches vanilla's 0x7F; explicit overrides pass through unchanged.
+        assert_eq!(faded_name_tag_alpha(None), 0x7F);
+        assert_eq!(faded_name_tag_alpha(Some(0x00)), 0x00);
+        assert_eq!(faded_name_tag_alpha(Some(0x40)), 0x40);
+        assert_eq!(faded_name_tag_alpha(Some(0xFF)), 0xFF);
+
+        // Default lighting floors both sky (high nibble) and block (low nibble) light at 2.
+        assert_eq!(see_through_name_tag_light(0x00, false), 0x22);
+        assert_eq!(see_through_name_tag_light(0x10, false), 0x22);
+        assert_eq!(see_through_name_tag_light(0x51, false), 0x52);
+        assert_eq!(see_through_name_tag_light(0x1F, false), 0x2F);
+        assert_eq!(see_through_name_tag_light(0xF8, false), 0xF8);
+
+        // exact_light bypasses the floor of 2 and preserves the entity's exact packed light.
+        assert_eq!(see_through_name_tag_light(0x00, true), 0x00);
+        assert_eq!(see_through_name_tag_light(0x10, true), 0x10);
+        assert_eq!(see_through_name_tag_light(0x51, true), 0x51);
+        assert_eq!(see_through_name_tag_light(0x1F, true), 0x1F);
+        assert_eq!(see_through_name_tag_light(0xF8, true), 0xF8);
+    }
 
     #[test]
     fn a_mobs_name_is_sent_with_its_style() {

@@ -6,7 +6,10 @@ use super::{
     Game,
     stations::{INPUT, Kind, RESULT, Station},
 };
-use horizon_client::mobs::{Species, render::VILLAGER_TYPES, villager};
+use horizon_client::mobs::{
+    Species, villager,
+    villager_types::{VillagerType, type_id},
+};
 use horizon_client::{
     hud::HudBatch,
     items::ItemStack,
@@ -99,6 +102,9 @@ pub(super) struct GameMaps<'a> {
     /// Maps made, for the caller to register: (map id, centre x, z, scale, target).
     pub(super) made: std::cell::RefCell<Vec<(i32, [i32; 3], u8, String)>>,
     pub(super) next_id: std::cell::Cell<i32>,
+    /// Shared atomic counter across concurrent regions: when present, exploration maps reserve
+    /// globally unique ids atomically so concurrent regions can never alias.
+    pub(super) pool: Option<std::sync::Arc<std::sync::atomic::AtomicI32>>,
 }
 impl merchant::MapMaker for GameMaps<'_> {
     fn with_staged(&self, edit: &mut dyn FnMut(&dyn merchant::MapMaker) -> bool) -> bool {
@@ -133,8 +139,14 @@ impl merchant::MapMaker for GameMaps<'_> {
         else {
             return stack;
         };
-        let id = self.next_id.get();
-        self.next_id.set(id + 1);
+        let id = match &self.pool {
+            Some(pool) => pool.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+            None => {
+                let id = self.next_id.get();
+                self.next_id.set(id + 1);
+                id
+            }
+        };
         self.made
             .borrow_mut()
             .push((id, at, map.zoom, map.decoration.clone()));
@@ -178,7 +190,7 @@ fn random_sequences_file(world_root: &std::path::Path) -> std::path::PathBuf {
 /// which `MinecraftServer`'s `savedDataStorage.computeIfAbsent(RandomSequences.TYPE)` stores
 /// dirty (`SavedDataStorage.set`): its first save writes it.
 pub(super) fn read_random_sequences(world_root: &std::path::Path) -> RandomSequences {
-    horizon_client::save::read_dat(&random_sequences_file(world_root))
+    horizon_client::save::read_saved_dat(&random_sequences_file(world_root))
         .and_then(|t| t.get("data").cloned())
         .map(|d| RandomSequences::from_nbt(&d))
         .unwrap_or_else(RandomSequences::new_dirty)
@@ -222,12 +234,14 @@ impl Game<'_> {
         };
         let mut random = self.rand_sequences.lend(&sequence, self.level.seed);
         let next_map = self.peek_map_id();
+        let map_pool = self.map_id_pool();
         let tag = |t: &str| self.structure_tag(t);
         let maps = GameMaps {
             terrain: self.end.locator(),
             structure_tag: &tag,
             made: Default::default(),
             next_id: std::cell::Cell::new(next_map),
+            pool: map_pool,
         };
         let ctx = TradeContext {
             items: self.items(),
@@ -264,17 +278,15 @@ impl Game<'_> {
             .is_none_or(|t| t.unset);
         if unset {
             let m = &self.mobs[index];
-            let variant = format!(
-                "minecraft:{}",
-                VILLAGER_TYPES[m.extra.variant as usize % VILLAGER_TYPES.len()]
-            );
+            let kind = VillagerType::of(m);
+            let variant = kind.id();
             let origin = [m.position.x, m.position.y, m.position.z];
             let offers = if species == Species::WanderingTrader {
                 let mut v = Vec::new();
                 for set in ["buying", "uncommon", "common"] {
                     v.extend(self.offers_from_set(
                         &format!("minecraft:wandering_trader/{set}"),
-                        &variant,
+                        variant,
                         origin,
                     ));
                 }
@@ -284,7 +296,7 @@ impl Game<'_> {
                 let level = m.extra.villager_level.max(1);
                 let set = self.stations().trades.set_for(&profession, level);
                 if self.stations().trades.sets.contains_key(&set) {
-                    self.offers_from_set(&set, &variant, origin)
+                    self.offers_from_set(&set, variant, origin)
                 } else {
                     Vec::new()
                 }
@@ -362,13 +374,10 @@ impl Game<'_> {
         session.xp = trade.xp;
         session.level = level;
         session.profession = profession;
-        session.variant = format!(
-            "minecraft:{}",
-            VILLAGER_TYPES[m.extra.variant as usize % VILLAGER_TYPES.len()]
-        );
+        session.variant = type_id(m).to_owned();
         session.random.clone_from(&m.random);
         session.origin = [m.position.x, m.position.y, m.position.z];
-        session.ambient_sound_time = m.ambient_timer;
+        session.take_mob_clock(m);
         let (id, name) = (
             m.id,
             m.custom_name.as_ref().map(|plain| {
@@ -414,6 +423,50 @@ impl Game<'_> {
     pub(super) fn merchant_offers_generated(&mut self, mob: u32) {
         if let Some(i) = self.mobs.iter().position(|m| m.id == mob) {
             self.ensure_offers(i);
+        }
+    }
+    /// `WorkAtPoi.start`'s restock asked before the offers exist:
+    /// `shouldRestock`'s `getOffers` rolls them here, then its counters,
+    /// catch-up demand and `restock` run on the new offers.
+    pub(super) fn merchant_restock_offers(&mut self, mob: u32) {
+        let Some(index) = self.mobs.iter().position(|m| m.id == mob) else {
+            return;
+        };
+        let (game_time, day) = (self.world.game_time, self.world.day_time.div_euclid(24000));
+        // Vanilla `shouldRestock` rolls a not-yet-made offer list only when
+        // it asks for the offers: catch-up demand on a new day, or
+        // `needsToRestock` when restocking is allowed. Otherwise the offers
+        // stay unrolled; only the check day is stamped.
+        let rolls = self.mobs[index].extra.trade.as_ref().map_or_else(
+            || merchant::Trader::default().restock_rolls_offers(game_time, day),
+            |t| t.restock_rolls_offers(game_time, day),
+        );
+        if !rolls {
+            match &mut self.mobs[index].extra.trade {
+                Some(t) => t.check_day = day,
+                None => {
+                    self.mobs[index].extra.trade = Some(Box::new(merchant::Trader {
+                        unset: true,
+                        check_day: day,
+                        ..Default::default()
+                    }));
+                }
+            }
+            return;
+        }
+        self.ensure_offers(index);
+        let Some(t) = self.mobs[index].extra.trade.as_mut().filter(|t| !t.unset) else {
+            return;
+        };
+        let before = t.offers.clone();
+        let before_restock = (t.last_restock, t.restocks_today);
+        let restock = t.should_restock(game_time, day);
+        if restock {
+            t.restock(game_time);
+        }
+        // shouldRestock also catches up missed demand on a new day.
+        if restock || t.offers != before || (t.last_restock, t.restocks_today) != before_restock {
+            self.merchant_restocked(mob);
         }
     }
     /// `Villager.updateSpecialPrices` after restock: the live offers, result
@@ -530,7 +583,7 @@ impl Game<'_> {
     pub(super) fn merchant_sync_in(&self, session: &mut merchant::Session, mob: Option<u32>) {
         if let Some(m) = mob.and_then(|id| self.mobs.iter().find(|m| m.id == id)) {
             session.random.clone_from(&m.random);
-            session.ambient_sound_time = m.ambient_timer;
+            session.take_mob_clock(m);
             session.origin = [m.position.x, m.position.y, m.position.z];
             if let Some(trade) = m.extra.trade.as_deref() {
                 session.offers = trade.offers.clone();
@@ -753,7 +806,7 @@ impl Game<'_> {
             return;
         };
         let (_, oy) = self.inventory_origin(&HudBatch::new(size, self.settings.gui_scale_inputs()));
-        let y = self.cursor.1 - oy;
+        let y = self.cursor.input().1 - oy;
         if let Some(m) = self.station.as_mut().and_then(|s| s.merchant.as_mut())
             && m.dragging
         {
@@ -771,8 +824,9 @@ impl Game<'_> {
     }
     /// `MerchantScreen` rendering.
     pub(super) fn draw_merchant(&mut self, batch: &mut HudBatch) -> bool {
+        let cursor = self.cursor.pixel();
         let (ox, oy) = self.inventory_origin(batch);
-        let local = (self.cursor.0 - ox, self.cursor.1 - oy);
+        let local = (cursor.0 - ox, cursor.1 - oy);
         let Some(m) = self.station.as_ref().and_then(|s| s.merchant.as_ref()) else {
             return false;
         };
@@ -983,7 +1037,10 @@ impl Game<'_> {
             }
         }
         // Slots, hover highlight, carried stack, tooltip.
-        let slots: Vec<usize> = (0..36).chain([INPUT, INPUT + 1, RESULT]).collect();
+        let slots: Vec<usize> = (0..36)
+            .chain([INPUT, INPUT + 1, RESULT])
+            .filter(|&i| !self.screen_slot_hidden(i))
+            .collect();
         let drag = self.drag_view();
         self.draw_hovered_slot_highlight(batch, false, ox, oy);
         for i in slots {
@@ -992,7 +1049,7 @@ impl Game<'_> {
             self.draw_slot_item(batch, drag.as_ref(), i, &stack, ox + sx, oy + sy);
         }
         self.draw_hovered_slot_highlight(batch, true, ox, oy);
-        if let Some(slot) = self.slot_at(batch, self.cursor.0, self.cursor.1)
+        if let Some(slot) = self.slot_at(batch, cursor.0, cursor.1)
             && tooltip.is_none()
         {
             tooltip = self.slot_mut(slot).clone();
@@ -1010,7 +1067,7 @@ impl Game<'_> {
         if self.carried.is_some() {
             self.draw_carried(batch);
             if let Some(stack) = tooltip.filter(|s| self.tooltip_with_carried(s)) {
-                self.draw_stack_tooltip(batch, &stack, self.cursor.0, self.cursor.1);
+                self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
             }
         } else if deprecated {
             let text = horizon_client::lang::get_or(
@@ -1019,9 +1076,9 @@ impl Game<'_> {
             );
             let lines: Vec<(String, u32)> =
                 text.split('\n').map(|l| (l.to_owned(), u32::MAX)).collect();
-            self.draw_tooltip_lines(batch, &lines, self.cursor.0, self.cursor.1);
+            self.draw_tooltip_lines(batch, &lines, cursor.0, cursor.1);
         } else if let Some(stack) = tooltip {
-            self.draw_stack_tooltip(batch, &stack, self.cursor.0, self.cursor.1);
+            self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
         }
         if let Some(tooltip) = browser_tip {
             self.draw_mod_browser_tooltip(batch, tooltip);

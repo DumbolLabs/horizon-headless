@@ -16,7 +16,8 @@ class MouseButtonEventsTests(unittest.TestCase):
         source = "".join((ROOT / "crates/horizon-client/src" / path).read_text(encoding="utf-8")
                           for path in ("game/runtime/window_handler.rs", "game.rs"))
         outer = method(source.replace("pub(super) fn", "fn"), "handle_window_event_as")
-        dispatch = outer[outer.index("        if let WindowEvent::MouseInput { state, button, .. } = &event {"):]
+        # Exercise dispatch after Ctrl-click emulation, not the earlier raw input capture.
+        dispatch = outer[outer.rindex("        if let WindowEvent::MouseInput { state, button, .. } = &event {"):]
         fixture = r"""
 use std::collections::HashSet;
 #[derive(Clone, Copy, PartialEq)] enum ElementState { Pressed, Released }
@@ -27,6 +28,7 @@ struct Game { physical_buttons: HashSet<i32>, modifiers: u32, synthetic: bool, c
               early: bool, calls: Vec<&'static str> }
 impl Game {
     fn pad_synthetic_input(&self) -> bool { self.synthetic }
+    fn pad_mod_screen_input(&self) -> bool { false }
     fn native_mouse_button_pre(&mut self, button: i32, pressed: bool, modifiers: u32, canceled: &mut bool) {
         assert_eq!((button, modifiers), (2, 5));
         assert_eq!(self.physical_buttons.contains(&button), pressed);

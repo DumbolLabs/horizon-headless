@@ -6,41 +6,16 @@ use horizon_client::chunk::Chunk;
 use horizon_core::position::ChunkPos;
 use std::sync::Arc;
 
-fn game() -> Game<'static> {
+fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
             .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
     );
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
+    let mut game = crate::game::game_tests::tests::loaded_game(
+        resources,
+        root.clone(),
         crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!(),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
-    options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-    let res: &'static _ = Box::leak(Box::new(loaded.resources));
-    let mut game = Game::new(
-        res,
-        loaded.pack,
-        loaded.gui.unwrap(),
-        options,
-        settings,
-        Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-            root.to_path_buf(),
-        )),
-        None,
-    )
-    .unwrap();
+    );
     game.build_registries();
     game.set_allow_commands(true);
     game
@@ -92,7 +67,8 @@ fn cloned(game: &mut Game<'_>, command: &str) -> (bool, Option<String>, i32) {
 #[test]
 #[ignore = "daily"]
 fn a_clone_whose_destination_leaves_the_world_counts_only_the_writes_that_landed() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     load_chunk(&mut game, 0, 0);
     assert!(game.run_command("scoreboard objectives add h236 dummy"));
     assert!(game.run_command("setblock 0 300 0 stone"));
@@ -114,7 +90,8 @@ fn a_clone_whose_destination_leaves_the_world_counts_only_the_writes_that_landed
 #[test]
 #[ignore = "daily"]
 fn a_clone_into_the_nether_counts_by_the_nether_build_height() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     let here = game.dim;
     load_chunk(&mut game, 0, 0);
     load_chunk_in(&mut game, Dim::Nether, here);
@@ -159,7 +136,8 @@ fn a_clone_into_the_nether_counts_by_the_nether_build_height() {
 #[test]
 #[ignore = "daily"]
 fn a_clone_refuses_a_box_that_spans_an_unloaded_column() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     load_chunk(&mut game, 0, 0);
     load_chunk(&mut game, 2, 0);
     assert!(game.run_command("scoreboard objectives add h236 dummy"));
@@ -190,4 +168,43 @@ fn a_clone_refuses_a_box_that_spans_an_unloaded_column() {
         (true, Some("Successfully cloned 2 block(s)".to_owned()), 2)
     );
     assert!(run(&mut game, "execute if block 16 200 0 stone").0);
+}
+
+/// `CloneCommands.clone` places the solid and block-entity lists before the
+/// other blocks and only then, in reverse order, tells the neighbours
+/// (`updateNeighboursOnBlockSet`): the cloned wire signals the cloned TNT
+/// there, and priming is immediate, so the TNT is gone from the destination
+/// — a clone that interleaved its neighbour updates in scan order would
+/// place the TNT after its wire and never signal it.
+#[test]
+#[ignore = "daily"]
+fn a_cloned_tnt_is_primed_by_its_cloned_wire() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    load_chunk(&mut game, 0, 0);
+    // The source, placed strict so nothing fires while it is built: a row
+    // of ground, then a torch, its powered wire and a TNT beside the wire.
+    for command in [
+        "setblock 0 100 0 stone strict",
+        "setblock 1 100 0 stone strict",
+        "setblock 2 100 0 stone strict",
+        "setblock 0 101 0 redstone_torch strict",
+        "setblock 1 101 0 redstone_wire[power=15] strict",
+        "setblock 2 101 0 tnt strict",
+    ] {
+        assert!(game.run_command(command), "{command}");
+    }
+    assert!(run(&mut game, "clone 0 100 0 2 101 0 10 100 0").0);
+    assert!(run(&mut game, "execute if block 10 101 0 redstone_torch").0);
+    assert!(
+        run(
+            &mut game,
+            "execute if block 11 101 0 redstone_wire[power=15]"
+        )
+        .0
+    );
+    assert!(
+        run(&mut game, "execute if block 12 101 0 air").0,
+        "the wire's neighbour pass primed the TNT, removing its block"
+    );
 }

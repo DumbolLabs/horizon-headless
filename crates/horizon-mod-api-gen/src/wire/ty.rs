@@ -30,6 +30,9 @@ pub(crate) enum Ty {
     Named(usize),
     /// `&dyn Trait` or `&mut dyn Trait` (the reference is part of it): a frame resource.
     Dyn(String, bool),
+    /// `&mut dyn FnMut(&str, &str)`: a visitor callback collected as `Vec<(String, String)>`
+    /// across Wire.
+    StrPairVisitor,
     /// `Arc<dyn Trait>` or `Box<dyn Trait>` (`boxed`) of an exported trait: a handler the mod
     /// keeps, crossing as its index.
     Handler(String, bool),
@@ -127,6 +130,14 @@ pub(crate) struct Types<'a> {
     pub(super) by_item: HashMap<ItemId, usize>,
     /// The `mod_api` root module, where re-exported names are looked up.
     api_root: usize,
+    /// `__wire_from_fields` constructors by the record they construct, rebuilt
+    /// whenever the index has loaded another module since.
+    constructors: HashMap<String, syn::Signature>,
+    constructors_at: usize,
+    /// `apply_snapshot` argument types by the pointee record they are found on,
+    /// rebuilt whenever the index has loaded another module since.
+    snapshots: HashMap<String, Option<(Vec<String>, syn::Type)>>,
+    snapshots_at: usize,
     /// Each exported trait with the exported traits its handlers answer as (`super::views`).
     pub(super) views: Vec<(String, Vec<String>)>,
     /// The definition being read, which `Self` in its fields names.
@@ -143,6 +154,10 @@ impl<'a> Types<'a> {
             defs: Vec::new(),
             by_item: HashMap::new(),
             api_root,
+            constructors: HashMap::new(),
+            constructors_at: usize::MAX,
+            snapshots: HashMap::new(),
+            snapshots_at: usize::MAX,
         })
     }
 
@@ -184,6 +199,9 @@ impl<'a> Types<'a> {
                     .as_ref()
                     .is_some_and(|lifetime| lifetime.ident == "static");
                 match &*reference.elem {
+                    Type::TraitObject(object) if mutable && is_str_pair_visitor(object) => {
+                        Ty::StrPairVisitor
+                    }
                     Type::TraitObject(object) => Ty::Dyn(trait_name(object)?, mutable),
                     Type::Path(path) if path.path.is_ident("str") => Ty::Str(if is_static {
                         Str::Static
@@ -336,22 +354,30 @@ impl<'a> Types<'a> {
 
     /// The named item `id`, used with type arguments `args`.
     fn item(&mut self, id: ItemId, name: &str, args: Vec<Ty>) -> Result<Ty, String> {
-        let item = self.index.item(id).clone();
-        if let Item::Type(alias) = &item {
-            let params: Vec<String> = alias
-                .generics
-                .type_params()
-                .map(|p| p.ident.to_string())
-                .collect();
-            let subst: Vec<(String, Ty)> = params.into_iter().zip(args).collect();
-            return self.ty(id.module, &alias.ty, &subst);
-        }
-        if let Item::Trait(_) = item {
-            return Err(format!("trait {name} used as a type"));
-        }
+        // An id already in `by_item` is neither a trait nor an alias (both leave
+        // below before any insert), so its clone can be skipped entirely.
         if let Some(&def) = self.by_item.get(&id) {
             return Ok(Ty::Named(def));
         }
+        let alias = match self.index.item(id) {
+            Item::Type(alias) => Some((
+                alias
+                    .generics
+                    .type_params()
+                    .map(|p| p.ident.to_string())
+                    .collect::<Vec<String>>(),
+                alias.ty.clone(),
+            )),
+            _ => None,
+        };
+        if let Some((params, ty)) = alias {
+            let subst: Vec<(String, Ty)> = params.into_iter().zip(args).collect();
+            return self.ty(id.module, &ty, &subst);
+        }
+        if matches!(self.index.item(id), Item::Trait(_)) {
+            return Err(format!("trait {name} used as a type"));
+        }
+        let item = self.index.item(id).clone();
         let rust = self.public_path(id, name);
         let lifetimes = generics(&item).lifetimes().count();
         // Reserve the slot first: a type may refer to itself.
@@ -396,14 +422,38 @@ impl<'a> Types<'a> {
         {
             return Ok(None);
         }
-        let constructor = self.index.modules.iter().filter(|m| m.krate == "mod_api").flat_map(|m| &m.items).find_map(|item| {
-            let Item::Impl(i) = item else { return None; };
-            if !matches!(&*i.self_ty, syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == record.ident)) { return None; }
-            i.items.iter().find_map(|item| {
-                let syn::ImplItem::Fn(f) = item else { return None; };
-                (f.sig.ident == "__wire_from_fields" && matches!(f.vis, syn::Visibility::Public(_)) && f.attrs.iter().any(|a| matches!(&a.meta, syn::Meta::List(m) if m.path.is_ident("doc") && m.tokens.to_string() == "hidden"))).then(|| f.sig.clone())
-            })
-        });
+        // The scan below, memoised per loaded-module count: modules are only
+        // appended, so rebuilding when the count moves sees the same first
+        // constructor per record that a fresh scan would.
+        if self.constructors_at != self.index.modules.len() {
+            self.constructors.clear();
+            for module in &self.index.modules {
+                if module.krate != "mod_api" {
+                    continue;
+                }
+                for item in &module.items {
+                    let Item::Impl(i) = item else { continue };
+                    let syn::Type::Path(p) = &*i.self_ty else {
+                        continue;
+                    };
+                    let Some(last) = p.path.segments.last() else {
+                        continue;
+                    };
+                    let key = last.ident.to_string();
+                    if self.constructors.contains_key(&key) {
+                        continue;
+                    }
+                    if let Some(sig) = i.items.iter().find_map(|item| {
+                        let syn::ImplItem::Fn(f) = item else { return None; };
+                        (f.sig.ident == "__wire_from_fields" && matches!(f.vis, syn::Visibility::Public(_)) && f.attrs.iter().any(|a| matches!(&a.meta, syn::Meta::List(m) if m.path.is_ident("doc") && m.tokens.to_string() == "hidden"))).then(|| f.sig.clone())
+                    }) {
+                        self.constructors.insert(key, sig);
+                    }
+                }
+            }
+            self.constructors_at = self.index.modules.len();
+        }
+        let constructor = self.constructors.get(&record.ident.to_string()).cloned();
         let Some(constructor) = constructor else {
             return Ok(None);
         };
@@ -473,11 +523,13 @@ impl<'a> Types<'a> {
             return Ok(None);
         };
         let name = &record.ident;
-        let items = self.index.modules[id.module].items.clone();
-        let ctor = items.iter().filter_map(|item| match item {
-            Item::Impl(i) if matches!(&*i.self_ty, syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == *name)) => Some(i),
-            _ => None,
-        }).flat_map(|i| &i.items).any(|item| matches!(item,syn::ImplItem::Fn(f) if f.sig.ident == "new" && f.sig.inputs.len() == 1));
+        let ctor = {
+            let items = &self.index.modules[id.module].items;
+            items.iter().filter_map(|item| match item {
+                Item::Impl(i) if matches!(&*i.self_ty, syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == *name)) => Some(i),
+                _ => None,
+            }).flat_map(|i| &i.items).any(|item| matches!(item,syn::ImplItem::Fn(f) if f.sig.ident == "new" && f.sig.inputs.len() == 1))
+        };
         if !ctor {
             return Ok(None);
         }
@@ -486,16 +538,27 @@ impl<'a> Types<'a> {
             return Ok(None);
         };
         let target = self.defs[*d].rust.split("::").last().unwrap().to_string();
-        let snapshot_arg = self.index.modules.iter().flat_map(|m| m.items.iter().map(move |i| (m,i))).find_map(|(module,item)| {
-            let Item::Impl(i) = item else { return None; };
-            if !matches!(&*i.self_ty,syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == target)) { return None; }
-            i.items.iter().find_map(|item| {
-                let syn::ImplItem::Fn(f) = item else { return None; };
-                if f.sig.ident != "apply_snapshot" || f.sig.inputs.len() != 2 { return None; }
-                let syn::FnArg::Typed(arg) = f.sig.inputs.last()? else { return None; };
-                Some((module.path.clone(),(*arg.ty).clone()))
-            })
-        });
+        if self.snapshots_at != self.index.modules.len() {
+            self.snapshots.clear();
+            self.snapshots_at = self.index.modules.len();
+        }
+        let snapshot_arg = match self.snapshots.get(&target) {
+            Some(cached) => cached.clone(),
+            None => {
+                let found = self.index.modules.iter().flat_map(|m| m.items.iter().map(move |i| (m,i))).find_map(|(module,item)| {
+                    let Item::Impl(i) = item else { return None; };
+                    if !matches!(&*i.self_ty,syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == target)) { return None; }
+                    i.items.iter().find_map(|item| {
+                        let syn::ImplItem::Fn(f) = item else { return None; };
+                        if f.sig.ident != "apply_snapshot" || f.sig.inputs.len() != 2 { return None; }
+                        let syn::FnArg::Typed(arg) = f.sig.inputs.last()? else { return None; };
+                        Some((module.path.clone(),(*arg.ty).clone()))
+                    })
+                });
+                self.snapshots.insert(target, found.clone());
+                found
+            }
+        };
         let Some((module_path, arg)) = snapshot_arg else {
             return Ok(None);
         };
@@ -624,6 +687,35 @@ fn primitive(name: &str) -> Option<Ty> {
         "u128" => Ty::Wide("u128"),
         "i128" => Ty::Wide("i128"),
         _ => return None,
+    })
+}
+
+/// Whether `object` is `FnMut(&str, &str)`.
+fn is_str_pair_visitor(object: &syn::TypeTraitObject) -> bool {
+    if object.bounds.len() != 1 {
+        return false;
+    }
+    let syn::TypeParamBound::Trait(bound) = &object.bounds[0] else {
+        return false;
+    };
+    let Some(segment) = bound.path.segments.last() else {
+        return false;
+    };
+    if segment.ident != "FnMut" {
+        return false;
+    }
+    let PathArguments::Parenthesized(args) = &segment.arguments else {
+        return false;
+    };
+    if !matches!(args.output, syn::ReturnType::Default) || args.inputs.len() != 2 {
+        return false;
+    }
+    args.inputs.iter().all(|ty| {
+        matches!(
+            ty,
+            Type::Reference(r) if r.mutability.is_none()
+                && matches!(&*r.elem, Type::Path(p) if p.path.is_ident("str"))
+        )
     })
 }
 

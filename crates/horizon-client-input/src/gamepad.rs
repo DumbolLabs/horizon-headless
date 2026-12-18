@@ -14,6 +14,8 @@ use std::{
 use crate::mouse::SmoothDouble;
 
 pub const FILE: &str = "horizon-controller.txt";
+/// The widest dead zone a stick takes, from the file and from its slider alike.
+pub const DEADZONE_MAX: f32 = 0.9;
 
 /// A button by its position on the pad (gilrs' and SDL's layout): `South`
 /// is Xbox A, PlayStation ✕, Nintendo B.
@@ -155,6 +157,124 @@ impl PadState {
                 .iter()
                 .any(|t| *t >= settings.trigger_threshold)
     }
+}
+
+/// What a pad's events passed through between two reads, for `Taps`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seen {
+    /// The buttons (by bit) down at any of them, and at all of them.
+    any: u32,
+    all: u32,
+    /// How far each trigger was let out and pulled.
+    low: [f32; 2],
+    high: [f32; 2],
+    /// They aren't one pad's, from start to end.
+    broken: bool,
+}
+impl Default for Seen {
+    fn default() -> Self {
+        Self {
+            any: 0,
+            all: u32::MAX,
+            low: [1.0; 2],
+            high: [0.0; 2],
+            broken: false,
+        }
+    }
+}
+impl Seen {
+    /// Events that can't be one pad's tap: another pad's, or from around a disconnect.
+    pub fn broken() -> Self {
+        Self {
+            broken: true,
+            ..Self::default()
+        }
+    }
+    /// The pad after one event.
+    pub fn see(&mut self, state: &PadState) {
+        self.any |= state.buttons;
+        self.all &= state.buttons;
+        for (i, value) in state.triggers.into_iter().enumerate() {
+            self.low[i] = self.low[i].min(value);
+            self.high[i] = self.high[i].max(value);
+        }
+    }
+}
+
+/// Keeps a tap that began and ended between two reads of a pad, which would find it as it was:
+/// one button that went down and up, with no other changing, is held at this read and let go at
+/// the next. Anything else is the pad as it is now, so several buttons pressed between two reads
+/// never turn into a combination, or an order, that the player didn't press.
+#[derive(Clone, Debug, Default)]
+pub struct Taps {
+    /// The buttons (by bit, triggers past the threshold too) the last read of this pad ended on.
+    held: Option<u32>,
+    /// The button (by bit) whose tap the last read showed: this one lets go of it.
+    tapped: u32,
+}
+impl Taps {
+    /// The state to act on at this read: `live`, the pad now, after what its events passed
+    /// through (`seen`).
+    pub fn read(&mut self, seen: &Seen, live: &PadState, threshold: f32) -> PadState {
+        // Another pad's, or from around a disconnect: the last read's tap was no tap of this one,
+        // so it lets go of nothing here.
+        let tapped = std::mem::take(&mut self.tapped) & if seen.broken { 0 } else { u32::MAX };
+        let was = self.held;
+        let on_off = [threshold, (threshold - 0.1).max(0.05)];
+        let bits = |buttons, triggers, was| held_bits(buttons, triggers, was, on_off);
+        let held = bits(live.buttons, live.triggers, was.unwrap_or(0));
+        // Let go of the last read's tap even if the button is down again: that press is the next
+        // read's, not more of the tap. Unless another button changed too: they stay together.
+        let others = (held ^ was.unwrap_or(0)) & !tapped;
+        let tapped_up = if others != 0 { tapped & !held } else { tapped };
+        let held = held & !tapped_up;
+        self.held = Some(held);
+        let mut state = *live;
+        state.buttons &= !tapped_up;
+        for (i, button) in TRIGGERS.into_iter().enumerate() {
+            if tapped_up == button.bit() {
+                state.triggers[i] = 0.0;
+            }
+        }
+        let Some(was) = was.filter(|_| tapped == 0 && !seen.broken) else {
+            return state;
+        };
+        // The buttons that were down at some event, and those that never came up.
+        let down = bits(seen.any, seen.high, was);
+        let kept = bits(seen.all, seen.low, was);
+        let changed = (down & !was) | (was & !kept) | (held ^ was);
+        // Up again: a trigger all the way, not only short of a press.
+        let tap = down & !was & !bits(live.buttons, live.triggers, down);
+        if changed == tap && tap.count_ones() == 1 {
+            self.tapped = tap;
+            state.buttons |= tap & !TRIGGER_BITS;
+            for (i, button) in TRIGGERS.into_iter().enumerate() {
+                if tap == button.bit() {
+                    state.triggers[i] = seen.high[i];
+                }
+            }
+        }
+        state
+    }
+    /// The pad isn't read: what it did before its next read is no tap.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+const TRIGGERS: [Button; 2] = [Button::LeftTrigger, Button::RightTrigger];
+const TRIGGER_BITS: u32 = (1 << Button::LeftTrigger as u32) | (1 << Button::RightTrigger as u32);
+
+/// `buttons` with the triggers held at `triggers`: past `on`, or still past `off` if they `was`
+/// held, as `Edges` finds them.
+fn held_bits(buttons: u32, triggers: [f32; 2], was: u32, [on, off]: [f32; 2]) -> u32 {
+    let mut held = buttons & !TRIGGER_BITS;
+    for (i, button) in TRIGGERS.into_iter().enumerate() {
+        let least = if was & button.bit() != 0 { off } else { on };
+        if triggers[i] >= least {
+            held |= button.bit();
+        }
+    }
+    held
 }
 
 /// Button presses and releases between successive states. Triggers count as
@@ -628,13 +748,27 @@ impl TextKeyboard {
 
 /// Whether A on a text field asks Steam for its keyboard
 /// (`steam://open/keyboard`) instead of opening Horizon's: chosen, or `Auto`
-/// on a Steam Deck (Steam sets `SteamDeck=1` for the games it starts).
+/// on a Steam Deck (Steam sets `SteamDeck=1` for the games it starts). Only
+/// when Steam started the game: otherwise nothing may answer the link, and
+/// the player would get no keyboard at all.
 pub fn steam_keyboard(choice: TextKeyboard) -> bool {
-    match choice {
-        TextKeyboard::Steam => true,
-        TextKeyboard::Horizon => false,
-        TextKeyboard::Auto => std::env::var("SteamDeck").is_ok_and(|v| v == "1"),
-    }
+    steam_keyboard_in(choice, |name| std::env::var(name).ok())
+}
+
+/// [`steam_keyboard`] with the environment given.
+fn steam_keyboard_in(choice: TextKeyboard, var: impl Fn(&str) -> Option<String>) -> bool {
+    // Steam sets these for the games it starts, a non-Steam shortcut's too. A heuristic: a
+    // game started some other way can inherit them, so `pad_steam_keyboard_answer` still falls
+    // back to Horizon's keyboard when the link fails.
+    let under_steam = ["SteamGameId", "SteamAppId"]
+        .iter()
+        .any(|name| var(name).is_some_and(|v| !v.is_empty()));
+    under_steam
+        && match choice {
+            TextKeyboard::Steam => true,
+            TextKeyboard::Horizon => false,
+            TextKeyboard::Auto => var("SteamDeck").is_some_and(|v| v == "1"),
+        }
 }
 
 /// The controller settings (`horizon-controller.txt`).
@@ -663,6 +797,11 @@ pub struct PadSettings {
     pub invert_y: bool,
     pub move_deadzone: f32,
     pub look_deadzone: f32,
+    /// The right stick as a compass: its angle turns the view at once and its
+    /// tilt pitches it (`flickstick`).
+    pub flick_stick: bool,
+    /// How far a flick turns: 0.5 is the stick's own angle, 1 twice it.
+    pub flick_stick_sensitivity: f32,
     pub trigger_threshold: f32,
     /// The sneak button flips sneaking (Bedrock's default) instead of
     /// holding it, unless vanilla's toggle crouch is on already.
@@ -719,6 +858,8 @@ impl Default for PadSettings {
             invert_y: false,
             move_deadzone: 0.15,
             look_deadzone: 0.12,
+            flick_stick: false,
+            flick_stick_sensitivity: 0.5,
             trigger_threshold: 0.4,
             toggle_sneak: true,
             craft_on_servers: false,
@@ -744,9 +885,11 @@ fn bool_text(v: bool) -> &'static str {
     if v { "true" } else { "false" }
 }
 impl PadSettings {
-    /// A pad of `family` goes by its letters: only a Nintendo pad has letters to go by.
+    /// A pad of `family` goes by its letters: a pad detected as Nintendo, or any pad while the
+    /// player chose Nintendo glyphs (a third-party Switch-layout pad is seldom detected as one).
     pub fn by_letter(&self, family: GlyphStyle) -> bool {
-        self.nintendo_letters && family == GlyphStyle::Nintendo
+        self.nintendo_letters
+            && (family == GlyphStyle::Nintendo || self.glyphs == GlyphStyle::Nintendo)
     }
     pub fn parse(text: &str) -> Self {
         let mut s = Self::default();
@@ -790,8 +933,12 @@ impl PadSettings {
                 "lookSensitivity" => s.look_sensitivity = unit(s.look_sensitivity),
                 "invertX" => s.invert_x = flag(s.invert_x),
                 "invertY" => s.invert_y = flag(s.invert_y),
-                "moveDeadzone" => s.move_deadzone = unit(s.move_deadzone).min(0.9),
-                "lookDeadzone" => s.look_deadzone = unit(s.look_deadzone).min(0.9),
+                "moveDeadzone" => s.move_deadzone = unit(s.move_deadzone).min(DEADZONE_MAX),
+                "lookDeadzone" => s.look_deadzone = unit(s.look_deadzone).min(DEADZONE_MAX),
+                "flickStick" => s.flick_stick = flag(s.flick_stick),
+                "flickStickSensitivity" => {
+                    s.flick_stick_sensitivity = unit(s.flick_stick_sensitivity)
+                }
                 "triggerThreshold" => {
                     s.trigger_threshold = unit(s.trigger_threshold).clamp(0.1, 0.9)
                 }
@@ -924,6 +1071,11 @@ impl PadSettings {
             bool_text(self.nintendo_letters),
             self.keyboard.name(),
         );
+        text.push_str(&format!(
+            "flickStick:{}\nflickStickSensitivity:{}\n",
+            bool_text(self.flick_stick),
+            self.flick_stick_sensitivity,
+        ));
         text.push_str(&format!(
             "craftOnServers:{}\ngameplayGuide:{}\npointerSpeed:{}\nscrollSpeed:{}\nrepeatDelay:{}\nrepeatInterval:{}\n",
             bool_text(self.craft_on_servers),
@@ -1058,10 +1210,15 @@ const SECTOR_EDGE: f32 = 0.414_213_57;
 /// The movement keys (forward, backward, left, right) a move vector (`[left, forward]`) holds: the
 /// one of the 8 headings it is nearest, so it is at most 22.5 degrees off. An edge goes to the
 /// straight heading.
-pub fn eight_direction_keys([left, forward]: [f32; 2]) -> [bool; 4] {
-    if length([left, forward]) < KEY_TILT {
+pub fn eight_direction_keys(v: [f32; 2]) -> [bool; 4] {
+    if length(v) < KEY_TILT {
         return [false; 4];
     }
+    sector_keys(v)
+}
+
+/// The keys of the one of the 8 headings `[left, forward]` is nearest, whatever its tilt.
+fn sector_keys([left, forward]: [f32; 2]) -> [bool; 4] {
     let along = forward.abs() > SECTOR_EDGE * left.abs();
     let across = left.abs() > SECTOR_EDGE * forward.abs();
     [
@@ -1070,6 +1227,46 @@ pub fn eight_direction_keys([left, forward]: [f32; 2]) -> [bool; 4] {
         across && left > 0.0,
         across && left < 0.0,
     ]
+}
+
+/// How far below [`KEY_TILT`] a stick already holding keys keeps them, so a tilt resting near it
+/// doesn't pulse between standing still and full speed.
+const KEY_TILT_MARGIN: f32 = 0.05;
+/// cos(25.5 degrees): how far off a heading a stick keeps that heading's keys, the 22.5 degrees to
+/// its sector's edge and a margin of 3, so a stick resting on an edge doesn't flicker a key (two
+/// rising edges of forward are vanilla's double-tap sprint, `sprint.rs`).
+const SECTOR_KEEP_COS: f32 = 0.902_585_3;
+
+/// [`eight_direction_keys`] for a stick that held `previous` last tick (`[false; 4]` from rest):
+/// within the margins above it keeps them, so a stick resting on a threshold or a sector's edge
+/// doesn't flicker a key. A held stick lets go only under the lower tilt, also when it turns into
+/// another sector, so a light turn never drops every key for a tick (and then presses forward
+/// again, a double-tap).
+pub fn eight_direction_keys_held(v: [f32; 2], previous: [bool; 4]) -> [bool; 4] {
+    let tilt = length(v);
+    if previous == [false; 4] {
+        return eight_direction_keys(v);
+    }
+    if tilt < KEY_TILT - KEY_TILT_MARGIN {
+        return [false; 4];
+    }
+    let Some(heading) = heading(previous) else {
+        return eight_direction_keys(v);
+    };
+    let along = (v[0] * heading[0] + v[1] * heading[1]) / tilt;
+    if along >= SECTOR_KEEP_COS {
+        return previous;
+    }
+    // Past the margin in angle: the keys of the sector it is in.
+    sector_keys(v)
+}
+
+/// The unit move vector (`[left, forward]`) of the heading movement keys hold, as
+/// `KeyboardInput` turns them into one; none when they cancel out.
+pub fn heading([forward, backward, left, right]: [bool; 4]) -> Option<[f32; 2]> {
+    let v = crate::input::keyboard_direction(forward, backward, left, right);
+    let len = length(v);
+    (len > 0.0).then(|| [v[0] / len, v[1] / len])
 }
 
 /// A radial deadzone: inside it the stick is centred; beyond it the rest of
@@ -1634,6 +1831,7 @@ impl From<crate::input_source::Feedback> for Rumble {
     fn from(event: crate::input_source::Feedback) -> Self {
         use crate::input_source::Feedback;
         match event {
+            Feedback::Hurt(amount) => Rumble::Hurt(amount),
             Feedback::BlockBroken => Rumble::BlockBroken,
             Feedback::Explosion { distance, radius } => Rumble::Explosion { distance, radius },
             Feedback::Totem => Rumble::Totem,
@@ -1695,22 +1893,22 @@ impl Rumble {
             Rumble::Hurt(amount) if amount > 0.0 => Some(Pulse {
                 // A hit is felt everywhere the pad can buzz: both handles and both trigger
                 // motors together. The handles lead, so the trigger motors can't mask them.
-                strong: (0.7 + 0.03 * amount).min(0.9),
-                weak: (0.6 + 0.03 * amount).min(0.8),
+                strong: 1.0,
+                weak: 1.0,
                 triggers: [0.65, 0.65],
-                millis: (200.0 + 20.0 * amount).min(450.0) as u32,
+                millis: (350.0 + 20.0 * amount).min(600.0) as u32,
             }),
             Rumble::Hurt(_) => None,
             // Attack is the right trigger by default, but both thumbs are on the pad: the broken
-            // block buzzes all four motors. The grips use the level and length a hit's first step
-            // proved felt (0.7 / 0.6 for 120 ms): 35% for 100 ms sat below what the grip motors
-            // answer, so only the triggers buzzed. The triggers stay at 35%, where they are light
-            // and answer at once. One fixed level, so every block feels the same.
+            // block buzzes all four motors. A wired Xbox pad proved that 120 ms can end while its
+            // grips are still spinning up, making identical writes feel random. Hold one fixed,
+            // moderate level for 250 ms so every motor reaches a perceptible speed and every block
+            // feels the same.
             Rumble::BlockBroken => Some(Pulse {
-                strong: 0.6,
-                weak: 0.6,
-                triggers: [0.35, 0.35],
-                millis: 120,
+                strong: 0.7,
+                weak: 0.65,
+                triggers: [0.45, 0.45],
+                millis: 250,
             }),
             Rumble::Explosion { distance, radius } => {
                 // Felt up to four times the blast radius, fading with distance.
@@ -2289,6 +2487,38 @@ bind_key.hotbar.2:north
     }
 
     #[test]
+    fn steams_keyboard_only_when_steam_started_the_game() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let steam = env(&[("SteamGameId", "123")]);
+        let deck = env(&[("SteamAppId", "123"), ("SteamDeck", "1")]);
+        let outside = env(&[]);
+        assert!(steam_keyboard_in(TextKeyboard::Steam, steam));
+        assert!(!steam_keyboard_in(TextKeyboard::Auto, steam));
+        assert!(steam_keyboard_in(TextKeyboard::Auto, deck));
+        assert!(!steam_keyboard_in(TextKeyboard::Horizon, deck));
+        // Chosen outside Steam, nothing would answer: Horizon's keyboard opens instead.
+        assert!(!steam_keyboard_in(TextKeyboard::Steam, outside));
+    }
+
+    #[test]
+    fn letters_follow_a_nintendo_pad_or_the_nintendo_glyphs_chosen() {
+        let s = |text: &str| PadSettings::parse(text);
+        // A Switch-layout pad detected as an Xbox one goes by letters once Nintendo glyphs are chosen.
+        assert!(s("glyphs:nintendo\nnintendoLetters:true\n").by_letter(GlyphStyle::Xbox));
+        // A real Nintendo pad does on any glyphs, as before.
+        assert!(s("glyphs:xbox\nnintendoLetters:true\n").by_letter(GlyphStyle::Nintendo));
+        // Neither the glyphs nor a Nintendo pad alone turn letters on.
+        assert!(!s("glyphs:nintendo\nnintendoLetters:false\n").by_letter(GlyphStyle::Xbox));
+        assert!(!s("glyphs:auto\nnintendoLetters:true\n").by_letter(GlyphStyle::Xbox));
+    }
+
+    #[test]
     fn a_stick_holds_the_keys_of_its_nearest_heading() {
         // Forward, backward, left, right, by the heading counted from forward toward left.
         let headings = [
@@ -2333,6 +2563,83 @@ bind_key.hotbar.2:north
             eight_direction_keys([1.0, 0.414_213_57]),
             [false, false, true, false]
         );
+    }
+
+    /// A stick `degrees` from forward, towards the left.
+    fn at(degrees: f32, tilt: f32) -> [f32; 2] {
+        let (s, c) = degrees.to_radians().sin_cos();
+        [tilt * s, tilt * c]
+    }
+
+    #[test]
+    fn a_stick_resting_on_a_sector_edge_or_the_key_tilt_keeps_its_keys() {
+        // Each edge from either side: 2 degrees across it the keys stay, 4 across they change.
+        for edge in (0..8).map(|i| 22.5 + 45.0 * i as f32) {
+            for side in [-1.0, 1.0] {
+                let start = eight_direction_keys(at(edge + side * 10.0, 1.0));
+                assert_eq!(
+                    eight_direction_keys_held(at(edge - side * 2.0, 1.0), start),
+                    start,
+                    "{edge} from {side}"
+                );
+                assert_ne!(
+                    eight_direction_keys_held(at(edge - side * 4.0, 1.0), start),
+                    start,
+                    "{edge} from {side}"
+                );
+            }
+        }
+        // Around the tilt that starts walking: on at 0.31, kept at 0.29, off at 0.24.
+        let walking = eight_direction_keys_held(at(0.0, 0.31), [false; 4]);
+        assert_eq!(walking, [true, false, false, false]);
+        assert_eq!(eight_direction_keys_held(at(0.0, 0.29), walking), walking);
+        assert_eq!(
+            eight_direction_keys_held(at(0.0, 0.24), walking),
+            [false; 4]
+        );
+        assert_eq!(
+            eight_direction_keys_held(at(0.0, 0.29), [false; 4]),
+            [false; 4]
+        );
+    }
+
+    #[test]
+    fn a_diagonal_tilt_past_the_key_tilt_holds_both_keys() {
+        // Per axis each part of 0.41 at 45 degrees is 0.29, under 0.3: it used to stand still.
+        assert_eq!(
+            eight_direction_keys_held(at(45.0, 0.41), [false; 4]),
+            [true, false, true, false]
+        );
+        let [left, forward] = heading([true, false, true, false]).unwrap();
+        assert!(
+            (left - forward).abs() < 1e-6 && (left * left + forward * forward - 1.0).abs() < 1e-5
+        );
+        assert_eq!(heading([true, true, false, false]), None);
+    }
+
+    #[test]
+    fn a_light_turn_keeps_moving_through_a_sector_change() {
+        // (degrees from forward, tilt) a tick apart: forward, then past the edge's margin under
+        // the starting tilt, then back above it. No tick drops every key.
+        let mut keys = [false; 4];
+        let mut seen = Vec::new();
+        for (degrees, tilt) in [(20.0, 0.31), (27.0, 0.29), (27.0, 0.31)] {
+            keys = eight_direction_keys_held(at(degrees, tilt), keys);
+            seen.push(keys);
+        }
+        let forward_left = [true, false, true, false];
+        assert_eq!(
+            seen,
+            [[true, false, false, false], forward_left, forward_left]
+        );
+        // A strafe that swings near the forward-left edge keeps one heading: 60, 71, 67 degrees.
+        let mut keys = [false; 4];
+        let mut forward = Vec::new();
+        for degrees in [60.0, 71.0, 67.0] {
+            keys = eight_direction_keys_held(at(degrees, 0.6), keys);
+            forward.push(keys[0]);
+        }
+        assert_eq!(forward, [true, false, false]);
     }
 
     #[test]
@@ -2432,6 +2739,187 @@ bind_key.hotbar.2:north
         state.set(Button::DPadUp, true);
         edges.update(&state, 0.4);
         assert_eq!(edges.release_all(), [(Button::DPadUp, false)]);
+    }
+
+    fn holding(buttons: &[Button], left_trigger: f32) -> PadState {
+        let mut state = PadState {
+            triggers: [left_trigger, 0.0],
+            ..PadState::default()
+        };
+        for &button in buttons {
+            state.set(button, true);
+        }
+        state
+    }
+    /// The pad's states at a poll's events; the last is the pad at the read.
+    fn seen(events: &[PadState]) -> Seen {
+        let mut seen = Seen::default();
+        for state in events {
+            seen.see(state);
+        }
+        seen
+    }
+    /// Each poll's edges, read from its events through `Taps`, from a pad at `start`.
+    fn tap_edges(start: PadState, polls: &[&[PadState]]) -> Vec<Vec<(Button, bool)>> {
+        let (mut taps, mut edges) = (Taps::default(), Edges::default());
+        edges.update(&taps.read(&Seen::default(), &start, 0.4), 0.4);
+        let mut live = start;
+        polls
+            .iter()
+            .map(|events| {
+                live = *events.last().unwrap_or(&live);
+                edges.update(&taps.read(&seen(events), &live, 0.4), 0.4)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_tap_inside_one_poll_presses_then_lets_go() {
+        let (rest, a) = (holding(&[], 0.0), holding(&[Button::South], 0.0));
+        let (press, release) = (vec![(Button::South, true)], vec![(Button::South, false)]);
+        let tap: &[PadState] = &[a, rest];
+        assert_eq!(
+            tap_edges(rest, &[tap, &[], &[]]),
+            [press.clone(), release.clone(), vec![]]
+        );
+        // A second tap in the same poll, or in the next, is lost; the first still lets go.
+        assert_eq!(
+            tap_edges(rest, &[&[a, rest, a, rest], &[], &[]]),
+            [press.clone(), release.clone(), vec![]]
+        );
+        assert_eq!(
+            tap_edges(rest, &[tap, tap, tap, &[]]),
+            [press.clone(), release.clone(), press, release]
+        );
+        // With another button held all the while, and a stick on the move.
+        let lt = holding(&[], 0.9);
+        let mut lt_a = holding(&[Button::South], 0.9);
+        lt_a.left = [0.0, 1.0];
+        assert_eq!(
+            tap_edges(lt, &[&[lt_a, lt], &[]]),
+            [[(Button::South, true)], [(Button::South, false)]]
+        );
+        // A trigger.
+        assert_eq!(
+            tap_edges(rest, &[&[lt, rest], &[]]),
+            [
+                [(Button::LeftTrigger, true)],
+                [(Button::LeftTrigger, false)]
+            ]
+        );
+    }
+
+    #[test]
+    fn a_press_held_after_a_tap_is_a_press_of_its_own() {
+        // Tapped in one poll, then down at the next poll's end and held: let go, then pressed.
+        let rest = holding(&[], 0.0);
+        for (down, button) in [
+            (holding(&[Button::South], 0.0), Button::South),
+            (holding(&[], 0.9), Button::LeftTrigger),
+        ] {
+            assert_eq!(
+                tap_edges(rest, &[&[down, rest], &[down], &[], &[], &[rest]]),
+                [
+                    vec![(button, true)],
+                    vec![(button, false)],
+                    vec![(button, true)],
+                    vec![],
+                    vec![(button, false)],
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_combination_after_a_tap_stays_together() {
+        let rest = holding(&[], 0.0);
+        let rs = holding(&[Button::RightStick], 0.0);
+        let rs_lt = holding(&[Button::RightStick], 0.9);
+        // Tapped, then down at the next poll's end together with another button: the tap
+        // presses, and the stick stays down into the combination, with no second press.
+        assert_eq!(
+            tap_edges(rest, &[&[rs, rest], &[rs, rs_lt]]),
+            [
+                vec![(Button::RightStick, true)],
+                vec![(Button::LeftTrigger, true)],
+            ]
+        );
+        // A tapped trigger short of a press is let go whatever else goes down.
+        let (lt, a) = (holding(&[], 0.9), holding(&[Button::South], 0.35));
+        assert_eq!(
+            tap_edges(rest, &[&[lt, rest], &[a]]),
+            [
+                vec![(Button::LeftTrigger, true)],
+                vec![(Button::South, true), (Button::LeftTrigger, false)],
+            ]
+        );
+    }
+
+    /// The read after a tap that is another pad's, or from around a disconnect, is that pad as it
+    /// is: the tap's release takes nothing it holds.
+    #[test]
+    fn a_broken_read_after_a_tap_lets_go_of_nothing() {
+        let (rest, rb) = (holding(&[], 0.0), holding(&[Button::RightBumper], 0.0));
+        let (mut taps, mut edges) = (Taps::default(), Edges::default());
+        edges.update(&taps.read(&Seen::default(), &rest, 0.4), 0.4);
+        let tapped = taps.read(&seen(&[rb, rest]), &rest, 0.4);
+        assert_eq!(edges.update(&tapped, 0.4), [(Button::RightBumper, true)]);
+        // Another pad took over holding the same button: it stays held, as on main.
+        let taken = taps.read(&Seen::broken(), &rb, 0.4);
+        assert!(taken.held(Button::RightBumper));
+        assert_eq!(edges.update(&taken, 0.4), []);
+        let let_go = taps.read(&seen(&[rest]), &rest, 0.4);
+        assert_eq!(edges.update(&let_go, 0.4), [(Button::RightBumper, false)]);
+    }
+
+    #[test]
+    fn anything_but_one_tap_is_the_pad_as_it_is() {
+        let rest = holding(&[], 0.0);
+        let (a, b) = (
+            holding(&[Button::South], 0.0),
+            holding(&[Button::East], 0.0),
+        );
+        let (lt, lt_a) = (holding(&[], 0.9), holding(&[Button::South], 0.9));
+        let cases: &[(PadState, &[PadState])] = &[
+            // A press, a release, a hold, and a held button let go and pressed again.
+            (rest, &[a]),
+            (a, &[rest]),
+            (a, &[]),
+            (a, &[rest, a]),
+            (rest, &[a, rest, a]),
+            // Two buttons tapped, together or one after the other.
+            (rest, &[a, rest, b, rest]),
+            (rest, &[lt, lt_a, lt, rest]),
+            (rest, &[lt, rest, a, rest]),
+            // A tap while another button goes down, comes up, or does both.
+            (rest, &[a, rest, lt]),
+            (lt, &[lt_a, lt, rest]),
+            (lt, &[rest, a, rest]),
+            (lt, &[rest, a]),
+            (lt, &[lt_a, a, rest, lt]),
+            // A trigger that stops short of letting go, or of a press.
+            (rest, &[lt, holding(&[], 0.35)]),
+            (rest, &[holding(&[], 0.39), rest]),
+        ];
+        for (start, events) in cases {
+            let mut taps = Taps::default();
+            taps.read(&Seen::default(), start, 0.4);
+            let live = events.last().unwrap_or(start);
+            assert_eq!(
+                taps.read(&seen(events), live, 0.4),
+                *live,
+                "{start:?} {events:?}"
+            );
+        }
+        // Nor is one a tap on a pad not read before, not read since, or not the same throughout.
+        let mut taps = Taps::default();
+        assert_eq!(taps.read(&seen(&[a, rest]), &rest, 0.4), rest);
+        taps.reset();
+        assert_eq!(taps.read(&seen(&[a, rest]), &rest, 0.4), rest);
+        let mut broken = Seen::broken();
+        broken.see(&a);
+        broken.see(&rest);
+        assert_eq!(taps.read(&broken, &rest, 0.4), rest);
     }
 
     #[test]
@@ -2616,7 +3104,6 @@ bind_key.hotbar.2:north
             PadSettings::parse(&s.serialize()).keyboard,
             TextKeyboard::Horizon
         );
-        assert!(steam_keyboard(TextKeyboard::Steam) && !steam_keyboard(TextKeyboard::Horizon));
     }
 
     #[test]
@@ -2811,8 +3298,9 @@ bind_key.hotbar.2:north
     fn rumble_pulses() {
         let small = Rumble::Hurt(1.0).pulse().unwrap();
         let big = Rumble::Hurt(10.0).pulse().unwrap();
-        assert!(big.strong > small.strong && big.millis > small.millis);
-        assert!(Rumble::Hurt(100.0).pulse().unwrap().strong <= 0.9);
+        assert_eq!([small.strong, small.weak], [1.0, 1.0]);
+        assert!(big.millis > small.millis);
+        assert_eq!(Rumble::Hurt(100.0).pulse().unwrap().strong, 1.0);
         assert_eq!(Rumble::Hurt(0.0).pulse(), None);
         let near = Rumble::Explosion {
             distance: 2.0,
@@ -2836,10 +3324,10 @@ bind_key.hotbar.2:north
             None
         );
         let broken = Rumble::BlockBroken.pulse().unwrap();
-        // One fixed level: the grips at a level a hit is felt at, the triggers at 35%.
+        // One fixed level, long enough for the grips to spin up.
         assert_eq!(
             (broken.strong, broken.weak, broken.triggers, broken.millis),
-            (0.6, 0.6, [0.35, 0.35], 120)
+            (0.7, 0.65, [0.45, 0.45], 250)
         );
         // Shapes open at the pulse's strength and fade; nothing for what isn't felt.
         for rumble in [
@@ -2922,7 +3410,7 @@ bind_key.hotbar.2:north
     fn the_trigger_motors_buzz_where_the_action_is() {
         // The broken block is felt in each grip and in each trigger.
         let broken = Rumble::BlockBroken.pulse().unwrap();
-        assert_eq!(broken.triggers, [0.35, 0.35]);
+        assert_eq!(broken.triggers, [0.45, 0.45]);
         assert!(broken.strong > 0.0 && broken.weak > 0.0);
         // A blast and a totem are felt in both.
         let blast = Rumble::Explosion {

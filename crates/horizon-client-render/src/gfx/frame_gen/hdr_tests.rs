@@ -51,6 +51,7 @@ fn texture(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::Texture 
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -108,6 +109,7 @@ impl Run {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let depth = depth.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -125,7 +127,7 @@ impl Run {
             ..Default::default()
         });
         queue.submit([encoder.finish()]);
-        let mut fg = FrameGen::new();
+        let mut fg = FrameGen::new(true);
         let atlas = of::upload(&device, &queue, [1, 1], &[0; 4]);
         fg.track_entities(&device, &atlas, &[], &[], glam::DVec3::ZERO);
         Some(Self {
@@ -141,6 +143,7 @@ impl Run {
                 near: 0.05,
                 far: 512.0,
                 fov_y: 1.2,
+                world_warp: [[0.0; 4]; 2],
             },
             config: wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
@@ -171,7 +174,7 @@ impl Run {
             .fg
             .generate(device, queue, &mut encoder, made, &self.camera, Some(PEAK));
         queue.submit([encoder.finish()]);
-        self.camera.reproject = Some(Mat4::IDENTITY);
+        self.camera.reproject = Some((Mat4::IDENTITY, bytemuck::Zeroable::zeroed()));
         made
     }
 }

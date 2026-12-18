@@ -68,9 +68,21 @@ enum Storage {
         source: ResourceSource,
         prefix: String,
     },
-    /// Resolved files, and the layer they were resolved over: what a file the
-    /// index replaces shadows.
-    Index(BTreeMap<String, Resource>, Option<ResourceSource>),
+    /// Resolved files, optional shadowed lower-pack copies for files overridden
+    /// across multiple packs in this index (lowest priority first), optional
+    /// unmerged top-pack raw copies when `files` holds synthesized merged bytes,
+    /// names whose underlay copy is blocked by a pack filter, and the layer
+    /// they were resolved over: what a file the index replaces shadows.
+    Index {
+        files: BTreeMap<String, Resource>,
+        shadowed: BTreeMap<String, Vec<Resource>>,
+        unmerged: BTreeMap<String, Resource>,
+        blocks_underlay: BTreeSet<String>,
+        underlay: Option<ResourceSource>,
+    },
+    /// `OverlayedPackResources`: a pack's base with its active overlay
+    /// folders, searched from the last overlay down to the base.
+    Overlaid(Vec<ResourceSource>),
 }
 
 /// A winning resource keeps its source alive; merged resources keep only their
@@ -98,6 +110,17 @@ impl Resource {
             ResourceStorage::Bytes(bytes) => Ok(bytes.to_vec()),
         }
     }
+    /// Read only when the complete resource fits `max` bytes.
+    pub fn read_limited(&self, max: u64) -> io::Result<Vec<u8>> {
+        match &self.0 {
+            ResourceStorage::File { source, name } => source.read_limited(name, max),
+            ResourceStorage::Bytes(bytes) if bytes.len() as u64 <= max => Ok(bytes.to_vec()),
+            ResourceStorage::Bytes(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "resource exceeds the size limit",
+            )),
+        }
+    }
 }
 
 /// A folder or an open zip/jar, with the same relative-name lookup and listing.
@@ -123,7 +146,8 @@ impl std::fmt::Debug for ResourceSource {
             #[cfg(not(target_arch = "wasm32"))]
             Storage::Archive(_) => "Archive",
             Storage::Prefix { .. } => "Prefix",
-            Storage::Index(..) => "Index",
+            Storage::Index { .. } => "Index",
+            Storage::Overlaid(_) => "Overlaid",
         };
         f.debug_tuple("ResourceSource").field(&kind).finish()
     }
@@ -140,7 +164,9 @@ struct Root {
     source: ResourceSource,
     data: ResourceSource,
     data_changes: ResourceSource,
+    block_source: Option<ResourceSource>,
     runtime_block_sprites: Vec<String>,
+    packs_override_leaves: bool,
 }
 impl ResourceRoot {
     pub fn directory(path: PathBuf) -> Self {
@@ -154,7 +180,9 @@ impl ResourceRoot {
             source,
             data,
             data_changes: ResourceSource::default(),
+            block_source: None,
             runtime_block_sprites: Vec::new(),
+            packs_override_leaves: false,
         }))
     }
     /// Passive server data is independent of the client's selected asset packs.
@@ -165,17 +193,41 @@ impl ResourceRoot {
             source: self.0.source.clone(),
             data,
             data_changes,
+            block_source: self.0.block_source.clone(),
             runtime_block_sprites: self.0.runtime_block_sprites.clone(),
+            packs_override_leaves: self.0.packs_override_leaves,
         }))
+    }
+    /// Record whether any active resource pack in this root overrides or filters leaf assets.
+    pub fn with_packs_override_leaves(mut self, overrides: bool) -> Self {
+        Arc::make_mut(&mut self.0).packs_override_leaves = overrides;
+        self
+    }
+    /// Whether any active resource pack in this root overrides or filters leaf assets.
+    pub fn packs_override_leaves(&self) -> bool {
+        self.0.packs_override_leaves
     }
     /// Add generated client textures as the highest asset layer, keeping the
     /// prepared tables and passive server data on their original sources.
     pub fn with_runtime_textures(
-        mut self,
+        self,
         textures: BTreeMap<String, Resource>,
         block_sprites: Vec<String>,
     ) -> Self {
-        if textures.is_empty() {
+        self.with_runtime_texture_changes(textures, &BTreeSet::new(), block_sprites)
+    }
+    /// Apply generated client texture additions and removals as the highest asset layer, keeping
+    /// the prepared tables and passive server data on their original sources.
+    pub fn with_runtime_texture_changes(
+        mut self,
+        textures: BTreeMap<String, Resource>,
+        removed: &BTreeSet<String>,
+        block_sprites: Vec<String>,
+    ) -> Self {
+        if textures.is_empty()
+            && removed.is_empty()
+            && block_sprites == self.0.runtime_block_sprites
+        {
             return self;
         }
         let root = Arc::make_mut(&mut self.0);
@@ -183,15 +235,51 @@ impl ResourceRoot {
         let mut files: BTreeMap<_, _> = source
             .list("")
             .into_iter()
+            .filter(|name| !removed.contains(name))
             .map(|name| (name.clone(), Resource::file(source.clone(), name)))
             .collect();
         // The generated layer sits over the same resolved files, whose own
         // underlay stays what a file they replace shadows.
         let underlay = source.underlay().unwrap_or(source).clone();
-        files.extend(textures);
-        root.source = ResourceSource::layered(files, underlay);
+        let mut shadowed = source.shadowed_without(removed);
+        let mut unmerged = source.unmerged_without(removed);
+        let blocks_underlay = source.blocks_underlay_without(removed);
+        for (name, resource) in textures {
+            if removed.contains(&name) {
+                continue;
+            }
+            if source.contains(&name)
+                && (!source.forwards_to(&name, &underlay) || source.has_unmerged(&name))
+            {
+                shadowed
+                    .entry(name.clone())
+                    .or_default()
+                    .push(source.raw_top(&name));
+            }
+            unmerged.remove(&name);
+            files.insert(name, resource);
+        }
+        root.source = ResourceSource::layered_with_raw_top(
+            files,
+            shadowed,
+            unmerged,
+            blocks_underlay,
+            underlay,
+        );
         root.runtime_block_sprites = block_sprites;
         self
+    }
+    /// The block atlas may omit a texture that items still use, or vice versa.
+    pub fn with_block_source(mut self, source: ResourceSource) -> Self {
+        Arc::make_mut(&mut self.0).block_source = Some(source);
+        self
+    }
+    /// Resource view for block-model textures, including atlas-specific removals.
+    pub fn block_source(&self) -> &ResourceSource {
+        self.0
+            .block_source
+            .as_ref()
+            .unwrap_or_else(|| self.source())
     }
     /// Runtime block sprites to stitch even when no baked model names them.
     pub fn runtime_block_sprites(&self) -> &[String] {
@@ -228,6 +316,20 @@ impl Default for ResourceSource {
 pub fn read_winning_resource(sources: &[&ResourceSource], name: &str, max: u64) -> Option<Vec<u8>> {
     let winner = sources.iter().rev().find(|source| source.contains(name))?;
     winner.read_limited(name, max).ok()
+}
+
+/// Every copy of `name` across `sources`, lowest priority first, leaving out
+/// copies that cannot be read or exceed `max` bytes. Mirrors
+/// `FallbackResourceManager.getResourceStack`.
+pub fn read_resource_stack(sources: &[&ResourceSource], name: &str, max: u64) -> Vec<Vec<u8>> {
+    if !stays_inside(name) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for source in sources {
+        source.read_stack_into(name, max, &mut out);
+    }
+    out
 }
 
 /// A resource name cannot escape its layer. ZIP names already have separators
@@ -321,7 +423,7 @@ impl ResourceSource {
             Storage::Archive(archive) => {
                 collect(archive.names().filter(|name| stays_inside(name)), top)
             }
-            Storage::Index(files, _) => collect(files.keys().map(String::as_str), top),
+            Storage::Index { files, .. } => collect(files.keys().map(String::as_str), top),
             _ => collect(
                 self.list(&format!("{top}/")).iter().map(String::as_str),
                 top,
@@ -329,19 +431,54 @@ impl ResourceSource {
         }
     }
     pub fn indexed(files: BTreeMap<String, Resource>) -> Self {
-        Self(Arc::new(Storage::Index(files, None)))
+        Self(Arc::new(Storage::Index {
+            files,
+            shadowed: BTreeMap::new(),
+            unmerged: BTreeMap::new(),
+            blocks_underlay: BTreeSet::new(),
+            underlay: None,
+        }))
     }
     /// An index of the files `base` was resolved into layers above (`packs::
     /// resources`): `underlay` names the layer a file the index replaces
     /// shadows, for a reader that cannot decode the winning one.
     pub fn layered(files: BTreeMap<String, Resource>, base: ResourceSource) -> Self {
-        Self(Arc::new(Storage::Index(files, Some(base))))
+        Self::layered_stack(files, BTreeMap::new(), base)
+    }
+    /// Like [`Self::layered`], also retaining lower-pack copies for files
+    /// overridden across multiple packs in the resolved layer (lowest priority
+    /// first, excluding the winning entry in `files`).
+    pub fn layered_stack(
+        files: BTreeMap<String, Resource>,
+        shadowed: BTreeMap<String, Vec<Resource>>,
+        base: ResourceSource,
+    ) -> Self {
+        Self::layered_with_raw_top(files, shadowed, BTreeMap::new(), BTreeSet::new(), base)
+    }
+    /// Like [`Self::layered_stack`], also retaining the raw top-pack copy for
+    /// entries whose `files` value holds synthesized merged bytes (such as
+    /// atlases, lang, sounds, font, and blockstates) and recording names whose
+    /// underlay copy is hidden by a pack filter.
+    pub fn layered_with_raw_top(
+        files: BTreeMap<String, Resource>,
+        shadowed: BTreeMap<String, Vec<Resource>>,
+        unmerged: BTreeMap<String, Resource>,
+        blocks_underlay: BTreeSet<String>,
+        base: ResourceSource,
+    ) -> Self {
+        Self(Arc::new(Storage::Index {
+            files,
+            shadowed,
+            unmerged,
+            blocks_underlay,
+            underlay: Some(base),
+        }))
     }
     /// The layer this index was resolved over, when a caller said: the source
     /// of every file the index replaces. None for an index of one layer.
     pub fn underlay(&self) -> Option<&Self> {
         match self.0.as_ref() {
-            Storage::Index(_, base) => base.as_ref(),
+            Storage::Index { underlay, .. } => underlay.as_ref(),
             _ => None,
         }
     }
@@ -360,6 +497,38 @@ impl ResourceSource {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn opened_archive(archive: Zip) -> Self {
         Self(Arc::new(Storage::Archive(archive)))
+    }
+    /// `OverlayedPackResources`: `base` with the `overlays` folders of the pack
+    /// laid over it, a later overlay over an earlier one. Root files
+    /// (`pack.mcmeta`, `pack.png`) come from the base alone, as
+    /// `getRootResource` does; every other name from the topmost layer that has
+    /// it, and listings merge every layer.
+    pub fn overlaid(base: ResourceSource, overlays: &[String]) -> io::Result<Self> {
+        if overlays.is_empty() {
+            return Ok(base);
+        }
+        if let Some(outside) = overlays.iter().find(|o| !stays_inside(o.as_str())) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("overlay {outside} leaves the pack"),
+            ));
+        }
+        let mut stack = overlays
+            .iter()
+            .rev()
+            .map(|overlay| base.subdirectory(overlay))
+            .collect::<io::Result<Vec<_>>>()?;
+        stack.push(base);
+        Ok(Self(Arc::new(Storage::Overlaid(stack))))
+    }
+    /// The layer of an overlaid pack that supplies `name`: the base for a root
+    /// file, else the topmost layer holding it. Itself for any other source.
+    fn layer_of(&self, name: &str) -> Option<&Self> {
+        match self.0.as_ref() {
+            Storage::Overlaid(stack) if !name.contains('/') => stack.last(),
+            Storage::Overlaid(stack) => stack.iter().find(|layer| layer.contains(name)),
+            _ => Some(self),
+        }
     }
     /// Select an overlay root. Folder paths are trusted repository inputs;
     /// archive prefixes must remain inside that archive.
@@ -396,10 +565,14 @@ impl ResourceSource {
             #[cfg(not(target_arch = "wasm32"))]
             Storage::Archive(archive) => archive.read(name),
             Storage::Prefix { source, prefix } => source.read(&format!("{prefix}{name}")),
-            Storage::Index(files, _) => files
+            Storage::Index { files, .. } => files
                 .get(name)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))?
                 .read(),
+            Storage::Overlaid(_) => self
+                .layer_of(name)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))?
+                .read(name),
         }
     }
     /// The folder that supplies `name`, following an index to the layer its
@@ -413,10 +586,11 @@ impl ResourceSource {
             #[cfg(not(target_arch = "wasm32"))]
             Storage::Archive(_) => None,
             Storage::Prefix { source, prefix } => source.folder_of(&format!("{prefix}{name}")),
-            Storage::Index(files, _) => match &files.get(name)?.0 {
+            Storage::Index { files, .. } => match &files.get(name)?.0 {
                 ResourceStorage::File { source, name } => source.folder_of(name),
                 ResourceStorage::Bytes(_) => None,
             },
+            Storage::Overlaid(_) => self.layer_of(name)?.folder_of(name),
         }
     }
     /// Copy a resource under a shared output budget, streaming archive entries.
@@ -438,7 +612,7 @@ impl ResourceSource {
             Storage::Prefix { source, prefix } => {
                 source.copy_to(&format!("{prefix}{name}"), out, budget)
             }
-            Storage::Index(files, _) => match &files
+            Storage::Index { files, .. } => match &files
                 .get(name)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))?
                 .0
@@ -446,6 +620,10 @@ impl ResourceSource {
                 ResourceStorage::File { source, name } => source.copy_to(name, out, budget),
                 ResourceStorage::Bytes(bytes) => copy_resource_bytes(bytes, out, budget),
             },
+            Storage::Overlaid(_) => self
+                .layer_of(name)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))?
+                .copy_to(name, out, budget),
             Storage::Directory(root, _) => copy_resource_bytes(
                 &horizon_core::prepared_files::read(&root.join(name))?,
                 out,
@@ -472,7 +650,7 @@ impl ResourceSource {
             #[cfg(not(target_arch = "wasm32"))]
             Storage::Archive(archive) => archive.read_head(name, max),
             Storage::Prefix { source, prefix } => source.read_head(&format!("{prefix}{name}"), max),
-            Storage::Index(files, _) => match &files
+            Storage::Index { files, .. } => match &files
                 .get(name)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))?
                 .0
@@ -482,6 +660,10 @@ impl ResourceSource {
                     [..bytes.len().min(usize::try_from(max).unwrap_or(usize::MAX))]
                     .to_vec()),
             },
+            Storage::Overlaid(_) => self
+                .layer_of(name)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))?
+                .read_head(name, max),
         }
     }
     /// Whether a resource exists, without inflating an archive entry.
@@ -501,7 +683,11 @@ impl ResourceSource {
             #[cfg(not(target_arch = "wasm32"))]
             Storage::Archive(archive) => archive.contains(name),
             Storage::Prefix { source, prefix } => source.contains(&format!("{prefix}{name}")),
-            Storage::Index(files, _) => files.contains_key(name),
+            Storage::Index { files, .. } => files.contains_key(name),
+            Storage::Overlaid(stack) if !name.contains('/') => {
+                stack.last().is_some_and(|base| base.contains(name))
+            }
+            Storage::Overlaid(stack) => stack.iter().any(|layer| layer.contains(name)),
         }
     }
     /// Read only when the complete resource fits the limit. Bounds actual bytes
@@ -522,20 +708,18 @@ impl ResourceSource {
             Storage::Prefix { source, prefix } => {
                 return source.read_limited(&format!("{prefix}{name}"), max);
             }
-            Storage::Index(files, _) => match &files
-                .get(name)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))?
-                .0
-            {
-                ResourceStorage::File { source, name } => return source.read_limited(name, max),
-                ResourceStorage::Bytes(bytes) if bytes.len() as u64 <= max => bytes.to_vec(),
-                ResourceStorage::Bytes(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "resource exceeds the size limit",
-                    ));
-                }
-            },
+            Storage::Index { files, .. } => {
+                return files
+                    .get(name)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))?
+                    .read_limited(max);
+            }
+            Storage::Overlaid(_) => {
+                return self
+                    .layer_of(name)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))?
+                    .read_limited(name, max);
+            }
         };
         if bytes.len() as u64 > max {
             return Err(io::Error::new(
@@ -544,6 +728,114 @@ impl ResourceSource {
             ));
         }
         Ok(bytes)
+    }
+    fn shadowed_without(&self, removed: &BTreeSet<String>) -> BTreeMap<String, Vec<Resource>> {
+        match self.0.as_ref() {
+            Storage::Index { shadowed, .. } => shadowed
+                .iter()
+                .filter(|(name, _)| !removed.contains(name.as_str()))
+                .map(|(name, entries)| (name.clone(), entries.clone()))
+                .collect(),
+            _ => BTreeMap::new(),
+        }
+    }
+    fn unmerged_without(&self, removed: &BTreeSet<String>) -> BTreeMap<String, Resource> {
+        match self.0.as_ref() {
+            Storage::Index { unmerged, .. } => unmerged
+                .iter()
+                .filter(|(name, _)| !removed.contains(name.as_str()))
+                .map(|(name, resource)| (name.clone(), resource.clone()))
+                .collect(),
+            _ => BTreeMap::new(),
+        }
+    }
+    fn blocks_underlay_without(&self, removed: &BTreeSet<String>) -> BTreeSet<String> {
+        match self.0.as_ref() {
+            Storage::Index {
+                blocks_underlay, ..
+            } => blocks_underlay
+                .iter()
+                .filter(|name| !removed.contains(name.as_str()))
+                .cloned()
+                .collect(),
+            _ => BTreeSet::new(),
+        }
+    }
+    fn has_unmerged(&self, name: &str) -> bool {
+        matches!(
+            self.0.as_ref(),
+            Storage::Index { unmerged, .. } if unmerged.contains_key(name)
+        )
+    }
+    fn raw_top(&self, name: &str) -> Resource {
+        if let Storage::Index { unmerged, .. } = self.0.as_ref()
+            && let Some(raw) = unmerged.get(name)
+        {
+            return raw.clone();
+        }
+        Resource::file(self.clone(), name.to_owned())
+    }
+    fn forwards_to(&self, name: &str, base: &ResourceSource) -> bool {
+        self.same_generation(base)
+            || matches!(self.0.as_ref(), Storage::Index { files, .. }
+                if matches!(files.get(name), Some(Resource(ResourceStorage::File { source, name: inner }))
+                    if inner == name && source.forwards_to(name, base)))
+    }
+    fn read_stack_into(&self, name: &str, max: u64, out: &mut Vec<Vec<u8>>) {
+        match self.0.as_ref() {
+            Storage::Prefix { source, prefix } => {
+                source.read_stack_into(&format!("{prefix}{name}"), max, out);
+            }
+            Storage::Index {
+                files,
+                shadowed,
+                unmerged,
+                blocks_underlay,
+                underlay,
+            } => {
+                let Some(winner) = files.get(name) else {
+                    return;
+                };
+                let include_underlay = !blocks_underlay.contains(name);
+                let is_underlay_passthrough = underlay.as_ref().is_some_and(|base| {
+                    matches!(
+                        &winner.0,
+                        ResourceStorage::File { source, name: inner }
+                            if inner == name && source.forwards_to(name, base)
+                    )
+                });
+                if is_underlay_passthrough
+                    && !shadowed.contains_key(name)
+                    && !unmerged.contains_key(name)
+                {
+                    if include_underlay && let Some(base) = underlay {
+                        base.read_stack_into(name, max, out);
+                    }
+                    return;
+                }
+                if include_underlay && let Some(base) = underlay {
+                    base.read_stack_into(name, max, out);
+                }
+                if let Some(lower) = shadowed.get(name) {
+                    for resource in lower {
+                        if let Ok(bytes) = resource.read_limited(max) {
+                            out.push(bytes);
+                        }
+                    }
+                }
+                let top = unmerged.get(name).unwrap_or(winner);
+                if let Ok(bytes) = top.read_limited(max) {
+                    out.push(bytes);
+                }
+            }
+            _ => {
+                if self.contains(name)
+                    && let Ok(bytes) = self.read_limited(name, max)
+                {
+                    out.push(bytes);
+                }
+            }
+        }
     }
     /// File names from the layer root, in name order. A directory prefix ends
     /// with `/`; partial file-name prefixes are supported for archives too.
@@ -578,10 +870,11 @@ impl ResourceSource {
                 .into_iter()
                 .filter_map(|name| name.strip_prefix(base).map(str::to_owned))
                 .collect(),
-            Storage::Index(files, _) => files
+            Storage::Index { files, .. } => files
                 .range(prefix.to_owned()..)
                 .map_while(|(name, _)| name.starts_with(prefix).then(|| name.clone()))
                 .collect(),
+            Storage::Overlaid(stack) => merged(stack, |layer| layer.list(prefix)),
         }
     }
     /// Namespace/kind listing. Folder layers visit only the requested kinds;
@@ -607,6 +900,7 @@ impl ResourceSource {
                 out.sort();
                 out
             }
+            Storage::Overlaid(stack) => merged(stack, |layer| layer.list_under(top, kinds)),
             _ => self
                 .list(&format!("{top}/"))
                 .into_iter()
@@ -666,7 +960,7 @@ impl ResourceSource {
             Storage::Prefix { source, prefix } => {
                 source.file_fingerprint(&format!("{prefix}{name}"), archives)
             }
-            Storage::Index(files, _) => match &files.get(name)?.0 {
+            Storage::Index { files, .. } => match &files.get(name)?.0 {
                 ResourceStorage::File { source, name } => source.file_fingerprint(name, archives),
                 ResourceStorage::Bytes(bytes) => {
                     let mut hash = DefaultHasher::new();
@@ -674,8 +968,21 @@ impl ResourceSource {
                     Some(hash.finish())
                 }
             },
+            Storage::Overlaid(_) => self.layer_of(name)?.file_fingerprint(name, archives),
         }
     }
+}
+
+/// The names every layer of an overlaid pack lists, once each, in name order
+/// (`OverlayedPackResources.listResources`: the topmost layer's file wins, and
+/// reads find it the same way).
+fn merged(stack: &[ResourceSource], list: impl Fn(&ResourceSource) -> Vec<String>) -> Vec<String> {
+    stack
+        .iter()
+        .flat_map(list)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]
@@ -995,6 +1302,75 @@ mod tests {
     }
 
     #[test]
+    fn resource_stack_reads_every_copy_in_order_and_skips_oversized_entries() {
+        let base = ResourceSource::indexed(BTreeMap::from([
+            (
+                "data/demo/config.json".to_owned(),
+                Resource::bytes(b"base".to_vec()),
+            ),
+            (
+                "data/demo/only-base.json".to_owned(),
+                Resource::bytes(b"base-only".to_vec()),
+            ),
+        ]));
+        let low = ResourceSource::indexed(BTreeMap::from([(
+            "data/demo/config.json".to_owned(),
+            Resource::bytes(b"low".to_vec()),
+        )]));
+        let high = ResourceSource::indexed(BTreeMap::from([(
+            "data/demo/config.json".to_owned(),
+            Resource::bytes(b"high-too-big".to_vec()),
+        )]));
+        let empty = ResourceSource::default();
+        let sources = [&base, &empty, &low, &high];
+        assert_eq!(
+            read_resource_stack(&sources, "data/demo/config.json", 64),
+            vec![b"base".to_vec(), b"low".to_vec(), b"high-too-big".to_vec()]
+        );
+        // Oversized top copy is left out of the stack rather than failing the whole read.
+        assert_eq!(
+            read_resource_stack(&sources, "data/demo/config.json", 4),
+            vec![b"base".to_vec(), b"low".to_vec()]
+        );
+        assert_eq!(
+            read_resource_stack(&sources, "data/demo/only-base.json", 64),
+            vec![b"base-only".to_vec()]
+        );
+        assert!(read_resource_stack(&sources, "data/demo/missing.json", 64).is_empty());
+        assert!(read_resource_stack(&sources, "../data/demo/config.json", 64).is_empty());
+
+        // Layered client source retains underlay + shadowed packs without duplicating passthroughs.
+        let layered = ResourceSource::layered_stack(
+            BTreeMap::from([
+                (
+                    "data/demo/config.json".to_owned(),
+                    Resource::file(high.clone(), "data/demo/config.json".to_owned()),
+                ),
+                (
+                    "data/demo/only-base.json".to_owned(),
+                    Resource::file(base.clone(), "data/demo/only-base.json".to_owned()),
+                ),
+            ]),
+            BTreeMap::from([(
+                "data/demo/config.json".to_owned(),
+                vec![Resource::file(
+                    low.clone(),
+                    "data/demo/config.json".to_owned(),
+                )],
+            )]),
+            base.clone(),
+        );
+        assert_eq!(
+            read_resource_stack(&[&layered], "data/demo/config.json", 64),
+            vec![b"base".to_vec(), b"low".to_vec(), b"high-too-big".to_vec()]
+        );
+        assert_eq!(
+            read_resource_stack(&[&layered], "data/demo/only-base.json", 64),
+            vec![b"base-only".to_vec()]
+        );
+    }
+
+    #[test]
     fn reload_opens_new_bytes_and_existing_readers_keep_their_snapshot() {
         let fixture = Fixture::new();
         let path = fixture.archive("pack.jar", &[("assets/demo/value.txt", b"before")]);
@@ -1016,5 +1392,77 @@ mod tests {
         assert!(before.list("data/").is_empty());
         assert_eq!(after.list("data/"), ["data/demo/new.json"]);
         assert!(!fixture.0.join("assets").exists());
+    }
+
+    #[test]
+    fn read_stack_handles_prefix_nested_passthrough_and_multi_pack_layers() {
+        let base = ResourceSource::indexed(BTreeMap::from([(
+            "p/x.txt".to_owned(),
+            Resource::bytes(b"base".to_vec()),
+        )]));
+        // Pass-through through two nested runtime wrappers does not duplicate base bytes.
+        let wrap1 = ResourceSource::layered(
+            BTreeMap::from([(
+                "p/x.txt".to_owned(),
+                Resource::file(base.clone(), "p/x.txt".to_owned()),
+            )]),
+            base.clone(),
+        );
+        let wrap2 = ResourceSource::layered(
+            BTreeMap::from([
+                (
+                    "p/x.txt".to_owned(),
+                    Resource::file(wrap1.clone(), "p/x.txt".to_owned()),
+                ),
+                ("p/other.txt".to_owned(), Resource::bytes(b"other".to_vec())),
+            ]),
+            base.clone(),
+        );
+        assert_eq!(
+            read_resource_stack(&[&wrap2], "p/x.txt", 64),
+            vec![b"base".to_vec()]
+        );
+
+        // Multi-pack stack preserves every intermediate pack copy in priority order, including
+        // through `subdirectory("p")`.
+        let multi = ResourceSource::layered_stack(
+            BTreeMap::from([("p/x.txt".to_owned(), Resource::bytes(b"pack2".to_vec()))]),
+            BTreeMap::from([(
+                "p/x.txt".to_owned(),
+                vec![Resource::bytes(b"pack1".to_vec())],
+            )]),
+            base,
+        );
+        let expected = vec![b"base".to_vec(), b"pack1".to_vec(), b"pack2".to_vec()];
+        assert_eq!(read_resource_stack(&[&multi], "p/x.txt", 64), expected);
+        assert_eq!(
+            read_resource_stack(&[&multi.subdirectory("p").unwrap()], "x.txt", 64),
+            expected
+        );
+
+        // Runtime texture overlays preserve intermediate pack copies for unrelated files and
+        // append the runtime override on top when replacing a layered file.
+        let root = ResourceRoot::new(PathBuf::from("prepared"), PathBuf::from("cache"), multi)
+            .with_runtime_textures(
+                BTreeMap::from([("p/runtime.txt".to_owned(), Resource::bytes(b"rt".to_vec()))]),
+                Vec::new(),
+            );
+        assert_eq!(
+            read_resource_stack(&[root.source()], "p/x.txt", 64),
+            expected
+        );
+        let replaced = root.with_runtime_textures(
+            BTreeMap::from([("p/x.txt".to_owned(), Resource::bytes(b"rt_x".to_vec()))]),
+            Vec::new(),
+        );
+        assert_eq!(
+            read_resource_stack(&[replaced.source()], "p/x.txt", 64),
+            vec![
+                b"base".to_vec(),
+                b"pack1".to_vec(),
+                b"pack2".to_vec(),
+                b"rt_x".to_vec(),
+            ]
+        );
     }
 }

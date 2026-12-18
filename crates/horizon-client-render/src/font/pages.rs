@@ -193,6 +193,7 @@ impl FontPages {
                     },
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 let view = texture.create_view(&Default::default());
                 (texture, view)
@@ -346,7 +347,7 @@ impl PageSet {
         }
         for provider in &mut self.providers {
             match provider {
-                Provider::Space(advances) => {
+                Provider::Space(filter, advances) if filter.passes(font.uniform, font.japanese) => {
                     if let Some(&advance) = advances.get(&ch) {
                         return Glyph {
                             advance,
@@ -419,7 +420,7 @@ impl PageSet {
             let mut bitmap = None;
             let mut kind = PageKind::Color;
             let glyph = match provider {
-                Provider::Space(advances) => {
+                Provider::Space(filter, advances) if filter.passes(font.uniform, font.japanese) => {
                     let Some(&advance) = advances.get(&ch) else {
                         continue;
                     };
@@ -458,12 +459,13 @@ impl PageSet {
                         continue;
                     };
                     let width = hex.right.saturating_sub(hex.left) + 1;
-                    let glyph = hex_glyph(&hex, width);
+                    let cols = width.min(32);
+                    let glyph = hex_glyph(&hex, cols);
                     if non_fishy && page_fishy(glyph) {
                         same_selection = false;
                         continue;
                     }
-                    bitmap = Some(([width, 16], hex_pixels(&hex, width)));
+                    bitmap = Some(([cols, 16], hex_pixels(&hex, cols)));
                     glyph
                 }
                 Provider::TrueType(filter, ttf) if filter.passes(font.uniform, font.japanese) => {
