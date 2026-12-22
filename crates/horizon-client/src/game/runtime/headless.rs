@@ -310,13 +310,12 @@ impl BotSpec {
         // As the first game's headless load: the font only (a full GUI atlas is ~90 MB a player,
         // and nothing is drawn).
         let gui = super::UiResources::server(&pack.source)?;
-        let prepared = super::GameCpuResources::load(
+        let prepared = super::GameCpuResources::load_for_player(
             &horizon_assets::resource_source::ResourceRoot::new(
                 options.resources.clone(),
                 super::packs::cache_dir(),
                 pack.source.clone(),
             ),
-            None,
         )?;
         let audio = super::Audio::silent(&pack.source);
         // Its turn while it starts and joins, then turn 0's again.

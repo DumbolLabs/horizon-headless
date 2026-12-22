@@ -1,14 +1,46 @@
 //! Server gameplay item tags. Typed mod tag notices remain in remote_tags.
 use super::super::Game;
 use horizon_client::items::Items;
-use horizon_protocol::registry::Dynamic;
+use horizon_client::lan::data::world::Definitions;
+use horizon_client_core::shared::{Interned, Same, SharedTables};
+use horizon_protocol::registry::{Builtin, Dynamic};
 use std::{collections::HashMap, sync::Arc};
+
+/// One copy of the registries that connections of this process received alike: every player of a
+/// headless process on one server, usually. Compared whole, so a player the server sent anything
+/// else keeps its own.
+pub(in crate::game) fn shared_registries(registries: Arc<Dynamic>) -> Arc<Dynamic> {
+    static REGISTRIES: Interned<Dynamic> = Interned::new();
+    REGISTRIES.intern(registries)
+}
+
+/// [`Definitions::received`], once for the connections that share `registries`.
+pub(super) fn shared_definitions(registries: &Arc<Dynamic>) -> Result<Arc<Definitions>, String> {
+    static DEFINITIONS: SharedTables<Same<Dynamic>, Definitions> = SharedTables::new();
+    DEFINITIONS.get(&Same::of(registries), || Definitions::received(registries))
+}
+
 impl Game<'_> {
+    /// [`Self::server_items`], once for the games that share these resources and `registries`.
+    pub(in crate::game) fn shared_server_items(
+        &self,
+        registries: &Arc<Dynamic>,
+    ) -> Option<Arc<Items>> {
+        type Key = (Same<crate::game::Resources>, Same<Builtin>, Same<Dynamic>);
+        static ITEMS: SharedTables<Key, Items> = SharedTables::new();
+        // As `server_items`: a game that hosts its world keeps its own table.
+        let remote = self.remote.as_ref().filter(|_| self.integrated.is_none())?;
+        let builtin = &remote.builtin;
+        let key = (Same::of(&self.res), Same::of(builtin), Same::of(registries));
+        ITEMS
+            .get(&key, || self.server_items(registries).ok_or(()))
+            .ok()
+    }
     /// The game's items with the server's block, item and entity type tags,
     /// by name: what a remote client's gameplay reads (`world_items!`), the
     /// redirectable tag included. The window's own server thread plays with
     /// the world's tables instead.
-    pub(in crate::game) fn server_items(&self, registries: &Dynamic) -> Option<Arc<Items>> {
+    pub(in crate::game) fn server_items(&self, registries: &Dynamic) -> Option<Items> {
         let r = self.remote.as_ref().filter(|_| self.integrated.is_none())?;
         let names = |registry: &str| -> Option<HashMap<String, Vec<String>>> {
             let ids = r.builtin.get(registry)?;
@@ -54,7 +86,7 @@ impl Game<'_> {
         for (name, instrument) in instruments {
             table.instruments.insert(name.to_owned(), instrument);
         }
-        Some(Arc::new(table))
+        Some(table)
     }
 }
 #[cfg(test)]
@@ -69,6 +101,15 @@ mod tests {
     use std::collections::HashSet;
 
     fn client<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
+        clients(resources, &["TagTest"]).remove(0)
+    }
+
+    /// Players of one process, as a headless one runs them: each its own game over one copy of
+    /// the resources.
+    fn clients<'a>(
+        resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
+        names: &[&str],
+    ) -> Vec<Game<'a>> {
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES")
                 .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
@@ -90,22 +131,91 @@ mod tests {
         let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
         options.resources = root.clone();
         options.execution_role = ExecutionRole::Client;
-        let res = resources.insert(loaded.resources);
-        let mut game = Game::new(
-            res,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
-        let (client, _server) = Pipe::pair();
-        game.connect_local(client, "TagTest").unwrap();
-        game
+        let res = &*resources.insert(loaded.resources);
+        let source = horizon_assets::resource_source::ResourceSource::directory(root.clone());
+        names
+            .iter()
+            .map(|name| {
+                let mut game = Game::new(
+                    res,
+                    loaded.pack.clone(),
+                    crate::game::UiResources::server(&source).unwrap(),
+                    options.clone(),
+                    settings.clone(),
+                    Audio::silent(&source),
+                    None,
+                )
+                .unwrap();
+                let (client, _server) = Pipe::pair();
+                game.connect_local(client, name).unwrap();
+                game
+            })
+            .collect()
+    }
+
+    /// Players the server sent the same tags hold one copy of the tables made from them, and
+    /// another set of tags sent to one of them changes nothing for the other.
+    #[test]
+    #[ignore = "daily"]
+    fn players_share_equal_tags_and_never_each_others_changes() {
+        use std::sync::Arc;
+        let mut resources = None;
+        let mut players = clients(&mut resources, &["One", "Two"]);
+        let builtin = players[0].remote.as_ref().unwrap().builtin.clone();
+        let climbable = |names: &[&str]| UpdateTags {
+            registries: vec![RegistryTags {
+                registry: "minecraft:block".into(),
+                tags: vec![TagEntry {
+                    name: "minecraft:climbable".into(),
+                    ids: names
+                        .iter()
+                        .map(|name| builtin.get("minecraft:block").unwrap().id(name).unwrap())
+                        .collect(),
+                }],
+            }],
+        };
+        let climbs = |game: &Game<'_>, block: &str| {
+            let state = game.pack.assets.registry.default_state(block).unwrap();
+            let climbable = game.world_climbing().get(state).unwrap().is_climbable();
+            assert_eq!(
+                game.items().block_tags["minecraft:climbable"].contains(block),
+                climbable
+            );
+            climbable
+        };
+        let shared = |players: &[Game<'_>]| {
+            let of = |i: usize| {
+                let game = &players[i];
+                (
+                    game.remote.as_ref().unwrap().registries.clone(),
+                    game.server_items.clone().unwrap(),
+                    game.server_motion.clone().unwrap(),
+                )
+            };
+            let (a, b) = (of(0), of(1));
+            [
+                Arc::ptr_eq(&a.0, &b.0),
+                Arc::ptr_eq(&a.1, &b.1),
+                Arc::ptr_eq(&a.2, &b.2),
+            ]
+        };
+
+        for game in &mut players {
+            game.remote_update_tags(&climbable(&["minecraft:ladder", "minecraft:stone"]));
+        }
+        assert_eq!(shared(&players), [true; 3]);
+        assert!(players.iter().all(|game| climbs(game, "minecraft:stone")));
+
+        players[1].remote_update_tags(&climbable(&["minecraft:ladder", "minecraft:dirt"]));
+        assert_eq!(shared(&players), [false; 3]);
+        assert!(climbs(&players[0], "minecraft:stone") && !climbs(&players[0], "minecraft:dirt"));
+        assert!(!climbs(&players[1], "minecraft:stone") && climbs(&players[1], "minecraft:dirt"));
+
+        // The same tags again, and one player leaving: the other keeps its tables.
+        players[0].remote_update_tags(&climbable(&["minecraft:ladder", "minecraft:dirt"]));
+        assert_eq!(shared(&players), [true; 3]);
+        players.remove(0);
+        assert!(climbs(&players[0], "minecraft:dirt"));
     }
 
     /// A server whose data pack makes stone climbable and sticks planks: the

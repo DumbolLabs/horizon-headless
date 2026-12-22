@@ -160,7 +160,7 @@ impl Builtin {
 }
 
 /// Registries synchronized during configuration, in arrival order.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Dynamic {
     pub registries: HashMap<String, Vec<(String, Option<Tag>)>>,
     /// The tags the server sent, by registry: each tag's entries by id.

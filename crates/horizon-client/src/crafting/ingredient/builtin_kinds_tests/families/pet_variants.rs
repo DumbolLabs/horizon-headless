@@ -21,7 +21,8 @@ fn components_pet_variants_use_registry_keys_and_inherited_prototypes() {
             RegistryIds {
                 ids: ids.into_iter().map(str::to_owned).collect(),
                 tags: vec!["example:pets".into()],
-            },
+            }
+            .into(),
         );
     }
     items.component_defaults = std::sync::Arc::new(std::collections::HashMap::from([(

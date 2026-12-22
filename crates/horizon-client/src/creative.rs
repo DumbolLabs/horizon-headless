@@ -2,6 +2,7 @@
 //! contents as built by the game's own display generators
 //! (`creative-inventory.json`), a 9x5 scrolling grid and the search tab.
 use crate::{Result, enchant::Enchantments, items::ItemStack, lang, ui::EditBox};
+use horizon_client_core::shared::Shared;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -211,7 +212,7 @@ fn edit_search(
 pub struct Creative {
     /// The tabs shown (`CreativeModeTabs.tabs()`), with the stacks the current
     /// permissions put in them.
-    pub tabs: Vec<Tab>,
+    pub tabs: Shared<Vec<Tab>>,
     pub selected: usize,
     /// The page of tabs shown.
     pub page: u32,
@@ -222,14 +223,14 @@ pub struct Creative {
     /// CreativeModeInventoryScreen's search box: an unbordered `EditBox` of 50.
     pub search: EditBox,
     /// The search tab's stacks, in its display order.
-    search_items: Vec<ItemStack>,
-    search_index: Vec<SearchEntry>,
+    search_items: Shared<Vec<ItemStack>>,
+    search_index: Shared<Vec<SearchEntry>>,
     /// The session's enchantment registry, shared with the hover tooltips.
     enchantments: Arc<Enchantments>,
     /// Every exported tab, and the search tab's stacks with their entries and
     /// whether only permissions list them: `rebuild` keeps what is shown.
-    exported: Vec<Exported>,
-    exported_search: Vec<(ItemStack, SearchEntry, bool)>,
+    exported: Shared<Vec<Exported>>,
+    exported_search: Shared<Vec<(ItemStack, SearchEntry, bool)>>,
     /// The `hasPermissions` the tabs were last built with
     /// (`CreativeModeTabs.tryRebuildTabContents`).
     permissions: bool,
@@ -264,6 +265,9 @@ pub struct Creative {
     /// Suspicious stew holders and item registry order, used by `rebuild` to
     /// regenerate `minecraft:food_and_drinks` suspicious stew variants.
     stew_holders: Option<(horizon_items::flowers::SuspiciousStewHolders, Vec<Arc<str>>)>,
+    /// The loaded catalog this one shares its stacks with ([`Self::sharing`]), held for the next
+    /// player that asks for it.
+    _loaded: Option<Arc<Self>>,
 }
 /// A text component's text, its colour (a name, or `#rrggbb`) and whether the
 /// text is a `translate` key, to be resolved when drawn.
@@ -614,7 +618,7 @@ impl Creative {
     }
     fn new(exported: Vec<Exported>, exported_search: Vec<(ItemStack, SearchEntry, bool)>) -> Self {
         let mut creative = Self {
-            tabs: Vec::new(),
+            tabs: Shared::default(),
             selected: 0,
             page: 0,
             scroll: 0.0,
@@ -626,11 +630,11 @@ impl Creative {
                 search.text_color = u32::MAX;
                 search
             },
-            search_items: Vec::new(),
-            search_index: Vec::new(),
+            search_items: Shared::default(),
+            search_index: Shared::default(),
             enchantments: Arc::default(),
-            exported,
-            exported_search,
+            exported: exported.into(),
+            exported_search: exported_search.into(),
             permissions: false,
             built: false,
             catalog_built: false,
@@ -645,8 +649,24 @@ impl Creative {
             lines_cache: Mutex::new(None),
             pack: Vec::new(),
             stew_holders: None,
+            _loaded: None,
         };
         creative.rebuild();
+        creative
+    }
+    /// A player's own catalog over `loaded`, as it was loaded: the stacks are one copy until one
+    /// of them builds or edits its own.
+    pub fn sharing(loaded: Arc<Self>) -> Self {
+        let mut creative = Self::new(Vec::new(), Vec::new());
+        creative.tabs = loaded.tabs.clone();
+        creative.search_items = loaded.search_items.clone();
+        creative.search_index = loaded.search_index.clone();
+        creative.exported = loaded.exported.clone();
+        creative.exported_search = loaded.exported_search.clone();
+        creative.available = loaded.available;
+        creative.pack = loaded.pack.clone();
+        creative.stew_holders = loaded.stew_holders.clone();
+        creative._loaded = Some(loaded);
         creative
     }
     /// `CreativeModeTabs.buildAllTabContents` with `permissions`: the operator
@@ -662,9 +682,9 @@ impl Creative {
             search_items,
             search_index,
         } = self.collect_contents(&self.added, &self.edits);
-        self.tabs = tabs;
-        self.search_items = search_items;
-        self.search_index = search_index;
+        self.tabs = tabs.into();
+        self.search_items = search_items.into();
+        self.search_index = search_index.into();
         self.base.take();
         self.rebuild_hotbar_grid();
         *self.lines_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1260,7 +1280,7 @@ impl Creative {
     ) -> Arc<[Vec<String>]> {
         self.search_items
             .iter()
-            .zip(&self.search_index)
+            .zip(self.search_index.iter())
             .map(|(s, entry)| {
                 // In English only fill gaps in the export, including regenerated stews.
                 if english && !entry.lines.is_empty() {

@@ -4,6 +4,7 @@ use super::*;
 
 impl Game<'_> {
     pub(super) fn set_registries_body(&mut self, registries: Arc<Dynamic>) -> Result<()> {
+        let registries = tables::shared_registries(registries);
         let entries: Vec<(&str, serde_json::Value)> = registries
             .registries
             .get("minecraft:enchantment")
@@ -23,10 +24,8 @@ impl Game<'_> {
             .map_err(|why| format!("enchantment registry: {why}"))?
             .map(Arc::new);
         let banners = self.stations().banners.synced(&registries).map(Arc::new);
-        let items = self.server_items(&registries);
-        let files = Arc::new(horizon_client::lan::data::world::Definitions::received(
-            &registries,
-        )?);
+        let items = self.shared_server_items(&registries);
+        let files = tables::shared_definitions(&registries)?;
         let has = |key: &str| registries.registries.contains_key(key);
         let tests = has("minecraft:test_instance")
             .then(|| crate::game::test_instances::Tests::bind(&files, &self.ui.rules))

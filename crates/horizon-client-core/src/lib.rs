@@ -22,6 +22,7 @@ pub use horizon_world::pattern;
 pub mod potions;
 pub mod registries;
 pub mod scoreboard;
+pub mod shared;
 pub mod snbt;
 pub mod sound_source;
 pub mod suggestion;

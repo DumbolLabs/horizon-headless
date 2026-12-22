@@ -2537,7 +2537,11 @@ impl Audio {
         target_device: &str,
         directional: bool,
     ) -> Self {
-        let registry = SoundRegistry::load(root);
+        let registry = if output {
+            SoundRegistry::load(root)
+        } else {
+            SoundRegistry::shared(root)
+        };
         if output && registry.is_empty() {
             // The game then plays nothing on a working output (#1035, #1076).
             log::warn!(

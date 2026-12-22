@@ -13,7 +13,8 @@ fn chicken_variant_decodes_registry_holders_and_matches_borrowed_values() {
             RegistryIds {
                 ids: vec!["minecraft:temperate".into(), "fixture:ashen".into()],
                 tags: vec![],
-            },
+            }
+            .into(),
         );
     let source = |value| {
         json!({

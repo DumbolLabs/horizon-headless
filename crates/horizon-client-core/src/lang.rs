@@ -30,7 +30,8 @@ pub struct Language {
     /// `LanguageInfo.bidirectional`: text without a strong character reads
     /// right to left (`ClientLanguage.defaultRightToLeft`).
     bidirectional: bool,
-    map: HashMap<String, String>,
+    /// Shared with every connection made in this language ([`Self::shared_map`]).
+    map: Arc<HashMap<String, String>>,
 }
 pub const DEFAULT: &str = "en_us";
 
@@ -587,7 +588,7 @@ impl Language {
         Self {
             code: code.to_owned(),
             bidirectional: false,
-            map: entries.into_iter().collect(),
+            map: Arc::new(entries.into_iter().collect()),
         }
     }
     /// ClientLanguage.loadFrom: en_us first, then the selected language, each
@@ -599,7 +600,7 @@ impl Language {
     }
     /// English (`en_us`) strings from `sources`, loaded with the same rules as [`Self::load`].
     pub fn english(sources: &[&dyn ResourceSource]) -> HashMap<String, String> {
-        Self::load(sources, DEFAULT).map
+        Arc::unwrap_or_clone(Self::load(sources, DEFAULT).map)
     }
 
     /// [`Language::load`] with these crates' lang files.
@@ -648,7 +649,7 @@ impl Language {
         Self {
             code: code.to_owned(),
             bidirectional,
-            map,
+            map: Arc::new(map),
         }
     }
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -658,6 +659,10 @@ impl Language {
     /// components carry keys, and the network layer resolves them with this.
     pub fn map(&self) -> &HashMap<String, String> {
         &self.map
+    }
+    /// [`Self::map`] to keep past this language: the map itself, not a copy.
+    pub fn shared_map(&self) -> Arc<HashMap<String, String>> {
+        self.map.clone()
     }
     pub fn len(&self) -> usize {
         self.map.len()
@@ -788,7 +793,7 @@ fn apply_mod_entries(
                     shadowed
                         .entry(key.clone())
                         .or_insert_with(|| language.map.get(key).cloned());
-                    language.map.insert(key.clone(), value.clone());
+                    Arc::make_mut(&mut language.map).insert(key.clone(), value.clone());
                 }
             }
         }
@@ -804,10 +809,10 @@ fn reapply_onto(
     for (key, original) in shadowed.drain() {
         match original {
             Some(value) => {
-                language.map.insert(key, value);
+                Arc::make_mut(&mut language.map).insert(key, value);
             }
             None => {
-                language.map.remove(&key);
+                Arc::make_mut(&mut language.map).remove(&key);
             }
         }
     }

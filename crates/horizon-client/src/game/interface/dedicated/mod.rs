@@ -2781,7 +2781,7 @@ impl Game<'_> {
             arrivals: transfers.as_ref().map(|t| t.expected.clone()),
             log: Some(NetLog {
                 write: Arc::new(log_from),
-                lang: Arc::new(horizon_client::net::load_language(&self.options.resources)),
+                lang: horizon_client::net::load_language(&self.options.resources),
                 log_ips: props.log_ips,
             }),
             resource_pack: props.resource_pack.clone(),

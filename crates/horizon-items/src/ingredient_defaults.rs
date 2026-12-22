@@ -56,7 +56,8 @@ impl Items {
             horizon_client_core::registries::RegistryIds {
                 ids,
                 tags: catalog.tags().map(str::to_owned).collect(),
-            },
+            }
+            .into(),
         );
     }
 
@@ -72,7 +73,7 @@ impl Items {
         let registry = Arc::make_mut(&mut self.component_registry);
         registry.by_registry.insert(
             "minecraft:damage_type".into(),
-            horizon_client_core::registries::RegistryIds { ids, tags },
+            horizon_client_core::registries::RegistryIds { ids, tags }.into(),
         );
         Arc::make_mut(&mut self.enchantments).damage_tags = damage_tags;
     }
@@ -233,7 +234,7 @@ pub(super) fn component_registry(
     registry.damage_types.clear();
     registry.by_registry.insert(
         "minecraft:damage_type".into(),
-        horizon_client_core::registries::RegistryIds::default(),
+        Default::default(),
     );
     Ok(Arc::new(registry))
 }

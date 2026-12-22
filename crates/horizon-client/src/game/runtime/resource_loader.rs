@@ -68,10 +68,58 @@ impl GameCpuResources {
         Self::load_for_side(resources, document, false)
     }
 
+    /// [`Self::load`] for one more player of this process: the creative catalog, by far the
+    /// largest part, is one copy for the players over the same resources.
+    pub(super) fn load_for_player(
+        resources: &horizon_assets::resource_source::ResourceRoot,
+    ) -> Result<Self> {
+        type Key = (
+            std::path::PathBuf,
+            horizon_assets::resource_source::ResourceSource,
+        );
+        static CATALOGS: horizon_client_core::shared::SharedTables<Key, Creative> =
+            horizon_client_core::shared::SharedTables::new();
+        let root = resources.prepared();
+        let key = (root.to_owned(), resources.source().clone());
+        let catalog = CATALOGS.get(&key, || Self::load_creative(root, false))?;
+        Self::load_parts(resources, None, move || Ok(Creative::sharing(catalog)))
+    }
+
+    /// The creative catalog of `root`, with its packs' tab modifiers.
+    fn load_creative(
+        root: &std::path::Path,
+        server: bool,
+    ) -> std::result::Result<Creative, String> {
+        let mut creative = match Creative::load(root) {
+            Ok(creative) => creative,
+            Err(error) if server => {
+                log::warn!("Horizon: creative catalog unavailable: {error}");
+                Creative::unavailable()
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        if !server {
+            let modifiers = horizon_client::polytone_creative_tabs::TabModifier::read_all(root);
+            creative.set_pack_modifiers(modifiers);
+        }
+        Ok(creative)
+    }
+
     pub(super) fn load_for_side(
         resources: &horizon_assets::resource_source::ResourceRoot,
         document: Option<&horizon_client::mobs::EntityModelDocument>,
         server: bool,
+    ) -> Result<Self> {
+        let root = resources.prepared();
+        Self::load_parts(resources, document, move || {
+            Self::load_creative(root, server)
+        })
+    }
+
+    fn load_parts(
+        resources: &horizon_assets::resource_source::ResourceRoot,
+        document: Option<&horizon_client::mobs::EntityModelDocument>,
+        load_creative: impl FnOnce() -> std::result::Result<Creative, String> + Send,
     ) -> Result<Self> {
         let root = resources.prepared();
         let owned_document;
@@ -113,22 +161,7 @@ impl GameCpuResources {
             let cart_models = named_scope(scope, "game_cpu.carts", move || {
                 minecarts::CartModels::load(document)
             });
-            let creative_screen = named_scope(scope, "game_cpu.creative", move || {
-                let mut creative = match Creative::load(root) {
-                    Ok(creative) => creative,
-                    Err(error) if server => {
-                        log::warn!("Horizon: creative catalog unavailable: {error}");
-                        Creative::unavailable()
-                    }
-                    Err(error) => return Err(error.to_string()),
-                };
-                if !server {
-                    let modifiers =
-                        horizon_client::polytone_creative_tabs::TabModifier::read_all(root);
-                    creative.set_pack_modifiers(modifiers);
-                }
-                Ok::<_, String>(creative)
-            });
+            let creative_screen = named_scope(scope, "game_cpu.creative", load_creative);
             (
                 painting_variants
                     .join()

@@ -5,9 +5,11 @@
 //! `WeighedSoundEvents.getSound` drawing `nextInt(totalWeight)` from the sound
 //! instance's random.
 use horizon_assets::resource_source::ResourceSource;
+use horizon_client_core::shared::SharedTables;
 use horizon_core::random::RandomSource;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// `SoundManager.EMPTY_SOUND_LOCATION`.
 pub const EMPTY: &str = "minecraft:empty";
@@ -161,7 +163,8 @@ pub fn is_valid_file(text: &[u8]) -> bool {
 /// The sound event registry (`SoundManager.registry`).
 #[derive(Clone, Debug, Default)]
 pub struct SoundRegistry {
-    events: HashMap<String, WeighedSoundEvents>,
+    /// Read-only once loaded, so clones share it.
+    events: Arc<HashMap<String, WeighedSoundEvents>>,
 }
 /// `Identifier.parse` with the default namespace.
 fn split(id: &str) -> (&str, &str) {
@@ -271,11 +274,25 @@ impl SoundRegistry {
             };
             registry.add_file(namespace, &text, &exists);
         }
-        for entry in registry.events.values_mut() {
+        let events = Arc::make_mut(&mut registry.events);
+        for entry in events.values_mut() {
             entry.sounds.shrink_to_fit();
         }
-        registry.events.shrink_to_fit();
+        events.shrink_to_fit();
         registry
+    }
+    /// [`Self::load`], or the events another game of this process already read from this same
+    /// resource generation.
+    pub fn shared(root: &ResourceSource) -> Self {
+        static EVENTS: SharedTables<ResourceSource, HashMap<String, WeighedSoundEvents>> =
+            SharedTables::new();
+        let events = EVENTS.get(root, || {
+            Ok::<_, std::convert::Infallible>(Arc::unwrap_or_clone(Self::load(root).events))
+        });
+        match events {
+            Ok(events) => Self { events },
+            Err(never) => match never {},
+        }
     }
     /// No sound event at all: the resources hold no `sounds.json` (sounds not
     /// imported from the player's launcher when the game was prepared).
@@ -288,18 +305,19 @@ impl SoundRegistry {
         let Some(parsed) = parse_file(namespace, text) else {
             return;
         };
+        let events = Arc::make_mut(&mut self.events);
         for (location, replace, subtitle, sounds) in parsed {
-            let entry = match self.events.get_mut(&location) {
+            let entry = match events.get_mut(&location) {
                 Some(entry) if !replace => entry,
                 _ => {
-                    self.events.insert(
+                    events.insert(
                         location.clone(),
                         WeighedSoundEvents {
                             sounds: Vec::new(),
                             subtitle,
                         },
                     );
-                    self.events.get_mut(&location).expect("inserted")
+                    events.get_mut(&location).expect("inserted")
                 }
             };
             for sound in sounds {

@@ -1,5 +1,6 @@
 //! Registry contents and source state that commands validate and complete
 //! arguments against (what the server's registry access holds).
+use crate::shared::Shared;
 use std::collections::BTreeMap;
 
 /// Registry contents and source state used to validate and complete arguments.
@@ -38,7 +39,7 @@ pub struct Registries {
     pub items: Vec<String>,
     pub item_tags: Vec<String>,
     /// Block id -> (property, allowed values).
-    pub blocks: BTreeMap<String, Vec<(String, Vec<String>)>>,
+    pub blocks: Shared<BTreeMap<String, Vec<(String, Vec<String>)>>>,
     pub block_tags: Vec<String>,
     /// Entity types that `summon` can create.
     pub summonable: Vec<String>,
@@ -100,19 +101,19 @@ pub struct Registries {
     pub target_point: Option<[String; 3]>,
     /// Every registry's element and tag ids (`minecraft:item` -> ...), as
     /// the server's registry access and reloadable registries hold them.
-    pub by_registry: BTreeMap<String, RegistryIds>,
+    pub by_registry: BTreeMap<String, Shared<RegistryIds>>,
     /// The selector tokens mods registered (`@allies`), in registration order.
     pub selector_tokens: Vec<SelectorToken>,
     /// Blocks whose default state has a block entity.
     pub block_entities: std::collections::BTreeSet<String>,
     /// Block tag -> member blocks.
-    pub block_tag_members: BTreeMap<String, Vec<String>>,
+    pub block_tag_members: Shared<BTreeMap<String, Vec<String>>>,
     /// Data component types with a codec (not transient).
     pub persistent_components: Vec<String>,
     /// Recipes `/recipe` can give (not special).
     pub learnable_recipes: Vec<String>,
     /// Advancement id -> criterion names.
-    pub advancement_criteria: BTreeMap<String, Vec<String>>,
+    pub advancement_criteria: Shared<BTreeMap<String, Vec<String>>>,
     /// World clock -> time markers shown in commands.
     pub clock_time_markers: BTreeMap<String, Vec<String>>,
     /// Trigger objectives the source may use (`/trigger` suggestions).
@@ -251,10 +252,10 @@ impl Registries {
             }
             self.by_registry.insert(
                 name.clone(),
-                RegistryIds {
+                Shared::from(RegistryIds {
                     ids: strings(&entry["ids"]),
                     tags: strings(&entry["tags"]),
-                },
+                }),
             );
         }
         if self.block_entities.is_empty() {

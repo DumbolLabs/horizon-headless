@@ -4,6 +4,7 @@ use super::*;
 use horizon_client::block_transform::Transformers;
 use horizon_client::lan::data::world::Definitions;
 use horizon_client::mobs::{sulfur_cube, trial_spawner};
+use horizon_client_core::shared::{Same, SharedTables};
 
 /// `RegistryDataLoader.WORLDGEN_REGISTRIES` are frozen for the server lifetime,
 /// unlike recipes and loot. A reload shares this exact set with the old tables.
@@ -539,16 +540,26 @@ impl Game<'_> {
         Ok((movement, climbing))
     }
     pub(super) fn set_server_items(&mut self, items: Option<Arc<Items>>) {
-        self.server_motion =
-            items
-                .as_deref()
-                .and_then(|items| match self.build_motion_tables(items) {
-                    Ok((movement, climbing)) => Some(ServerMotionTables { movement, climbing }),
-                    Err(error) => {
-                        log::warn!("Horizon: failed to rebind server motion tables: {error}");
-                        None
-                    }
-                });
+        // Once for the games that share these resources and this item table.
+        type Key = ([usize; 2], Same<Resources>, Same<Items>);
+        static MOTION: SharedTables<Key, ServerMotionTables> = SharedTables::new();
+        self.server_motion = items.as_ref().and_then(|items| {
+            // Both are borrowed for the game's lifetime; `motion` may be older than `res`.
+            let motion = std::ptr::from_ref(self.motion).addr();
+            let blocks = std::ptr::from_ref(self.pack.assets.registry).addr();
+            let key = ([motion, blocks], Same::of(&self.res), Same::of(items));
+            let motion = MOTION.get(&key, || {
+                self.build_motion_tables(items)
+                    .map(|(movement, climbing)| ServerMotionTables { movement, climbing })
+            });
+            match motion {
+                Ok(motion) => Some(motion),
+                Err(error) => {
+                    log::warn!("Horizon: failed to rebind server motion tables: {error}");
+                    None
+                }
+            }
+        });
         self.server_items = items;
     }
     pub(super) fn mob_suffocation(

@@ -95,6 +95,7 @@ mod queued_keys;
 mod remote_attributes;
 mod tab_entries;
 mod tables;
+pub(in crate::game) use tables::shared_registries;
 
 pub(super) use super::villager_client::builtin_registries;
 

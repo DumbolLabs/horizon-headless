@@ -17,10 +17,12 @@ impl Game<'_> {
     /// `ClientboundUpdateTagsPacket` in play.
     pub(super) fn remote_update_tags(&mut self, tags: &UpdateTags) {
         if let Some(r) = self.remote.as_mut() {
+            // Its own copy to edit, then one again with the players sent the same tags.
             Arc::make_mut(&mut r.registries).add_tags(tags);
+            r.registries = super::remote::shared_registries(r.registries.clone());
         }
         if let Some(r) = self.remote.as_ref() {
-            let items = self.server_items(&r.registries);
+            let items = self.shared_server_items(&r.registries);
             if tags
                 .registries
                 .iter()

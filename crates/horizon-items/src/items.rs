@@ -1115,7 +1115,7 @@ impl Items {
         items.block_items = Arc::new(ingredient_defaults::block_items(root)?);
         Arc::make_mut(&mut items.component_registry)
             .by_registry
-            .insert("minecraft:damage_type".into(), damage);
+            .insert("minecraft:damage_type".into(), damage.into());
         Ok(items)
     }
     fn load_with(

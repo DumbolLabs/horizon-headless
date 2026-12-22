@@ -1725,7 +1725,7 @@ struct Game<'a> {
     server_items: Option<Arc<Items>>,
     /// Movement and climbing state tables rebound against `server_items`
     /// (remote `ClientboundUpdateTagsPacket` overrides, matching `world_items!`).
-    server_motion: Option<ServerMotionTables>,
+    server_motion: Option<Arc<ServerMotionTables>>,
     /// The world is superflat (`ServerLevel.isFlat`, for every dimension).
     world_flat: bool,
     /// The world is the Debug preset (`Level.isDebug`, for every dimension): its blocks
@@ -9255,7 +9255,7 @@ impl Game<'_> {
             sky.cloud_color = horizon_client::clouds::accepted_color(sky.cloud_color, cloud_color);
             self.client_particle_geometry(camera, alpha, fov_degrees, &mut entities);
         }
-        let mut world_geometry = self.world_geometry.take().expect("view storage");
+        let mut world_geometry = self.world_geometry.take().unwrap_or_default();
         let mut g = self.fill_world_geometry(
             title,
             camera.to_array(),
@@ -11617,7 +11617,8 @@ impl<'a> Game<'a> {
             text_patches: Default::default(),
             prepared_model_draws: Default::default(),
             particle_quads: Default::default(),
-            world_geometry: Some(Default::default()),
+            // Made by the first view drawn: a headless game never draws one.
+            world_geometry: None,
             debug_renderers: Vec::new(),
             debug_renderers_version: None,
             debug_hitboxes: Vec::new(),

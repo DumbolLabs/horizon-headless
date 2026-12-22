@@ -51,7 +51,8 @@ fn pet_holder_contracts_preserve_siblings_removals_and_prototypes() {
                 horizon_client_core::registries::RegistryIds {
                     ids: vec!["fixture:valid".into(), "fixture:other".into()],
                     tags: vec![],
-                },
+                }
+                .into(),
             );
 
         std::sync::Arc::make_mut(&mut items.component_registry)
