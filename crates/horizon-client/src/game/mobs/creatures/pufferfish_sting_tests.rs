@@ -28,8 +28,8 @@ fn with_player(test: impl FnOnce(&mut Game<'_>)) {
     crate::game::native_entity_refs::tests::with_game(|game| {
         game.creative = false;
         game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 66.0, 8.5)).unwrap());
-        crate::game::native_entity_refs::tests::bind_local_player(game, 1, 1);
         game.lan_acting = Some(7);
+        crate::game::native_entity_refs::tests::bind_local_player(game, 1, 1);
         game.lan_acting_name = Some("PufferfishTest".into());
         crate::game::native_entity_refs::tests::bind_acting_guest(game);
         test(game);

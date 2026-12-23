@@ -101,8 +101,8 @@ computed once at load; they are not per-tick work.
 cargo horizon-mod build --wasm
 ```
 
-The command builds your crate with the pinned Rust toolchain (installed through rustup the first time, with
-`rust-src`), writes `mod.wasm` beside `horizon-mod.toml`, records it in a `[wasm]` section, and
+The command builds your crate with the pinned Rust toolchain (rustup installs it, or the `rust-src` and wasm target
+it lacks, the first time), writes `mod.wasm` beside `horizon-mod.toml`, records it in a `[wasm]` section, and
 packs `target/horizon-mod/<id>.hmod`. Let the tool write `[wasm]`; do not edit it by hand:
 
 ```toml
@@ -260,8 +260,11 @@ Each dependency group uses shared memory and one copy of the standard library; i
 core wasm shared modules, not components. A layout mismatch or an unresolved dependency is refused
 and named on the Mods page.
 
-The game limits execution time, memory and table usage. A trap or limit hit disables the affected
-group. APIs marked `Not on wasm` in their Rust documentation cannot be used by wasm mods.
+The game limits execution time, memory and table usage. A hook call's time budget counts the
+thread's CPU time, not wall time, so a thread the OS leaves unscheduled does not spend the
+budget; a wall-clock backstop interrupts at the next guest epoch check after a host call returns
+and cannot end a synchronous host call while it is blocked. A trap or limit hit
+disables the affected group. APIs marked `Not on wasm` in their Rust documentation cannot be used by wasm mods.
 
 ### Memory
 

@@ -7,6 +7,7 @@ pub mod tests {
     #[cfg(test)]
     use crate::*;
 
+    /// Every field, as mods published for 26.3 write it: one more stops them compiling.
     #[cfg(test)]
     fn modifier() -> BiomeModifier {
         BiomeModifier {
@@ -76,6 +77,43 @@ pub mod tests {
     }
 
     #[test]
+    fn a_selecting_modifier_reads_as_a_selector_file() {
+        let mut registrar = super::PartRegistrar::new("ruby");
+        let selector =
+            |exclude: &str| BiomeSelector::including(["#minecraft:is_forest"]).excluding([exclude]);
+        registrar
+            .declare_biome_modifier_selecting(
+                "no_zombies",
+                selector("minecraft:dark_forest"),
+                modifier().operation,
+            )
+            .unwrap();
+        let file: serde_json::Value =
+            serde_json::from_str(&registrar.biome_modifiers[0].json()).unwrap();
+        assert_eq!(
+            file,
+            serde_json::json!({
+                "type": "neoforge:remove_spawns",
+                "biomes": {
+                    "type": "horizon:biome_selector",
+                    "include": ["#minecraft:is_forest"],
+                    "exclude": ["minecraft:dark_forest"],
+                    "all": false,
+                },
+                "entity_types": "minecraft:zombie",
+            })
+        );
+        assert_eq!(
+            registrar.declare_biome_modifier_selecting(
+                "unnamed",
+                selector("dark_forest"),
+                modifier().operation
+            ),
+            Err(BiomeModifierError::InvalidName)
+        );
+    }
+
+    #[test]
     pub(crate) fn biome_modifier_declarations_validate_and_refuse_duplicates() {
         let mut registrar = super::PartRegistrar::new("ruby");
         registrar
@@ -118,6 +156,33 @@ impl BiomeModifiersRegistrar for PartRegistrar {
         path: &str,
         modifier: crate::BiomeModifier,
     ) -> Result<(), crate::BiomeModifierError> {
+        let checked = modifier.check();
+        self.declare_modifier(path, modifier, None, checked)
+    }
+
+    fn declare_biome_modifier_selecting(
+        &mut self,
+        path: &str,
+        selector: crate::BiomeSelector,
+        operation: crate::BiomeModifierOperation,
+    ) -> Result<(), crate::BiomeModifierError> {
+        let checked = selector.check().and_then(|()| operation.check());
+        let modifier = crate::BiomeModifier {
+            biomes: Vec::new(),
+            operation,
+        };
+        self.declare_modifier(path, modifier, Some(selector), checked)
+    }
+}
+
+impl PartRegistrar {
+    fn declare_modifier(
+        &mut self,
+        path: &str,
+        modifier: crate::BiomeModifier,
+        selector: Option<crate::BiomeSelector>,
+        checked: Result<(), crate::BiomeModifierError>,
+    ) -> Result<(), crate::BiomeModifierError> {
         let result = (|| {
             let (namespace, name) = path.split_once(':').unwrap_or((self.mod_id, path));
             // The id becomes a file path under the mod's data folder.
@@ -135,9 +200,12 @@ impl BiomeModifiersRegistrar for PartRegistrar {
             if self.biome_modifiers.iter().any(|d| d.id == id) {
                 return Err(crate::BiomeModifierError::Duplicate);
             }
-            modifier.check()?;
-            self.biome_modifiers
-                .push(BiomeModifierDeclaration { id, modifier });
+            checked?;
+            self.biome_modifiers.push(BiomeModifierDeclaration {
+                id,
+                modifier,
+                selector,
+            });
             Ok(())
         })();
         if let Err(error) = &result {

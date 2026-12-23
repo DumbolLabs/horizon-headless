@@ -97,7 +97,13 @@ fn a_vetoed_kill_keeps_the_mob_and_a_later_kill_dies_once_isolated() {
                 "listener's healing survives"
             );
             assert_eq!(porkchops(game), 0, "no loot");
-            let later = deaths(game, |g| g.tick_creature_entities().unwrap());
+            // Ten ticks: until then a hit no stronger than the last does nothing
+            // (`LivingEntity.hurtServer`, `invulnerableTime > 10`), another `/kill` included.
+            let later = deaths(game, |g| {
+                for _ in 0..10 {
+                    g.tick_creature_entities().unwrap();
+                }
+            });
             assert_eq!((calls(&probe).len(), later), (0, vec![]), "nothing more");
             assert!(game.mobs.iter().any(|m| m.id == pig && m.alive()));
             // Allowed: one call, one event, one loot drop, and no more next tick.

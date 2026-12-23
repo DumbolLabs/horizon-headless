@@ -59,7 +59,7 @@
     "package": "horizon-client",
     "target": "lib",
     "test": "game::creatures::mob_islands::tests::a_fast_mob_joins_only_the_herds_its_bound_reaches",
-    "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
+    "path": "crates/horizon-client/src/game/creatures/mob_islands/tests.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
     "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
   },
@@ -67,7 +67,7 @@
     "package": "horizon-client",
     "target": "lib",
     "test": "game::creatures::mob_islands::tests::a_fox_eating_chorus_fruit_joins_the_herd_below",
-    "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
+    "path": "crates/horizon-client/src/game/creatures/mob_islands/tests.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
     "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
   },
@@ -75,7 +75,7 @@
     "package": "horizon-client",
     "target": "lib",
     "test": "game::creatures::mob_islands::tests::a_pet_teleports_to_its_owner_while_a_far_herd_ticks_apart",
-    "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
+    "path": "crates/horizon-client/src/game/creatures/mob_islands/tests.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
     "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
   },
@@ -83,7 +83,7 @@
     "package": "horizon-client",
     "target": "lib",
     "test": "game::creatures::mob_islands::tests::a_raid_shares_one_group_beside_a_herd",
-    "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
+    "path": "crates/horizon-client/src/game/creatures/mob_islands/tests.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
     "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
   },
@@ -91,7 +91,7 @@
     "package": "horizon-client",
     "target": "lib",
     "test": "game::creatures::mob_islands::tests::actual_reaches_cover_links_villages_and_bounded_moves",
-    "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
+    "path": "crates/horizon-client/src/game/creatures/mob_islands/tests.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
     "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
   },
@@ -99,7 +99,7 @@
     "package": "horizon-client",
     "target": "lib",
     "test": "game::creatures::mob_islands::tests::cloud_doses_keep_the_join_order_on_islands",
-    "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
+    "path": "crates/horizon-client/src/game/creatures/mob_islands/tests.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
     "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
   },
@@ -107,7 +107,7 @@
     "package": "horizon-client",
     "target": "lib",
     "test": "game::creatures::mob_islands::tests::foreign_lookup_observes_serial_visibility_and_unwind",
-    "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
+    "path": "crates/horizon-client/src/game/creatures/mob_islands/tests.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
     "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
   },
@@ -115,7 +115,7 @@
     "package": "horizon-client",
     "target": "lib",
     "test": "game::creatures::mob_islands::tests::islands_tick_their_mobs_as_one_thread_does",
-    "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
+    "path": "crates/horizon-client/src/game/creatures/mob_islands/tests.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
     "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
   },
@@ -123,7 +123,7 @@
     "package": "horizon-client",
     "target": "lib",
     "test": "game::creatures::mob_islands::tests::mobs_on_their_own_random_leave_the_level_stream_alone",
-    "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
+    "path": "crates/horizon-client/src/game/creatures/mob_islands/tests.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
     "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
   },
@@ -131,7 +131,7 @@
     "package": "horizon-client",
     "target": "lib",
     "test": "game::creatures::mob_islands::tests::moved_riders_use_loaded_and_ticking_state_at_their_turn",
-    "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
+    "path": "crates/horizon-client/src/game/creatures/mob_islands/tests.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
     "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
   },
@@ -139,7 +139,7 @@
     "package": "horizon-client",
     "target": "lib",
     "test": "game::creatures::mob_islands::tests::startup_and_turn_failures_release_lanes_and_preserve_payload",
-    "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
+    "path": "crates/horizon-client/src/game/creatures/mob_islands/tests.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
     "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
   },
@@ -147,7 +147,7 @@
     "package": "horizon-client",
     "target": "lib",
     "test": "game::creatures::mob_islands::tests::verification_detects_snapshot_and_gaussian_only_differences",
-    "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
+    "path": "crates/horizon-client/src/game/creatures/mob_islands/tests.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
     "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
   },
@@ -155,7 +155,7 @@
     "package": "horizon-client",
     "target": "lib",
     "test": "game::creatures::mob_islands::tests::villagers_on_their_own_random_tick_in_groups_as_serial",
-    "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
+    "path": "crates/horizon-client/src/game/creatures/mob_islands/tests.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
     "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
   },
@@ -190,6 +190,22 @@
     "path": "crates/horizon-client/src/game/entities/explosion.rs",
     "reason": "requires prepared resources; tools/test_explosion_items_parity.py",
     "rationale": "Existing parity-harness step in tools/ci/ignored-tests/issue-2177.txt; #2177 supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
+    "test": "game::fireworks::impact::tests::firework_deflect_parity_fixture",
+    "path": "crates/horizon-client/src/game/entities/fireworks/impact_tests.rs",
+    "reason": "run by tools/test_firework_deflect_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_firework_deflect_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
+    "test": "game::fireworks::impact::tests::firework_wall_parity_fixture",
+    "path": "crates/horizon-client/src/game/entities/fireworks/impact_tests.rs",
+    "reason": "run by tools/test_firework_deflect_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_firework_deflect_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
   },
   {
     "package": "horizon-client",
@@ -267,7 +283,7 @@
     "package": "horizon-client",
     "target": "lib",
     "test": "game::mod_api_host::attachment_membership_tests::attachment_entity_read_bench",
-    "path": "crates/horizon-client/src/game/modding/mod_api_host.rs",
+    "path": "crates/horizon-client/src/game/modding/mod_api_host/attachment_membership_tests.rs",
     "reason": "manual attachment scaling benchmark; needs HORIZON_TEST_RESOURCES",
     "rationale": "Opt-in measurement, not an ordinary daily correctness check: manual attachment scaling benchmark; needs HORIZON_TEST_RESOURCES. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
   },
@@ -302,6 +318,14 @@
     "path": "crates/horizon-client/src/game/native_hooks/math/tests.rs",
     "reason": "needs HORIZON_TEST_RESOURCES, HORIZON_WASM_FIXTURE and HORIZON_WASM_STD built from this tree",
     "rationale": "Existing separately supplied input HORIZON_WASM_FIXTURE in tools/ci/ignored-tests/wasm-fixture.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. needs HORIZON_TEST_RESOURCES, HORIZON_WASM_FIXTURE and HORIZON_WASM_STD built from this tree"
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
+    "test": "game::native_hooks::player_bed_leave::player_bed_leave_tests::bed_rule_wake_parity_fixture",
+    "path": "crates/horizon-client/src/game/native_hooks/player_bed_leave.rs",
+    "reason": "run by tools/test_bed_rule_wake_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_bed_rule_wake_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
   },
   {
     "package": "horizon-client",
@@ -350,6 +374,14 @@
     "path": "crates/horizon-client/src/game/modding/native_server/wasm_selector_tests.rs",
     "reason": "needs HORIZON_TEST_RESOURCES, HORIZON_WASM_FIXTURE and HORIZON_WASM_STD built from this tree",
     "rationale": "Existing separately supplied input HORIZON_WASM_FIXTURE in tools/ci/ignored-tests/wasm-fixture.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. needs HORIZON_TEST_RESOURCES, HORIZON_WASM_FIXTURE and HORIZON_WASM_STD built from this tree"
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
+    "test": "game::natural_spawning::parallel::tests::a_lane_reads_the_worlds_biome_tags",
+    "path": "crates/horizon-client/src/game/mobs/natural_spawning/parallel.rs",
+    "reason": "needs the upstream-parallel-mobs feature and prepared resources",
+    "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
   },
   {
     "package": "horizon-client",
@@ -466,6 +498,14 @@
   {
     "package": "horizon-client",
     "target": "lib",
+    "test": "game::server_travel::tests::end_portal_vehicle_credits_gate_matches_vanilla_can_teleport",
+    "path": "crates/horizon-client/src/game/world/server_travel.rs",
+    "reason": "needs explicit HORIZON_TEST_RESOURCES and HORIZON_CAN_TELEPORT_REFERENCE",
+    "rationale": "Existing separately supplied input HORIZON_CAN_TELEPORT_REFERENCE in tools/ci/ignored-tests/harness-inputs.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. needs explicit HORIZON_TEST_RESOURCES and HORIZON_CAN_TELEPORT_REFERENCE"
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
     "test": "game::stats::stat_award_tests::wasm_real_break_and_jump_rewrite_awards",
     "path": "crates/horizon-client/src/game/interface/tests/stat_award_tests.rs",
     "reason": "needs HORIZON_TEST_RESOURCES, HORIZON_WASM_FIXTURE and HORIZON_WASM_STD; build with horizon-mod-wasm/listener-fixture",
@@ -474,10 +514,26 @@
   {
     "package": "horizon-client",
     "target": "lib",
+    "test": "game::remote::tests::sync_parity_tests::connected_player_sync",
+    "path": "crates/horizon-client/src/game/network/remote/sync_parity_tests.rs",
+    "reason": "parity harness: tools/test_remote_sync_parity.py runs it",
+    "rationale": "The driver compiles the 26.3 client oracle and runs this exact probe with HORIZON_REMOTE_SYNC_TRACE pointing to the loopback trace file. It compares the result to the shipped client, which a prepared-resource daily shard alone cannot do."
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
     "test": "game::remote::movement_input_tests::player_world_edge_parity_tests::a_tick_from_the_world_edge_lands_like_vanilla",
     "path": "crates/horizon-client/src/game/network/remote/player_world_edge_parity_tests.rs",
     "reason": "parity harness: tools/test_player_tick_world_edge_parity.py runs it",
     "rationale": "The Rust side of the player-tick world-edge parity harness, run by its own driver: python tools/test_player_tick_world_edge_parity.py compiles the vanilla oracle, runs it, then exact-selects this test with --ignored --exact and HORIZON_PLAYER_TICK_TRACE pointing at its trace file, and compares the two JSON outputs case by case. The test writes no trace and asserts nothing without that variable, so daily shards have nothing to run here; the driver runs it wherever the harness runs (the parity job, which a maintainer starts on a fork's pull request, and main's own parity run)."
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
+    "test": "game::inventory_add::inventory_add_tests::inventory_add_matches_the_vanilla_oracle",
+    "path": "crates/horizon-client/src/game/items/inventory_add.rs",
+    "reason": "parity harness: tools/test_inventory_add_parity.py runs it",
+    "rationale": "The Rust side of the game-side inventory-add parity harness, run by its own driver: python tools/test_inventory_add_parity.py compiles the vanilla Inventory.add oracle, runs it, then selects this test with --include-ignored and HORIZON_INVENTORY_ADD_ORACLE pointing at the oracle output, and compares placements case by case. The test asserts nothing without that variable, so daily shards have nothing to run here; the driver runs it wherever the harness runs (the parity job, which a maintainer starts on a fork's pull request, and main's own parity run)."
   },
   {
     "package": "horizon-client",
@@ -491,7 +547,7 @@
     "package": "horizon-client-core",
     "target": "lib",
     "test": "lang::tests::every_lang_file_of_a_pack_reads",
-    "path": "crates/horizon-client-core/src/lang.rs",
+    "path": "crates/horizon-client-core/src/lang/tests.rs",
     "reason": "needs a downloaded pack in HORIZON_LANG_PACK_DIR",
     "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-core.txt: needs a downloaded pack in HORIZON_LANG_PACK_DIR. Not selected by daily shards."
   },
@@ -534,6 +590,14 @@
     "path": "crates/horizon-client/src/lan/entity/send_bench.rs",
     "reason": "performance measurement; requires HORIZON_SEND_BENCH=1 on an idle machine",
     "rationale": "Existing separately supplied input HORIZON_SEND_BENCH in tools/ci/ignored-tests/sync-38-resources.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. performance measurement; requires HORIZON_SEND_BENCH=1 on an idle machine"
+  },
+  {
+    "package": "horizon-client-lib",
+    "target": "lib",
+    "test": "lan::guest::tests::reach_cases_without_world_startup",
+    "path": "crates/horizon-client/src/lan/guest.rs",
+    "reason": "needs prepared resources and HORIZON_REACH_CASES=INPUT,OUTPUT",
+    "rationale": "Existing separately supplied input HORIZON_REACH_CASES in tools/ci/ignored-tests/harness-inputs.txt; tools/test_special_attack_parity.py supplies its independent vanilla oracle and drives it separately, not as a prepared-resource daily test. needs prepared resources and HORIZON_REACH_CASES=INPUT,OUTPUT"
   },
   {
     "package": "horizon-client-lib",
@@ -1003,7 +1067,7 @@
     "package": "horizon-launcher",
     "target": "lib",
     "test": "rust_toolchain::tests::managed_arm64_toolchain_builds_the_game",
-    "path": "launcher/src/rust_toolchain.rs",
+    "path": "launcher/src/rust_toolchain/tests.rs",
     "reason": "downloads the managed Windows ARM64 toolchain and builds Horizon",
     "rationale": "Existing explicit manual runner ci.yml in tools/ci/ignored-tests/manual-horizon-launcher.txt: downloads the managed Windows ARM64 toolchain and builds Horizon. Not selected by daily shards."
   },
@@ -1219,7 +1283,7 @@
     "package": "horizon-protocol",
     "target": "lib",
     "test": "connection::tests::packet_decoder_in_memory_microbenchmark",
-    "path": "crates/horizon-protocol/src/connection.rs",
+    "path": "crates/horizon-protocol/src/connection/tests.rs",
     "reason": "manual release-mode microbenchmark",
     "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-protocol.txt: manual release-mode microbenchmark. Not selected by daily shards."
   },
@@ -1266,6 +1330,14 @@
   {
     "package": "horizon-world",
     "target": "lib",
+    "test": "chunk::tests::benchmark_block_section_from_nbt",
+    "path": "crates/horizon-world/src/chunk/tests.rs",
+    "reason": "microbenchmark: cargo test --release -p horizon-world --lib chunk::tests::benchmark_block_section_from_nbt -- --ignored --nocapture",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-world.txt: microbenchmark from_nbt A/B (baseline replay vs packed storage); run with --release --ignored --nocapture. Opt-in measurement, not an ordinary daily correctness check: the correctness comparison against the baseline replay runs inside the benchmark, but timing is not a daily gate. Not selected by daily shards."
+  },
+  {
+    "package": "horizon-world",
+    "target": "lib",
     "test": "chunk::tests::benchmark_paletted_container_baseline",
     "path": "crates/horizon-world/src/chunk/tests.rs",
     "reason": "headless palette baseline; run with --ignored --nocapture",
@@ -1278,6 +1350,14 @@
     "path": "crates/horizon-world/src/chunk.rs",
     "reason": "microbenchmark; run with --ignored --nocapture",
     "rationale": "Opt-in measurement, not an ordinary daily correctness check: microbenchmark; run with --ignored --nocapture. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "horizon-world",
+    "target": "lib",
+    "test": "heightmap::tests::benchmark_heightmap_prime",
+    "path": "crates/horizon-world/src/heightmap.rs",
+    "reason": "microbenchmark: cargo test --release -p horizon-world --lib heightmap::tests::benchmark_heightmap_prime -- --ignored --nocapture",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: microbenchmark. Run by hand on an idle machine with the optimized profile; all assertions remain in the test."
   },
   {
     "package": "horizon-world",
@@ -1334,6 +1414,30 @@
     "path": "crates/horizon-client/src/lan/hub/tests/provenance_tests.rs",
     "reason": "runs 56000 clean clicks and repeated durable census cycles",
     "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-lib-antidupe.txt: runs 56000 clean clicks and repeated durable census cycles. Not selected by daily shards."
+  },
+  {
+    "package": "horizon-core",
+    "target": "lib",
+    "test": "paletted::tests::benchmark_warm_reads",
+    "path": "crates/horizon-core/src/paletted/tests.rs",
+    "reason": "microbenchmark; run with --ignored --nocapture",
+    "rationale": "Explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-core.txt: microbenchmark; run with --ignored --nocapture. Not selected by daily shards."
+  },
+  {
+    "package": "horizon-client-render",
+    "target": "lib",
+    "test": "chunk::light_rows::bench::benchmark_rows_against_a_layer",
+    "path": "crates/horizon-client-render/src/chunk/light_rows.rs",
+    "reason": "microbenchmark; run with --ignored --nocapture",
+    "rationale": "Explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-render.txt: microbenchmark; run with --ignored --nocapture. Not selected by daily shards."
+  },
+  {
+    "package": "horizon-client-lib",
+    "target": "lib",
+    "test": "mobs::ai::contact_scan_tests::hazard_scan_bench",
+    "path": "crates/horizon-client/src/mobs/contact_scan_tests.rs",
+    "reason": "performance measurement; requires HORIZON_CONTACT_SCAN_BENCH=1 on an idle machine",
+    "rationale": "Explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-lib-contact-scans.txt: timing of the mob block-contact scans with and without the per-section hazard skip; run with HORIZON_CONTACT_SCAN_BENCH=1 --ignored --nocapture on an idle machine. Not selected by daily shards; the scans' results are covered by the other contact_scan_tests."
   },
   {
     "package": "horizon-client-lib",

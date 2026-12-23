@@ -3,10 +3,11 @@
 //! online-mode servers need: authlib's MinecraftServicesSessionService.joinServer
 //! through the services discovery document. The access token stays in this
 //! process's memory: it is never logged, printed or written anywhere.
+use horizon_protocol::connection::Socks5;
 use std::{
     path::Path,
-    sync::{Arc, Mutex, OnceLock},
-    time::{Duration, SystemTime},
+    sync::{Arc, Mutex, OnceLock, TryLockError},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// MinecraftServicesEnvironment.PROD.
@@ -287,16 +288,78 @@ pub fn discovery_url() -> String {
         .unwrap_or_else(|| DEFAULT_DISCOVERY.to_owned())
 }
 
+/// How long one agent's connections are kept: a NAT or load balancer may drop an idle one
+/// without saying, and the request would wait out its timeout. Counted from the agent's start,
+/// so requests to other hosts cannot stretch it.
+const POOL_LIFE: Duration = Duration::from_secs(60);
+
+/// The shared agent, so connections (and their TLS handshakes) are reused.
 pub(crate) fn agent() -> ureq::Agent {
-    let mut builder = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION));
     // The game's proxy (`HORIZON_SOCKS5`, or the player's own): the session server sees the
-    // same address as the game server.
-    if let Some(proxy) = horizon_protocol::connection::Socks5::current().and_then(|p| ureq::Proxy::new(p.url()).ok()) {
-        builder = builder.proxy(proxy);
+    // same address as the game server. Its connections are never another player's.
+    if let Some(proxy) = Socks5::current() {
+        let mut builder = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(15))
+            .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION));
+        if let Ok(proxy) = ureq::Proxy::new(proxy.url()) {
+            builder = builder.proxy(proxy);
+        }
+        return builder.build();
     }
-    builder.build()
+    static AGENT: Mutex<Option<(ureq::Agent, Instant)>> = Mutex::new(None);
+    let mut shared = AGENT.lock().unwrap();
+    if let Some((agent, made)) = shared.as_ref()
+        && made.elapsed() < POOL_LIFE
+    {
+        return agent.clone();
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .max_idle_connections_per_host(8)
+        .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION))
+        .build();
+    *shared = Some((agent.clone(), Instant::now()));
+    agent
+}
+
+/// Held while [`warm_session`] opens the session service's connection, so the
+/// join waits for it instead of opening a second one.
+static WARMING: Mutex<()> = Mutex::new(());
+
+/// Open the session service's connection ahead of [`join_server`], in the
+/// background: a join starting means one is likely.
+///
+/// Nothing for a player behind a proxy: its join opens its own connection there ([`agent`]).
+pub fn warm_session() {
+    if Socks5::current().is_some() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("Session connect".into())
+        .spawn(|| {
+            // Outside the lock: a discovery that fails must not hold the join up too.
+            let Some(url) = discovery()
+                .ok()
+                .and_then(|doc| endpoint(&doc, "session", "join"))
+            else {
+                return;
+            };
+            // One warm-up at a time is enough.
+            let _warming = match WARMING.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            };
+            // The origin only: nothing is asked of the join endpoint itself.
+            let origin_end = url
+                .find("://")
+                .and_then(|i| url[i + 3..].find('/').map(|j| i + 3 + j))
+                .unwrap_or(url.len());
+            let _ = agent()
+                .head(&format!("{}/", &url[..origin_end]))
+                .timeout(Duration::from_secs(5))
+                .call();
+        });
 }
 
 /// Whether `HORIZON_API_DISCOVERY` names another services environment.
@@ -407,6 +470,7 @@ pub fn join_server(session: &AuthSession, server_hash: &str) -> Result<(), JoinE
 }
 
 fn join_server_once(session: &AuthSession, server_hash: &str) -> Result<(), JoinError> {
+    drop(WARMING.lock().unwrap_or_else(|e| e.into_inner()));
     let doc = discovery()?;
     let url = endpoint(&doc, "session", "join").ok_or(JoinError::Unavailable)?;
     match agent()
@@ -596,11 +660,11 @@ pub fn prepare_chat_keys_for(session: Arc<AuthSession>, now: bool) {
     }
     keys.fetching = true;
     drop(accounts);
-    let proxy = horizon_protocol::connection::Socks5::thread();
+    let proxy = Socks5::thread();
     let spawned = std::thread::Builder::new()
         .name("Profile key fetch".into())
         .spawn(move || {
-            horizon_protocol::connection::Socks5::set_thread(proxy);
+            Socks5::set_thread(proxy);
             let result = fetch_chat_keys(&session);
             let mut accounts = CHAT_KEYS.lock().unwrap();
             let keys = accounts.entry(uuid).or_default();
@@ -762,6 +826,27 @@ mod tests {
             Duration::ZERO,
         );
         (result, asked)
+    }
+
+    #[test]
+    fn requests_share_a_kept_alive_connection() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        // Serves one connection only: a second one is never answered.
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            while let Some(Ok(line)) = lines.next() {
+                if line.is_empty() {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                }
+            }
+        });
+        for _ in 0..2 {
+            let answer = agent().get(&url).timeout(Duration::from_secs(5)).call();
+            assert_eq!(answer.unwrap().into_string().unwrap(), "ok");
+        }
     }
 
     #[test]

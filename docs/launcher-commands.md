@@ -242,11 +242,11 @@ MCP: `account_select`.
 
 ## `horizon-launcher settings`
 
-Show the launcher's settings, or set one (the Settings page): selected-version TAG (use this version for the selected Horizon instance), game-architecture auto|x64|arm64, minecraft-dir PATH, server-dir PATH ("default" resets a folder), install-new-versions on|off, prune-old-versions on|off (delete old versions after an install, keeping the ones instances use and the newest few), keep-versions N (how many of the newest to keep; "default" is 2), proxy http://host:port|socks5://host:port ("default" removes it), while-playing stay|minimize|hide (what the window does while the game runs), language system|en|fr|ru|de|zh|es|uk|pl (the window's language; system follows the computer's), accent violet|blue|teal|green|amber|red|pink|#rrggbb|DEGREES (a named accent, any colour, or any hue), background PATH (a picture behind Home; "default" shows Horizon's landscape), cache-limit-gib N (managed cache limit in GiB: 10, 25 (default), 50, 100; 0 disables automatic cleanup).
+Show the launcher's settings, or set one (the Settings page): selected-version TAG (use this version for the selected Horizon instance), game-architecture auto|x64|arm64, minecraft-dir PATH, server-dir PATH ("default" resets a folder), install-new-versions on|off, prune-old-versions on|off (delete old versions after an install, keeping the ones instances use and the newest few), keep-versions N (how many of the newest to keep; "default" is 2), proxy http://host:port|socks5://host:port ("default" removes it), custom-cert-path PATH|default (a PEM or DER certificate; "default" removes it), while-playing stay|minimize|hide (what the window does while the game runs), language system|en|fr|ru|de|zh|es|uk|pl (the window's language; system follows the computer's), accent violet|blue|teal|green|amber|red|pink|#rrggbb|DEGREES (a named accent, any colour, or any hue), background PATH (a picture behind Home; "default" shows Horizon's landscape), cache-limit-gib N (managed cache limit in GiB: 10, 25 (default), 50, 100; 0 disables automatic cleanup).
 
     horizon-launcher settings [KEY] [VALUE]
 
-- `KEY` (selected-version, minecraft-dir, server-dir, install-new-versions, prune-old-versions, keep-versions, game-architecture, proxy, while-playing, language, accent, background, cache-limit-gib)
+- `KEY` (selected-version, minecraft-dir, server-dir, install-new-versions, prune-old-versions, keep-versions, game-architecture, proxy, custom-cert-path, while-playing, language, accent, background, cache-limit-gib)
 - `VALUE`: The new value (with KEY)
 
 MCP: `settings`.
@@ -491,13 +491,21 @@ MCP: `instance_rename`.
 
 ## `horizon-launcher instance delete`
 
-Delete an instance: its folder (worlds, options, packs) goes to the Trash, where you can get it back. Horizon's own instance stays.
+Delete an instance: its folder (worlds, options, packs) goes to the Trash, where you can get it back. Horizon's own instance is only taken off the list, once you have another: its worlds stay on disk, and `instance restore` brings it back.
 
     horizon-launcher instance delete <INSTANCE>
 
 - `INSTANCE`
 
 MCP: `instance_delete`.
+
+## `horizon-launcher instance restore`
+
+Put Horizon's own instance back on the list after it was removed, with its worlds, version, name and launch options.
+
+    horizon-launcher instance restore
+
+MCP: `instance_restore`.
 
 ## `horizon-launcher instance icon`
 
@@ -539,6 +547,7 @@ Keep an instance on one installed Horizon version, or "latest" to follow updates
 
 - `INSTANCE`
 - `VERSION`
+- `--without-failed`: With "latest": when a mod's version that fits the new build can't be installed, go on without that mod instead of staying
 
 MCP: `instance_version`.
 
@@ -924,6 +933,7 @@ Install a pack and what it needs into an instance, by its id or slug (checksums 
 - `--world`: Install the project's data pack into this world of the instance (its name or folder)
 - `--instance`: The instance (default: the selected one)
 - `--everything`: Allow a version made for another Minecraft version
+- `--go-back`: Allow replacing an installed mod of Horizon's registry by an older version, when only that one fits this Horizon version (worlds can lose what the newer one added)
 - `--source` (modrinth, curseforge, horizon)
 
 MCP: `mods_install`.

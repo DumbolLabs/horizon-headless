@@ -1,6 +1,7 @@
 import contextlib
 import datetime as dt
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -289,11 +290,14 @@ class ReleaseTrainTests(unittest.TestCase):
                        "GITHUB_STEP_SUMMARY": str(root / "summary"), "GITHUB_SHA": "head",
                        "HEAD_SHA": "head", "FORCE": ""}
                 # python3 as a runner resolves it: on Windows the name can be the Store stub, so a
-                # python3 copy of this interpreter (and the harness bash folder) go first on PATH.
+                # python3 script that runs this interpreter (and the harness bash folder) go first on
+                # PATH. A copy of python.exe would not start where its folder is off PATH (its DLL stays
+                # there) or the install is not registered.
                 harness = root / "harness-bin"
                 harness.mkdir()
                 if os.name == "nt":
-                    shutil.copy(getattr(sys, "base_executable", sys.executable), harness / "python3.exe")
+                    with open(harness / "python3", "w", newline="\n", encoding="utf-8") as shim:
+                        shim.write(f'#!/bin/sh\nexec {shlex.quote(Path(sys.executable).as_posix())} "$@"\n')
                 env["PATH"] = os.pathsep.join([str(harness), str(Path(BASH).parent), env["PATH"]])
                 result = subprocess.run([BASH, "-e", "-c", script], cwd=root, capture_output=True,
                                         text=True, env=env)
@@ -445,39 +449,22 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertFalse(train.decision("game", [], NOW, new_line="0.3", blockers=[7])[0])
         self.assertTrue(train.decision("game", [pr(1)], NOW, blockers=[])[0])
 
-    @mock.patch.object(train, "REPO", "someone/horizon")
-    def test_game_releases_ship_only_what_parity_main_passed(self):
-        def runs(parity, checks):
-            def gh_json(*arguments):
-                table = parity if "parity-main" in arguments else checks
-                if "--commit" in arguments:
-                    sha = arguments[arguments.index("--commit") + 1]
-                    return [{"status": s, "conclusion": c} for h, s, c in table if h == sha]
-                if "--status" in arguments:
-                    wanted = arguments[arguments.index("--status") + 1]
-                    table = [(h, s, c) for h, s, c in table if c == wanted]
-                return [{"headSha": h, "status": s, "conclusion": c} for h, s, c in table]
-            return mock.patch.object(train, "gh_json", gh_json)
-        checks = [("c", "in_progress", ""), ("b", "completed", "success"), ("a", "completed", "success")]
-        with runs([("c", "queued", ""), ("b", "completed", "cancelled"), ("a", "completed", "success")], checks):
-            self.assertEqual(train.green_main_head(), "b", "checks alone: the newest green checks")
-            self.assertEqual(train.green_main_head(parity=True), "a", "a superseded parity-main run counts for nothing")
-            self.assertTrue(train.passed_on("parity-main", "a"))
-            self.assertFalse(train.passed_on("parity-main", "b"))
-        with runs([("b", "completed", "failure"), ("a", "completed", "success")], checks):
-            self.assertEqual(train.green_main_head(parity=True), "a",
-                             "a later failed batch holds only its own merges, not the commit before it")
-        with runs([("c", "completed", "success")], checks):
-            self.assertIsNone(train.green_main_head(parity=True), "its checks must pass too")
-        with runs([("c", "completed", "success"), ("a", "completed", "success")], checks):
-            self.assertEqual(train.green_main_head(parity=True), "a", "the newest green commit whose checks passed")
-        with runs([("c", "completed", "failure"), ("b", "completed", "cancelled")], checks):
-            self.assertIsNone(train.green_main_head(parity=True), "nothing parity-main passed")
-        with runs([("c", "completed", "success")], [("c", "completed", "success")]):
-            self.assertEqual(train.green_main_head(), "c")
-        with runs([], [("c", "completed", "failure"), ("b", "completed", "success")]):
-            self.assertIsNone(train.green_main_head(), "checks alone: main's newest finished checks must pass")
+    def test_a_release_takes_mains_newest_finished_checks(self):
+        def checks(table):
+            return mock.patch.object(train, "gh_json", lambda *_: [
+                {"headSha": head, "status": status, "conclusion": ended} for head, status, ended in table])
+        with checks([("c", "in_progress", ""), ("b", "completed", "cancelled"), ("a", "completed", "success")]):
+            self.assertEqual(train.green_main_head(), "a")
+        with checks([("c", "completed", "failure"), ("b", "completed", "success")]):
+            self.assertIsNone(train.green_main_head(), "main's newest finished checks must pass")
 
+    def test_a_game_release_needs_the_vanilla_harnesses_and_the_checks_at_one_commit(self):
+        gate, green = train.parity_gate(), {"a", "b"}
+        with mock.patch.object(gate, "newest_green", lambda also: next((sha for sha in "cba" if also(sha)), None)), \
+                mock.patch.object(train, "passed_on", lambda workflow, sha: workflow == "checks" and sha in green):
+            self.assertEqual(train.green_main_head(parity=True), "b")
+            green.clear()
+            self.assertIsNone(train.green_main_head(parity=True))
 
     def test_a_release_is_published_only_after_its_smoke_test_and_with_no_blocker(self):
         drew = {"error": None, "frames": 12710, "chunks": 81, "meshed_sections": 550, "player": [160.5, 71.0, 156.5]}

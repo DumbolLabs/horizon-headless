@@ -119,7 +119,9 @@ impl ChunkIndex {
             cells,
         })
     }
-    #[inline]
+    /// Forced: every block read and write of a generation region asks, and
+    /// left to itself the compiler calls it.
+    #[inline(always)]
     fn get(&self, x: i32, z: i32) -> Option<usize> {
         match self {
             Self::Grid {
@@ -420,7 +422,7 @@ impl<B: TerrainBlockStates> PlacementContext for TerrainRegion<'_, B> {
         self.request_tick(
             TickKind::Fluid,
             position,
-            TickTypeId(fluid.tick_id()),
+            TickTypeId(fluid.tick_type_id()),
             delay,
         )
         .map_err(Into::into)

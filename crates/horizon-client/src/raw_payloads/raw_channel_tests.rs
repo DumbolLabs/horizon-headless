@@ -127,25 +127,21 @@ fn a_raw_channel_reaches_every_declaring_mod_in_load_order() {
             conn: Some(1),
         };
         let mut owners = Vec::new();
-        for _ in 0..2 {
-            let turn = receiver.take_turn();
-            assert_eq!(turn.len(), 1, "one main delivery per connection turn");
-            for receipt in turn {
-                match receipt.into_parts().0 {
-                    NetEvent::RawPayload(delivery) => {
-                        let Body::Payload(bytes) = &delivery.incoming.body else {
-                            panic!("a message, not work");
-                        };
-                        assert_eq!(bytes.0, vec![7; 5]);
-                        owners.push(delivery.incoming.receiver.owner());
-                    }
-                    _ => panic!("only raw deliveries were queued"),
+        let turn = receiver.take_turn();
+        assert_eq!(turn.len(), 2, "main deliveries follow each other");
+        for receipt in turn {
+            match receipt.into_parts().0 {
+                NetEvent::RawPayload(delivery) => {
+                    let Body::Payload(bytes) = &delivery.incoming.body else {
+                        panic!("a message, not work");
+                    };
+                    assert_eq!(bytes.0, vec![7; 5]);
+                    owners.push(delivery.incoming.receiver.owner());
                 }
+                _ => panic!("only raw deliveries were queued"),
             }
-            // Dropping the main delivery releases its receiving turn. The pooled
-            // receiver's maintenance turn, not that drop, dispatches the next one.
-            dispatch_pending(&endpoint, &main);
         }
+        dispatch_pending(&endpoint, &main);
         assert!(receiver.take_turn().is_empty());
         assert_eq!(owners, ["voicechat", "voicebridge"]);
         // Undeclared and send-only channels keep their unrelated-plugin behaviour.
@@ -171,9 +167,9 @@ fn raw_sends_reach_a_vanilla_peer_within_the_clientbound_limit() {
             .unwrap()
             .publish()
             .unwrap();
-        // Play clientbound custom_payload (0x18), the channel as a length-prefixed string,
+        // Play clientbound custom_payload (0x19), the channel as a length-prefixed string,
         // then the body with no envelope: written out by hand, not by the encoder under test.
-        let mut expected = vec![0x18, 15];
+        let mut expected = vec![0x19, 15];
         expected.extend_from_slice(b"bungeecord:main");
         expected.extend_from_slice(&body);
         assert!(out().contains(&expected));

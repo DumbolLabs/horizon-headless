@@ -120,13 +120,15 @@ pub const SHRINK_PERIOD: Duration = Duration::from_secs(1);
 /// Per-worker state for a source: worker `i` only ever touches slot `i`, so
 /// the locks are never contended. The source owns it, so it goes with the source.
 pub struct PerWorker<T> {
-    slots: Box<[Mutex<Option<T>>]>,
+    slots: Box<[Padded<Mutex<Option<T>>>]>,
 }
 
 impl<T> PerWorker<T> {
     pub fn new(workers: usize) -> Self {
         Self {
-            slots: (0..workers.max(1)).map(|_| Mutex::new(None)).collect(),
+            slots: (0..workers.max(1))
+                .map(|_| Padded::new(Mutex::new(None)))
+                .collect(),
         }
     }
     /// `f` with worker `worker`'s state, made by `init` the first time.
@@ -178,8 +180,9 @@ struct Entry {
     /// Taken out of the pool: the worker that ends its last job tells
     /// [`Registration`]'s drop, which waits for it.
     retired: AtomicBool,
-    /// When one of its jobs last ended (or it was registered).
-    last_job: Mutex<Instant>,
+    /// When one of its jobs last ended (or it was registered), in nanoseconds
+    /// since [`Inner::origin`].
+    last_job_nanos: Padded<AtomicU64>,
     /// It was told it is idle ([`release_quiet_sources`]) since that job.
     quiet: Padded<AtomicBool>,
 }
@@ -224,7 +227,7 @@ struct Inner {
     /// Workers with a thread: `sched.live`'s count.
     live: Padded<AtomicUsize>,
     sched: Mutex<Sched>,
-    parkers: Box<[Parker]>,
+    parkers: Box<[Padded<Parker>]>,
     /// Signalled (under `done`) when a retired source's job ends.
     finished: Condvar,
     done: Mutex<()>,
@@ -243,6 +246,12 @@ struct Inner {
     starved_at: Padded<AtomicU64>,
     /// A worker sleeps [`GROW_AFTER`] to raise the target if the wait goes on.
     watching: Padded<AtomicBool>,
+    /// When [`release_quiet_sources`] last scanned (nanoseconds from `origin`).
+    quiet_check_at: Padded<AtomicU64>,
+    /// Minimum nanoseconds between [`release_quiet_sources`] scans.
+    quiet_check_nanos: u64,
+    /// `idle_release` in nanoseconds (clamped to `u64::MAX`).
+    idle_release_nanos: u64,
     /// The current [`SHRINK_PERIOD`]'s start, and the busy time before it.
     period_at: AtomicU64,
     period_busy: AtomicU64,
@@ -389,6 +398,11 @@ impl Pool {
         spawn: impl Fn(Arc<Inner>, usize) -> std::io::Result<()> + Send + Sync + 'static,
     ) -> Self {
         let max = threads.max(1);
+        let idle_release_nanos = idle_release.as_nanos().min(u64::MAX as u128) as u64;
+        let quiet_check_nanos = Duration::from_secs(1)
+            .min(idle_release / 2)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
         let inner = Arc::new(Inner {
             sources: RwLock::new(Vec::new()),
             next_id: AtomicU64::new(0),
@@ -400,9 +414,11 @@ impl Pool {
                 live: vec![false; max],
             }),
             parkers: (0..max)
-                .map(|_| Parker {
-                    woken: Mutex::new(false),
-                    wake: Condvar::new(),
+                .map(|_| {
+                    Padded::new(Parker {
+                        woken: Mutex::new(false),
+                        wake: Condvar::new(),
+                    })
                 })
                 .collect(),
             finished: Condvar::new(),
@@ -414,6 +430,9 @@ impl Pool {
             running: Padded::new(AtomicUsize::new(0)),
             starved_at: Padded::new(AtomicU64::new(0)),
             watching: Padded::new(AtomicBool::new(false)),
+            quiet_check_at: Padded::new(AtomicU64::new(0)),
+            quiet_check_nanos,
+            idle_release_nanos,
             period_at: AtomicU64::new(0),
             period_busy: AtomicU64::new(0),
             origin: Instant::now(),
@@ -462,6 +481,7 @@ impl Pool {
     /// Add a source; its jobs run until the registration is dropped.
     pub fn register(&self, source: Arc<dyn Source>) -> Registration {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let registered_at = self.inner.now_nanos();
         self.inner
             .sources
             .write()
@@ -471,7 +491,7 @@ impl Pool {
                 source,
                 running: Padded::new(AtomicUsize::new(0)),
                 retired: AtomicBool::new(false),
-                last_job: Mutex::new(Instant::now()),
+                last_job_nanos: Padded::new(AtomicU64::new(registered_at)),
                 quiet: Padded::new(AtomicBool::new(false)),
             }));
         self.inner.notify(true);
@@ -536,8 +556,15 @@ impl Inner {
         self.live.load(Ordering::SeqCst) < self.max && self.start_worker().is_ok()
     }
 
+    fn nanos_at(&self, now: Instant) -> u64 {
+        (now.saturating_duration_since(self.origin)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64)
+            .max(1)
+    }
+
     fn now_nanos(&self) -> u64 {
-        (self.origin.elapsed().as_nanos() as u64).max(1)
+        self.nanos_at(Instant::now())
     }
 
     /// Work is waiting for a place: note since when, unless already noted.
@@ -554,7 +581,10 @@ impl Inner {
     /// empty meanwhile); lower it by one once a [`SHRINK_PERIOD`] if the jobs
     /// kept fewer workers busy than it allows. True if it grew.
     fn adjust(&self) -> bool {
-        let now = self.now_nanos();
+        self.adjust_at(self.now_nanos())
+    }
+
+    fn adjust_at(&self, now: u64) -> bool {
         let starved = self.starved_at.load(Ordering::SeqCst);
         let mut grew = false;
         if starved != 0
@@ -775,6 +805,12 @@ fn any_queued(inner: &Inner) -> bool {
         .any(|e| e.source.next().is_some())
 }
 
+enum JobChoice {
+    Job(Arc<Entry>, bool, bool),
+    BlockedFar,
+    Empty,
+}
+
 /// The most urgent queued job's source, if it may run now: a place under the
 /// target is taken for it (given back when the job ends).
 fn choose(inner: &Inner) -> Choice {
@@ -800,56 +836,67 @@ fn choose(inner: &Inner) -> Choice {
         }
     }
     match choose_job(inner) {
-        Some((entry, far, more)) => Choice::Job(entry, far, more),
-        None => {
+        JobChoice::Job(entry, far, more) => Choice::Job(entry, far, more),
+        JobChoice::BlockedFar => {
             inner.running.fetch_sub(1, Ordering::SeqCst);
-            if any_queued(inner) {
-                // Work is queued but may not run now (only far jobs, and the
-                // far places are taken): it waits for a place, so the target
-                // can grow towards it (the far cap follows the target).
-                inner.mark_starved();
-                Choice::Full
-            } else {
-                // The queues ran dry: whatever waited has its worker.
-                inner.starved_at.store(0, Ordering::SeqCst);
-                Choice::Empty
-            }
+            // Work is queued but may not run now (only far jobs, and the
+            // far places are taken): it waits for a place, so the target
+            // can grow towards it (the far cap follows the target).
+            inner.mark_starved();
+            Choice::Full
+        }
+        JobChoice::Empty => {
+            inner.running.fetch_sub(1, Ordering::SeqCst);
+            // The queues ran dry: whatever waited has its worker.
+            inner.starved_at.store(0, Ordering::SeqCst);
+            Choice::Empty
         }
     }
 }
 
-fn choose_job(inner: &Inner) -> Option<(Arc<Entry>, bool, bool)> {
+fn choose_job(inner: &Inner) -> JobChoice {
     // Far work keeps one place free for near work (when there are two or more).
     let far_cap = inner.target.load(Ordering::SeqCst).saturating_sub(1).max(1);
     let sources = inner.sources.read().unwrap_or_else(|e| e.into_inner());
-    let mut skip_far = false;
-    loop {
-        let far_open = !skip_far && inner.far.load(Ordering::SeqCst) < far_cap;
-        let mut best: Option<(&Arc<Entry>, Rank)> = None;
-        let mut ready = 0;
-        for entry in sources.iter() {
-            let Some(rank) = entry.source.next() else {
-                continue;
-            };
-            if rank.class == Class::Far && !far_open {
-                continue;
-            }
-            ready += 1;
-            if best.is_none_or(|(_, b)| rank < b) {
-                best = Some((entry, rank));
-            }
-        }
-        let (entry, rank) = best?;
-        let far = rank.class == Class::Far;
-        if far && !take_far_place(inner, far_cap) {
-            // Another worker took the last far place meanwhile.
-            skip_far = true;
+    let far_open = inner.far.load(Ordering::SeqCst) < far_cap;
+    let mut best: Option<(&Arc<Entry>, Rank)> = None;
+    let mut ready = 0usize;
+    let mut skipped_far = false;
+    for entry in sources.iter() {
+        let Some(rank) = entry.source.next() else {
+            continue;
+        };
+        if rank.class == Class::Far && !far_open {
+            skipped_far = true;
             continue;
         }
-        let more = ready > 1 || entry.source.queued() > 1;
-        entry.running.fetch_add(1, Ordering::SeqCst);
-        return Some((entry.clone(), far, more));
+        ready += 1;
+        if best.is_none_or(|(_, b)| rank < b) {
+            best = Some((entry, rank));
+        }
     }
+    let Some((entry, rank)) = best else {
+        return if skipped_far {
+            JobChoice::BlockedFar
+        } else {
+            JobChoice::Empty
+        };
+    };
+    let far = rank.class == Class::Far;
+    if far && !take_far_place(inner, far_cap) {
+        // Another worker took the last far place meanwhile. Because
+        // `Class::Urgent < Class::Near < Class::Far`, picking a Far job means
+        // no non-Far job was ready during this scan. Only report `BlockedFar`
+        // if more than the single job the winner is taking remains queued.
+        return if ready > 1 || entry.source.queued() > 1 {
+            JobChoice::BlockedFar
+        } else {
+            JobChoice::Empty
+        };
+    }
+    let more = inner.max > 1 && (ready > 1 || entry.source.queued() > 1);
+    entry.running.fetch_add(1, Ordering::SeqCst);
+    JobChoice::Job(entry.clone(), far, more)
 }
 
 /// Tell each source that has had no job for the idle delay, while others keep
@@ -858,7 +905,22 @@ fn choose_job(inner: &Inner) -> Option<(Arc<Entry>, bool, bool)> {
 /// pool's own release needs every worker idle at once, which a client that
 /// keeps meshing after its world loaded never is, while its server's
 /// generator holds buffers and caches nothing reads until the player moves on.
-fn release_quiet_sources(inner: &Inner) {
+///
+/// Throttled to at most once per `inner.quiet_check_nanos` (~1 s in production)
+/// so completing a job does not take `inner.sources` or poll every source on
+/// every worker iteration.
+fn release_quiet_sources(inner: &Inner, now_nanos: u64) {
+    let last = inner.quiet_check_at.load(Ordering::Relaxed);
+    if now_nanos.saturating_sub(last) < inner.quiet_check_nanos {
+        return;
+    }
+    if inner
+        .quiet_check_at
+        .compare_exchange(last, now_nanos, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
     let quiet: Vec<Arc<Entry>> = inner
         .sources
         .read()
@@ -867,7 +929,8 @@ fn release_quiet_sources(inner: &Inner) {
         .filter(|e| {
             !e.quiet.load(Ordering::SeqCst)
                 && e.running.load(Ordering::SeqCst) == 0
-                && lock(&e.last_job).elapsed() >= inner.idle_release
+                && now_nanos.saturating_sub(e.last_job_nanos.load(Ordering::Acquire))
+                    >= inner.idle_release_nanos
                 && e.source.next().is_none()
         })
         .cloned()
@@ -944,6 +1007,7 @@ fn work(inner: &Arc<Inner>, worker: usize) {
                 entry.source.run(worker)
             }));
             let now = Instant::now();
+            let now_nanos = inner.nanos_at(now);
             inner.busy_nanos.fetch_add(
                 now.duration_since(began).as_nanos() as u64,
                 Ordering::Relaxed,
@@ -952,18 +1016,20 @@ fn work(inner: &Arc<Inner>, worker: usize) {
                 inner.far.fetch_sub(1, Ordering::SeqCst);
             }
             inner.running.fetch_sub(1, Ordering::SeqCst);
-            if inner.adjust() {
+            if inner.adjust_at(now_nanos) {
                 inner.wake_one();
             }
-            *lock(&entry.last_job) = now;
-            entry.quiet.store(false, Ordering::SeqCst);
+            entry.last_job_nanos.store(now_nanos, Ordering::Release);
+            if entry.quiet.load(Ordering::Acquire) {
+                entry.quiet.store(false, Ordering::SeqCst);
+            }
             entry.running.fetch_sub(1, Ordering::SeqCst);
             if entry.retired.load(Ordering::SeqCst) {
                 drop(lock(&inner.done));
                 inner.finished.notify_all();
             }
             idle_since = now;
-            release_quiet_sources(inner);
+            release_quiet_sources(inner, now_nanos);
             // Asked to give memory back while jobs keep this worker busy (no
             // gap for the timed checks below): do it between two jobs.
             if crate::release_asked(&mut release_seen) {
@@ -1037,521 +1103,4 @@ fn work(inner: &Arc<Inner>, worker: usize) {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    #[should_panic(expected = "GuestWorkerUnavailable")]
-    fn all_worker_spawn_failures_refuse_the_pool() {
-        super::Pool::with_spawner(2, super::IDLE_RELEASE, super::IDLE_RETIRE, |_, _| {
-            Err(std::io::Error::other("injected stack reservation refusal"))
-        });
-    }
-
-    use super::*;
-    use std::collections::VecDeque;
-    use std::sync::mpsc;
-    use std::time::Instant;
-
-    /// Jobs with fixed ranks; each records its name when it runs.
-    struct Fixed {
-        jobs: Mutex<VecDeque<(Rank, &'static str)>>,
-        ran: mpsc::Sender<&'static str>,
-        hold: Option<Arc<(Mutex<bool>, Condvar)>>,
-    }
-    impl Source for Fixed {
-        fn next(&self) -> Option<Rank> {
-            lock(&self.jobs).iter().map(|(r, _)| *r).min()
-        }
-        fn run(&self, _worker: usize) -> bool {
-            let job = {
-                let mut jobs = lock(&self.jobs);
-                let Some(at) = jobs
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, (r, _))| *r)
-                    .map(|(i, _)| i)
-                else {
-                    return false;
-                };
-                jobs.remove(at).unwrap()
-            };
-            if let Some(hold) = &self.hold {
-                let (open, cv) = &**hold;
-                let mut open = lock(open);
-                while !*open {
-                    open = cv.wait(open).unwrap();
-                }
-            }
-            let _ = self.ran.send(job.1);
-            true
-        }
-    }
-    fn fixed(jobs: &[(Rank, &'static str)], ran: mpsc::Sender<&'static str>) -> Arc<Fixed> {
-        Arc::new(Fixed {
-            jobs: Mutex::new(jobs.iter().copied().collect()),
-            ran,
-            hold: None,
-        })
-    }
-    fn recv_n(rx: &mpsc::Receiver<&'static str>, n: usize) -> Vec<&'static str> {
-        (0..n)
-            .map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn one_worker_runs_every_source_in_rank_order() {
-        let pool = Pool::new(1, "test-job");
-        let (tx, rx) = mpsc::channel();
-        // Held until both sources are in, so the order is the pool's choice.
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let first = Arc::new(Fixed {
-            jobs: Mutex::new([(Rank::new(Class::Urgent, i64::MIN), "gate")].into()),
-            ran: tx.clone(),
-            hold: Some(gate.clone()),
-        });
-        let _g = pool.register(first);
-        let a = fixed(
-            &[
-                (Rank::new(Class::Near, 5), "near5"),
-                (Rank::new(Class::Far, 0), "far0"),
-            ],
-            tx.clone(),
-        );
-        let b = fixed(
-            &[
-                (Rank::new(Class::Near, 1), "near1"),
-                (Rank::new(Class::Urgent, 9), "urgent9"),
-            ],
-            tx,
-        );
-        let _a = pool.register(a);
-        let _b = pool.register(b);
-        *gate.0.lock().unwrap() = true;
-        gate.1.notify_all();
-        assert_eq!(
-            recv_n(&rx, 5),
-            ["gate", "urgent9", "near1", "near5", "far0"]
-        );
-    }
-
-    #[test]
-    fn far_work_leaves_a_worker_for_near_work() {
-        let pool = Pool::new(3, "test-job");
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let (tx, rx) = mpsc::channel();
-        let far = Arc::new(Fixed {
-            jobs: Mutex::new((0..6).map(|i| (Rank::new(Class::Far, i), "far")).collect()),
-            ran: tx.clone(),
-            hold: Some(gate.clone()),
-        });
-        let _far = pool.register(far);
-        // Two far jobs hold two workers; the third stays free for this one.
-        std::thread::sleep(Duration::from_millis(100));
-        let near = fixed(&[(Rank::new(Class::Near, 0), "near")], tx);
-        let near_reg = pool.register(near);
-        near_reg.notify();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "near");
-        *gate.0.lock().unwrap() = true;
-        gate.1.notify_all();
-        assert_eq!(recv_n(&rx, 6), ["far"; 6]);
-    }
-
-    /// A source that counts its jobs, queued from outside while the workers run.
-    struct Counter {
-        left: Mutex<u64>,
-        done: AtomicUsize,
-        per_worker: PerWorker<u64>,
-        idle: AtomicBool,
-        all_idle: AtomicBool,
-    }
-    impl Source for Counter {
-        fn next(&self) -> Option<Rank> {
-            (*lock(&self.left) > 0).then_some(Rank::new(Class::Near, 0))
-        }
-        fn run(&self, worker: usize) -> bool {
-            {
-                let mut left = lock(&self.left);
-                if *left == 0 {
-                    return false;
-                }
-                *left -= 1;
-            }
-            self.per_worker.with(worker, || 0, |n| *n += 1);
-            self.done.fetch_add(1, Ordering::Relaxed);
-            true
-        }
-        fn idle(&self, worker: usize) {
-            self.per_worker.clear(worker);
-            self.idle.store(true, Ordering::Relaxed);
-        }
-        fn all_idle(&self) {
-            self.all_idle.store(true, Ordering::Relaxed);
-        }
-    }
-
-    #[test]
-    fn no_job_is_missed_when_queued_while_workers_look() {
-        let pool = Pool::new(4, "test-job");
-        let counter = Arc::new(Counter {
-            left: Mutex::new(0),
-            done: AtomicUsize::new(0),
-            per_worker: PerWorker::new(pool.threads()),
-            idle: AtomicBool::new(false),
-            all_idle: AtomicBool::new(false),
-        });
-        let reg = pool.register(counter.clone());
-        for _ in 0..20_000 {
-            *lock(&counter.left) += 1;
-            reg.notify();
-        }
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while counter.done.load(Ordering::Relaxed) < 20_000 {
-            assert!(Instant::now() < deadline, "jobs left behind");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    /// A pool woken far more often than its idle delay, with no job for most of
-    /// its workers (the game queues a few meshes a second long after loading):
-    /// each worker still frees its state once it has run nothing for the delay,
-    /// and the whole pool once none has.
-    #[test]
-    fn workers_woken_for_nothing_still_free_their_state() {
-        let release = Duration::from_millis(300);
-        let pool = Pool::with_idle_release(4, "test-job", release);
-        let counter = Arc::new(Counter {
-            left: Mutex::new(0),
-            done: AtomicUsize::new(0),
-            per_worker: PerWorker::new(pool.threads()),
-            idle: AtomicBool::new(false),
-            all_idle: AtomicBool::new(false),
-        });
-        let reg = pool.register(counter.clone());
-        let deadline = Instant::now() + release * 10;
-        while !counter.all_idle.load(Ordering::Relaxed) {
-            assert!(
-                Instant::now() < deadline,
-                "woken every 50 ms, the workers never released"
-            );
-            reg.notify_all();
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(counter.idle.load(Ordering::Relaxed));
-    }
-
-    /// A server asking for its memory back while a job arrives every 50 ms,
-    /// shorter than any idle wait: the workers still give it back, between
-    /// two jobs.
-    #[test]
-    fn a_busy_worker_still_gives_memory_back_when_asked() {
-        let pool = Pool::with_idle_release(2, "test-busy-release", Duration::from_secs(60));
-        let counter = Arc::new(Counter {
-            left: Mutex::new(0),
-            done: AtomicUsize::new(0),
-            per_worker: PerWorker::new(pool.threads()),
-            idle: AtomicBool::new(false),
-            all_idle: AtomicBool::new(false),
-        });
-        let reg = pool.register(counter.clone());
-        let by_worker = || {
-            crate::RELEASED_BY
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|name| name.starts_with("test-busy-release-"))
-        };
-        // A worker that has run a job has started counting releases; one
-        // started after the request would rightly not see it.
-        *lock(&counter.left) += 1;
-        reg.notify();
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while counter.done.load(Ordering::Relaxed) == 0 {
-            assert!(Instant::now() < deadline, "no worker ran the first job");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        crate::release_everywhere();
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while !by_worker() {
-            assert!(
-                Instant::now() < deadline,
-                "kept busy, no worker gave its memory back"
-            );
-            *lock(&counter.left) += 1;
-            reg.notify();
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    /// One source idle while another keeps the workers busy (a client meshing
-    /// beside its server's generator): the idle one is still told, once.
-    #[test]
-    fn a_quiet_source_is_released_while_another_keeps_the_workers_busy() {
-        let release = Duration::from_millis(300);
-        let pool = Pool::with_idle_release(2, "test-job", release);
-        let counter = |left| {
-            Arc::new(Counter {
-                left: Mutex::new(left),
-                done: AtomicUsize::new(0),
-                per_worker: PerWorker::new(pool.threads()),
-                idle: AtomicBool::new(false),
-                all_idle: AtomicBool::new(false),
-            })
-        };
-        let (quiet, busy) = (counter(4), counter(0));
-        let quiet_reg = pool.register(quiet.clone());
-        let busy_reg = pool.register(busy.clone());
-        quiet_reg.notify_all();
-        let deadline = Instant::now() + release * 10;
-        while !quiet.all_idle.load(Ordering::Relaxed) {
-            assert!(
-                Instant::now() < deadline,
-                "the quiet source was never released"
-            );
-            *lock(&busy.left) += 1;
-            busy_reg.notify();
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert_eq!(quiet.done.load(Ordering::Relaxed), 4);
-        assert!(quiet.idle.load(Ordering::Relaxed));
-        assert!(quiet.per_worker.slots.iter().all(|s| lock(s).is_none()));
-        assert!(
-            !busy.all_idle.load(Ordering::Relaxed),
-            "the busy source is not idle"
-        );
-    }
-
-    #[test]
-    fn idle_workers_free_their_state() {
-        let release = Duration::from_millis(300);
-        let pool = Pool::with_idle_release(2, "test-job", release);
-        let counter = Arc::new(Counter {
-            left: Mutex::new(10),
-            done: AtomicUsize::new(0),
-            per_worker: PerWorker::new(pool.threads()),
-            idle: AtomicBool::new(false),
-            all_idle: AtomicBool::new(false),
-        });
-        let reg = pool.register(counter.clone());
-        reg.notify_all();
-        let deadline = Instant::now() + release * 20;
-        while !counter.all_idle.load(Ordering::Relaxed) {
-            assert!(Instant::now() < deadline, "workers never released");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(counter.idle.load(Ordering::Relaxed));
-        assert_eq!(counter.done.load(Ordering::Relaxed), 10);
-        assert!(counter.per_worker.slots.iter().all(|s| lock(s).is_none()));
-    }
-
-    #[test]
-    fn dropping_a_registration_waits_for_its_running_job() {
-        let pool = Pool::new(2, "test-job");
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let (tx, rx) = mpsc::channel();
-        let held = Arc::new(Fixed {
-            jobs: Mutex::new(
-                [
-                    (Rank::new(Class::Near, 0), "held"),
-                    (Rank::new(Class::Near, 1), "second"),
-                ]
-                .into(),
-            ),
-            ran: tx,
-            hold: Some(gate.clone()),
-        });
-        let reg = pool.register(held.clone());
-        // A worker takes the job off the queue before holding it on the gate: wait for
-        // that take, not a fixed sleep past it (a busy runner may start it later), so
-        // `drop(reg)` below always has a running job to wait for.
-        let picked = Instant::now();
-        while lock(&held.jobs).len() > 1 {
-            assert!(
-                picked.elapsed() < Duration::from_secs(10),
-                "no worker picked the job up"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let opener = {
-            let gate = gate.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(200));
-                *gate.0.lock().unwrap() = true;
-                gate.1.notify_all();
-            })
-        };
-        let began = Instant::now();
-        drop(reg);
-        // Both jobs may have started (two workers); none runs after the drop.
-        assert!(began.elapsed() >= Duration::from_millis(150));
-        opener.join().unwrap();
-        let ran: Vec<_> = rx.try_iter().collect();
-        assert!(ran.contains(&"held"));
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(rx.try_iter().next().is_none());
-        // The pool's own references are gone.
-        assert_eq!(Arc::strong_count(&held), 1);
-    }
-
-    /// Jobs that each wait until `want` of them run at once (or 10 s), and
-    /// note the worker that ran them.
-    struct Together {
-        left: Mutex<usize>,
-        want: usize,
-        arrived: Mutex<usize>,
-        all_here: Condvar,
-        met: AtomicUsize,
-        workers: Mutex<Vec<usize>>,
-    }
-    impl Together {
-        fn new(want: usize) -> Arc<Self> {
-            Arc::new(Self {
-                left: Mutex::new(0),
-                want,
-                arrived: Mutex::new(0),
-                all_here: Condvar::new(),
-                met: AtomicUsize::new(0),
-                workers: Mutex::new(Vec::new()),
-            })
-        }
-        fn queue(&self, jobs: usize) {
-            *lock(&self.arrived) = 0;
-            *lock(&self.left) += jobs;
-        }
-    }
-    impl Source for Together {
-        fn next(&self) -> Option<Rank> {
-            (*lock(&self.left) > 0).then_some(Rank::new(Class::Near, 0))
-        }
-        fn queued(&self) -> usize {
-            *lock(&self.left)
-        }
-        fn run(&self, worker: usize) -> bool {
-            {
-                let mut left = lock(&self.left);
-                if *left == 0 {
-                    return false;
-                }
-                *left -= 1;
-            }
-            lock(&self.workers).push(worker);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut arrived = lock(&self.arrived);
-            *arrived += 1;
-            self.all_here.notify_all();
-            while *arrived < self.want && Instant::now() < deadline {
-                arrived = self
-                    .all_here
-                    .wait_timeout(arrived, Duration::from_millis(50))
-                    .unwrap()
-                    .0;
-            }
-            if *arrived >= self.want {
-                self.met.fetch_add(1, Ordering::SeqCst);
-            }
-            true
-        }
-    }
-
-    fn wait_until(what: &str, done: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !done() {
-            assert!(Instant::now() < deadline, "{what}");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    /// One job at a time, with gaps (a player walking): every job runs on the
-    /// same worker and no other worker starts, where waking sleepers in turn
-    /// spread them over the whole pool and kept every worker's buffers in use.
-    #[test]
-    fn a_trickle_of_work_stays_on_one_worker() {
-        let pool = Pool::new(4, "test-trickle");
-        let asleep = || {
-            let s = pool.stats();
-            s.sleeping == s.live
-        };
-        // Registered once the first worker sleeps: a notify while it is still
-        // starting (busy, as far as the pool knows) rightly starts another.
-        wait_until("the first worker never slept", asleep);
-        let jobs = Together::new(1);
-        let reg = pool.register(jobs.clone());
-        for n in 1..=40 {
-            wait_until("the worker never slept", asleep);
-            jobs.queue(1);
-            reg.notify();
-            wait_until("the job never ran", || lock(&jobs.workers).len() == n);
-        }
-        let workers = lock(&jobs.workers).clone();
-        assert!(workers.iter().all(|&w| w == workers[0]), "{workers:?}");
-        assert_eq!(pool.stats().peak_live, 1);
-    }
-
-    /// A burst of jobs that can only finish together reaches every worker the
-    /// pool may run, from one notify: the workers wake one another.
-    #[test]
-    fn a_burst_reaches_every_worker() {
-        let pool = Pool::new(4, "test-burst");
-        let jobs = Together::new(4);
-        let reg = pool.register(jobs.clone());
-        jobs.queue(4);
-        reg.notify();
-        wait_until("the burst never met", || {
-            jobs.met.load(Ordering::SeqCst) == 4
-        });
-        let mut workers = lock(&jobs.workers).clone();
-        workers.sort_unstable();
-        assert_eq!(workers, [0, 1, 2, 3]);
-    }
-
-    /// Workers with nothing to do end, all but one, and start again for the
-    /// next burst.
-    #[test]
-    fn idle_workers_end_and_start_again() {
-        let pool = Pool::with_idle_times(
-            3,
-            "test-retire",
-            Duration::from_millis(50),
-            Duration::from_millis(150),
-        );
-        let jobs = Together::new(3);
-        let reg = pool.register(jobs.clone());
-        for round in 1..=2 {
-            jobs.queue(3);
-            reg.notify();
-            wait_until("the burst never met", || {
-                jobs.met.load(Ordering::SeqCst) == 3 * round
-            });
-            wait_until("the idle workers never ended", || {
-                let stats = pool.stats();
-                stats.live == 1 && stats.ended == 2 * round as u64
-            });
-        }
-        let stats = pool.stats();
-        assert_eq!((stats.started, stats.ended), (5, 4));
-    }
-
-    #[test]
-    fn a_panicking_job_keeps_its_worker() {
-        struct Boom(AtomicUsize);
-        impl Source for Boom {
-            fn next(&self) -> Option<Rank> {
-                (self.0.load(Ordering::Relaxed) < 2).then_some(Rank::new(Class::Near, 0))
-            }
-            fn run(&self, _worker: usize) -> bool {
-                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
-                    panic!("first job fails");
-                }
-                true
-            }
-        }
-        let pool = Pool::new(1, "test-job");
-        let boom = Arc::new(Boom(AtomicUsize::new(0)));
-        let reg = pool.register(boom.clone());
-        reg.notify();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while boom.0.load(Ordering::Relaxed) < 2 {
-            assert!(Instant::now() < deadline, "the worker died with the panic");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
+mod tests;

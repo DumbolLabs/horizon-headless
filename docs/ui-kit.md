@@ -40,7 +40,7 @@ and an area. There are two kinds:
 | `StatusRows` | the survival rows above the hotbar (health with its absorption rows, armour, food or the mount's hearts, air), from the highest row's top to the view's bottom, as `hud_layout::draws_top` reports them; `room.bottom()` is the lowest y an overlay may reach |
 
 `Game::hud_room` (`crates/horizon-client/src/game/interface/hud_room.rs`) gathers what is showing.
-Nothing shows while F1 or Replay Studio hides the HUD, or off a world. `hud` empties `ui.room` at
+Nothing shows while F1 or a playing replay hides the HUD, or off a world. `hud` empties `ui.room` at
 the start of every frame, and `hud_layers` fills it in before the world's HUD draws, so every
 overlay in the frame reads the same room and never a stale one.
 
@@ -76,7 +76,7 @@ What vanilla draws there gives way to them through one query, `Game::overlay_hol
 | the 2D crosshair and F3's crosshair | `hud_layers`, `debug_crosshair_drawn` (`game.rs`) |
 | the chat's lines (an open chat still draws) | `hud_layers` (`game.rs`) |
 | every toast: advancements, recipes, tutorials, packs, music | `Game::draw_every_toast` (`hud_room.rs`); they go on timing out, as under F1 |
-| the first-person hands | `Game::hands_shown` (`hud_room.rs`), which `hand_geometry` reads (`game/frame_geometry.rs`) |
+| the first-person hands | `Game::hands_shown` (`hud_room.rs`), which `hand_geometry` reads (`game/interface/frame_geometry.rs`) |
 
 A new overlay that holds the view adds its own condition to `overlay_holds_view`. Ask from the moment
 it shows, not from when it owns the pad ([Pad capture](#pad-capture)): a quick tap of the radial
@@ -100,7 +100,7 @@ screen.
 - `hud_overlays` tests pin `boss_bars_bottom` to vanilla's numbers and to `boss_overlay`'s own
   sprites.
 - `hud_kit::room` tests cover an empty room and when an overlay moves.
-- `game/split/hud.rs` tests place the join strip and the notice with 0 to 3 bars.
+- `game/runtime/split/hud.rs` tests place the join strip and the notice with 0 to 3 bars.
 
 ## Shapes
 
@@ -170,7 +170,7 @@ sector is drawing.
 | `Icon` | Drawn by |
 |---|---|
 | `Sprite("statistics/item_dropped")` | the kit, from the atlas's `gui/sprites/`; proportions kept, centred |
-| `Item("minecraft:chest")` | the game's `IconPainter::item` (`game/item_draw.rs`): the item's model, scaled from 16 |
+| `Item("minecraft:chest")` | the game's `IconPainter::item` (`game/interface/item_draw.rs`): the item's model, scaled from 16 |
 | `Glyph(glyph)` | the kit, `pad_glyph::draw`, centred |
 | `PlayerFace` | the game's `IconPainter::face`: the player's skin face with its hat |
 
@@ -389,38 +389,30 @@ Each overlay's captions now fit their room:
   what it drew before when its text fits.
 - `gameplay_guide` tests place a left row beside a right column it would overlap, keep a row whole
   where nothing is beside it, and cut a row wider than the view; and
-  `game/split/hud.rs` tests fit a prompt's answers to a narrow view.
+  `game/runtime/split/hud.rs` tests fit a prompt's answers to a narrow view.
 
 ## The settings shell
 
 ### Its look
 
-The shell paints through `graphics_style`, which follows the menu style the layer above gives
-(`menu_style::install`). Its `surfaces` picks one of two looks, with the same layout:
-
-- `Surfaces::Flat`: see-through glass panels and flat controls in the style's colours. The official game
-  gives this with Horizon's Blocks palette (`horizon-game/src/look.rs`).
-- `Surfaces::Vanilla`: what vanilla's Options screens draw, from the player's resource packs. Panels are
-  the list background between its header and footer separators, and the open page is a selection
-  list's entry (a grey edge round black, white with the focus). Controls are the `widget/*` sprites: a
-  value a press steps through is a `CycleButton`-style button, and sliders always show their track.
-  A row the cursor or the focus is on gets the grey edge, and its control lights. `NEUTRAL`, the look
-  with no style given, uses it, so the engine built alone looks vanilla.
+The shell paints through `graphics_style` in vanilla's look, with the same layout as before: what
+vanilla's Options screens draw, from the player's resource packs. Panels are the list background between
+its header and footer separators, and the open page is a selection list's entry (a grey edge round black,
+white with the focus). Controls are the `widget/*` sprites: a value a press steps through is a
+`CycleButton`-style button, and sliders always show their track. A row the cursor or the focus is on gets
+the grey edge, and its control lights. Text colours come from `menu_style`; the official game gives no
+style, so it draws in `NEUTRAL` (vanilla's greys and chat colours, the pack's font).
 
 Two of vanilla's pieces draw in any look, for overlays that use them: `graphics_style::vanilla_tab`
 (a Create World tab, `MenuTabBar.MenuTabButton`) and `ui::tooltip_panel` (a tooltip's background and
 frame round any content).
 
-The radial menu follows the same switch (`graphics_style::vanilla_surfaces()`). On vanilla's surfaces
+The radial menu draws on vanilla's surfaces (`graphics_style::vanilla_surfaces()`). On vanilla's surfaces
 every slot is an advancement task frame with its item: the picked one in the obtained (gold) frame under
 a container's hover glow, one that can't run dimmed, an empty one faded. The hub is a tooltip with one
 short line (the item's name), the pages are Create World's tabs, and there are no
 state chips. A view too tight for the frames takes vanilla's 18 px inventory slots before the HUD's rows
 are covered (`radial_overlay/vanilla.rs`).
-
-`HORIZON_MENU_STYLE=vanilla` starts the official game with no style given, so it draws in `NEUTRAL`.
-Use it to see and test the vanilla look; `pad_menu_e2e.py` passes the variable on to the game.
-
 ### Moving a screen onto the shell
 
 A settings screen on the shell describes its pages, groups and rows, and says what a press does. The
@@ -514,7 +506,7 @@ radial menu's editor does for a slot's action:
   Shift press). `None`, the default, steps it as Right does; outputs (a `Push` of the list's page) open
   the list instead. Left and Right still step it.
 - `Hosted::clicks_step(on)`: the host marks the clicks that are a controller's D-pad Left or Right
-  (`OptionsUi::pad_clicks_step`, from `game/pad_menu.rs`), so on such a choice they step rather than
+  (`OptionsUi::pad_clicks_step`, from `game/interface/pad_menu.rs`), so on such a choice they step rather than
   open the list.
 - `Shell::focus_soon(row)`: put the focus on a row at the next draw, scrolled into view, as the
   keyboard would. The host reads where it went (`Hosted::opened_focus`, `OptionsUi::shell_opened_focus`)

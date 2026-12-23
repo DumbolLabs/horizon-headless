@@ -5,6 +5,55 @@ use super::*;
 mod book_tests;
 
 impl MenusRegistrar for PartRegistrar {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn inventory_slot(&mut self, id: &str, slot: InventorySlotDefinition) -> Result<(), String> {
+        let result = (|| {
+            if self.mod_wasm {
+                return Err("inventory slots require a native mod".to_string());
+            }
+            if mod_vocab::__private::parts_installation::parts_installed() {
+                return Err("registry is frozen".to_string());
+            }
+            if id.len() > 256 {
+                return Err("inventory slot identifier too long".into());
+            }
+            let parsed = crate::Identifier::parse_namespaced(id)
+                .ok_or_else(|| "slot namespace must be explicit and valid".to_string())?;
+            if !owns_namespace(self.mod_id, parsed.namespace()) {
+                return Err(
+                    "slot namespace must be explicit and owned by the registering mod".into(),
+                );
+            }
+            if self
+                .parts
+                .inventory_slots
+                .iter()
+                .any(|other| other.id == id)
+            {
+                return Err("duplicate inventory slot".into());
+            }
+            if self.parts.inventory_slots.len() >= 64 {
+                return Err("too many inventory slots".into());
+            }
+            if let Some(sprite) = slot.empty_sprite.as_ref()
+                && (sprite.len() > 256 || crate::Identifier::parse_namespaced(sprite).is_none())
+            {
+                return Err("invalid empty slot sprite".into());
+            }
+            self.parts.inventory_slots.push(InventorySlotPart {
+                id: id.into(),
+                mod_index: self.mod_index,
+                definition: slot,
+            });
+            Ok(())
+        })();
+        result.map_err(|reason: String| {
+            let message = format!("mod {} inventory slot {id:?}: {reason}", self.mod_id);
+            self.refused.push(message.clone());
+            message
+        })
+    }
+
     fn menu_recipe_book(
         &mut self,
         menu: &str,
@@ -57,6 +106,28 @@ impl MenusRegistrar for PartRegistrar {
             self.refused.push(message.clone());
             message
         })
+    }
+    fn menu_screen_extras(&mut self, menu: &str, extras: crate::ScreenExtras) {
+        let owned = crate::Identifier::parse(menu)
+            .is_ok_and(|id| menu.contains(':') && owns_namespace(self.mod_id, id.namespace()));
+        let finite = [extras.armor, extras.offhand]
+            .iter()
+            .flatten()
+            .all(|at| at.is_finite());
+        let problem = if !owned {
+            "the menu must be the mod's own, with its namespace"
+        } else if !finite {
+            "the equipment slots need finite positions"
+        } else if self.parts.menu_screen_extras.contains_key(menu) {
+            "they are already declared"
+        } else {
+            (self.parts.menu_screen_extras).insert(menu.into(), (self.mod_index, extras));
+            return;
+        };
+        self.refused.push(format!(
+            "mod {} screen extras for menu {menu:?}: {problem}",
+            self.mod_id
+        ));
     }
     fn attach_menu_part(&mut self, menu: &str, kind: &'static str, part: Arc<dyn MenuPart>) {
         self.attach(|p| &mut p.menus, kind, menu, part);

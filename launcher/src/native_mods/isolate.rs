@@ -20,7 +20,7 @@ pub enum Why {
     Unfit(String),
     /// It was made for a newer build: what the player reads about it.
     Newer(String),
-    /// It was judged to fit the build, and its compile against it failed.
+    /// The build tried it, and its compile failed.
     DidNotBuild,
 }
 
@@ -101,18 +101,57 @@ impl LeftOut {
 /// `left` and, after them, every mod of `mods` that needs one of them (not optionally),
 /// transitively, each once.
 pub(super) fn with_dependents(left: &[LeftOut], mods: &[(&Bundle, &[Dependency])]) -> Vec<LeftOut> {
-    let mut out = left.to_vec();
-    let mut gone: BTreeSet<String> = left.iter().map(|l| l.id.clone()).collect();
+    let gone: Vec<String> = left.iter().map(|l| l.id.clone()).collect();
+    let needs: Vec<_> = mods
+        .iter()
+        .map(|(bundle, deps)| {
+            let needed = deps.iter().filter(|d| !d.optional);
+            (
+                bundle.manifest.id.as_str(),
+                needed.map(|d| d.id.as_str()).collect(),
+            )
+        })
+        .collect();
+    let more = needing(&gone, &needs)
+        .into_iter()
+        .filter_map(|(id, needed)| {
+            let (bundle, _) = mods.iter().find(|(bundle, _)| bundle.manifest.id == id)?;
+            Some(LeftOut::new(bundle, Why::Needs(needed)))
+        });
+    left.iter().cloned().chain(more).collect()
+}
+
+/// [`with_dependents`] for an update that takes a new version of the mods `replaced`: what those
+/// need is up to their new version.
+pub(super) fn with_dependents_kept(
+    left: &[LeftOut],
+    mods: &[(&Bundle, &[Dependency])],
+    replaced: impl Fn(&str) -> bool,
+) -> Vec<LeftOut> {
+    let mods: Vec<(&Bundle, &[Dependency])> = mods
+        .iter()
+        .map(|&(bundle, deps)| match replaced(&bundle.manifest.id) {
+            true => (bundle, &[][..]),
+            false => (bundle, deps),
+        })
+        .collect();
+    with_dependents(left, &mods)
+}
+
+/// Every mod of `mods` (its id and the ids it needs) that needs one of `gone`, transitively, each
+/// once and with the one it needs.
+pub(crate) fn needing(gone: &[String], mods: &[(&str, Vec<&str>)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut gone: BTreeSet<String> = gone.iter().cloned().collect();
     loop {
-        let next = mods.iter().find_map(|(bundle, deps)| {
-            let needed = deps.iter().find(|d| !d.optional && gone.contains(&d.id))?;
-            (!gone.contains(&bundle.manifest.id))
-                .then(|| LeftOut::new(bundle, Why::Needs(needed.id.clone())))
+        let next = mods.iter().find_map(|(id, deps)| {
+            let needed = deps.iter().find(|d| gone.contains(**d))?;
+            (!gone.contains(*id)).then(|| ((*id).to_owned(), (*needed).to_owned()))
         });
         let Some(next) = next else {
             return out;
         };
-        gone.insert(next.id.clone());
+        gone.insert(next.0.clone());
         out.push(next);
     }
 }
@@ -204,6 +243,10 @@ mod tests {
             left[2].label(),
             "extra was left out: it needs addon, which was left out"
         );
+        // A new version of the addon may not need the library any more: its own plan says.
+        let unfit = [LeftOut::new(&lib, Why::Unfit("why".into()))];
+        let kept = with_dependents_kept(&unfit, &mods, |id| id == "addon");
+        assert_eq!(kept, unfit);
         // What a build's record keeps reads back the same.
         let did_not_build = LeftOut::new(&other, Why::DidNotBuild);
         for l in left.iter().chain([&did_not_build]) {

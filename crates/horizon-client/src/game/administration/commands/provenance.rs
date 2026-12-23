@@ -766,6 +766,8 @@ mod tests {
                     g.craft_grid[0] = Some(ItemStack::new("minecraft:oak_log", 1));
                 })
                 .unwrap();
+            // The result is offered before it can be taken.
+            game.guest_craft_result(12);
             let click = ContainerClick {
                 container: 0,
                 state: 0,

@@ -482,16 +482,17 @@ const FAR_BASE: u32 = 0x20000000u;
 // `TerrainVertex::tiled`: a far tile's UVs are in blocks from the face's corner, this many
 // fixed-point steps each (`mesher::TILED_UV_STEPS`).
 const TILED_UV_STEPS: f32 = 32.0;
-// A vertex's words: position bits, then UV, layer with light, colour.
+// A vertex's words: position bits, then UV, layer with light, colour, and greedy UV flag.
 struct ArenaCorner {
     p: vec3<u32>,
     r: vec3<u32>,
+    greedy_uv: bool,
 }
 fn arena_vertex(v: u32) -> ArenaCorner {
     let a = arena_page[v * 3u];
     let b = arena_page[v * 3u + 1u];
     let c = arena_page[v * 3u + 2u];
-    return ArenaCorner(vec3(a.x, a.y, b.x), vec3(b.y, c.x, c.y));
+    return ArenaCorner(vec3(a.x, a.y, b.x), vec3(b.y, c.x, c.y), false);
 }
 // Exact integer `(g * ch) / 255u` for bytes `g` and `ch` in 0..=255 without integer division.
 fn mul_div_255(g: u32, ch: u32) -> u32 {
@@ -502,6 +503,7 @@ fn mul_div_255(g: u32, ch: u32) -> u32 {
 // hi (3 to 5).
 fn packed_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
     let rect = (hi.z & 0x40000000u) != 0u;
+    let greedy = rect && (hi.z & 0x20000000u) != 0u;
     let orient = (hi.z >> 12u) & 0x3ffffu;
     let block = vec3(orient & 15u, (orient >> 4u) & 15u, (orient >> 8u) & 15u);
     let axis = select((orient >> 12u) & 3u, (hi.z >> 20u) & 3u, rect);
@@ -521,7 +523,7 @@ fn packed_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
         plane = lo.y & 511u;
         along_u = ((lo.y >> 9u) & 511u) + du * (((lo.y >> 27u) & 15u) + 1u);
         along_w = ((lo.y >> 18u) & 511u) + dw * (((hi.z >> 16u) & 15u) + 1u);
-        scale = 0.0625;
+        scale = select(0.0625, 1.0, greedy);
     }
     // No dynamic component stores: FXC (DirectX 12) rejects them (X3500). Scalar selects only:
     // a vector select becomes GLSL's mix(uvec3, uvec3, bvec3), which old AMD OpenGL drivers
@@ -539,8 +541,13 @@ fn packed_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
     let sel = lo.z >> 24u;
     let us = (sel >> (2u * corner)) & 1u;
     let vs = (sel >> (2u * corner + 1u)) & 1u;
-    let u = (lo.z >> (6u * us)) & 63u;
-    let v = (lo.z >> (12u + 6u * vs)) & 63u;
+    let size_u = select(1u, ((lo.y >> 27u) & 15u) + 1u, greedy);
+    let size_w = select(1u, ((hi.z >> 16u) & 15u) + 1u, greedy);
+    let uv_swap = greedy && (hi.z & 0x02000000u) != 0u;
+    let u_scale = select(size_u, size_w, uv_swap);
+    let v_scale = select(size_w, size_u, uv_swap);
+    let u = ((lo.z >> (6u * us)) & 63u) * select(1u, u_scale, us == 1u);
+    let v = ((lo.z >> (12u + 6u * vs)) & 63u) * select(1u, v_scale, vs == 1u);
     var light = hi.z;
     if corner == 0u {
         light = hi.x >> 16u;
@@ -568,8 +575,51 @@ fn packed_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
         | (mul_div_255(g, t & 255u) << 16u)
         | alpha;
     let color = select(tinted, t, rect);
+    let packed_uv = select((u << 10u) | (v << 26u), u | (v << 16u), greedy);
     return ArenaCorner(bitcast<vec3<u32>>(pos),
-        vec3((u << 10u) | (v << 26u), (hi.x & 0xffffu) | (packed_light << 16u), color));
+        vec3(packed_uv, (hi.x & 0xffffu) | (packed_light << 16u), color), greedy);
+}
+// `packed::box_vertex`: corner `corner` of a box quad, its record's words lo and hi, its
+// second slot's lower and upper x, y, z.
+fn box_corner(lo: vec3<u32>, hi: vec3<u32>, lower: vec3<u32>, upper: vec3<u32>,
+    corner: u32) -> ArenaCorner {
+    let sides = hi.z >> (16u + 3u * corner);
+    let p = vec3(
+        select(lower.x, upper.x, (sides & 1u) != 0u),
+        select(lower.y, upper.y, (sides & 2u) != 0u),
+        select(lower.z, upper.z, (sides & 4u) != 0u),
+    );
+    let sel = lo.z >> 24u;
+    let u = (lo.z >> (6u * ((sel >> (2u * corner)) & 1u))) & 63u;
+    let v = (lo.z >> (12u + 6u * ((sel >> (2u * corner + 1u)) & 1u))) & 63u;
+    var light = (hi.x >> 16u) & 0xfffu;
+    if corner == 1u {
+        light = hi.y & 0xfffu;
+    } else if corner == 2u {
+        light = (hi.y >> 12u) & 0xfffu;
+    } else if corner == 3u {
+        light = ((hi.x >> 28u) << 8u) | (hi.y >> 24u);
+    }
+    let packed_light = ((light & 63u) << 2u) | (((light >> 6u) & 63u) << 10u);
+    var color = lo.x;
+    if (hi.z & 0x20000000u) != 0u {
+        let g = (lo.y >> (8u * corner)) & 255u;
+        color = mul_div_255(g, (lo.x >> 16u) & 255u)
+            | (mul_div_255(g, (lo.x >> 8u) & 255u) << 8u)
+            | (mul_div_255(g, lo.x & 255u) << 16u)
+            | (lo.x & 0xff000000u);
+    }
+    return ArenaCorner(p, vec3((u << 10u) | (v << 26u),
+        (hi.x & 0xffffu) | (packed_light << 16u), color), false);
+}
+// Corner `corner` of a quad whose record at `slot` (words lo and hi) has `packed::FULL`: a
+// box quad's (`packed::BOX`), or its own vertex, word 0 slots on.
+fn full_corner(slot: u32, lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
+    if (hi.z & 0x40000000u) == 0u {
+        return arena_vertex(slot + lo.x + corner);
+    }
+    let second = arena_vertex(slot + (hi.z & 0xffffu));
+    return box_corner(lo, hi, second.p, second.r, corner);
 }
 // `lod::packed::Face::vertices`: corner `corner` of the far record whose words are lo (0 to
 // 2) and hi (3 to 5). A far quad is a rectangle in an axis-aligned plane with one colour,
@@ -602,7 +652,7 @@ fn far_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
     // coordinate is whole, so the mesher's `floor` of the least corner is the corner itself.
     let uv = vec2<u32>(vec2(far_u - u0, v1 - far_v) * TILED_UV_STEPS);
     // Word 1 is the layer with the light, word 0 the colour, as a vertex holds them.
-    return ArenaCorner(bitcast<vec3<u32>>(pos), vec3(uv.x | (uv.y << 16u), lo.y, lo.x));
+    return ArenaCorner(bitcast<vec3<u32>>(pos), vec3(uv.x | (uv.y << 16u), lo.y, lo.x), false);
 }
 // A solid draw's vertex `vertex`, and the slot its block is found by (`block_slots`, 64
 // slots a block): the vertex's own, or its quad's record's. `packed`: it has a record.
@@ -632,9 +682,10 @@ fn section_corner(vertex: u32) -> SectionCorner {
     let a = arena_page[slot * 3u];
     let b = arena_page[slot * 3u + 1u];
     let c = arena_page[slot * 3u + 2u];
-    // `packed::FULL`: the quad's four vertices, word 0 slots on.
+    // `packed::FULL`: a box quad, or the quad's four vertices.
     if (c.y & 0x80000000u) != 0u {
-        return SectionCorner(arena_vertex(slot + a.x + corner), slot, true);
+        return SectionCorner(full_corner(slot, vec3(a.x, a.y, b.x), vec3(b.y, c.x, c.y), corner),
+            slot, true);
     }
     return SectionCorner(packed_corner(vec3(a.x, a.y, b.x), vec3(b.y, c.x, c.y), corner), slot,
         true);
@@ -659,7 +710,9 @@ struct CornerInputs {
     light: vec2<u32>,
 }
 fn corner_inputs(c: ArenaCorner) -> CornerInputs {
-    return CornerInputs(bitcast<vec3<f32>>(c.p), vec2(c.r.x & 0xffffu, c.r.x >> 16u),
+    let raw_uv = vec2(c.r.x & 0xffffu, c.r.x >> 16u);
+    let uv = select(raw_uv, raw_uv << vec2(10u), c.greedy_uv);
+    return CornerInputs(bitcast<vec3<f32>>(c.p), uv,
         corner_layer(c), unorm8x4(c.r.z), vec2((c.r.y >> 16u) & 0xffu, c.r.y >> 24u));
 }
 fn corner_vertex(c: ArenaCorner, origin: vec4<f32>) -> TerrainOut {

@@ -4,6 +4,7 @@
 //! and the actions.
 use super::*;
 use crate::glass_ui as ui;
+use horizon_launcher::held_update;
 use native_mods::{Profile, Route, Stage};
 use native_status::State;
 use std::rc::Rc;
@@ -15,6 +16,34 @@ pub(super) struct NativeStateMemo {
     key: Rc<str>,
     pub(super) state: Option<State>,
     pub(super) unbuilt: Vec<String>,
+    /// The mods folder it was read from, and the last result read there: while the folder is
+    /// read again (a mod switched on or off), the page keeps showing that one instead of
+    /// blinking to "Reading the mods".
+    home: std::path::PathBuf,
+    before: Option<(State, Vec<String>)>,
+}
+
+/// Per-render snapshot of the selected instance's native build state and routes,
+/// fetched once per list render so visible rows do not re-fingerprint disk state
+/// or clone `Routes` on every row.
+#[derive(Default)]
+pub(super) struct NativeRowSnapshot {
+    pub(super) state: Option<State>,
+    pub(super) unbuilt: Vec<String>,
+    pub(super) routes: native_mods::Routes,
+}
+
+impl NativeRowSnapshot {
+    pub(super) fn mod_unbuilt(&self, id: &str) -> Option<bool> {
+        self.state.map(|_| self.unbuilt.iter().any(|u| u == id))
+    }
+
+    pub(super) fn route_is_invalid(&self, id: &str) -> bool {
+        self.routes
+            .mods
+            .iter()
+            .any(|(m, route)| m == id && matches!(route, Route::Invalid { .. }))
+    }
 }
 
 impl NativeStateMemo {
@@ -26,8 +55,23 @@ impl NativeStateMemo {
         }
     }
 
+    /// The unbuilt ids to show, of the same read as [`Self::shown`].
+    fn shown_unbuilt(&self) -> &[String] {
+        match (&self.state, &self.before) {
+            (None, Some((_, unbuilt))) => unbuilt,
+            _ => &self.unbuilt,
+        }
+    }
+
+    #[cfg(test)]
     fn mod_unbuilt(&self, id: &str) -> Option<bool> {
-        self.state.map(|_| self.unbuilt.iter().any(|u| u == id))
+        self.shown()?;
+        Some(self.shown_unbuilt().iter().any(|u| u == id))
+    }
+
+    /// The result to show: the current one, else the last one from the same folder.
+    fn shown(&self) -> Option<State> {
+        self.state.or(self.before.as_ref().map(|(state, _)| *state))
     }
 
     fn finish(&mut self, key: &Rc<str>, state: State, unbuilt: Vec<String>) -> bool {
@@ -202,11 +246,12 @@ impl Launcher {
         let t = self.theme;
         let pal = Pal::of(&t);
         let instance = self.selected_instance()?;
-        let state = self.native_state_of(instance, cx)?;
+        let state = self.native_state_shown(instance, cx)?;
         let mine = self.native_for.as_deref() == Some(instance.id.as_str());
         let building = self.native_step.as_ref().filter(|_| mine);
         let error = self.native_error.as_ref().filter(|_| mine);
-        let update = (building.is_none() && error.is_none() && state != State::NoMods)
+        let asks_again = error.is_none() || self.update_refused(instance);
+        let update = (building.is_none() && asks_again && state != State::NoMods)
             .then(|| self.update_card(instance, pal, cx))
             .flatten();
         let mut card = div().flex().flex_col().gap(px(12.)).child(self.mode_head(
@@ -222,6 +267,20 @@ impl Launcher {
             None => card.child(self.mode_status(error, mine, pal, cx)),
         };
         Some(card.children(update))
+    }
+
+    /// Whether the error shown is an update's: its card stays under it, as the way to look at the
+    /// mods and try again. A build of the version played has its own Build button instead, and
+    /// worlds at stake their own choice.
+    fn update_refused(&self, instance: &instances::Instance) -> bool {
+        let to = (self.version_of(instance))
+            .and_then(|plays| native_mods::update_for(plays, &self.installed));
+        self.worlds_stop(true).is_none()
+            && failed_update(
+                self.native_failed_request.as_ref(),
+                &instance.id,
+                to.as_deref(),
+            )
     }
 
     /// Before an update of an instance with native mods (design-fit §10.1): when a newer release
@@ -248,8 +307,10 @@ impl Launcher {
             "{}{to}",
             native_status::fingerprint(&home, Some(to.as_str()))
         );
-        if self.mods.update_stayed.borrow().as_deref() == Some(key.as_str()) {
-            return None;
+        if self.mods.update_stayed.borrow().as_deref() == Some(key.as_str())
+            || instance.held.stayed.as_deref() == Some(to.as_str())
+        {
+            return Some(self.update_later(&to, pal, cx));
         }
         let mut memo = self.mods.native_update.borrow_mut();
         if let Some(previous) = memo.as_ref().filter(|previous| previous.key == key) {
@@ -263,9 +324,9 @@ impl Launcher {
             result: None,
         });
         drop(memo);
-        let work = cx
-            .background_executor()
-            .spawn(async move { native_mods::update_check(&home, &to).map_err(String::from) });
+        let work = cx.background_executor().spawn(async move {
+            native_mods::update_check(&home, &plays, &to).map_err(String::from)
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -295,6 +356,7 @@ impl Launcher {
         let same_name = horizon_launcher::nightly::update_name(&current).is_some()
             && horizon_launcher::nightly::update_name(&current)
                 == horizon_launcher::nightly::update_name(&check.to);
+        let stayed = check.to.clone();
         let stay = button(
             "native-update-stay",
             match same_name {
@@ -310,10 +372,20 @@ impl Launcher {
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             *this.mods.update_stayed.borrow_mut() = Some(key.clone());
+            // Staying ends an update that was refused, and what it said.
+            this.native_error = None;
+            this.native_failed_mods.clear();
+            // Kept for the next start too; in this window the answer holds even unsaved.
+            let id = this.selected_instance().map(|i| i.id.clone());
+            if let Some(Err(e)) = id.map(|id| held_update::stay(&id, &stayed)) {
+                this.client_error = Some(e);
+            }
+            this.reload_instances();
             cx.notify();
         }));
         let to = check.to.clone();
         let back_up = !check.worlds.is_empty();
+        let (agreed, along) = (check.agreed.clone(), check.along.clone());
         let take = button(
             "native-update-take",
             if back_up {
@@ -329,14 +401,20 @@ impl Launcher {
             &t,
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.build_native_on(Some(to.clone()), back_up);
+            this.update_native(to.clone(), agreed.clone(), along.clone(), cx);
             cx.notify();
         }));
         let mut body = div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(text_in(13., pal.ink).child(check.summary.clone()));
+            .child(text_in(13., pal.ink).child(check.summary.clone()))
+            .children(
+                (check.along.iter().flat_map(|along| &along.mods.fitting))
+                    .map(held_update::replaced)
+                    .chain(check.notes.iter().cloned())
+                    .map(|line| text_in(13., pal.ink).child(line)),
+            );
         if back_up {
             body = body.child(
                 text_in(13., pal.warn).child(native_mods::fit::update_worlds(&check.worlds)),
@@ -350,6 +428,35 @@ impl Launcher {
             choices.child(take).child(stay)
         };
         self.panel().child(body.child(choices))
+    }
+
+    /// After the player chose to stay: the update is one press away.
+    fn update_later(&self, to: &str, pal: Pal, cx: &mut Context<Self>) -> Div {
+        let name = held_update::build_name(to);
+        let again = button(
+            "native-update-again",
+            trf("Update to {build}…", &[("build", &name)]),
+            Kind::Secondary,
+            &self.theme,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            *this.mods.update_stayed.borrow_mut() = None;
+            let id = this.selected_instance().map(|i| i.id.clone());
+            if let Some(Err(e)) = id.map(|id| held_update::ask_again(&id)) {
+                this.client_error = Some(e);
+            }
+            this.reload_instances();
+            cx.notify();
+        }));
+        self.panel().child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(12.))
+                .child(text_in(13., pal.ink).child(tr("A newer game build is installed.")))
+                .child(again),
+        )
     }
 
     /// Where the instance's native mods stand, read again only when what it depends on changes.
@@ -373,8 +480,17 @@ impl Launcher {
             return previous.state;
         }
         let key = Rc::<str>::from(key);
+        let before = memo
+            .take()
+            .filter(|m| m.home == home)
+            .and_then(|m| match m.state {
+                Some(state) => Some((state, m.unbuilt)),
+                None => m.before,
+            });
         *memo = Some(NativeStateMemo {
             key: key.clone(),
+            home: home.clone(),
+            before,
             ..NativeStateMemo::default()
         });
         let work = cx.background_executor().spawn(async move {
@@ -408,10 +524,50 @@ impl Launcher {
         None
     }
 
-    /// Whether native mod `id` of the selected instance waits for a build.
-    pub(super) fn native_mod_unbuilt(&self, id: &str, cx: &mut Context<Self>) -> Option<bool> {
-        self.native_state_of(self.selected_instance()?, cx)?;
-        self.mods.native_state.borrow().as_ref()?.mod_unbuilt(id)
+    /// Captures the selected instance's native build state, unbuilt ids and routes once for a
+    /// list render so each visible mod row can read them without repeating filesystem fingerprints
+    /// or cloning `Routes`.
+    pub(super) fn native_row_snapshot(&self, cx: &mut Context<Self>) -> NativeRowSnapshot {
+        // While the folder is read again, the last result from it (`native_state_shown`).
+        let state = self
+            .selected_instance()
+            .and_then(|instance| self.native_state_shown(instance, cx));
+        let unbuilt = if state.is_some() {
+            self.mods
+                .native_state
+                .borrow()
+                .as_ref()
+                .map(|memo| memo.shown_unbuilt().to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let routes = self.native_routes(cx);
+        NativeRowSnapshot {
+            state,
+            unbuilt,
+            routes,
+        }
+    }
+
+    /// [`Self::native_state_of`] for drawing: while the folder is read again, the last result
+    /// from it, so the page doesn't flicker. Actions wait on `native_state_of` itself.
+    pub(super) fn native_state_shown(
+        &self,
+        instance: &instances::Instance,
+        cx: &mut Context<Self>,
+    ) -> Option<State> {
+        self.native_state_of(instance, cx).or_else(|| {
+            let memo = self.mods.native_state.borrow();
+            memo.as_ref().and_then(NativeStateMemo::shown)
+        })
+    }
+
+    /// Whether the selected Horizon instance's native mods are being read: Play waits for them.
+    pub(super) fn native_state_pending(&self, cx: &mut Context<Self>) -> bool {
+        self.selected_instance()
+            .filter(|i| i.java.is_none())
+            .is_some_and(|i| self.native_state_of(i, cx).is_none())
     }
 
     /// A bordered panel, as the build card and its warning sit on the page.
@@ -426,9 +582,7 @@ impl Launcher {
                 d.rounded(px(horizon_theme::glass::radius::LARGE))
                     .bg(ui::white(0.04))
             })
-            .when(!t.glass, |d| {
-                d.bg(t.well).border_2().border_color(t.outline)
-            })
+            .when(!t.glass, |d| d.bg(t.well))
     }
 
     /// "Build mode", and what the build needs next with its Build button.
@@ -462,7 +616,8 @@ impl Launcher {
             // While worlds are at stake the choice row below is the only decision.
             && self.worlds_stop(mine).is_none()
             && !retry_in_card
-            && (error.is_some() || needs.is_some());
+            // The update card holds the retry of a refused update.
+            && ((error.is_some() && !asking) || needs.is_some());
         let mut right = div().flex().items_center().gap(px(8.));
         if self.native_step.is_none() {
             // A failed build says so; its card below holds the way on.
@@ -558,6 +713,7 @@ impl Launcher {
                                     .filter(|id| mine && !self.stop_names(id))
                                     .map(|id| self.switch_off_button(id, cx)),
                             )
+                            .children(self.remove_unreadable_buttons(mine, cx))
                             .children(self.refusal_button(e, cx))
                             .children(self.install_tools_button(e, cx))
                             .child(
@@ -656,7 +812,10 @@ impl Launcher {
                 // choice) rather than whatever is selected when the install ends.
                 let request = match &this.native_failed_request {
                     Some(request) => Some(request.clone()),
-                    None => this.native_for.clone().map(|id| (id, None, false)),
+                    None => this
+                        .native_for
+                        .clone()
+                        .map(|id| (id, None, native_mods::BackUp::Ask)),
                 };
                 this.native_tools_install = request.clone();
                 this.native_error = Some(tr("Installing the build tools…").into());
@@ -714,6 +873,51 @@ impl Launcher {
         }))
     }
 
+    /// A button per unreadable mod of the selected instance, taking its file out. An update's
+    /// downloaded copies are not the instance's: none for them.
+    fn remove_unreadable_buttons(&self, mine: bool, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        let Some(instance) = self.selected_instance().filter(|_| mine) else {
+            return Vec::new();
+        };
+        self.native_unreadable
+            .iter()
+            .filter(|(_, path)| path.starts_with(&instance.home) && path.exists())
+            .map(|(_, path)| {
+                // By file name: two broken files can give the same mod id.
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let path = path.clone();
+                button(
+                    SharedString::from(format!("native-remove-{name}")),
+                    trf("Remove {name}", &[("name", &name)]),
+                    Kind::Primary,
+                    &self.theme,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.remove_unreadable(&path);
+                    cx.notify();
+                }))
+            })
+            .collect()
+    }
+
+    /// Takes the unreadable mod at `path` out of the selected instance, with what tracks it.
+    pub(super) fn remove_unreadable(&mut self, path: &std::path::Path) {
+        let home = self.mods.home();
+        // Read again: the player may have replaced the file since the card was drawn.
+        let still_broken = native_status::unreadable_files(&home)
+            .iter()
+            .any(|(_, broken)| broken == path);
+        if still_broken {
+            self.mods.message = remove_mod_file(&home, path).err().map(Err);
+        }
+        if !still_broken || !path.exists() {
+            self.native_error = None;
+            self.native_unreadable.clear();
+        }
+        self.mods.reload_installed();
+        self.instance_mods_changed();
+    }
+
     /// The choice when the build would switch off mods that worlds were saved with (the error
     /// above names them): staying is the default and changes nothing; the other choice backs
     /// those worlds up, where it says, then builds without the mods.
@@ -731,7 +935,7 @@ impl Launcher {
     fn worlds_choice(&self, stake: &native_mods::AtStake, pal: Pal, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         // The same build again: on the base it stopped on, the worlds backed up first.
-        let base = stake.base.clone();
+        let (base, agreed) = (stake.base.clone(), stake.agreed.clone());
         // The label names the build played now, read at render: the stop
         // captured `stake.stay` earlier, and the player may have changed
         // version since (#24312 review on #24311).
@@ -777,7 +981,7 @@ impl Launcher {
                         )
                         .on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
-                                this.build_native_on(Some(base.clone()), true);
+                                this.build_native_on(Some(base.clone()), agreed.clone());
                                 cx.notify();
                             },
                         )),
@@ -825,6 +1029,7 @@ impl Launcher {
             .child(
                 ui::icon_button(
                     "native-build-log",
+                    tr("Mod build log"),
                     "computer-terminal-01",
                     32.,
                     16.,
@@ -839,8 +1044,16 @@ impl Launcher {
                 })),
             )
             .child({
-                let stop =
-                    ui::icon_button("native-build-cancel", "stop", 32., 16., radius, false, &t);
+                let stop = ui::icon_button(
+                    "native-build-cancel",
+                    tr("Stop the build"),
+                    "stop",
+                    32.,
+                    16.,
+                    radius,
+                    false,
+                    &t,
+                );
                 match self.native_stopping {
                     true => stop.opacity(0.4).cursor_default(),
                     false => stop
@@ -851,19 +1064,14 @@ impl Launcher {
                         })),
                 }
             });
-        let bar = div()
-            .h(px(6.))
-            .w_full()
-            .rounded_full()
-            .overflow_hidden()
-            .bg(pal.faint)
-            .child(
-                div()
-                    .h_full()
-                    .rounded_full()
-                    .w(gpui::relative(percent as f32 / 100.))
-                    .bg(pal.accent),
-            );
+        let bar = div().h(px(6.)).w_full().rounded_full().bg(pal.faint).child(
+            div()
+                .h_full()
+                .rounded_full()
+                .w(gpui::relative(percent as f32 / 100.))
+                .when(percent > 0, |d| d.min_w(px(6.)))
+                .bg(pal.accent),
+        );
         div()
             .flex()
             .flex_col()
@@ -891,10 +1099,36 @@ impl Launcher {
             )
             .child(bar)
             .child(
-                ui::tabular(text_in(13., pal.muted))
-                    .truncate()
-                    .child(step.to_owned()),
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        ui::tabular(text_in(13., pal.muted))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(step.to_owned()),
+                    )
+                    .child(
+                        button(
+                            "native-build-live-output",
+                            if self.native_log.inline_open {
+                                tr("Hide compiler output")
+                            } else {
+                                tr("Show compiler output")
+                            },
+                            Kind::Ghost,
+                            &t,
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.native_log_toggle_inline();
+                            cx.notify();
+                        })),
+                    ),
             )
+            .children(self.native_log_inline_pane())
             .children(self.first_build.map(|bytes| {
                 text_in(13., pal.muted).child(trf(
                     "First time only: Horizon downloads a compiler ({size}) and the mod tools for this game. Later builds take seconds.",
@@ -949,17 +1183,22 @@ impl Launcher {
         native_mods::Routes::default()
     }
 
-    /// What the chip and menu of native mod `mod_id` say: its glyph and colour, a headline and why.
-    pub(super) fn route_facts(&self, mod_id: &str, cx: &mut Context<Self>) -> Option<RouteFacts> {
+    /// What the chip and menu of native mod `mod_id` say: its glyph and colour, a headline and why,
+    /// using the per-render [`NativeRowSnapshot`] instead of re-reading disk fingerprints per row.
+    pub(super) fn route_facts_in(
+        &self,
+        mod_id: &str,
+        snapshot: &NativeRowSnapshot,
+    ) -> Option<RouteFacts> {
         let pal = Pal::of(&self.theme);
         let instance = self.selected_instance()?;
-        let state = self.native_state_of(instance, cx)?;
+        let state = snapshot.state?;
         let busy = self.native_step.is_some();
         let building = busy && self.native_for.as_deref() == Some(instance.id.as_str());
-        let routes = self.native_routes(cx);
         let mine = self.native_for.as_deref() == Some(instance.id.as_str());
         let stop = self.worlds_stop(mine);
-        let route = routes
+        let route = snapshot
+            .routes
             .mods
             .iter()
             .find(|(id, _)| id == mod_id)
@@ -1013,6 +1252,7 @@ impl Launcher {
                 ),
                 // Made for another build: it fits this one, and the build compiles it as usual.
                 Route::Fits { line } => ("tick-02", pal.success, tr("Fits this game").into(), line.clone()),
+                Route::Untested { line } => ("information-circle", pal.accent, native_mods::fit::untested().into(), line.clone()),
                 // It stays installed; the build leaves it out and says so.
                 Route::Unfit {
                     headline,
@@ -1038,10 +1278,16 @@ impl Launcher {
         })
     }
 
-    /// The chip that says how `mod_id` reaches the game, with its menu when open.
-    pub(super) fn route_chip(&self, mod_id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The chip that says how `mod_id` reaches the game, with its menu when open, using the
+    /// per-render [`NativeRowSnapshot`].
+    pub(super) fn route_chip_in(
+        &self,
+        mod_id: &str,
+        snapshot: &NativeRowSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let t = self.theme;
-        let facts = self.route_facts(mod_id, cx)?;
+        let facts = self.route_facts_in(mod_id, snapshot)?;
         let (glyph, color) = (facts.glyph, facts.color);
         let open = self.mods.route_open.as_deref() == Some(mod_id);
         let id = mod_id.to_owned();
@@ -1323,6 +1569,36 @@ fn text_in(size: f32, color: Hsla) -> Div {
         .text_color(color)
 }
 
+/// Whether `failed`, the last build asked for, was instance `id`'s update `to`.
+fn failed_update(
+    failed: Option<&(String, Option<String>, native_mods::BackUp)>,
+    id: &str,
+    to: Option<&str>,
+) -> bool {
+    failed
+        .is_some_and(|(instance, base, _)| instance == id && to.is_some() && base.as_deref() == to)
+}
+
+/// Takes the mod file at `path` out of `home`, with what tracks that file and nothing else. A
+/// file nothing installed goes to the trash, so a wrong click can be undone.
+fn remove_mod_file(home: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    use horizon_launcher::{browser, desktop_seams, github_mods};
+    let _lock = browser::try_lock_home(home)
+        .ok_or_else(|| tr("Wait for the current operation to finish.").to_string())?;
+    let is_it = |file: &str| home.join(file) == path;
+    let list = browser::installed::Installed::load(home)?;
+    if let Some(entry) = list.entries.iter().find(|e| is_it(&e.file)) {
+        return browser::installed::remove_file(home, &entry.file).map(drop);
+    }
+    let from_github = native_status::untracked(home)
+        .into_iter()
+        .find(|row| is_it(&row.file) && row.origin.is_some());
+    match from_github {
+        Some(row) => github_mods::remove_installed(home, &row),
+        None => desktop_seams::to_trash(path),
+    }
+}
+
 #[cfg(test)]
 mod native_state_tests {
     use super::*;
@@ -1380,5 +1656,48 @@ mod native_state_tests {
         assert!(memo.finish(&key, State::NotBuilt, vec!["unbuilt".into()]));
         assert_eq!(memo.mod_unbuilt("ready"), Some(false));
         assert_eq!(memo.mod_unbuilt("unbuilt"), Some(true));
+    }
+
+    #[test]
+    fn native_row_snapshot_reports_unbuilt_and_invalid_routes() {
+        let pending = NativeRowSnapshot::default();
+        assert_eq!(pending.mod_unbuilt("fast-ore"), None);
+        assert!(!pending.route_is_invalid("fast-ore"));
+
+        let snap = NativeRowSnapshot {
+            state: Some(State::Outdated),
+            unbuilt: vec!["fast-ore".into()],
+            routes: native_mods::Routes {
+                mods: vec![
+                    ("fast-ore".into(), Route::Prebuilt),
+                    (
+                        "scripted".into(),
+                        Route::Invalid {
+                            reason: "build script".into(),
+                        },
+                    ),
+                ],
+                unavailable: None,
+            },
+        };
+        assert_eq!(snap.mod_unbuilt("fast-ore"), Some(true));
+        assert_eq!(snap.mod_unbuilt("scripted"), Some(false));
+        assert!(!snap.route_is_invalid("fast-ore"));
+        assert!(snap.route_is_invalid("scripted"));
+    }
+
+    /// A refused update says to look at its mods again, so its card stays there to look at.
+    #[test]
+    fn only_an_updates_own_failure_keeps_its_card() {
+        let failed = |base: Option<&str>| {
+            let base = base.map(str::to_owned);
+            Some(("horizon".to_owned(), base, native_mods::BackUp::Ask))
+        };
+        let new = Some("nightly-2026-12-20-c666da0");
+        assert!(failed_update(failed(new).as_ref(), "horizon", new));
+        let old = Some("nightly-2026-12-13-7ec3f5b");
+        assert!(!failed_update(failed(old).as_ref(), "horizon", new));
+        assert!(!failed_update(failed(new).as_ref(), "other", new));
+        assert!(!failed_update(failed(None).as_ref(), "horizon", None));
     }
 }

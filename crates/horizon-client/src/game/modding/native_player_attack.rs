@@ -28,18 +28,18 @@ impl Game<'_> {
         Some(match read {
             PlayerRead::Acting { .. } => return self.attack_strength_scale_at(partial),
             PlayerRead::Guest(guest) => {
-                let (ticks, item, item_broken) = self
-                    .lan
-                    .as_ref()?
-                    .play
-                    .get(&guest.conn)
-                    .map_or((0, None, false), |play| {
-                        (
-                            play.attack_ticks(),
-                            play.attack_item(),
-                            play.attack_item_broken(),
-                        )
-                    });
+                let (ticks, item, item_broken) =
+                    self.lan
+                        .as_ref()?
+                        .play
+                        .get(&guest.conn)
+                        .map_or((0, None, false), |play| {
+                            (
+                                play.attack_ticks(),
+                                play.attack_item(),
+                                play.attack_item_broken(),
+                            )
+                        });
                 let speed = guest_attack_speed(self, guest, item, item_broken);
                 ((ticks as f32 + partial) / delay(speed)).clamp(0.0, 1.0)
             }
@@ -200,6 +200,18 @@ impl Game<'_> {
                 self.attack_primed_tnt(tnt);
                 return Ok(true);
             }
+            if matches!(target, Target::General(_)) {
+                if self.level_entity(id) == Some(target) {
+                    let ((_, scale, _, _), admitted) = self.melee_damage_with_admission(
+                        &kind,
+                        false,
+                        Some(super::wire_entity_id_to_u32(id)),
+                    );
+                    self.attack_nonliving_without_damage(&kind, scale, admitted);
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
         }
         if let Ok(uid) = u32::try_from(id)
             && self
@@ -229,7 +241,7 @@ impl Game<'_> {
             .mobs
             .iter()
             .position(|m| m.id as i32 == id && !m.removed && m.alive())
-            .filter(|_| self.dragon.as_ref().is_none_or(|d| d.id as i32 != id))
+            .filter(|_| self.dragon.get(id as u32).is_none())
         {
             if self.riding == Some(self.mobs[index].id) {
                 return Ok(false);
@@ -263,10 +275,17 @@ impl Game<'_> {
         if let Some(i) = self.crystals.iter().position(|p| p.id == id) {
             return Ok(self.strike_dragon(super::dragon::CRYSTAL_IDS + i as u32));
         }
-        if let Some(d) = self.dragon.as_ref().filter(|d| d.alive() && d.id != 0)
-            && (d.id + 1..=d.id + 8).contains(&id)
+        if let Some((index, d)) = self
+            .dragon
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.alive() && d.id != 0 && (d.id + 1..=d.id + 8).contains(&id))
         {
-            return Ok(self.strike_dragon(super::dragon::SPECIAL + (id - d.id - 1)));
+            return Ok(self.strike_dragon(if index == 0 {
+                super::dragon::SPECIAL + (id - d.id - 1)
+            } else {
+                id
+            }));
         }
         Err(AttackRefused::Unsupported)
     }

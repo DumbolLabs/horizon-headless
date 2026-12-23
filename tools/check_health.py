@@ -8,7 +8,7 @@ Per crate (crates/<crate>/, launcher/, xtask/) this tracks:
 - `ignored_tests`: non-`daily` `#[ignore]` attributes (bare, or a reason other than `"daily"`);
 - `ignored_daily_tests`: `#[ignore = "daily"]` attributes (tracked only).
 
-Option A split: `allows`, `paint_only_buttons`, non-daily `ignored_tests`, and newly
+Without --base: `allows`, `paint_only_buttons`, non-daily `ignored_tests`, and newly
 oversized files are hard failures when they grow. `ignored_daily_tests` and line-count
 growth inside a file that was already oversized at the comparison base are tracked /
 report-only and never fail. Once a legacy oversized file drops to `max_file_lines` or
@@ -25,9 +25,11 @@ tools/health_baseline.json.
     python3 tools/check_health.py --report   # print current totals (always exits 0 if it can scan)
     python3 tools/check_health.py --base origin/main  # pure PR delta since the merge base
 
-With --base the check is a pure PR delta: only .rs files changed since the merge base
-are compared with their merge-base contents, so unrelated drift on main away from
-tools/health_baseline.json never fails a PR. If the baseline file itself changed, it
+With --base (CI on pull requests, and tools/pr_ready.py) the check is a pure PR delta:
+only .rs files changed since the merge base are compared with their merge-base
+contents, so unrelated drift on main away from tools/health_baseline.json never fails
+a PR. There a file crossing `max_file_lines` is only a warning, so a small fix never
+has to split a file first. If the baseline file itself changed, it
 may still only shrink in its hard counts (max_file_lines may not rise, no hard count
 may grow or appear, no new oversized path); tracked-only entries may refresh. If the
 merge base cannot be resolved, --base falls back to the full baseline comparison.
@@ -518,8 +520,17 @@ def compare_baselines(current, base):
 
 
 def _run_git(root, *arguments):
-    return subprocess.run(["git", *arguments], capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", cwd=root)
+    """git's result as text, byte for byte: no newline translation, and bytes that aren't UTF-8 stay recognizable."""
+    result = subprocess.run(["git", *arguments], capture_output=True, cwd=root)
+    result.stdout = result.stdout.decode("utf-8", "surrogateescape")
+    result.stderr = result.stderr.decode("utf-8", "replace")
+    return result
+
+
+def _log_line(text):
+    """`text` as one plain log line. File names and baseline keys come from the pull request, and GitHub reads `::` at
+    the start of a line and `##[` anywhere in one as a command."""
+    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text).replace("##[", "## [")
 
 
 def resolve_merge_base(base, root=ROOT):
@@ -537,7 +548,10 @@ def _baseline_at_sha(sha, root=ROOT, relative_path=BASELINE_PATH):
         return None
     shown = _run_git(root, "show", f"{sha}:{relative_path}")
     if shown.returncode != 0:
-        return None
+        listed = _run_git(root, "ls-tree", sha, "--", relative_path)
+        if listed.returncode != 0 or listed.stdout:
+            raise OSError(f"cannot read {relative_path} at {sha}: {shown.stderr.strip()}")
+        return None  # there was no baseline yet
     try:
         data = json.loads(shown.stdout)
     except ValueError:
@@ -566,12 +580,12 @@ def changed_rs_files(merge_base_sha, root=ROOT):
     `git diff -M --name-status -z <merge_base>` captures committed, staged and
     unstaged changes against the merge base (with rename detection `-M`); untracked
     non-ignored .rs files are added on top. Restricted to the scanned crate roots.
-    Returns None when git cannot answer (callers fall back to a baseline comparison).
+    Raises OSError when git cannot answer.
     """
     root = Path(root)
     diff = _run_git(root, "diff", "-M", "--name-status", "-z", merge_base_sha)
     if diff.returncode != 0:
-        return None
+        raise OSError(f"git diff against {merge_base_sha} failed: {diff.stderr.strip()}")
     entries, seen = [], set()
 
     def add(old_path, new_path):
@@ -581,6 +595,10 @@ def changed_rs_files(merge_base_sha, root=ROOT):
             new_path = None
         if old_path is None and new_path is None:
             return
+        for path in (old_path, new_path):
+            # A line break in a name could write its own lines, even workflow commands, into CI's log.
+            if path is not None and not path.isprintable():
+                raise OSError(f"rename {ascii(path)}: its name has control characters or isn't UTF-8")
         key = (old_path, new_path)
         if key not in seen:
             seen.add(key)
@@ -604,7 +622,7 @@ def changed_rs_files(merge_base_sha, root=ROOT):
             break
     untracked = _run_git(root, "ls-files", "--others", "--exclude-standard", "-z")
     if untracked.returncode != 0:
-        return None
+        raise OSError(f"git ls-files failed: {untracked.stderr.strip()}")
     for path in untracked.stdout.split("\x00"):
         if path:
             add(None, path)
@@ -612,8 +630,12 @@ def changed_rs_files(merge_base_sha, root=ROOT):
 
 
 def _text_at_sha(sha, relative_path, root):
+    """A changed file's text at `sha`. A read that fails (CI's blobless clone fetches old contents on demand) is an
+    error: read as empty, it would charge every old count in the file to the pull request."""
     shown = _run_git(root, "show", f"{sha}:{relative_path}")
-    return shown.stdout if shown.returncode == 0 else ""
+    if shown.returncode != 0:
+        raise OSError(f"cannot read {relative_path} at {sha}: {shown.stderr.strip()}")
+    return shown.stdout
 
 
 def _file_metrics(text):
@@ -629,22 +651,23 @@ def _blank_metrics():
 
 
 def pr_delta_problems(merge_base_sha, root=ROOT, max_file_lines=MAX_FILE_LINES):
-    """(problems, notes) comparing only .rs files changed since `merge_base_sha`.
+    """(problems, warnings, notes) comparing only .rs files changed since `merge_base_sha`.
 
     Per touched crate, the net change in allows / paint-only buttons / non-daily
     ignored tests between the working tree and the merge base must not grow (so a
-    pure move of an existing #[allow] within a crate nets to 0 and passes). A changed
-    file now over `max_file_lines` fails only when it was at or under the limit (or
-    absent) at the merge base; a file already over the limit there is report-only.
-    Returns None when the changed-file set cannot be discovered.
+    pure move of an existing #[allow] within a crate nets to 0 and passes), unless the
+    other crates lose as many: code moved between crates brings its old counts along. A changed
+    file now over `max_file_lines` is a warning, as (path, message), when it was at or
+    under the limit (or absent) at the merge base; one already over it is only a note.
+    Raises OSError when git cannot list the changed files or read their old contents.
     """
     root = Path(root)
     changes = changed_rs_files(merge_base_sha, root=root)
-    if changes is None:
-        return None
     # crate -> {"old": metrics, "new": metrics} totals over the touched files only
     touched = {}
-    problems, notes = [], []
+    problems, warnings, notes = [], [], []
+    # A blobless clone gets the old contents in one fetch here instead of one per `git show` below.
+    _run_git(root, "diff", "--numstat", merge_base_sha, "--", "*.rs")
 
     def side(crate):
         return touched.setdefault(crate, {"old": _blank_metrics(), "new": _blank_metrics()})
@@ -673,37 +696,37 @@ def pr_delta_problems(merge_base_sha, root=ROOT, max_file_lines=MAX_FILE_LINES):
         if new_path and new_metrics["lines"] > max_file_lines:
             crate = new_crate or old_crate or "?"
             if old_metrics["lines"] <= max_file_lines:
-                if old_metrics["lines"] == 0:  # absent (or empty) at the merge base: a new oversized file
-                    problems.append(f"{crate}: new oversized_files[{new_path}] ({new_metrics['lines']} lines, "
-                                    f"limit {max_file_lines}) in PR delta vs merge base. "
-                                    f"Split the file instead of growing past the limit")
-                else:
-                    problems.append(f"{crate}: oversized_files[{new_path}] crossed "
-                                    f"{old_metrics['lines']} -> {new_metrics['lines']} lines "
-                                    f"(limit {max_file_lines}) in PR delta vs merge base. Split the file instead")
+                warnings.append((new_path, f"{new_path} now has {new_metrics['lines']} lines (it had "
+                                           f"{old_metrics['lines']}; the aim is at most {max_file_lines}). "
+                                           f"This does not fail the check. Consider a smaller file for new code"))
             elif new_metrics["lines"] != old_metrics["lines"]:
                 notes.append(f"{crate}: oversized_files[{new_path}] {old_metrics['lines']} -> "
                              f"{new_metrics['lines']} lines (legacy file already over "
                              f"{max_file_lines} at the merge base; report-only)")
+    def grew_overall(count):
+        return sum(count(both["new"]) - count(both["old"]) for both in touched.values()) > 0
+
     for crate in sorted(touched):
         old, new = touched[crate]["old"], touched[crate]["new"]
         for lint in sorted(set(old["allows"]) | set(new["allows"])):
             before, now = old["allows"].get(lint, 0), new["allows"].get(lint, 0)
-            if now > before:
+            if now > before and grew_overall(lambda metrics: metrics["allows"].get(lint, 0)):
                 label = f"new allows[{lint}] ({now}, baseline 0)" if before == 0 \
                     else f"allows[{lint}] increased {before} -> {now}"
                 problems.append(f"{crate}: {label} in PR delta vs merge base. "
-                                f"Remove the #[allow({lint})] or fix the lint instead")
-        for key, hint in (("paint_only_buttons", "use ui::button or settings_shell::foot_button"),
-                          ("ignored_tests", "un-ignore the test or fix what keeps it ignored")):
-            if new[key] > old[key]:
+                                f"Fix what the lint reports; if it has to stay, write "
+                                f"#[expect({lint}, reason = \"...\")] instead of #[allow({lint})]")
+        for key, hint in (("paint_only_buttons", "Use ui::button or settings_shell::foot_button"),
+                          ("ignored_tests", "Fix the test so it runs; if it needs prepared game data, mark it "
+                                            "#[ignore = \"daily\"] and add its row in tools/ci/ignored-tests/")):
+            if new[key] > old[key] and grew_overall(lambda metrics: metrics[key]):
                 problems.append(f"{crate}: {key} increased {old[key]} -> {new[key]} "
-                                f"in PR delta vs merge base. {hint} instead")
+                                f"in PR delta vs merge base. {hint}")
         if new["ignored_daily_tests"] > old["ignored_daily_tests"]:
             notes.append(f"{crate}: ignored_daily_tests increased "
                          f"{old['ignored_daily_tests']} -> {new['ignored_daily_tests']} "
                          f"in PR delta vs merge base (report-only)")
-    return problems, notes
+    return problems, warnings, notes
 
 
 def load_baseline(path):
@@ -833,37 +856,35 @@ def main(argv=None):
     if args.base and not args.update:
         merge_base_sha = resolve_merge_base(args.base, root=root)
         if merge_base_sha is not None:
+            base_at_merge = None
             try:
-                delta = pr_delta_problems(merge_base_sha, root=root, max_file_lines=limit)
+                problems, warnings, notes = pr_delta_problems(merge_base_sha, root=root, max_file_lines=limit)
+                if baseline is not None and baseline_path.resolve().is_relative_to(root.resolve()):
+                    relative = baseline_path.resolve().relative_to(root.resolve()).as_posix()
+                    base_at_merge = _baseline_at_sha(merge_base_sha, root=root, relative_path=relative)
             except OSError as error:
-                print(f"Code-health ratchet failed: cannot scan changed files under {root}: {error}")
+                print(_log_line(f"Code-health check could not compare the changed files: {error}"))
                 return 1
-            if delta is not None:
-                problems, notes = delta
-                if baseline is not None:
-                    try:
-                        relative = baseline_path.resolve().relative_to(root.resolve()).as_posix()
-                    except ValueError:
-                        relative = None  # a baseline outside the tree has no merge-base version
-                    base_at_merge = _baseline_at_sha(merge_base_sha, root=root, relative_path=relative) \
-                        if relative else None
-                    if base_at_merge is not None:
-                        problems = list(dict.fromkeys(compare_baselines(baseline, base_at_merge) + problems))
-                for note in notes:
-                    print(f"note: {note}")
-                if problems:
-                    print("Code-health ratchet failed (--base PR delta): hard counts may only shrink "
-                          "since the merge base:")
-                    for problem in problems:
-                        print(f"  {problem}")
-                    print(f"  Fix the increase above; {baseline_path} only ever shrinks "
-                          f"in its hard counts (python3 tools/check_health.py --update tightens it).")
-                    return 1
-                print(f"Code-health ratchet passed (--base PR delta vs merge base "
-                      f"{merge_base_sha[:12]}): only changed .rs files were checked; "
-                      f"baseline drift in untouched files is ignored.")
-                return 0
-        # The merge base (or the changed-file set) could not be resolved: fall back to
+            if base_at_merge is not None:
+                problems = list(dict.fromkeys(compare_baselines(baseline, base_at_merge) + problems))
+            for note in notes:
+                print(_log_line(f"note: {note}"))
+            for path, warning in warnings:
+                # GitHub shows this form of line on the pull request; `%`, `:` and `,` have a meaning in it.
+                escaped = path.replace("%", "%25").replace(":", "%3A").replace(",", "%2C")
+                prefix = f"::warning file={escaped}::" if os.environ.get("GITHUB_ACTIONS") else "warning: "
+                print(_log_line(prefix + (warning.replace("%", "%25") if prefix[0] == ":" else warning)))
+            if problems:
+                print("Code-health ratchet failed (--base PR delta): hard counts may only shrink "
+                      "since the merge base:")
+                for problem in problems:
+                    print(_log_line(f"  {problem}"))
+                return 1
+            print(f"Code-health ratchet passed (--base PR delta vs merge base "
+                  f"{merge_base_sha[:12]}): only changed .rs files were checked; "
+                  f"baseline drift in untouched files is ignored.")
+            return 0
+        # The merge base could not be resolved: fall back to
         # the full baseline comparison, as before pure --base mode existed.
         if baseline is None:
             return no_baseline()
@@ -874,7 +895,11 @@ def main(argv=None):
         print(f"Code-health ratchet failed: cannot scan {root}: {error}")
         return 1
     problems, lowered = compare(current, baseline, max_file_lines=limit)
-    base = base_baseline(args.base, root=root) if args.base else None
+    try:
+        base = base_baseline(args.base, root=root) if args.base else None
+    except OSError as error:
+        print(f"Code-health ratchet failed: {error}")
+        return 1
 
     if args.update:
         if problems:

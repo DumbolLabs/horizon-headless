@@ -983,6 +983,7 @@ impl Opt {
                 GlyphStyle::Xbox => "horizon.options.glyphs.xbox",
                 GlyphStyle::PlayStation => "horizon.options.glyphs.playstation",
                 GlyphStyle::Nintendo => "horizon.options.glyphs.nintendo",
+                GlyphStyle::Steam => "horizon.options.glyphs.steam",
             }),
             Opt::PadNintendoButtons => tr(if s.controller.nintendo_letters {
                 "horizon.options.nintendo_buttons.letter"
@@ -1334,7 +1335,7 @@ impl Opt {
                     .iter()
                     .position(|g| *g == s.controller.glyphs)
                     .unwrap_or(0) as u8;
-                s.controller.glyphs = GlyphStyle::ALL[usize::from(next(i, 4))];
+                s.controller.glyphs = GlyphStyle::ALL[usize::from(next(i, 5))];
             }
             Opt::PadGameplayGuide => {
                 let all = gamepad::GuideDetail::ALL;
@@ -1616,8 +1617,6 @@ pub enum Page {
     /// Horizon Settings: every page Horizon adds, as a mod's settings
     /// screen hangs off vanilla's Options.
     Horizon,
-    /// Replay Studio: saved recordings browser and 3D video editor launcher.
-    Studio,
     /// AI Agent: agent control on or off, whether an agent is connected, the connection details.
     Agent,
     /// SkinCustomizationScreen: the skin layers and Main Hand.
@@ -1843,10 +1842,6 @@ pub enum Event {
     ListMusicTracks,
     /// A Music page row: play this track of this event now.
     PlayMusicTrack(String, String),
-    /// Open the recordings folder in the system file browser.
-    OpenStudioFolder,
-    /// Start playback from the selected Studio recording.
-    OpenStudioReplay(std::path::PathBuf),
 }
 /// A row of the Music page: the track, and the pool it is played from.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1962,7 +1957,6 @@ pub struct OptionsUi {
     /// The window as calibration found it before making it fullscreen (the game keeps it).
     pub calibration_window: Option<crate::hdr_calibration::WindowState>,
     pub split_setup: crate::split_ui::SplitUi,
-    pub studio: crate::studio_ui::StudioUi,
     /// The AI Agent page's status lines (set by the game while it shows).
     pub agent_status: Vec<String>,
     /// A repro recording is running: the AI Agent page's button says stop.
@@ -1975,6 +1969,10 @@ pub struct OptionsUi {
     /// from anywhere (`wheel`). A click focuses its widget too, for the highlight,
     /// but vanilla's wheel ignores that: only the hovered widget then reacts.
     focus_from_keyboard: bool,
+    /// The shared keyboard/pad focus, which hides behind the pointer.
+    pub nav_focus: Option<[f32; 4]>,
+    /// `Minecraft.getLastInputType().isMouse()`.
+    pub mouse_input: bool,
     /// Whether a focused slider is in value-editing mode (`AbstractSliderButton.canChangeValue`).
     pub(crate) can_change_value: bool,
     /// The current GUI size (w, h).
@@ -2064,12 +2062,13 @@ impl Default for OptionsUi {
             calibration: None,
             calibration_window: None,
             split_setup: Default::default(),
-            studio: Default::default(),
             agent_status: Vec::new(),
             agent_recording: false,
             music_groups: Vec::new(),
             focus: None,
             focus_from_keyboard: false,
+            nav_focus: None,
+            mouse_input: false,
             can_change_value: false,
             size: (427.0, 240.0),
             framebuffer: [1280, 720],
@@ -2580,9 +2579,6 @@ impl OptionsUi {
         if page == Page::SplitProfiles {
             self.split_profiles.reset();
         }
-        if page == Page::Studio {
-            self.studio.refresh();
-        }
     }
     /// Picks a shader pack (empty for none) through the Shader Packs screen's path: saves any
     /// unsaved options of the outgoing pack, updates `s.horizon.shader_pack`, and returns the
@@ -2651,7 +2647,6 @@ impl OptionsUi {
             Page::Pvp => "horizon.pages.pvp",
             Page::Credits => "credits_and_attribution.screen.title",
             Page::Horizon => "horizon.pages.settings",
-            Page::Studio => "horizon.pages.studio",
             Page::Agent => "horizon.pages.agent",
             Page::SplitProfiles => "horizon.pages.split_profiles",
             Page::SplitSetup => "horizon.pages.split_setup",
@@ -3251,11 +3246,7 @@ impl OptionsUi {
             Page::ModBrowser => self.mod_browser_rows(),
             Page::ModProject => self.mod_project_rows(),
             Page::NativeMod(i) => self.native_rows(s, i),
-            Page::Added(_) => Vec::new(),
-            _ => {
-                let _ = s;
-                Vec::new()
-            }
+            _ => Vec::new(),
         }
     }
     /// `OptionsList.addHeader` (and `KeyBindsList.CategoryEntry`): a section
@@ -3425,25 +3416,6 @@ impl OptionsUi {
                 Click::Nothing => Vec::new(),
                 Click::Pressed => vec![Event::ButtonClick],
                 Click::Done => {
-                    let mut events = vec![Event::ButtonClick];
-                    events.extend(self.back(s));
-                    events
-                }
-            };
-        }
-        if self.page() == Page::Studio {
-            if right || drag {
-                return Vec::new();
-            }
-            use crate::studio_ui::StudioAction;
-            return match self.studio.click((x, y), size) {
-                StudioAction::None => Vec::new(),
-                StudioAction::Refresh => vec![Event::ButtonClick],
-                StudioAction::OpenReplay(path) => {
-                    vec![Event::ButtonClick, Event::OpenStudioReplay(path)]
-                }
-                StudioAction::OpenFolder => vec![Event::ButtonClick, Event::OpenStudioFolder],
-                StudioAction::Back => {
                     let mut events = vec![Event::ButtonClick];
                     events.extend(self.back(s));
                     events
@@ -3916,10 +3888,6 @@ impl OptionsUi {
             let outputs = shell.wheel(s, size, cursor, amount);
             return self.shell_events(s, outputs);
         }
-        if self.page() == Page::Studio {
-            self.studio.wheel(amount);
-            return Vec::new();
-        }
         let plain = self.resource_error.is_none()
             && !(self.pack_screen.is_some() && self.stack.last() == Some(&Page::Packs))
             && self.stack.last() != Some(&Page::Mods);
@@ -4000,10 +3968,6 @@ impl OptionsUi {
         }
         if let Some(shell) = self.shell_mut() {
             shell.scroll(s, size, amount);
-            return;
-        }
-        if self.page() == Page::Studio {
-            self.studio.wheel(amount);
             return;
         }
         if self.page() == Page::Mods {
@@ -6705,7 +6669,6 @@ mod tests {
             Page::Packs,
             Page::SplitSetup,
             Page::SplitProfiles,
-            Page::Studio,
         ] {
             let mut ui = OptionsUi::default();
             ui.show(page);
@@ -6841,7 +6804,9 @@ mod tests {
             ui.key(&mut s, &atlas, winit::keyboard::KeyCode::KeyR, Some("r")),
             vec![Event::Changed]
         );
-        assert_eq!(key_label(&mut ui, &s).unwrap().0, "R");
+        // 26.4 binds R by default (key.repeatRecipeOrTrade), so the binding
+        // conflicts and Controls shows it bracketed, as vanilla does.
+        assert_eq!(key_label(&mut ui, &s).unwrap().0, "[ R ]");
         let saved = crate::mod_list::ModList::parse(&s.mods.serialize());
         assert_eq!(saved.keys_of("zoom"), vec![("zoom", "key.keyboard.r")]);
     }
@@ -7734,8 +7699,7 @@ mod tests {
         assert_eq!(ui.page(), Page::PadBinds);
     }
 
-    /// Every way a pad or a wheel scrolls a page on the shell moves the same list: Replay Studio's
-    /// took the wheel and missed `scroll_at`, so a stick couldn't scroll it.
+    /// Every way a pad or a wheel scrolls a page on the shell moves the same list.
     #[test]
     fn the_wheel_and_the_stick_scroll_a_page_on_the_shell_alike() {
         let mut s = Settings::default();
@@ -8781,6 +8745,15 @@ mod tests {
                     && (t.rect[1] - header_y).abs() < 0.5),
             "a header target at the header's row: {targets:?}"
         );
+        let rect = targets
+            .iter()
+            .find(|t| t.rect[3] == 17.0 && (t.rect[1] - header_y).abs() < 0.5)
+            .unwrap()
+            .rect;
+        let at = (rect[0] + 1.0, rect[1] + 1.0);
+        let mut hovered = HudBatch::scratch([854, 480]);
+        ui.draw_test_frame(&s, NONE, &mut hovered, &atlas, at, &mut |_, _| {});
+        assert_eq!(hovered.vertices.len(), unfocused, "hover draws no box");
         ui.focus = Some(FocusId::Index(header));
         let mut focused = HudBatch::scratch([854, 480]);
         ui.draw_test_frame(&s, NONE, &mut focused, &atlas, (-1.0, -1.0), &mut |_, _| {});
@@ -8788,6 +8761,21 @@ mod tests {
             focused.vertices.len() > unfocused,
             "focused header draws its fill ({} vs {unfocused})",
             focused.vertices.len()
+        );
+        ui.focus = None;
+        ui.nav_focus = Some(rect);
+        let mut navigated = HudBatch::scratch([854, 480]);
+        ui.draw_test_frame(
+            &s,
+            NONE,
+            &mut navigated,
+            &atlas,
+            (-1.0, -1.0),
+            &mut |_, _| {},
+        );
+        assert!(
+            navigated.vertices.len() > unfocused,
+            "a header under the shared nav focus draws its fill"
         );
     }
 
@@ -9087,9 +9075,8 @@ mod tests {
                 Page::Extras,
                 Page::Pvp,
                 Page::SplitSetup,
-                Page::Studio,
-                Page::Agent,
                 Page::ModBrowser,
+                Page::Agent,
             ]
         );
         // No AI greys AI Agent... out and moves neither it nor the switch (#18635).

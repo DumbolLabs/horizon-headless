@@ -12,7 +12,9 @@ impl Game<'_> {
     /// Whether guest `conn` had its `ServerPlayer.tick` canceled by `entity_tick_pre` this tick.
     pub(in crate::game) fn player_tick_canceled(&self, conn: u32) -> bool {
         let canceled = &self.native_lifecycle.canceled_player_ticks;
-        self.native_lifecycle.ticking_player.is_some_and(|c| c != conn)
+        self.native_lifecycle
+            .ticking_player
+            .is_some_and(|c| c != conn)
             || canceled.contains(&conn)
     }
 
@@ -92,7 +94,8 @@ impl Game<'_> {
         self.native_lifecycle.canceled_player_ticks.clear();
         let mut round = self.native_tick_round();
         let each = round.each("minecraft:player");
-        if !each && round.is_listening()
+        if !each
+            && round.is_listening()
             && let Some(host) = self.lan.as_ref()
         {
             let players: Vec<(u32, u32)> = host
@@ -364,18 +367,18 @@ impl Game<'_> {
             // The last-tick stack's broken-ness, snapshotted with it: a swap
             // since this tick must not gate the last-tick item's speed (see
             // `guest_attack_speed`).
-            let held_broken =
-                g.inventory
-                    .get(g.selected)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|stack| {
-                        let fallback = self
-                            .res
-                            .items()
-                            .get(&stack.item)
-                            .map_or(0, |i| i.max_damage);
-                        crate::game::enchant_effects::stack_is_broken(stack, fallback)
-                    });
+            let held_broken = g
+                .inventory
+                .get(g.selected)
+                .and_then(Option::as_ref)
+                .is_some_and(|stack| {
+                    let fallback = self
+                        .res
+                        .items()
+                        .get(&stack.item)
+                        .map_or(0, |i| i.max_damage);
+                    crate::game::enchant_effects::stack_is_broken(stack, fallback)
+                });
             let play = host.play.entry(conn).or_default();
             if play.attack_item.as_ref() != held {
                 play.attack_ticks = 0;
@@ -491,7 +494,8 @@ impl Game<'_> {
         let Some(p) = self.player.as_ref() else {
             return;
         };
-        if p.auto_spin_attack_ticks <= 0 {
+        // A vanished player hits no one; the spin itself runs out as usual.
+        if p.auto_spin_attack_ticks <= 0 || self.current_staff_vanished() {
             return;
         }
         let swept = p.bounds();
@@ -567,6 +571,12 @@ mod guest_turn_merge_tests;
 #[cfg(test)]
 #[path = "tests/fall_sound_tests.rs"]
 mod fall_sound_tests;
+#[cfg(test)]
+#[path = "tests/guest_knockback_motion_tests.rs"]
+mod guest_knockback_motion_tests;
+#[cfg(test)]
+#[path = "tests/inside_effect_tests.rs"]
+mod inside_effect_tests;
 #[cfg(test)]
 #[path = "tests/player_cramming_tests.rs"]
 mod player_cramming_tests;

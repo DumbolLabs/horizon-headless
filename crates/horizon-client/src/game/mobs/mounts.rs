@@ -489,11 +489,7 @@ impl Game<'_> {
             } else {
                 1.0
             };
-            let seed = if chest || silent {
-                None
-            } else {
-                Some(m.random.next_long())
-            };
+            let seed = (!chest && !silent).then(|| m.random.next_long());
             let feet = [m.position.x, m.position.y, m.position.z];
             if !silent {
                 match seed {
@@ -1898,6 +1894,7 @@ mod tests {
             &mut m,
             &crate::game::test_server_load()
                 .loop_context(horizon_world::native_load_context::LoopSide::Server, []),
+            None,
         );
         assert_eq!(m.rider.expect("the rider stays on").jump, 0.0);
         assert_eq!(m.extra.anim_ticks, 40, "the dash clock");

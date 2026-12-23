@@ -78,7 +78,9 @@ fn event_sound(
     let (id, pos, data) = (parts.next()?, parts.next()?, parts.next()?);
     let sound = match id {
         "1501" => "minecraft:block.lava.extinguish".to_owned(),
-        "1500" if data.parse::<i32>().ok()? > 0 => "minecraft:block.composter.fill_success".to_owned(),
+        "1500" if data.parse::<i32>().ok()? > 0 => {
+            "minecraft:block.composter.fill_success".to_owned()
+        }
         "1500" => "minecraft:block.composter.fill".to_owned(),
         "1505" => "minecraft:item.bone_meal.use".to_owned(),
         "1009" => match data.parse::<i32>().ok()? {
@@ -371,6 +373,12 @@ impl Game<'_> {
             used = self.fixture_shield_hit(op)?;
         } else if let Some(op) = case.get("special_attack") {
             used = self.fixture_special_attack(op)?;
+        } else if let Some(op) = case.get("spear_stab") {
+            used = self.fixture_spear_stab(op)?;
+        } else if case.get("reach").is_some() {
+            // The guest reach probe runs on the lan side (guest.rs's
+            // fixture test); the game has nothing to do for these cases.
+            used = Vec::new();
         } else if let Some(op) = case.get("wind_burst") {
             let center = [
                 op["center"][0].as_f64().ok_or("wind center x")?,
@@ -1166,6 +1174,7 @@ impl Game<'_> {
                         ticks: 0,
                         playing: false,
                         loaded_clock: false,
+                        playlist_slot: None,
                     }),
                 );
             }
@@ -1639,6 +1648,7 @@ impl Game<'_> {
                 } => "minecraft:spectral_arrow",
                 ProjectileKind::Arrow { .. } => "minecraft:arrow",
                 ProjectileKind::Snowball => "minecraft:snowball",
+                ProjectileKind::IceBall => "minecraft:ice_ball",
                 ProjectileKind::Egg => "minecraft:egg",
                 ProjectileKind::SmallFireball => "minecraft:small_fireball",
                 ProjectileKind::WindCharge => "minecraft:wind_charge",

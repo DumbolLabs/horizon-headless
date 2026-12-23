@@ -50,16 +50,7 @@ impl mod_api::Hooks for BoundBookMod {
                 mod_api::Screen {
                     width: 176.0,
                     height: 166.0,
-                    slots: vec![
-                        Some(mod_api::ScreenSlot {
-                            position: [8.0, 18.0],
-                            no_item_icon: None,
-                        }),
-                        Some(mod_api::ScreenSlot {
-                            position: [80.0, 18.0],
-                            no_item_icon: None,
-                        }),
-                    ],
+                    slots: vec![Some([8.0, 18.0]), Some([80.0, 18.0])],
                     recipe_book: Some(key.clone()),
                     recipe_book_toggle: Some([153.0, 60.0]),
                     ..Default::default()
@@ -89,7 +80,7 @@ fn entering_inventory_requests_catalogue_for_preinstalled_bound_screen() {
                 block_origin: None,
                 window: 1,
                 block: Some("bound:block".into()),
-                player_equipment: false,
+                equipment: None,
                 data: Vec::new(),
                 extra: None,
                 screen: mod_api::RecipeBookLayout::registered_screen("bound:menu").unwrap(),
@@ -118,6 +109,44 @@ fn entering_inventory_requests_catalogue_for_preinstalled_bound_screen() {
             assert_eq!(window.nonce, 4);
             assert!(game.native_net.placement.deadline.is_some());
         });
+    });
+}
+/// The host sends a changed data slot once, so a menu under a mod's own screen takes it too.
+#[test]
+#[ignore = "daily"]
+fn a_covered_menu_keeps_the_data_sent_meanwhile() {
+    use horizon_protocol::menu_data::{Values, encode};
+    crate::game::native_entity_refs::tests::with_client_game(|game| {
+        let key = (i32::MIN, 0, 0);
+        game.container = Some(key);
+        game.mod_screen = Some(OpenNativeScreen {
+            layout_revision: 0,
+            key,
+            block_origin: None,
+            window: 4,
+            block: None,
+            equipment: None,
+            data: vec![1, 1],
+            extra: None,
+            screen: mod_api::Screen::default(),
+            slot_icons: Vec::new(),
+        });
+        game.screen = Screen::Mod;
+        assert!(!game.native_screen_shown());
+        game.receive_menu_data(&encode(&Values {
+            window: 4,
+            slots: vec![(0, 100_000)],
+        }));
+        assert!(game.native_screen_data(4, 0, 100_000_i32 as i16));
+        assert!(game.native_screen_data(4, 1, 7));
+        // Another window's values are not this menu's.
+        game.receive_menu_data(&encode(&Values {
+            window: 3,
+            slots: vec![(0, 5)],
+        }));
+        assert!(!game.native_screen_data(3, 1, 5));
+        game.screen = Screen::Inventory;
+        assert_eq!(game.shown_native_screen().unwrap().data, [100_000, 7]);
     });
 }
 fn geometry(game: &Game<'_>) -> ((f32, f32), Vec<(usize, [f32; 4])>) {
@@ -157,22 +186,15 @@ fn authoritative_custom_book_rebuilds_cached_geometry_without_observe_screen() {
                 block_origin: None,
                 window: 1,
                 block: Some("minecraft:stone".into()),
-                player_equipment: false,
+                equipment: None,
                 data: Vec::new(),
                 extra: None,
                 screen: mod_api::Screen {
                     width: 176.0,
                     height: 166.0,
-                    slots: vec![Some(mod_api::ScreenSlot {
-                        position: [8.0, 18.0],
-                        no_item_icon: None,
-                    })],
+                    slots: vec![Some([8.0, 18.0])],
                     inventory_y: 84.0,
                     inventory_x: 8.0,
-                    armor_x: 0.0,
-                    armor_y: 0.0,
-                    offhand_x: 0.0,
-                    offhand_y: 0.0,
                     own_labels: false,
                     own_background: false,
                     recipe_book: Some(key.clone()),

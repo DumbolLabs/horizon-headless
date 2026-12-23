@@ -42,7 +42,7 @@ fn mount_speed_for(species: Species) -> fn(&play::AttributeSnapshot) -> f64 {
 
 impl Game<'_> {
     /// Computes one synced attribute using the catalog's vanilla range.
-    fn remote_attribute_value(
+    pub(in crate::game) fn remote_attribute_value(
         &self,
         name: &str,
         values: &[play::AttributeSnapshot],
@@ -123,6 +123,7 @@ impl Game<'_> {
             }
             if let Some(jump) = jump {
                 m.extra.vector[0] = jump;
+                m.attrs.jump_strength = jump;
             }
         }
         if let Some(max_health) = max_health {

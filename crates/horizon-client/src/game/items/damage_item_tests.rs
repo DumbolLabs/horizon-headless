@@ -344,6 +344,7 @@ fn a_mod_wears_a_stack_nobody_holds_as_vanilla_does() {
         let damage = stack_value(&unbreaking).unwrap().damage;
         assert!((20..=90).contains(&damage), "{damage}");
 
+        crate::game::native_entity_refs::tests::bind_local_player(game, 1, 11);
         // With a responsible player: creative wears nothing, survival takes the point.
         let epoch = game.native_lifecycle.epoch().unwrap();
         let entity = mod_api::EntityRef::new(epoch, game.own_entity_id() as u32);

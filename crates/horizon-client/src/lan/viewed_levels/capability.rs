@@ -48,7 +48,7 @@ impl Capability {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::lan::{Lan, NetConfig, NetEvent, data::SyncData};
     use horizon_protocol::{
         buf::Writer,
@@ -83,12 +83,21 @@ mod tests {
     /// A client with `brand` joins a server: it sends `unasked` payloads on `horizon:levels` with
     /// its brand, and `answers` once it is asked.
     fn join(brand: &str, unasked: &[&[u8]], answers: &[&[u8]]) -> Joined {
+        join_with(SyncData::empty(), brand, unasked, answers)
+    }
+
+    /// What a vanilla client's join of a server with `sync` comes to: the reason it was refused.
+    pub(crate) fn vanilla_join(sync: SyncData) -> Result<(), String> {
+        join_with(sync, "vanilla", &[], &[]).kept.map(|_| ())
+    }
+
+    fn join_with(sync: SyncData, brand: &str, unasked: &[&[u8]], answers: &[&[u8]]) -> Joined {
         let config = NetConfig {
             announce: false,
             listen: false,
             ..NetConfig::lan(0, "Viewed levels".into(), 8)
         };
-        let lan = Lan::start_with(Arc::new(SyncData::empty()), config).unwrap();
+        let lan = Lan::start_with(Arc::new(sync), config).unwrap();
         let mut c = Connection::local(lan.connect_local().unwrap());
         c.reader
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -109,16 +118,24 @@ mod tests {
         ] {
             c.send(&packet).unwrap();
         }
-        loop {
+        let mut threshold = None;
+        let options = loop {
             let (id, body) = c.recv().unwrap();
             match login::Clientbound::decode(id, &body).unwrap() {
-                login::Clientbound::Compression(p) => c.set_compression(p.threshold),
-                login::Clientbound::LoginFinished(_) => break,
+                login::Clientbound::SetupCompression(t) => threshold = Some(t.threshold),
+                login::Clientbound::LoginFinished(done) => break done.options,
                 other => panic!("unexpected login packet {other:?}"),
             }
-        }
-        c.send(&login::Serverbound::LoginAcknowledged(Empty).encode())
-            .unwrap();
+        };
+        // LoginFinished's options turn compression on around the acknowledgement.
+        horizon_protocol::login_client::apply_connection_options(
+            &mut c,
+            options,
+            threshold,
+            None,
+            &login::Serverbound::LoginAcknowledged(Empty).encode(),
+        )
+        .unwrap();
         let mut name = Writer::new();
         name.string(brand);
         c.send(&payload("minecraft:brand", name.data)).unwrap();
@@ -228,6 +245,48 @@ mod tests {
                 asked: None,
                 kept: kept(0, 0),
             }
+        );
+    }
+
+    /// A client-side mod is not in the mod list a joining client is compared with, but its
+    /// potion still moves the potion ids a stack is sent with.
+    #[test]
+    #[ignore = "daily"]
+    fn a_vanilla_client_is_refused_once_a_mod_potion_is_registered() {
+        // Potions register once per process: keep this one from the other joins.
+        const CHILD: &str = "HORIZON_MOD_POTION_JOIN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::any::type_name_of_val(
+                &a_vanilla_client_is_refused_once_a_mod_potion_is_registered,
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--include-ignored",
+                    "--exact",
+                    name.split_once("::").unwrap().1,
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && text.contains("1 passed"),
+                "{text}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use horizon_client_core::potions::{ModPotionRegistration, register_mod_potions};
+        assert_eq!(join("vanilla", &[], &[]).kept, kept(0, 0));
+        assert!(register_mod_potions([ModPotionRegistration {
+            id: "gems:haste".into(),
+            name: "haste".into(),
+            effects: vec![("minecraft:haste".into(), 3600, 0)],
+        }]));
+        assert_eq!(
+            join("vanilla", &[], &[]).kept,
+            Err(crate::content_identity::NEEDS_HORIZON.into())
         );
     }
 

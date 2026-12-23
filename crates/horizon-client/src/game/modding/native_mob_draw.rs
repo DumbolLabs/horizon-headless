@@ -73,6 +73,7 @@ pub(in crate::game) fn begin_entity_frame() {
         player_pre: mod_api::__private::listened(HookId::RenderPlayerPre),
         player_post: mod_api::__private::listened(HookId::RenderPlayerPost),
     };
+    super::native_thing_draw::begin_entity_frame();
     let equipment = mod_api::__private::listened(HookId::RenderWornEquipment);
     let model_posed = mod_api::__private::listened(HookId::LivingModelPosed);
     FRAME.with_borrow_mut(|frame| {
@@ -87,7 +88,7 @@ pub(in crate::game) fn begin_entity_frame() {
 /// The entity id a mod is told for a drawn mob. This window's own player is
 /// drawn from a model made for the frame (`Mob::new(0, ..)`), so it is told
 /// `own_id` instead of the model's 0; every other entity carries its own id.
-fn render_id(mob_id: u32, local: bool, own_id: i32) -> u32 {
+pub(super) fn render_id(mob_id: u32, local: bool, own_id: i32) -> u32 {
     match local {
         true if own_id != 0 => super::wire_entity_id_to_u32(own_id),
         _ => mob_id,
@@ -215,13 +216,18 @@ impl Game<'_> {
     /// Whether a mod's pre hook canceled the drawing of entity `id` this frame: the model, name
     /// tag, and leash passes leave it out too, while flames and entity shadows are still submitted
     /// (matching vanilla/NeoForge where `EntityRenderDispatcher` submits them outside
-    /// `RenderLivingEvent.Pre`).
+    /// `RenderLivingEvent.Pre`). An entity that isn't living is left out by those passes too
+    /// (`native_thing_draw`).
     pub(in crate::game) fn render_canceled(&self, id: u32) -> bool {
         FRAME.with_borrow(|frame| !frame.canceled.is_empty() && frame.canceled.contains(&id))
     }
     /// Whether this window's own player was canceled this frame.
     pub(in crate::game) fn own_render_canceled(&self) -> bool {
         self.render_canceled(super::wire_entity_id_to_u32(self.own_entity_id()))
+    }
+    /// Leaves entity `id` out of the rest of this frame ([`Game::render_canceled`]).
+    pub(super) fn cancel_render(&self, id: u32) {
+        FRAME.with_borrow_mut(|frame| frame.canceled.insert(id));
     }
     /// The mobs of the level a pre hook didn't cancel this frame.
     pub(in crate::game) fn drawn_mobs(&self) -> impl Iterator<Item = &Mob> {
@@ -234,7 +240,6 @@ impl Game<'_> {
     /// nothing more this frame and its post hooks aren't asked, but for a player whose living pre
     /// alone canceled, whose `render_player_post` is asked here. Else the parts of the vanilla
     /// model the hooks hid. `hooks` is the frame's [`Game::mob_render_listened`].
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn mod_render_pre(
         &self,
         mob: &Mob,
@@ -275,7 +280,7 @@ impl Game<'_> {
             return Some(hidden);
         }
         let id = render_id(mob.id, local, self.own_entity_id());
-        FRAME.with_borrow_mut(|frame| frame.canceled.insert(id));
+        self.cancel_render(id);
         None
     }
     /// What the mods' `render_worn_equipment` left of what `mob` wears and holds, asked after
@@ -332,14 +337,21 @@ impl Game<'_> {
         let feet = mob.previous.lerp(mob.position, f64::from(partial));
         let feet = DVec3::new(feet.x, feet.y, feet.z);
         let block = [feet.x, feet.y, feet.z].map(|c| c.floor() as i32);
-        self.mod_entity_renderer_geometry(&resolved, &entity, feet - camera, block, light, out)
+        self.mod_entity_renderer_geometry(
+            &resolved,
+            &entity,
+            render::entity_transform(mob),
+            feet - camera,
+            block,
+            light,
+            out,
+        )
     }
     /// The layers mods added to `mob`'s type or player model (`register_entity_layers`), drawn
     /// after its vanilla model and layers: `layers`, looked up once for the mob by
     /// `entity_layer_plan`, whose answer also decided whether the draw kept its parts. `who` is
     /// set for a player, and `parts` are the humanoid parts as the vanilla draw posed them this
     /// frame, kept by it. Returns the vertex ranges of any redrawn [`mod_api::StockLayer::Wings`].
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn mod_layer_geometry(
         &self,
         mob: &Mob,
@@ -364,7 +376,6 @@ impl Game<'_> {
     /// then, for a player (`who`), `render_player_post`. Asked whether or not its layers drew (a
     /// spectating player draws none). `parts` are the humanoid parts as the vanilla draw posed
     /// them this frame, kept by it.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn mod_render_post(
         &self,
         mob: &Mob,
@@ -396,7 +407,6 @@ impl Game<'_> {
     }
     /// Gives `hook` the frame of `mob` and a draw posed at its feet, whose geometry is added to
     /// `out`. `local` marks this window's own player, whose frame carries its own entity id.
-    #[allow(clippy::too_many_arguments)]
     fn mod_entity_draw(
         &self,
         mob: &Mob,

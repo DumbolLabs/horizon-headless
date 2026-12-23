@@ -65,31 +65,43 @@ impl GameLevel<'_> {
     ) -> Option<bool> {
         let mut movable = None;
         self.native_piston_carries_block_entity(self.dimension, pos, state, &mut movable);
-        if movable == Some(true) {
-            let at = (pos.x, pos.y, pos.z);
-            if self.world.block_entities.is_taken(&at) {
-                return Some(false);
-            }
-            // A live owned payload is required. Raw-only/lazy native stores cannot be
-            // transferred by BlockEntities::carry and must remain refused, with their data intact.
-            if (self.facts.get(state).block_entity
-                || self.world.block_entities.stateful_entity(state.0))
-                && self.world.block_entities.get(&at).is_none()
-            {
-                return Some(false);
-            }
+        if movable == Some(true) && !self.block_entity_carriable(pos, state) {
+            return Some(false);
         }
         movable
+    }
+    /// Whether the block entity at `pos` has a live owned payload a piston
+    /// can carry: not out for its own tick, and present in the map when the
+    /// block's template or a native factory expects one. Raw-only/lazy
+    /// native stores cannot be transferred by `BlockEntities::carry` and
+    /// must remain refused, with their data intact; a block with no entity
+    /// at all has nothing to lose.
+    pub(super) fn block_entity_carriable(&self, pos: BlockPos, state: BlockStateId) -> bool {
+        let at = (pos.x, pos.y, pos.z);
+        if self.world.block_entities.is_taken(&at) {
+            return false;
+        }
+        !((self.facts.get(state).block_entity
+            || self.world.block_entities.stateful_entity(state.0))
+            && self.world.block_entities.get(&at).is_none())
     }
     /// Takes the block entity at `from` out of the world for the moving piston
     /// at `to`, with what removing it would take from its position (its custom
     /// name, its loaded tag) but none of its side effects.
     pub(super) fn carry_mod_block_entity(&mut self, from: BlockPos, to: BlockPos) {
         let (from, to) = ((from.x, from.y, from.z), (to.x, to.y, to.z));
+        let from_state = self.world.block(from.0, from.1, from.2);
         let partner = self
             .registry
-            .state(self.world.block(from.0, from.1, from.2))
-            .and_then(|state| super::storage::chest_connected_pos(state, [from.0, from.1, from.2]))
+            .state(from_state)
+            .and_then(|state| {
+                super::storage::chest_connected_pos(
+                    self.behaviours,
+                    state,
+                    from_state,
+                    [from.0, from.1, from.2],
+                )
+            })
             .map(|p| (p[0], p[1], p[2]));
         let mut data = super::piston_carry_state::take_position_data(self.world, from);
         let cached = self

@@ -254,6 +254,21 @@ class PrReadyTests(unittest.TestCase):
         self.assertEqual(popen.call_args.kwargs["env"]["CARGO_BUILD_JOBS"], "4")
         self.assertEqual(step.status, "pass")
 
+    def test_windows_cargo_tests_default_to_the_fixture_stack_size(self):
+        probe = "import os; print(os.getenv('RUST_MIN_STACK'), os.getenv('HORIZON_TEST_RESOURCES'))"
+        for supplied, expected in ((None, "16777216"), ("33554432", "33554432")):
+            with self.subTest(supplied=supplied):
+                env = os.environ.copy()
+                env["HORIZON_TEST_RESOURCES"] = "prepared"
+                env.pop("RUST_MIN_STACK", None)
+                if supplied is not None:
+                    env["RUST_MIN_STACK"] = supplied
+                step = pr_ready.Step("tests: horizon-client", shlex.join([sys.executable, "-c", probe]))
+                pr_ready.run_windows([step], verbose=False, environment=env)
+                self.assertEqual(step.status, "pass", step.output)
+                self.assertEqual(step.output.strip(), expected + " prepared")
+                self.assertEqual(env.get("RUST_MIN_STACK"), supplied)
+
     def test_paths_map_to_the_crates_that_own_them(self):
         self.assertEqual(pr_ready.touched_crates({"crates/horizon-core/src/jmath.rs", "crates/horizon-client/build.rs",
                                                   "xtask/src/main.rs", "tools/parity.py"}, PACKAGES),
@@ -477,6 +492,7 @@ class PrReadyTests(unittest.TestCase):
         self.assertFalse(home.exists(), "the scratch home is removed afterwards")
 
     @unittest.skipUnless(POSIX_BASH, "needs a bash that is not WSL's")
+    @unittest.skipUnless(os.name == "posix", "the fake cargo is a shebang script Windows cannot exec")
     def test_the_launcher_fallback_asks_for_a_feature_the_launcher_has(self):
         """The macOS fallback must name gpui_platform/runtime_shaders: gpui_platform is launcher/Cargo.toml's
         rename of gpui-fast-platform, whose runtime_shaders reaches gpui_macos; the gpui rename (gpui-fast)
@@ -541,6 +557,16 @@ class PrReadyTests(unittest.TestCase):
                        # xkbcommon found: Linux never looks for nix-shell (a NixOS host would have it).
                        "pkg-config": "#!/bin/sh\nexit 0\n",
                        "cargo": cargo, **(fakes or {})}
+            if os.name == "nt":
+                # Windows may only have python.exe, and its subprocess cannot run the shell
+                # script named cargo. Give the real warning checker Git Bash and our fake.
+                scripts["python3"] = (
+                    '#!/bin/sh\n'
+                    'test "$2" = cargo || exit 1\n'
+                    'checker=$1\n'
+                    'shift 2\n'
+                    'exec "$TEST_PYTHON" "$checker" "$TEST_BASH" "$FAKE_BIN/cargo" "$@"\n'
+                )
             for name, script in scripts.items():
                 path = os.path.join(fake_bin, name)
                 # LF on every host: text mode makes the shebang "#!/bin/sh\r" on
@@ -553,7 +579,9 @@ class PrReadyTests(unittest.TestCase):
                 # Git Bash puts /usr/bin ahead of every Windows PATH entry, so a fake
                 # named uname can only win when the shell itself puts its folder first.
                 command = 'export PATH="$(cygpath -u "$FAKE_BIN"):$PATH"\n' + command
-                env["FAKE_BIN"] = fake_bin
+                env["FAKE_BIN"] = Path(fake_bin).as_posix()
+                env["TEST_PYTHON"] = Path(sys.executable).as_posix()
+                env["TEST_BASH"] = BASH
             else:
                 env["PATH"] = fake_bin + os.pathsep + os.environ["PATH"]
             return subprocess.run([BASH, "-c", command], capture_output=True, text=True,
@@ -650,13 +678,16 @@ class PrReadyTests(unittest.TestCase):
         self.assertIn("3200 lines of code: over 3000", warnings[0])
         self.assertEqual(warnings[1], "mixes CI, game, launcher")
 
-    def test_documentation_and_tests_are_not_counted_in_the_size(self):
+    def test_documentation_tests_and_translations_are_not_counted_in_the_size(self):
         self.assertTrue(pr_ready.reviewed("tools/pr_ready.py"))
         self.assertTrue(pr_ready.reviewed("crates/horizon-client/src/game.rs"))
         self.assertFalse(pr_ready.reviewed("CONTRIBUTING.md"))
         self.assertFalse(pr_ready.reviewed("tests/test_pr_ready.py"))
         self.assertFalse(pr_ready.reviewed("tools/test_food_parity.py"))
         self.assertFalse(pr_ready.reviewed("crates/horizon-core/tests/jmath.rs"))
+        self.assertFalse(pr_ready.reviewed("launcher/lang/zh.json"))
+        self.assertFalse(pr_ready.reviewed("crates/horizon-client/assets/horizon/lang/en_us.json"))
+        self.assertTrue(pr_ready.reviewed("crates/horizon-client-core/src/lang/plural.rs"))
 
     def size_skipped(self, before, after):
         """(moved, inline tests) for files given as {path: text} before and after, through a -U0 diff."""
@@ -1159,6 +1190,21 @@ class PrReadyTests(unittest.TestCase):
                 self.assertTrue((report_dir / "cargo-timing-tests-horizon-core.html").is_file())
                 (report_dir / "cargo-timing.html").unlink()
                 self.assertEqual(pr_ready.collect_timings(step, {}), [])
+
+
+class GpuSkipRow(unittest.TestCase):
+    def test_a_testbox_without_a_gpu_says_its_gpu_tests_were_skipped(self):
+        step = pr_ready.Step("tests: horizon-client", "true")
+        step.status = "pass"
+        with tempfile.TemporaryDirectory() as home, patched_environment(CARGO_HOME=home):
+            os.environ.pop("WGPU_BACKEND", None)
+            def block():
+                with mock.patch.object(pr_ready.sys, "platform", "linux"):
+                    return pr_ready.block(args(), "origin/main", "abcdef123", [], {}, [step], "skip-release", 0,
+                                          ("abc", "", ""))
+            self.assertNotIn("| GPU tests |", block())
+            Path(home, "config.toml").write_text('[env]\nWGPU_BACKEND = "dx12"\n', encoding="utf-8")
+            self.assertIn("| GPU tests | skipped", block())
 
 
 if __name__ == "__main__":

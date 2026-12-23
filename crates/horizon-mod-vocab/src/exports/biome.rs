@@ -1,8 +1,8 @@
 pub use crate::world::biome::{
-    BiomeColors, BiomeEffects, BiomeProperties, BiomeSpawners, SpawnEntry,
+    BiomeColors, BiomeEffects, BiomePrecipitation, BiomeProperties, BiomeSpawners, SpawnEntry,
 };
 pub use crate::world::biome_modifier::{
     BiomeAmbientAddition, BiomeAmbientMood, BiomeAmbientParticle, BiomeColourChange, BiomeModifier,
-    BiomeModifierError, BiomeModifierOperation, BiomeModifierSpawner, BiomeMusic,
+    BiomeModifierError, BiomeModifierOperation, BiomeModifierSpawner, BiomeMusic, BiomeSelector,
 };
 pub use crate::world::biome_region::{BiomeRegion, BiomeRegionError};

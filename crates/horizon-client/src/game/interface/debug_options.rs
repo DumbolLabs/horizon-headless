@@ -134,17 +134,11 @@ impl Game<'_> {
     /// yields by being overwritten instead.
     fn close_screen_behind_debug_options(&mut self) {
         match self.screen {
-            Screen::Inventory => {
+            Screen::Inventory | Screen::Creative => {
                 self.close_container();
                 self.pause_focus = None;
                 self.set_screen(Screen::Playing);
                 self.pause_menu = true;
-                self.capture(true);
-            }
-            Screen::Creative => {
-                self.pad_clear_focus();
-                self.carried = None;
-                self.set_screen(Screen::Playing);
                 self.capture(true);
             }
             Screen::Mod => {
@@ -562,7 +556,6 @@ fn debug_options_interrupts(screen: Screen, playing_overlay: bool) -> bool {
         | Screen::Win
         | Screen::DebugOptions
         | Screen::HudEditor
-        | Screen::Studio
         | Screen::Overlay(_) => false,
     }
 }
@@ -576,7 +569,7 @@ mod tests {
         let all = rows("");
         // The renderers `debug_renderer_tests` registers stay for the whole test process.
         let native = |r: &&Row| matches!(r, Row::Option(e) if e.path.contains(':'));
-        assert_eq!(all.iter().filter(|r| !native(r)).count(), 48);
+        assert_eq!(all.iter().filter(|r| !native(r)).count(), 51);
         assert!(matches!(all[0], Row::Category(Category::Text)));
         let renderer = all
             .iter()

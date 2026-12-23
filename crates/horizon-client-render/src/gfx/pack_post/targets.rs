@@ -168,12 +168,16 @@ impl PackPost {
                         a
                     },
                 ];
-                if mipped && let Some((_, layout)) = self.down.get(&self.formats[i]) {
+                if mipped && let Some(down) = self.down.get(&self.formats[i]) {
+                    let layout = &down.layout;
                     mips[i] = Some(sides.each_ref().map(|t| {
                         Mips {
                             all: t.create_view(&Default::default()),
                             levels: (1..levels)
                                 .map(|l| {
+                                    let src_w = (sizes[i][0] >> (l - 1)).max(1);
+                                    let src_h = (sizes[i][1] >> (l - 1)).max(1);
+                                    let even = src_w.is_multiple_of(2) && src_h.is_multiple_of(2);
                                     let group =
                                         device.create_bind_group(&wgpu::BindGroupDescriptor {
                                             label: Some(&label),
@@ -193,7 +197,7 @@ impl PackPost {
                                                 },
                                             ],
                                         });
-                                    (level(t, l), group)
+                                    (level(t, l), group, even)
                                 })
                                 .collect(),
                         }
@@ -227,6 +231,22 @@ impl PackPost {
             let view = t.create_view(&Default::default());
             (t, view)
         });
+        let mod_depths = self
+            .aux_depth_sampled
+            .iter()
+            .enumerate()
+            .map(|(i, &sampled)| {
+                sampled.then(|| {
+                    let t = texture(
+                        &format!("Shader pack mod aux depth {i}"),
+                        depth32,
+                        wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    );
+                    let view = t.create_view(&Default::default());
+                    (t, view)
+                })
+            })
+            .collect();
         let scratch = std::array::from_fn(|i| {
             (self.copied & 1 << i != 0).then(|| {
                 // A copy also read as an image before a dispatch.
@@ -262,6 +282,7 @@ impl PackPost {
             depth1,
             depth2,
             water_mask,
+            mod_depths,
             mips,
         }
     }

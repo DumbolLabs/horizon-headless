@@ -19,6 +19,7 @@ fn ordinary_nested_entities_keep_the_complete_save_format() {
         current_impulse_context_reset_grace_time:0,attributes:[],Brain:{memories:{}},
         Age:0,ForcedAge:0,AgeLocked:0b,InLove:0,
         sound_variant:"minecraft:classic",variant:"minecraft:temperate",
+        item_based_steering:{boosting:0b,boost_time:0,boost_time_total:0},
         Passengers:[{
             id:"minecraft:cow",UUID:[I;701,0,0,2],Pos:[1.0d,71.0d,2.0d],
             Motion:[0.0d,0.0d,0.0d],Rotation:[0.0f,0.0f],NoAI:1b,

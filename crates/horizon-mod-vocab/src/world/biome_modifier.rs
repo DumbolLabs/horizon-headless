@@ -193,6 +193,33 @@ pub enum BiomeModifierOperation {
     },
 }
 
+/// Which biomes a modifier declared with
+/// [`declare_biome_modifier_selecting`](crate::BiomeModifiersRegistrar::declare_biome_modifier_selecting)
+/// applies to: inclusions and exclusions by biome id or tag, or every biome. Exclusion wins over
+/// every inclusion.
+/// A selector resolves against the world's final biomes and tags when its tables build,
+/// so biomes other mods and packs add are matched without the declaring mod listing them.
+///
+/// Start with [`BiomeSelector::including`] or [`BiomeSelector::everywhere`]:
+///
+/// ```
+/// use mod_api::BiomeSelector;
+/// let forests = BiomeSelector::including(["#minecraft:is_forest"])
+///     .excluding(["minecraft:dark_forest"]);
+/// assert_eq!(forests.exclude, ["minecraft:dark_forest"]);
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct BiomeSelector {
+    /// Biome ids (`minecraft:plains`) or biome tags (`#minecraft:is_forest`) to include.
+    pub include: Vec<String>,
+    /// Biome ids or biome tags to exclude, even when included or `all` is set.
+    pub exclude: Vec<String>,
+    /// Whether every biome is included before exclusions.
+    pub all: bool,
+}
+
 /// A biome modifier: the biomes it applies to and what it does to them.
 #[derive(Clone, Debug, PartialEq)]
 // exhaustive: a mod builds it with a literal; the game reads it
@@ -249,6 +276,21 @@ fn names_ok(names: &[String], tags: bool) -> Result<(), BiomeModifierError> {
     }
 }
 
+fn names_valid(names: &[String], tags: bool) -> Result<(), BiomeModifierError> {
+    match names.iter().all(|n| name_ok(n, tags)) {
+        true => Ok(()),
+        false => Err(BiomeModifierError::InvalidName),
+    }
+}
+
+/// One entry is the plain id, as NeoForge writes a single holder.
+fn set(names: &[String]) -> Value {
+    match names {
+        [one] => json!(one),
+        many => json!(many),
+    }
+}
+
 fn step_ok(step: &str) -> Result<(), BiomeModifierError> {
     match STEPS.contains(&step) {
         true => Ok(()),
@@ -260,7 +302,61 @@ impl BiomeModifier {
     /// Whether every field is something the game can apply; the first problem found.
     pub fn check(&self) -> Result<(), BiomeModifierError> {
         names_ok(&self.biomes, true)?;
-        match &self.operation {
+        self.operation.check()
+    }
+
+    /// The modifier as the NeoForge-shaped JSON file the data-file reader takes, so a modifier
+    /// declared in code and one shipped as a file are applied by the same code.
+    pub fn json(&self) -> String {
+        self.operation.json(set(&self.biomes))
+    }
+}
+
+impl BiomeSelector {
+    /// The biomes of these ids and tags.
+    pub fn including<S: Into<String>>(names: impl IntoIterator<Item = S>) -> Self {
+        Self {
+            include: names.into_iter().map(Into::into).collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Every biome.
+    pub fn everywhere() -> Self {
+        Self {
+            all: true,
+            ..Self::default()
+        }
+    }
+
+    /// Without the biomes of these ids and tags, too.
+    pub fn excluding<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
+        self.exclude.extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    /// Whether every name is an id or a tag. A selector that names nothing is allowed: it matches
+    /// no biome, or every one with `all`.
+    pub fn check(&self) -> Result<(), BiomeModifierError> {
+        names_valid(&self.include, true)?;
+        names_valid(&self.exclude, true)
+    }
+
+    /// The `biomes` value of the modifier file (`horizon:biome_selector`).
+    pub(crate) fn json(&self) -> Value {
+        json!({
+            "type": "horizon:biome_selector",
+            "include": self.include,
+            "exclude": self.exclude,
+            "all": self.all,
+        })
+    }
+}
+
+impl BiomeModifierOperation {
+    /// Whether every field is something the game can apply; the first problem found.
+    pub fn check(&self) -> Result<(), BiomeModifierError> {
+        match self {
             BiomeModifierOperation::AddFeatures { features, step } => {
                 names_ok(features, true)?;
                 step_ok(step)
@@ -376,15 +472,9 @@ impl BiomeModifier {
         }
     }
 
-    /// The modifier as the NeoForge-shaped JSON file the data-file reader takes, so a modifier
-    /// declared in code and one shipped as a file are applied by the same code.
-    pub fn json(&self) -> String {
-        // One entry is the plain id, as NeoForge writes a single holder.
-        let set = |names: &[String]| match names {
-            [one] => json!(one),
-            many => json!(many),
-        };
-        let mut file = match &self.operation {
+    /// The modifier file of this change on `biomes`.
+    pub(crate) fn json(&self, biomes: Value) -> String {
+        let mut file = match self {
             BiomeModifierOperation::AddFeatures { features, step } => json!({
                 "type": "neoforge:add_features",
                 "features": set(features),
@@ -538,7 +628,7 @@ impl BiomeModifier {
                 file
             }
         };
-        file["biomes"] = set(&self.biomes);
+        file["biomes"] = biomes;
         file.to_string()
     }
 }
@@ -894,5 +984,25 @@ mod tests {
         });
         m.biomes = strings(&["plains"]);
         assert_eq!(m.check(), Err(BiomeModifierError::InvalidName));
+    }
+
+    #[test]
+    fn a_selector_names_ids_and_tags() {
+        let selector = |include: &[&str], exclude: &[&str]| BiomeSelector {
+            include: strings(include),
+            exclude: strings(exclude),
+            all: false,
+        };
+        assert_eq!(
+            selector(&["#minecraft:is_forest"], &["minecraft:plains"]).check(),
+            Ok(())
+        );
+        assert_eq!(selector(&[], &[]).check(), Ok(()));
+        for bad in [
+            selector(&["plains"], &[]),
+            selector(&["minecraft:plains"], &["#is_forest"]),
+        ] {
+            assert_eq!(bad.check(), Err(BiomeModifierError::InvalidName));
+        }
     }
 }

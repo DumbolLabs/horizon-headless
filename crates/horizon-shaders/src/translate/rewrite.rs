@@ -12,8 +12,9 @@ use super::scan::{
 };
 use super::{Sampler, split_sampler};
 
-/// `inverse` for each square matrix: the adjugate over the determinant.
-const INVERSE: &str = "mat2 hz_inverse(mat2 m) { return mat2(m[1][1], -m[0][1], -m[1][0], m[0][0]) / determinant(m); }\n\
+/// `inverse` for each square matrix: the adjugate over the determinant. `glsl::own_inverse`
+/// gives it to shaders this translator doesn't write.
+pub(crate) const INVERSE: &str = "mat2 hz_inverse(mat2 m) { return mat2(m[1][1], -m[0][1], -m[1][0], m[0][0]) / determinant(m); }\n\
     mat3 hz_inverse(mat3 m) { vec3 r0 = cross(m[1], m[2]); vec3 r1 = cross(m[2], m[0]); vec3 r2 = cross(m[0], m[1]); \
     return transpose(mat3(r0, r1, r2)) / dot(m[0], r0); }\n\
     mat4 hz_inverse(mat4 m) {\

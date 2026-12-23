@@ -106,6 +106,90 @@ fn publish(
     fs::write(folder.join(SIGNATURE_V2), &signature).unwrap();
 }
 
+impl LocalFit {
+    /// Game code the test builds have, of the hash their API has.
+    pub(crate) const TEST_GAME_CODE: &str = "game:fn:game::tick";
+
+    /// A signed SDK kept on disk, with no release server available while browsing.
+    pub(crate) fn for_registry_test(dir: &Path, commit: &str, hash: &str) -> Self {
+        Self::registry_sdk(dir, commit, hash, None)
+    }
+
+    pub(crate) fn registry_sdk(
+        dir: &Path,
+        commit: &str,
+        hash: &str,
+        archive: Option<&[u8]>,
+    ) -> Self {
+        Self::published(dir, commit, hash, archive, true)
+    }
+
+    /// A build whose SDK is published and not `kept` here yet.
+    pub(crate) fn published(
+        dir: &Path,
+        commit: &str,
+        hash: &str,
+        archive: Option<&[u8]>,
+        kept: bool,
+    ) -> Self {
+        use horizon_platform::mod_package::build_data::ARCHIVE;
+        let surface = serde_json::json!({
+            "schema": mod_surface::SCHEMA, "hash": "test",
+            "functions": [{"id":"fn:give", "hash":hash, "signature":"fn give()", "wasm":true}]
+        })
+        .to_string();
+        let mut assets = vec![("surface.json", surface.as_bytes())];
+        if let Some(bytes) = archive {
+            assets.push((ARCHIVE, bytes));
+        }
+        let mut metadata = index_of(&assets, rust_toolchain::VERSION);
+        metadata.build.commit = commit.into();
+        let key = SigningKey::generate().unwrap().0;
+        let mut base = Base::test_base(dir.join("server"));
+        base.keys.push(key.public());
+        base.kept_keys.push(key.public());
+        let release = tag(commit);
+        publish(
+            &dir.join("server"),
+            &release,
+            &release,
+            &key,
+            metadata.to_json().as_bytes(),
+            &assets,
+        );
+        let game = std::cell::OnceCell::new();
+        if archive.is_none() {
+            let code = BTreeMap::from([(Self::TEST_GAME_CODE.to_owned(), hash.to_owned())]);
+            game.set(Some(std::rc::Rc::new(code))).unwrap();
+        }
+        if !kept {
+            let mut fit = Self::new(
+                commit.to_owned(),
+                Some(metadata.content_api),
+                None,
+                base.clone(),
+            );
+            fit.game = game;
+            fit.online.replace(Some(base));
+            return fit;
+        }
+        // Every publication above has a new signing key, even for an unchanged index.
+        let sdk = fetched(&base, commit, dir.join("kept").join(commit)).unwrap();
+        fs::write(sdk.dir.join("surface.json"), surface).unwrap();
+        if archive.is_some() {
+            game_fingerprints(&sdk, &base).unwrap();
+        }
+        let mut fit = Self::new(
+            commit.to_owned(),
+            Some(metadata.content_api),
+            Some(sdk),
+            base,
+        );
+        fit.game = game;
+        fit
+    }
+}
+
 struct Fixture {
     scratch: tempfile::TempDir,
     key: SigningKey,
@@ -130,6 +214,24 @@ impl Fixture {
 
     fn kept(&self) -> PathBuf {
         self.scratch.path().join("sdk")
+    }
+
+    fn prebuilt(&self) -> PathBuf {
+        self.scratch.path().join("prebuilt")
+    }
+
+    fn fetch_client(&self, base: &Base) -> Result<Package, Refusal> {
+        let sdk = index_in(&self.kept(), base, COMMIT)?;
+        slices_in(
+            &self.prebuilt(),
+            &sdk,
+            base,
+            Route::Api,
+            TRIPLE,
+            Side::Client,
+            &|_| {},
+            &|| Ok(()),
+        )
     }
 
     fn keys(&self) -> [PublicKey; 1] {
@@ -165,15 +267,9 @@ fn served(fixture: &Fixture, template: String) -> Base {
 
 #[test]
 fn a_base_is_a_url_or_a_folder() {
-    let listed = vec!["https://dl.example/{tag}/{file}".to_owned()];
-    assert_eq!(
-        Source::parse(None, listed.clone()),
-        Source::Listed(listed.clone())
-    );
-    assert_eq!(
-        Source::parse(Some("".into()), listed.clone()),
-        Source::Listed(listed.clone())
-    );
+    let listed = Source::Listed(vec!["https://dl.example/{tag}/{file}".to_owned()]);
+    assert_eq!(Source::parse(None, listed.clone()), listed);
+    assert_eq!(Source::parse(Some("".into()), listed.clone()), listed);
     assert_eq!(
         Source::parse(Some("https://mirror.example/sdk/".into()), listed.clone()),
         Source::Url("https://mirror.example/sdk/{tag}/{file}".into())
@@ -351,8 +447,8 @@ fn unknown_codec_asks_for_a_newer_launcher() {
         &[(runtime().as_str(), SLICE), (api().as_str(), SLICE)],
     );
 
-    // An index with an unknown codec on a known kind (runtime): the launcher refuses eagerly
-    // with UpdateLauncher when it reads the index.
+    // An index with an unknown codec on a known kind (runtime): the launcher reads it, and
+    // refuses with UpdateLauncher when that asset is looked up.
     let mut value = serde_json::from_str::<serde_json::Value>(&good).unwrap();
     let runtime_name = runtime();
     value["assets"][runtime_name]["codec"] = serde_json::json!("zstd");
@@ -366,8 +462,8 @@ fn unknown_codec_asks_for_a_newer_launcher() {
         &[(runtime().as_str(), SLICE), (api().as_str(), SLICE)],
     );
 
-    // Reading the index refuses with UpdateLauncher (codec is checked eagerly in Index::read).
-    let refusal = read().unwrap_err();
+    let sdk = read().unwrap();
+    let refusal = agrees(&sdk, &fixture.base(), &runtime()).unwrap_err();
     assert!(
         matches!(refusal, Refusal::UpdateLauncher { .. }),
         "expected UpdateLauncher, got {refusal:?}"
@@ -380,6 +476,20 @@ fn unknown_codec_asks_for_a_newer_launcher() {
     assert!(
         text.contains("unknown codec"),
         "text should name the unknown codec: {text}"
+    );
+
+    // Build data listed in an unknown form is not the same as a release without build data.
+    let mut sdk = sdk;
+    let name = horizon_platform::mod_package::build_data::ARCHIVE;
+    let why = sdk::Refusal::Codec {
+        asset: name.into(),
+        codec: "zstd".into(),
+    };
+    sdk.index.skipped_assets.insert(name.into(), why);
+    let refusal = game_fingerprints(&sdk, &fixture.base()).unwrap_err();
+    assert!(
+        matches!(refusal, Refusal::UpdateLauncher { .. }),
+        "expected UpdateLauncher, got {refusal:?}"
     );
 }
 
@@ -482,6 +592,126 @@ fn a_failed_request_while_stopping_ends_as_cancelled() {
     )
     .unwrap_err();
     assert_eq!(refusal, Refusal::Cancelled);
+}
+
+#[test]
+fn missing_slices_for_unpublished_hosts_and_sides_report_an_unsupported_host() {
+    let fixture = Fixture::new();
+    let sdk = fixture.sdk(&[]).unwrap();
+    for (triple, side) in [
+        ("x86_64-apple-darwin", Side::Server),
+        ("aarch64-pc-windows-gnullvm", Side::Client),
+        ("aarch64-pc-windows-gnullvm", Side::Server),
+        ("aarch64-apple-darwin", Side::Server),
+    ] {
+        let refusal = slices_in(
+            &fixture.scratch.path().join("prebuilt"),
+            &sdk,
+            &fixture.base(),
+            Route::Api,
+            triple,
+            side,
+            &|_| {},
+            &|| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(refusal, Refusal::Host, "{triple} {side:?}");
+    }
+}
+
+#[test]
+fn missing_intel_mac_client_slices_report_an_incomplete_sdk() {
+    let fixture = Fixture::new();
+    let sdk = fixture.sdk(&[]).unwrap();
+    let refusal = slices_in(
+        &fixture.scratch.path().join("prebuilt"),
+        &sdk,
+        &fixture.base(),
+        Route::Engine,
+        "x86_64-apple-darwin",
+        Side::Client,
+        &|_| {},
+        &|| Ok(()),
+    )
+    .unwrap_err();
+    let Refusal::Refused { why, .. } = refusal else {
+        panic!("expected a refusal naming the missing slices, got {refusal:?}");
+    };
+    for kind in ["runtime", "api", "engine"] {
+        assert!(
+            why.contains(&format!("{kind}-x86_64-apple-darwin.tar.xz")),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn missing_windows_server_slices_name_the_build_and_archives() {
+    let fixture = Fixture::new();
+    let mut sdk = fixture.sdk(&[]).unwrap();
+    for (nightly, expected_build) in [
+        (Some("nightly-2026-11-13"), "the Nov 13 update"),
+        (Some("your Horizon version"), "your Horizon version"),
+        (None, "your Horizon version"),
+    ] {
+        sdk.index.build.nightly = nightly.map(str::to_owned);
+        let refusal = slices_in(
+            &fixture.scratch.path().join("prebuilt"),
+            &sdk,
+            &fixture.base(),
+            Route::Engine,
+            "x86_64-pc-windows-gnu",
+            Side::Server,
+            &|_| {},
+            &|| Ok(()),
+        )
+        .unwrap_err();
+        let Refusal::Refused { build, why } = refusal else {
+            panic!("expected a refusal naming the missing slices, got {refusal:?}");
+        };
+        assert_eq!(build, expected_build);
+        assert_eq!(why.contains(COMMIT), nightly.is_none(), "{why}");
+        for kind in ["runtime", "api", "engine"] {
+            assert!(
+                why.contains(&format!("{kind}-x86_64-pc-windows-gnu-server.tar.xz")),
+                "{why}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_complete_windows_server_sdk_supplies_all_engine_route_slices() {
+    let fixture = Fixture::new();
+    let names = [Kind::Runtime, Kind::Api, Kind::Engine]
+        .map(|kind| Asset::name(kind, "x86_64-pc-windows-gnu", Side::Server));
+    let files = names.each_ref().map(|name| (name.as_str(), SLICE));
+    let index = index_of(&files, rust_toolchain::VERSION).to_json();
+    let tag = tag(COMMIT);
+    publish(
+        &fixture.scratch.path().join("base"),
+        &tag,
+        &tag,
+        &fixture.key,
+        index.as_bytes(),
+        &files,
+    );
+    let sdk = index_in(&fixture.kept(), &fixture.base(), COMMIT).unwrap();
+    let package = slices_in(
+        &fixture.scratch.path().join("prebuilt"),
+        &sdk,
+        &fixture.base(),
+        Route::Engine,
+        "x86_64-pc-windows-gnu",
+        Side::Server,
+        &|_| {},
+        &|| Ok(()),
+    )
+    .unwrap();
+    for slice in [&package.runtime, &package.api, &package.engine] {
+        assert_eq!(fs::read(slice.join("deps/a.rmeta")).unwrap().len(), 8);
+        assert!(stamp_path(slice).is_file());
+    }
 }
 
 #[test]
@@ -1029,6 +1259,58 @@ fn kept_entries_follow_todays_roles_without_a_current_list() {
     assert!(read_under(rotated).is_err());
 }
 
+/// #26794: before any download host has answered there is nowhere to ask for a build's tools. That
+/// reads as the connection's problem, with Try again, not as tools that aren't published. A list
+/// that arrived and was refused says why instead.
+#[test]
+fn unreachable_downloads_are_not_tools_that_are_not_ready() {
+    let fixture = Fixture::new();
+    let mut lists = crate::dist::tests::Keys::new().snapshot(serde_json::json!([]));
+    lists.releases = None;
+    // The other list was refused: the releases list still never arrived.
+    lists.refused = vec![(horizon_release_sign::dist::Kind::Registry, "too old".into())];
+    let read = |lists: crate::dist::Snapshot| {
+        let base = Base {
+            from: Source::of_lists(&Ok(lists)),
+            ..fixture.base()
+        };
+        let version = "nightly-2026-12-06-0123456";
+        let build = build_of_in(&fixture.scratch.path().join("versions"), version, &base);
+        let sdk = index_in(&fixture.kept(), &base, COMMIT);
+        [build.unwrap_err(), sdk.unwrap_err()].map(|refusal| refusal.to_string())
+    };
+    for said in read(lists) {
+        assert!(said.contains("download server can't be reached"), "{said}");
+        assert_eq!(way_on(&said), Some(WayOn::Retry));
+    }
+    let mut lists = crate::dist::tests::Keys::new().snapshot(serde_json::json!([]));
+    lists.releases = None;
+    lists.refused = vec![(horizon_release_sign::dist::Kind::Releases, "too old".into())];
+    for said in read(lists) {
+        assert!(said.contains("too old"), "{said}");
+    }
+    // A host that answers with an error was reached, whatever the other one did.
+    for status in [403, 451, 503] {
+        let done = horizon_release_sign::dist_store::refresh(
+            &fixture.scratch.path().join(format!("dist-{status}")),
+            &horizon_release_sign::dist_store::Anchor::built_in(),
+            &[
+                "https://a.example/{tag}/{file}",
+                "https://b.example/{tag}/{file}",
+            ]
+            .map(String::from),
+            |url, _| match url.contains("a.example") {
+                true => Err(format!("{url} answered {status}")),
+                false => Err("No connection: timed out".into()),
+            },
+        );
+        for said in read(done.unwrap().snapshot) {
+            assert!(said.contains(&format!("answered {status}")), "{said}");
+            assert!(!said.contains("can't be reached"), "{said}");
+        }
+    }
+}
+
 /// A Nightly the lists offer is published under its full version only: its index is read there.
 #[test]
 fn a_listed_nightly_names_its_build_from_its_own_version() {
@@ -1064,20 +1346,6 @@ fn listed_tag(tag: &str, bytes: &[u8]) -> horizon_release_sign::dist::Tag {
 fn a_kept_index_needs_the_current_keys_before_it_names_a_download() {
     let fixture = Fixture::new();
     fixture.sdk(&[]).unwrap();
-    let prebuilt = fixture.scratch.path().join("prebuilt");
-    let fetch = |base: &Base| {
-        let sdk = index_in(&fixture.kept(), base, COMMIT)?;
-        slices_in(
-            &prebuilt,
-            &sdk,
-            base,
-            Route::Api,
-            TRIPLE,
-            Side::Client,
-            &|_| {},
-            &|| Ok(()),
-        )
-    };
     // Roles rotated since: their keys check what is kept as well as what is new.
     let rotated = vec![SigningKey::generate().unwrap().0.public()];
     let rotated = Base {
@@ -1085,15 +1353,18 @@ fn a_kept_index_needs_the_current_keys_before_it_names_a_download() {
         kept_keys: rotated,
         ..fixture.base()
     };
-    assert!(matches!(fetch(&rotated), Err(Refusal::Unsigned { .. })));
-    fetch(&fixture.base()).unwrap();
+    assert!(matches!(
+        fixture.fetch_client(&rotated),
+        Err(Refusal::Unsigned { .. })
+    ));
+    fixture.fetch_client(&fixture.base()).unwrap();
     // Offline with no roles: the kept index and stamped slices serve.
     fs::remove_dir_all(fixture.scratch.path().join("base")).unwrap();
     let nothing = Base {
         keys: Vec::new(),
         ..fixture.base()
     };
-    fetch(&nothing).unwrap();
+    fixture.fetch_client(&nothing).unwrap();
 }
 
 /// An SDK the list names is taken at the list's pin, with no keys needed; another copy is refused.
@@ -1257,20 +1528,6 @@ fn a_listed_version_whose_pinned_index_is_gone_is_refused() {
 fn a_listed_sdk_must_agree_with_the_lists_pins() {
     let fixture = Fixture::new();
     let sdk = fixture.sdk(&[]).unwrap();
-    let prebuilt = fixture.scratch.path().join("prebuilt");
-    let fetch = |base: &Base| {
-        let sdk = index_in(&fixture.kept(), base, COMMIT)?;
-        slices_in(
-            &prebuilt,
-            &sdk,
-            base,
-            Route::Api,
-            TRIPLE,
-            Side::Client,
-            &|_| {},
-            &|| Ok(()),
-        )
-    };
     let slice = sdk.index.asset(&runtime()).unwrap();
     let mut other = listed_tag(&tag(COMMIT), b"");
     other.files[0] = horizon_release_sign::dist::File {
@@ -1278,11 +1535,12 @@ fn a_listed_sdk_must_agree_with_the_lists_pins() {
         sha256: "0".repeat(64),
         size: slice.size,
     };
-    let refused = fetch(&Base {
-        listed: vec![other],
-        ..fixture.base()
-    })
-    .unwrap_err();
+    let refused = fixture
+        .fetch_client(&Base {
+            listed: vec![other],
+            ..fixture.base()
+        })
+        .unwrap_err();
     assert!(
         refused.to_string().contains("releases list pins"),
         "{refused}"
@@ -1296,8 +1554,8 @@ fn a_listed_sdk_must_agree_with_the_lists_pins() {
         ..fixture.base()
     };
     assert!(!index_in(&fixture.kept(), &base, COMMIT).unwrap().vouched);
-    assert!(fetch(&base).is_err());
-    let package = Package::at(&prebuilt.join(format!("{COMMIT}-{TRIPLE}")));
+    assert!(fixture.fetch_client(&base).is_err());
+    let package = Package::at(&fixture.prebuilt().join(format!("{COMMIT}-{TRIPLE}")));
     assert!(!stamp_path(&package.runtime).exists());
 }
 
@@ -1392,21 +1650,7 @@ fn a_kept_surface_must_be_the_one_the_index_lists() {
 fn unreadable_records_use_nothing_kept() {
     let fixture = Fixture::new();
     let sdk = fixture.sdk(&[]).unwrap();
-    let prebuilt = fixture.scratch.path().join("prebuilt");
-    let fetch = |base: &Base| {
-        let sdk = index_in(&fixture.kept(), base, COMMIT)?;
-        slices_in(
-            &prebuilt,
-            &sdk,
-            base,
-            Route::Api,
-            TRIPLE,
-            Side::Client,
-            &|_| {},
-            &|| Ok(()),
-        )
-    };
-    fetch(&fixture.base()).unwrap();
+    fixture.fetch_client(&fixture.base()).unwrap();
     drop(sdk);
     fs::remove_dir_all(fixture.scratch.path().join("base")).unwrap();
     let _held = super::super::Operation::with(Err("roles.json is damaged".into()));
@@ -1415,7 +1659,7 @@ fn unreadable_records_use_nothing_kept() {
         ..reader()
     };
     assert!(base.kept_keys.is_empty());
-    assert!(fetch(&base).is_err());
+    assert!(fixture.fetch_client(&base).is_err());
 }
 
 /// Stamped slices are used only while the current list and today's keys still vouch for them; with
@@ -1424,28 +1668,16 @@ fn unreadable_records_use_nothing_kept() {
 fn stamped_slices_follow_the_current_list() {
     let fixture = Fixture::new();
     let sdk = fixture.sdk(&[]).unwrap();
-    let prebuilt = fixture.scratch.path().join("prebuilt");
-    let fetch = |base: &Base| {
-        let sdk = index_in(&fixture.kept(), base, COMMIT)?;
-        slices_in(
-            &prebuilt,
-            &sdk,
-            base,
-            Route::Api,
-            TRIPLE,
-            Side::Client,
-            &|_| {},
-            &|| Ok(()),
-        )
-    };
-    fetch(&fixture.base()).unwrap();
+    fixture.fetch_client(&fixture.base()).unwrap();
     let current = |listed, keys: Vec<PublicKey>| Base {
         listed,
         kept_keys: keys.clone(),
         keys,
         ..fixture.base()
     };
-    assert!(fetch(&current(vec![], fixture.keys().to_vec())).is_ok());
+    assert!(fixture
+        .fetch_client(&current(vec![], fixture.keys().to_vec()))
+        .is_ok());
     let slice = sdk.index.asset(&runtime()).unwrap();
     let mut other = listed_tag(&tag(COMMIT), b"");
     other.files[0] = horizon_release_sign::dist::File {
@@ -1453,10 +1685,12 @@ fn stamped_slices_follow_the_current_list() {
         sha256: "0".repeat(64),
         size: slice.size,
     };
-    assert!(fetch(&current(vec![other], fixture.keys().to_vec())).is_err());
+    assert!(fixture
+        .fetch_client(&current(vec![other], fixture.keys().to_vec()))
+        .is_err());
     let rotated = vec![SigningKey::generate().unwrap().0.public()];
     assert!(matches!(
-        fetch(&current(vec![], rotated)),
+        fixture.fetch_client(&current(vec![], rotated)),
         Err(Refusal::Unsigned { .. })
     ));
     fs::remove_dir_all(fixture.scratch.path().join("base")).unwrap();
@@ -1465,7 +1699,7 @@ fn stamped_slices_follow_the_current_list() {
         kept_keys: Vec::new(),
         ..fixture.base()
     };
-    assert!(fetch(&none).is_err());
+    assert!(fixture.fetch_client(&none).is_err());
 }
 
 /// A cache miss downloads new bytes, so it needs a current list as any new download does: an index
@@ -1511,4 +1745,49 @@ fn a_cache_miss_needs_a_current_list() {
     fs::remove_dir_all(fixture.scratch.path().join("base")).unwrap();
     slices(&superseded).unwrap();
     assert_eq!(surfaced(&superseded).unwrap(), "a");
+}
+
+#[test]
+fn stamped_build_data_from_earlier_launcher_backfills_kept_archive() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use horizon_platform::mod_package::build_data;
+
+    let fixture = Fixture::new();
+    // USTAR + xz: the four build-data files with game::tick = "right".
+    let archive = STANDARD.decode("/Td6WFoAAATm1rRGAgAhARYAAAB0L+Wj4Cf/ANpdADMdSf+pYfsTCEx6/NS1x9gg3trWrAmozP+Z0oZ4SABlLQqtlZzW2IaerAbqzAVQJkrrBU6OULx9ySUtpCImUs6qvHZyvbh19TagvZwQHquc8VG9RzqTCVa5cpwuxZ2HZKYUOPXSTZR0JOETgilikKP8UMXqDN632vgBcqQx7XXDYFKdkJe8wAZ26IJ7qjwHIXZ674E65emTi/TBhVDr2Dqi0X9CWmZrC8+x13BcILeSW04KyFDTClmWlX4NmrgNvBm/3BK4FEOy+8uWuDtNqdi/bPALff9kwosAAAAAl+FtlJh38rYAAfYBgFAAAOKfG7yxxGf7AgAAAAAEWVo=").unwrap();
+
+    let sdk = fixture.sdk(&[(build_data::ARCHIVE, &archive)]).unwrap();
+    let folder = fixture.scratch.path().join("base").join(tag(COMMIT));
+    fs::write(folder.join(build_data::ARCHIVE), &archive).unwrap();
+
+    // First fetch unpacks, stamps, and keeps the verified archive.
+    let fps = game_fingerprints(&sdk, &fixture.base()).unwrap();
+    assert_eq!(
+        fps.get("game:fn:game::tick").map(String::as_str),
+        Some("right")
+    );
+    let kept = sdk.dir.join(build_data::ARCHIVE);
+    assert!(kept.is_file());
+
+    // Simulate a build-data slice stamped by an older launcher that did not retain the archive.
+    fs::remove_file(&kept).unwrap();
+    assert!(!kept.exists());
+
+    // A subsequent call backfills the kept archive even though the stamp already holds.
+    let fps = game_fingerprints(&sdk, &fixture.base()).unwrap();
+    assert_eq!(
+        fps.get("game:fn:game::tick").map(String::as_str),
+        Some("right")
+    );
+    assert_eq!(fs::read(&kept).unwrap(), archive);
+
+    // Offline without the archive, the already-stamped slice still succeeds.
+    fs::remove_file(&kept).unwrap();
+    fs::remove_dir_all(fixture.scratch.path().join("base")).unwrap();
+    let fps = game_fingerprints(&sdk, &fixture.base()).unwrap();
+    assert_eq!(
+        fps.get("game:fn:game::tick").map(String::as_str),
+        Some("right")
+    );
+    assert!(!kept.exists());
 }

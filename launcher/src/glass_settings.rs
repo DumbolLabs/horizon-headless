@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::glass_ui::{self as ui, white};
-use horizon_theme::glass::{ink, radius};
+use horizon_theme::glass::{fill, ink, radius};
 
 /// The index of Updates in [`SECTIONS`], for deep-linking straight to Settings → Updates.
 pub(super) const UPDATES_SECTION: usize = 3;
@@ -72,7 +72,7 @@ const INDEX: [&[&str]; 10] = [
         "Update mods automatically",
         "Memory",
     ],
-    &["Proxy"],
+    &["Proxy", "Custom Certificate"],
     &["Storage", "Disk space", "Cache"],
     &["Data collection", "Telemetry", "Crash reports"],
     &["No AI", "Agents", "MCP"],
@@ -160,8 +160,6 @@ fn tile(lead: AnyElement, title: String, note: String, action: AnyElement) -> Di
         .min_w(px(140.))
         .rounded(px(radius::LARGE))
         .bg(white(0.045))
-        .border_1()
-        .border_color(white(ui::edge::REST))
         .p(px(20.))
         .child(div().child(lead))
         .child(
@@ -313,7 +311,7 @@ impl Launcher {
                 .w_full()
                 .gap(px(8.))
                 .child(field)
-                .child(
+                .child(crate::pad_nav::viewport_scope(
                     crate::glass::plate(radius::PANEL)
                         .id("settings-nav-strip")
                         .flex_none()
@@ -324,7 +322,7 @@ impl Launcher {
                         .gap(px(4.))
                         .p(px(6.))
                         .children(items),
-                )
+                ))
                 .into_any_element()
         };
         let sections = if found {
@@ -344,29 +342,31 @@ impl Launcher {
                         .child(tr("Try another word, or clear the search.")),
                 )]
         };
-        let pane = div()
-            .id("settings-pane")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.settings_pane)
-            // A scroll redraws the pane from its layer without rendering the page again, so the
-            // list follows it here: on the next frame, once the offset has moved, and only when
-            // the section changed.
-            .on_scroll(cx.listener(|_, _: &gpui::ScrollEvent, window, cx| {
-                cx.on_next_frame(window, |this, _, cx| {
-                    if this.settings_section(SECTIONS.len()) != this.settings_marked {
-                        cx.notify();
-                    }
-                });
-            }))
-            .rounded(px(radius::PANEL))
-            .flex()
-            .flex_col()
-            .gap(px(16.))
-            .pb(px(8.))
-            .children(sections);
+        let pane = crate::pad_nav::viewport_scope(
+            div()
+                .id("settings-pane")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.settings_pane)
+                // A scroll redraws the pane from its layer without rendering the page again, so the
+                // list follows it here: on the next frame, once the offset has moved, and only when
+                // the section changed.
+                .on_scroll(cx.listener(|_, _: &gpui::ScrollEvent, window, cx| {
+                    cx.on_next_frame(window, |this, _, cx| {
+                        if this.settings_section(SECTIONS.len()) != this.settings_marked {
+                            cx.notify();
+                        }
+                    });
+                }))
+                .rounded(px(radius::PANEL))
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .pb(px(8.))
+                .children(sections),
+        );
         let content = if wide {
             div()
                 .flex()
@@ -420,11 +420,19 @@ impl Launcher {
 
     /// Settings as a dialog over the page the player was on (the glass look): the list and
     /// pane of [`Self::glass_settings`] on a plate, closed by its ✕, a press outside or Escape.
-    pub(super) fn settings_dialog(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// Settings over the dimmed page, `p` of the way in (0 to 1). `leaving`: it is easing out,
+    /// already closed, and takes no presses.
+    pub(super) fn settings_dialog(
+        &mut self,
+        p: f32,
+        leaving: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let t = self.theme;
         let body = self.settings_page(cx);
         let close = ui::icon_button(
             "settings-close",
+            tr("Close"),
             "cancel-01",
             36.,
             18.,
@@ -437,10 +445,15 @@ impl Launcher {
             this.go(this.behind);
             cx.notify();
         }));
+        // The dimming fades in and the card rises into place as Settings opens, and the other
+        // way as it closes.
+        let shown = p.clamp(0., 1.);
         let card = ui::dialog_plate(radius::MODAL)
             .id("settings-card")
             .occlude()
             .relative()
+            .top(px(motion::PAGE_RISE * 2. * (1. - p)))
+            .opacity(shown)
             .flex()
             .flex_col()
             .w_full()
@@ -481,7 +494,7 @@ impl Launcher {
                         .top_0()
                         .left_0()
                         .size_full()
-                        .opacity(0.62)
+                        .opacity(0.62 * shown)
                         .child(ui::scrim_backdrop()),
                 )
             })
@@ -492,6 +505,7 @@ impl Launcher {
                     .left_0()
                     .size_full()
                     .bg(ui::scrim().opacity(if ui::light() { 0.2 } else { 0.4 }))
+                    .opacity(shown)
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -501,6 +515,10 @@ impl Launcher {
                     ),
             )
             .child(card)
+            // Easing out, it is already closed: a cover takes the presses meant for it.
+            .when(leaving, |d| {
+                d.child(div().absolute().top_0().left_0().size_full().occlude())
+            })
     }
 
     /// The section the list marks, from where the pane's sections are now ([`spy`]). A section's
@@ -678,7 +696,9 @@ impl Launcher {
         let launcher = section(0)
             .child(self.language_row(cx))
             .child(self.while_playing_row(n, cx));
-        let network = section(5).child(self.proxy_row(n, cx));
+        let network = section(5)
+            .child(self.proxy_row(n, cx))
+            .child(self.cert_row(n + 1, cx));
         let game = section(4)
             .child(self.game_architecture_row(n, cx))
             .child(self.game_args_row(n + 1, cx))
@@ -811,14 +831,12 @@ pub(super) fn nav_item(
         .py(px(if sub.is_some() { 6. } else { 0. }))
         .px(px(if wide { 12. } else { 10. }))
         .rounded(px(radius::ROW))
-        .border_1()
         .cursor_pointer()
         .font_family(horizon_theme::glass::FONT)
         .text_size(px(14.))
         .active(|s| s.bg(white(0.1)));
     let d = if on {
         d.bg(ui::color(accent).opacity(0.16))
-            .border_color(ui::color(soft).opacity(0.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(white(ink::FULL))
             .child(
@@ -832,10 +850,9 @@ pub(super) fn nav_item(
                     .bg(ui::color(soft)),
             )
     } else {
-        d.border_color(gpui::transparent_black())
-            .text_color(white(0.7))
+        d.text_color(white(0.7))
             .hover(|s| s.text_color(white(ink::FULL)))
-            .child(ui::hover_edge(&id, radius::ROW, 0.06, true))
+            .child(ui::hover_edge(&id, radius::ROW, 0.06))
     };
     let d = d
         .child(
@@ -875,19 +892,17 @@ impl Launcher {
             .items_center()
             .gap(px(10.))
             .w_full()
-            .h(px(40.))
+            .h(px(ui::CONTROL_HEIGHT))
             .pl(px(12.))
             .pr(px(6.))
-            .overflow_hidden()
-            .rounded(px(radius::ROW))
-            .bg(white(if focused { 0.11 } else { 0.06 }))
-            .border_1()
-            .border_color(if focused {
-                ui::color(soft).opacity(0.7)
+            .cut_straight()
+            .rounded(px(radius::CONTROL))
+            .bg(white(if focused {
+                fill::FIELD_FOCUS
             } else {
-                white(ui::edge::REST)
-            })
-            .child(ui::back_edge(radius::ROW, 0., true))
+                fill::FIELD
+            }))
+            .child(ui::back_edge(radius::CONTROL, 0.))
             .cursor_text()
             .font_family(horizon_theme::glass::FONT)
             .text_size(px(14.))
@@ -912,6 +927,7 @@ impl Launcher {
                 d.child(
                     ui::icon_button(
                         "settings-search-clear",
+                        tr("Clear the search"),
                         "cancel-01",
                         26.,
                         14.,
@@ -946,6 +962,12 @@ impl Launcher {
                 cx.stop_propagation();
                 cx.notify();
             }));
+        let field = crate::a11y::text_input(
+            "settings-search",
+            field,
+            tr("Search settings"),
+            self.settings_query.text().to_string(),
+        );
         line_edit::mouse(field, cx, |this| &mut this.settings_query)
     }
 }

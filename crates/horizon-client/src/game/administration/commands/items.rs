@@ -182,9 +182,7 @@ impl Game<'_> {
                     {
                         add(Slot::Block(*p, i));
                     }
-                    if (9..36).contains(&i)
-                        && matches_name(name, &format!("inventory.{}", i - 9))
-                    {
+                    if (9..36).contains(&i) && matches_name(name, &format!("inventory.{}", i - 9)) {
                         add(Slot::Block(*p, i));
                     }
                 }
@@ -332,11 +330,8 @@ impl Game<'_> {
                 .flat_map(|s| self.inline_slots(owner, s))
                 .collect();
         }
-        match source["type"]
-            .as_str()
-            .unwrap_or_default()
-            .trim_start_matches("minecraft:")
-        {
+        let kind = slot_sources::kind(source["type"].as_str().unwrap_or_default());
+        match kind.as_str() {
             "group" => source["terms"].as_array().map_or_else(Vec::new, |terms| {
                 terms
                     .iter()
@@ -425,11 +420,8 @@ impl Game<'_> {
             }
             return;
         }
-        match source["type"]
-            .as_str()
-            .unwrap_or_default()
-            .trim_start_matches("minecraft:")
-        {
+        let kind = slot_sources::kind(source["type"].as_str().unwrap_or_default());
+        match kind.as_str() {
             "group" => {
                 if let Some(terms) = source["terms"].as_array() {
                     for term in terms {
@@ -530,8 +522,7 @@ impl Game<'_> {
                 .filter(|s| &*s.item != "minecraft:air" && s.count > 0),
             Slot::Dragon(id, i) => self
                 .dragon
-                .as_ref()
-                .filter(|d| d.id == *id)?
+                .get(*id)?
                 .equipment
                 .get(*i)
                 .cloned(),
@@ -540,7 +531,9 @@ impl Game<'_> {
                 .edit_cart_slots(*id, |slots| slots.get(*i).cloned().flatten())
                 .flatten(),
             Slot::Block(p, i) => {
-                if *i == 0 && let Some(tag) = self.pot_tag(*p) {
+                if *i == 0
+                    && let Some(tag) = self.pot_tag(*p)
+                {
                     let had_loot = self
                         .pot_data(*p)
                         .is_some_and(|t| t.get("LootTable").is_some());
@@ -560,14 +553,11 @@ impl Game<'_> {
         let Slot::Block(p, i) = s else {
             return true;
         };
-        let air = ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: "minecraft:air".into(),
-            count: 0,
-            damage: 0,
-            extra: None,
+        let stack = match stack {
+            Some(stack) => stack,
+            None => &ItemStack::new("minecraft:air", 0),
         };
-        self.block_can_place(*p, *i, stack.unwrap_or(&air))
+        self.block_can_place(*p, *i, stack)
     }
     pub(super) fn block_container_size(&self, p: [i32; 3]) -> Option<usize> {
         // A decorated pot is a one-slot ContainerSingleItem kept in its
@@ -1018,8 +1008,7 @@ impl Game<'_> {
             }
             Slot::Dragon(id, i) => self
                 .dragon
-                .as_mut()
-                .filter(|d| d.id == *id)
+                .get_mut(*id)
                 .is_some_and(|d| d.equipment.set(*i, stack)),
             Slot::Item(id) => match self.dropped.iter_mut().find(|e| e.id == *id) {
                 Some(entity) => {
@@ -1143,6 +1132,43 @@ impl Game<'_> {
                 "arguments.item.malformed",
                 &[&"Item cannot be both damageable and stackable"],
             ));
+        }
+        // validateStrict: a broken stack (its clamped damage reaching the
+        // effective maximum) is malformed. `isDamageableItem` also needs the
+        // damage and max_damage components and no unbreakable.
+        let max_damage = horizon_world::datafix::dynamic::as_int(
+            components.get(&"minecraft:max_damage".to_owned()),
+            0,
+        );
+        let unbreakable = components
+            .get(&"minecraft:unbreakable".to_owned())
+            .is_some()
+            || stack
+                .data()
+                .is_some_and(|data| data.other("minecraft:unbreakable").is_some());
+        if max_damage > 0
+            && !unbreakable
+            && components.get(&"minecraft:damage".to_owned()).is_some()
+        {
+            let clamped = stack.damage.min(max_damage as u32);
+            if clamped >= max_damage as u32 {
+                return Err(err(
+                    "arguments.item.malformed",
+                    &[&format!(
+                        "Item stack damage {clamped} was equal to or greater than maximum: {max_damage}"
+                    )],
+                ));
+            }
+        }
+
+        // ItemStack.validateComponents' contained-stack rules, after the
+        // damageable rule: an over-size child in the container, the bundle
+        // contents (or an overflowing bundle weight), or the charged
+        // projectiles is malformed with that rule's message.
+        if let Some(message) =
+            horizon_client::item_data::strict_contained_violation(&stack, self.items())
+        {
+            return Err(err("arguments.item.malformed", &[&message]));
         }
         Ok(stack)
     }
@@ -1599,14 +1625,16 @@ impl Game<'_> {
                     );
                     continue;
                 }
-                if !self.select_slot(candidate, &mut selected, true) {
+                // 26.4 `modifyItems`: a TrackingSlotSelector over the slot
+                // source's collection visits empty slots too, and
+                // CountingModifier counts every successful set.
+                if !self.select_slot(candidate, &mut selected, false) {
                     continue;
                 }
                 let slot = &candidate.slot;
-                // SlotSelector.NON_EMPTY_SLOTS
-                let Some(current) = self.slot_get(slot) else {
-                    continue;
-                };
+                let current = self
+                    .slot_get(slot)
+                    .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
                 let new = self.apply_item_modifier(
                     modifier,
                     Some(current.clone()),
@@ -2131,10 +2159,7 @@ mod ender_mint_tests {
         fn alerts(&self, _: &mut Vec<Alert>) {}
         fn flush(&self, _: Flush) {}
         fn minted(&self, m: &Minted) {
-            self.0
-                .lock()
-                .unwrap()
-                .push((m.item.to_string(), m.count));
+            self.0.lock().unwrap().push((m.item.to_string(), m.count));
         }
     }
 
@@ -2148,11 +2173,7 @@ mod ender_mint_tests {
         with_guests(|game| {
             let mints = Arc::new(Mutex::new(Vec::new()));
             let sink: Arc<Mints> = Arc::new(Mints(mints.clone()));
-            game.lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .set_provenance(Some(sink));
+            game.lan.as_mut().unwrap().hub.set_provenance(Some(sink));
             game.ender_items = vec![None; 27];
             assert!(game.slot_set_minted_by_command(
                 &Slot::Ender(0),

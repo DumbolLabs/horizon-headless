@@ -10,7 +10,6 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.material.FlowingFluid;
 /** Original transport for native contained fluid state and height queries. */
 public final class VanillaFluidOracle {
     private static final class Stop extends RuntimeException {}
@@ -20,15 +19,15 @@ public final class VanillaFluidOracle {
         Path dir=Path.of(args[1]);
         try(var out=new PrintWriter(Files.newBufferedWriter(dir.resolve(args[0]+".txt")));var inputs=Files.lines(dir.resolve("inputs.txt"))) {
             for(var first:BuiltInRegistries.FLUID)for(var second:BuiltInRegistries.FLUID)
-                out.println("family "+BuiltInRegistries.FLUID.getKey(first)+" "+BuiltInRegistries.FLUID.getKey(second)+" "+first.isSame(second));
+                out.println("family "+BuiltInRegistries.FLUID.getKey(first)+" "+BuiltInRegistries.FLUID.getKey(second)+" "+(first==second));
             for(var block:Block.BLOCK_STATE_REGISTRY) {
-                var state=block.getFluidState();boolean falling=state.hasProperty(FlowingFluid.FALLING)&&state.getValue(FlowingFluid.FALLING);
+                var state=block.getFluidState();boolean falling=state.isFalling();
                 out.println("state "+Block.getId(block)+" "+BuiltInRegistries.FLUID.getKey(state.getType())+" "+state.getAmount()+" "+falling+" "+state.isFull()+" "+state.isSource()+" "+Integer.toUnsignedString(Float.floatToRawIntBits(state.getOwnHeight()))+" "+Block.getId(state.createLegacyBlock()));
             }
             for(var line:Files.readAllLines(dir.resolve("codec-inputs.txt"))) {
                 var decoded=FluidState.CODEC.parse(JsonOps.INSTANCE,JsonParser.parseString(line)).result();
                 if(decoded.isEmpty()){out.println("codec error");continue;}
-                var state=decoded.get();boolean falling=state.hasProperty(FlowingFluid.FALLING)&&state.getValue(FlowingFluid.FALLING);
+                var state=decoded.get();boolean falling=state.isFalling();
                 out.println("codec "+BuiltInRegistries.FLUID.getKey(state.getType())+" "+state.getAmount()+" "+falling+" "+state.isSource()+" "+Block.getId(state.createLegacyBlock()));
                 var raw=FluidState.CODEC.encodeStart(JsonOps.INSTANCE,state).getOrThrow().getAsJsonObject();
                 var canonical=new JsonObject();canonical.add("id",raw.get("id"));
@@ -43,7 +42,10 @@ public final class VanillaFluidOracle {
                     if(!fluid&&!method.getName().equals("getBlockState"))throw new AssertionError(method);
                     out.println((fluid?"fluid ":"block ")+p.getX()+" "+p.getY()+" "+p.getZ());
                     if(calls[0]++==fail)throw new Stop();
-                    return fluid?above:(f.get("sturdy").getAsBoolean()?Blocks.STONE:Blocks.AIR).defaultBlockState();
+                    // An `above_block` case supplies the real block above (e.g. a
+                    // bottom slab, whose sturdy DOWN face `getHeightForCamera`
+                    // reads) instead of the stone/air stand-in for `sturdy`.
+                    return fluid?above:(f.has("above_block")?Block.stateById(f.get("above_block").getAsInt()):f.get("sturdy").getAsBoolean()?Blocks.STONE.defaultBlockState():Blocks.AIR.defaultBlockState());
                 });
                 var xyz=f.getAsJsonArray("position");var p=new BlockPos(xyz.get(0).getAsInt(),xyz.get(1).getAsInt(),xyz.get(2).getAsInt());
                 for(boolean camera:new boolean[]{false,true}) {

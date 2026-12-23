@@ -35,8 +35,6 @@ impl Game<'_> {
     /// (`BuildCreativeModeTabContentsEvent`) before the build takes them.
     pub(in crate::game) fn refresh_creative_tabs(&mut self) {
         let permissions = self.creative_catalog_permissions();
-        let enchantments = Arc::clone(self.item_enchantments());
-        self.creative_screen.set_enchantments(enchantments);
         self.update_creative_catalog(permissions, true);
     }
 
@@ -52,10 +50,77 @@ impl Game<'_> {
         self.update_creative_catalog(self.creative_catalog_permissions(), false);
     }
 
+    fn sync_creative_live_holders(&mut self) {
+        let enchantments = Arc::clone(self.item_enchantments());
+        self.creative_screen.set_enchantments(enchantments);
+
+        let paintings = self.painting_variants();
+        let is_placeable = |id: &str| paintings.placeable.iter().any(|p| p.as_ref() == id);
+        if !self
+            .creative_screen
+            .matches_painting_holders(paintings.all.iter().map(|v| {
+                (
+                    v.id.as_ref(),
+                    v.width,
+                    v.height,
+                    is_placeable(v.id.as_ref()),
+                    v.title.as_ref(),
+                    v.author.as_ref(),
+                )
+            }))
+        {
+            let holders = paintings
+                .all
+                .iter()
+                .map(|v| horizon_client::creative::PaintingHolder {
+                    id: Arc::clone(&v.id),
+                    width: v.width,
+                    height: v.height,
+                    placeable: is_placeable(v.id.as_ref()),
+                    title: v.title.clone(),
+                    author: v.author.clone(),
+                })
+                .collect();
+            self.creative_screen.set_painting_holders(Some(holders));
+        }
+
+        // A missing `#goat_horns` tag holds no horns.
+        let items = self.items();
+        let horns = items
+            .instrument_tag_order
+            .get("minecraft:goat_horns")
+            .map_or(&[][..], Vec::as_slice);
+        if !self
+            .creative_screen
+            .matches_instrument_holders(horns.iter().map(|id| {
+                (
+                    id.as_str(),
+                    items
+                        .instruments
+                        .get(id)
+                        .and_then(|i| i.description.as_ref()),
+                )
+            }))
+        {
+            let holders = horns
+                .iter()
+                .map(|id| horizon_client::creative::InstrumentHolder {
+                    id: id.clone(),
+                    description: items
+                        .instruments
+                        .get(id)
+                        .and_then(|i| i.description.clone()),
+                })
+                .collect();
+            self.creative_screen.set_instrument_holders(Some(holders));
+        }
+    }
+
     fn update_creative_catalog(&mut self, permissions: bool, legacy: bool) {
         if self.res.rest.get().is_none() || !self.creative_screen.available() {
             return;
         }
+        self.sync_creative_live_holders();
         let features = self
             .remote
             .as_ref()
@@ -310,6 +375,31 @@ impl Game<'_> {
                 t.column + 1
             )
         };
+        if horizon_client::widgets::narrating() {
+            // The creative tabs, narrated by name and place, as the recipe
+            // book's are (26.4).
+            let total = tabs.len().to_string();
+            for (i, t) in tabs.iter().enumerate() {
+                if !self.creative_screen.on_page(t) {
+                    continue;
+                }
+                let (tx, ty) = Creative::tab_position(t);
+                let title = self.creative_tab_title(t);
+                let index = (i + 1).to_string();
+                let pos = horizon_client::screen_narrator::translate(
+                    "narrator.position.tab",
+                    &[&index, &total],
+                );
+                horizon_client::widgets::narratable(|| {
+                    horizon_client::widgets::Narratable::button(
+                        title.clone(),
+                        [ox + tx, oy + ty, 26.0, 32.0],
+                        true,
+                    )
+                    .hint(pos.clone())
+                });
+            }
+        }
         self.render_transparent_background("creative", batch);
         // Unselected tabs behind the panel, then the panel, then the selected tab.
         for (i, t) in tabs.iter().enumerate() {
@@ -409,6 +499,11 @@ impl Game<'_> {
             );
             let trash = Self::creative_trash_hovered(batch, cursor);
             let (tx, ty) = Creative::TRASH_POSITION;
+            // Destroy Item is no slot of the menu, and is clicked like one.
+            horizon_client::widgets::target_as(
+                [ox + tx, oy + ty, 16.0, 16.0],
+                horizon_client::widgets::Kind::Slot,
+            );
             if trash {
                 self.draw_slot_highlight(batch, false, ox + tx, oy + ty);
             }
@@ -421,6 +516,10 @@ impl Game<'_> {
         } else {
             let window = self.creative_screen.display_window(&self.pack.names);
             for (slot, (dx, dy)) in Creative::display_slots() {
+                horizon_client::widgets::target_as(
+                    [ox + dx, oy + dy, 16.0, 16.0],
+                    horizon_client::widgets::Kind::Slot,
+                );
                 let Some(stack) = window.stack(slot) else {
                     continue;
                 };
@@ -430,6 +529,21 @@ impl Game<'_> {
                     self.draw_slot_highlight(batch, false, x, y);
                 }
                 self.draw_item(batch, stack, x, y);
+                if horizon_client::widgets::narrating() {
+                    // The item, with its column and row in the grid (26.4).
+                    let name = self.stack_hover_name(stack);
+                    let cell = slot - Creative::DISPLAY;
+                    let column = (cell % 9 + 1).to_string();
+                    let row = (cell / 9 + 1).to_string();
+                    let pos = horizon_client::screen_narrator::translate(
+                        "narration.recipe.grid_position",
+                        &[&column, &row],
+                    );
+                    horizon_client::widgets::narratable(|| {
+                        horizon_client::widgets::Narratable::text(name.clone(), [x, y, 16.0, 16.0])
+                            .hint(pos.clone())
+                    });
+                }
                 if over {
                     self.draw_slot_highlight(batch, true, x, y);
                     hovered = Some((stack.clone(), true));
@@ -438,6 +552,10 @@ impl Game<'_> {
             let drag = self.drag_view();
             for c in 0..9 {
                 let (x, y) = (ox + 9.0 + c as f32 * 18.0, oy + 112.0);
+                horizon_client::widgets::target_as(
+                    [x, y, 16.0, 16.0],
+                    horizon_client::widgets::Kind::Slot,
+                );
                 let over = hovered_slot == Some(c);
                 if over {
                     self.draw_slot_highlight(batch, false, x, y);

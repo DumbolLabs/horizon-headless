@@ -42,7 +42,6 @@ fn catch_loot_table<'a>(
 
 /// `FishingHook.retrieve`: the table's named random sequence, or the level
 /// random when a datapack table does not name one.
-#[allow(clippy::too_many_arguments)]
 fn fishing_loot(
     loot: &horizon_world::loot::LootData,
     table: &str,
@@ -88,6 +87,9 @@ pub(super) struct Hook {
     pub(super) previous: Vec3,
     velocity: Vec3,
     state: State,
+    /// `Projectile.leftOwner`: set once the bobber has cleared the angler's
+    /// vehicle tree, which it may hit from then on.
+    left_owner: bool,
     last_deflected_by: Option<u32>,
     needs_sync: bool,
     tick_count: i32,
@@ -231,13 +233,16 @@ fn pull_hooked(velocity: Vec3, hook: Vec3, owner: Vec3) -> Vec3 {
     )
 }
 /// Minecarts a hook can catch. `AbstractMinecart.isPickable` is true while the
-/// cart exists, and `Projectile.canHitEntity` skips the vehicle the owner rides.
+/// cart exists, and `Projectile.canHitEntity` skips anything sharing the
+/// owner's root vehicle (`Entity.isPassengerOfSameVehicle`), which the
+/// caller supplies as `shares_root` so a cart slot-linked under the owner's
+/// vehicle is skipped too.
 fn minecart_hook_targets<'a>(
     carts: impl Iterator<Item = &'a super::minecarts::Minecart> + 'a,
-    own_vehicle: Option<u32>,
+    shares_root: impl Fn((u32, Option<u32>)) -> bool + 'a,
 ) -> impl Iterator<Item = (u32, Aabb)> + 'a {
     carts
-        .filter(move |c| Some(c.id) != own_vehicle)
+        .filter(move |c| !shares_root((c.id, None)))
         .map(|c| (c.id, c.bounds()))
 }
 horizon_mod_runtime::impl_attachment_lifetime!(Hook);
@@ -315,6 +320,7 @@ impl Hook {
             previous: start,
             velocity: v,
             state: State::Flying,
+            left_owner: false,
             last_deflected_by: None,
             needs_sync: false,
             tick_count: 0,
@@ -407,6 +413,44 @@ fn rebound(velocity: Vec3, hit: Vec3, at: Vec3) -> Vec3 {
     velocity.normalize().scale(hit.distance_squared(at))
 }
 impl Game<'_> {
+    /// `Entity.saveWithoutId` of the bobber `h`: `FishingHook.addAdditionalSaveData`
+    /// adds nothing, so its compound is the common entity fields alone. The
+    /// rotation and fall distance it isn't tracked with here are left out.
+    fn hook_nbt(&self, h: &Hook) -> horizon_core::nbt::Tag {
+        use horizon_core::nbt::Tag;
+        let raw = self.persist.raw.get(&h.id);
+        let mut tag = horizon_client::entity_nbt::entity_base_tag(
+            "minecraft:fishing_bobber",
+            h.position,
+            h.velocity,
+            [0.0; 2],
+            h.uuid,
+            raw,
+        );
+        if let Tag::Compound(map) = &mut tag {
+            map.remove(&"Rotation".into());
+            map.remove(&"fall_distance".into());
+            // `(short) remainingFireTicks`: the cast wraps, as for the other projectiles.
+            map.insert("Fire".into(), Tag::Short(h.base.fire_ticks as i16));
+            map.insert("OnGround".into(), Tag::Byte(i8::from(h.on_ground)));
+            map.insert(
+                "Invulnerable".into(),
+                Tag::Byte(i8::from(h.base.invulnerable)),
+            );
+            for (key, flag) in [
+                ("Silent", h.base.silent),
+                ("Glowing", h.base.glowing),
+                ("NoGravity", h.base.no_gravity),
+            ] {
+                if flag {
+                    map.insert(key.into(), Tag::Byte(1));
+                } else {
+                    map.remove(&key.into());
+                }
+            }
+        }
+        tag
+    }
     /// Run real `catchingFish` states for the vanilla differential harness.
     pub(super) fn fishing_tick_reference(&mut self) -> Vec<serde_json::Value> {
         self.world.weather.raining = false;
@@ -435,13 +479,7 @@ impl Game<'_> {
     }
     /// Exercise the actual rod-use path with a table without a named sequence.
     pub(super) fn fishing_fallback_reference(&mut self) -> Vec<serde_json::Value> {
-        let rod = ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: Arc::from("minecraft:fishing_rod"),
-            count: 1,
-            damage: 0,
-            extra: None,
-        };
+        let rod = ItemStack::new("minecraft:fishing_rod", 1);
         let mut rows = Vec::new();
         for seed in [0_i64, 1, 42, 123456789, -1] {
             let position = self.player.as_ref().expect("harness player").position;
@@ -500,13 +538,9 @@ impl Game<'_> {
         let x = f64::from(block[0]) + 0.5;
         let z = f64::from(block[2]) + 0.5;
         self.player.as_mut().unwrap().position = Vec3::new(x, 300.0, z - 2.0);
-        let old_offhand = self.offhand.replace(ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: Arc::from("minecraft:fishing_rod"),
-            count: 1,
-            damage: 0,
-            extra: None,
-        });
+        let old_offhand = self
+            .offhand
+            .replace(ItemStack::new("minecraft:fishing_rod", 1));
         let old_hook = self.hook.extract();
         self.world.weather.raining = false;
         let mut rows = Vec::new();
@@ -659,7 +693,22 @@ impl Game<'_> {
         self.swing_arm();
         true
     }
-    /// The boat the hook's owner rides (`Entity.isPassengerOfSameVehicle`).
+    /// The hook's owner and the vehicle it rides, for
+    /// `Projectile.canHitEntity`'s root-vehicle comparison
+    /// (`Entity.isPassengerOfSameVehicle`): the acting guest when a guest's
+    /// hook is flying, else this player.
+    fn hook_owner(&self) -> (u32, Option<u32>) {
+        let id = match self.lan_acting {
+            None => self.own_entity_id() as u32,
+            Some(conn) => self
+                .lan
+                .as_ref()
+                .and_then(|h| h.hub.guests.iter().find(|g| g.conn == conn))
+                .map_or(0, |g| g.entity_id as u32),
+        };
+        (id, self.own_vehicle())
+    }
+    /// The vehicle the hook's owner rides directly.
     fn own_vehicle(&self) -> Option<u32> {
         match self.lan_acting {
             None => self.riding,
@@ -671,6 +720,107 @@ impl Game<'_> {
                     .and_then(|g| g.vehicle)
             }),
         }
+    }
+    /// The vehicle `id` rides directly, from every place a hook target or an
+    /// intermediate vehicle can keep it: a mob's mount (resident or retained
+    /// off-level), an armor stand's vehicle, a player's ride, or the saved
+    /// passenger slots linking a boat, minecart or primed TNT under its
+    /// vehicle (`link_loaded_passenger`).
+    fn hook_direct_vehicle(&self, id: u32) -> Option<u32> {
+        if let Some(vehicle) = self.mob_object(id).and_then(|m| m.extra.mount) {
+            return Some(vehicle);
+        }
+        if let Some(vehicle) = self
+            .resident_entities
+            .general
+            .rows
+            .iter()
+            .find(|r| r.id == id)
+            .and_then(|r| r.mount)
+        {
+            return Some(vehicle);
+        }
+        if let Some(vehicle) = self
+            .armor_stands
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.vehicle)
+        {
+            return Some(vehicle);
+        }
+        if let Some(host) = self.lan.as_ref()
+            && let Some(vehicle) = host
+                .hub
+                .guests
+                .iter()
+                .find(|g| g.entity_id as u32 == id)
+                .and_then(|g| g.vehicle)
+        {
+            return Some(vehicle);
+        }
+        if id != 0
+            && u32::try_from(self.own_entity_id()).ok() == Some(id)
+            && let Some(vehicle) = self.riding
+        {
+            return Some(vehicle);
+        }
+        self.slot_passenger_vehicle(id)
+    }
+    /// `Entity.getRootVehicle` of the entity `own_id` riding `vehicle`, over
+    /// every list above: the bottom of its stack (itself when it rides
+    /// nothing), following non-mob intermediates instead of stopping at
+    /// them. The bound only guards a broken loop: an acyclic stack is at
+    /// most as deep as the entities and vehicles there are.
+    fn hook_root_vehicle(&self, own_id: u32, vehicle: Option<u32>) -> u32 {
+        let bound = self.mobs.len()
+            + self.armor_stands.len()
+            + self.boats.len()
+            + self.carts.len()
+            + self.tnts.len()
+            + self.creatures.hook_targets.len()
+            + self.persist.off_level.len()
+            + self.persist.passenger_slots.len()
+            + 2;
+        let (mut root, mut next) = (own_id, vehicle.or_else(|| self.hook_direct_vehicle(own_id)));
+        for _ in 0..=bound {
+            let Some(v) = next else { break };
+            root = v;
+            next = self.hook_direct_vehicle(v);
+        }
+        root
+    }
+    /// Whether `reach` touches the angler or a pickable entity `in_tree`
+    /// (`ItemEntity` is not pickable).
+    fn hook_tree_near(&self, reach: Aabb, in_tree: &impl Fn((u32, Option<u32>)) -> bool) -> bool {
+        let acting = self.lan_acting;
+        self.player_view()
+            .is_some_and(|p| p.bounds.intersects(reach))
+            || self.mobs.iter().any(|m| {
+                m.alive() && m.bounds().intersects(reach) && in_tree((m.id, m.extra.mount))
+            })
+            || self
+                .creatures
+                .hook_targets
+                .iter()
+                .any(|t| t.conn != acting && t.bounds.intersects(reach) && in_tree((t.id, None)))
+            || self.armor_stands.iter().any(|a| {
+                a.health > 0.0
+                    && !a.marker
+                    && a.bounds().intersects(reach)
+                    && in_tree((a.id, a.vehicle))
+            })
+            || self
+                .boats
+                .iter()
+                .any(|b| b.bounds().intersects(reach) && in_tree((b.id, None)))
+            || self
+                .carts
+                .iter()
+                .any(|c| c.bounds().intersects(reach) && in_tree((c.id, None)))
+            || self
+                .tnts
+                .iter()
+                .any(|t| t.id != 0 && t.bounds().intersects(reach) && in_tree((t.id, None)))
     }
     /// `FishingHook.retrieve`: the rod damage it costs.
     fn retrieve_hook(&mut self, rod: &ItemStack) -> u32 {
@@ -1153,40 +1303,77 @@ impl Game<'_> {
                 let entity_end = border.map_or(block_end, |b| b.at);
                 let block_hit = block_hit.filter(|_| border.is_none());
                 let owner = self.lan_acting;
-                let own_vehicle = self.own_vehicle();
+                let hook_owner = self.hook_owner();
+                // `Projectile.canHitEntity`: nothing sharing the owner's
+                // root vehicle is hit — not the vehicle itself, nor a fellow
+                // passenger on it, nor the owner. A target's own vehicle is
+                // its direct one where it has one (a stand's, a guest's), and
+                // the root walk follows non-mob intermediates (a stand, a
+                // slot-linked boat/cart/TNT) instead of stopping at them.
+                let owner_root = self.hook_root_vehicle(hook_owner.0, hook_owner.1);
+                let in_tree = |target: (u32, Option<u32>)| {
+                    self.hook_root_vehicle(target.0, target.1) == owner_root
+                };
+                // `Projectile.checkLeftOwner`, before the move: the rule above
+                // holds only until the bobber's box, grown by its motion and by
+                // 1, touches nothing pickable in the angler's vehicle tree.
+                if !h.left_owner {
+                    let reach = h
+                        .bounds()
+                        .expand_towards(h.velocity)
+                        .inflate(Vec3::new(1.0, 1.0, 1.0));
+                    h.left_owner = !self.hook_tree_near(reach, &in_tree);
+                }
+                let left_owner = h.left_owner;
+                let shares_root = |target: (u32, Option<u32>)| !left_owner && in_tree(target);
+                let guest_vehicle = |conn: Option<u32>| {
+                    conn.and_then(|c| {
+                        self.lan
+                            .as_ref()
+                            .and_then(|h| h.hub.guests.iter().find(|g| g.conn == c))
+                            .and_then(|g| g.vehicle)
+                    })
+                };
                 let hit = first_entity_hit(
                     h.position,
                     entity_end,
                     entity_hit_margin(h.tick_count),
                     self.mobs
                         .iter()
-                        .filter(|m| m.alive() && Some(m.id) != own_vehicle)
+                        .filter(|m| m.alive() && !shares_root((m.id, m.extra.mount)))
                         .map(|m| (m.id, m.bounds()))
                         .chain(
                             self.creatures
                                 .hook_targets
                                 .iter()
-                                .filter(|t| t.conn != owner)
+                                .filter(|t| {
+                                    t.conn != owner && !shares_root((t.id, guest_vehicle(t.conn)))
+                                })
                                 .map(|t| (t.id, t.bounds)),
                         )
                         .chain(
                             self.armor_stands
                                 .iter()
-                                .filter(|a| a.health > 0.0 && !a.marker)
+                                .filter(|a| {
+                                    a.health > 0.0 && !a.marker && !shares_root((a.id, a.vehicle))
+                                })
                                 .map(|a| (a.id, a.bounds())),
                         )
                         .chain(
                             self.boats
                                 .iter()
-                                .filter(|b| Some(b.id) != own_vehicle)
+                                .filter(|b| !shares_root((b.id, None)))
                                 .map(|b| (b.id, b.bounds())),
                         )
-                        .chain(minecart_hook_targets(self.carts.iter(), own_vehicle))
+                        .chain(minecart_hook_targets(self.carts.iter(), &shares_root))
+                        // `FishingHook.canHitEntity` exempts a live ItemEntity
+                        // from the root-vehicle rule: a dropped item is hooked
+                        // even where it shares the owner's root vehicle.
                         .chain(self.dropped.iter().map(|i| (i.id, i.bounds())))
                         .chain(
                             self.tnts
                                 .iter()
-                                .filter(|t| t.id != 0)
+                                .filter(|t| t.id != 0 && !shares_root((t.id, None)))
                                 .map(|t| (t.id, t.bounds())),
                         ),
                 );
@@ -1251,7 +1438,13 @@ impl Game<'_> {
                     {
                         log::error!("fishing block impact: {error}");
                     }
-                    self.target_block_hit(&projectile, pos, hit.location, face);
+                    self.target_block_hit(
+                        &projectile,
+                        |g| Some(g.hook_nbt(&h)),
+                        pos,
+                        hit.location,
+                        face,
+                    );
                     // Projectile.onHit on a block: PROJECTILE_LAND.
                     self.projectile_landed_event(
                         h.id,
@@ -1518,6 +1711,24 @@ impl Game<'_> {
                 };
                 p
             };
+            if !self.mod_entity_pre(camera, out, || {
+                let (id, previous, position) = match hook {
+                    Some(h) => (h.id, h.previous, h.position),
+                    None => self.hook.as_ref().map_or((0, Vec3::ZERO, Vec3::ZERO), |h| {
+                        (h.id, h.previous, h.position)
+                    }),
+                };
+                super::native_thing_draw::Thing::new(
+                    id,
+                    "minecraft:fishing_bobber",
+                    alpha as f32,
+                    super::entity_culling::at(previous),
+                    super::entity_culling::at(position),
+                )
+                .in_run()
+            }) {
+                return;
+            }
             let uv = [[r.u0, r.v1], [r.u1, r.v1], [r.u1, r.v0], [r.u0, r.v0]];
             let light =
                 self.world
@@ -1549,6 +1760,11 @@ impl Game<'_> {
     pub(super) fn fishing_line(&self, alpha: f64, size: [u32; 2]) -> Vec<Line> {
         let own = self
             .hook_position(alpha)
+            .filter(|_| {
+                self.hook
+                    .as_ref()
+                    .is_some_and(|h| !self.render_canceled(h.id))
+            })
             .zip(self.rod_hand_position(alpha, size));
         let width = horizon_client::gfx::outline_width(size[0]);
         let mut lines = Vec::new();
@@ -2043,6 +2259,7 @@ impl Hook {
             previous: at,
             velocity: Vec3::ZERO,
             state: State::Flying,
+            left_owner: false,
             last_deflected_by: None,
             needs_sync: false,
             tick_count: 0,
@@ -2486,7 +2703,9 @@ impl Game<'_> {
                 a.z + (b.z - a.z) * alpha,
             )
         };
-        self.remote_hooks.iter().filter_map(move |h| {
+        let hooks = self.remote_hooks.iter();
+        let hooks = hooks.filter(|h| !self.render_canceled(h.id));
+        hooks.filter_map(move |h| {
             let owner = self.mobs.iter().find(|m| m.id == h.owner)?;
             let feet = lerp(owner.previous, owner.position);
             let body = mod_api::client::camera::lerp(
@@ -2914,7 +3133,9 @@ mod tests {
         use super::super::minecarts::{CartKind, Minecart};
         let cart = Minecart::new(7, CartKind::Rideable, Vec3::new(0.6, 0.0, 0.0));
         let ridden = Minecart::new(3, CartKind::Chest, Vec3::new(0.2, 0.0, 0.0));
-        let boxes = super::minecart_hook_targets([&cart, &ridden].into_iter(), Some(3));
+        let boxes = super::minecart_hook_targets([&cart, &ridden].into_iter(), |target| {
+            super::super::spear::shares_root_vehicle(&[], (1, Some(3)), target)
+        });
         assert_eq!(
             first_entity_hit(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), 0.0, boxes).map(|(id, _)| id),
             Some(7)
@@ -3037,3 +3258,7 @@ mod fishing_catch_tests;
 #[cfg(test)]
 #[path = "fishing_tests/remote_pull_tests.rs"]
 mod remote_pull_tests;
+
+#[cfg(test)]
+#[path = "fishing_tests/root_vehicle_tests.rs"]
+mod root_vehicle_tests;

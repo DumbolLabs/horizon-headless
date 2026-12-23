@@ -31,6 +31,8 @@ pub(super) const JUKEBOX_SONG: &str = "minecraft:jukebox_song";
 /// before 1.20.5, which have no known packs).
 fn releases(version: ServerVersion) -> &'static [&'static str] {
     match version {
+        ServerVersion::V26_4 => &["26.4"],
+        ServerVersion::V26_3 => &["26.3"],
         ServerVersion::V26_2 => &["26.2"],
         ServerVersion::V26_1 => &["26.1", "26.1.1", "26.1.2"],
         ServerVersion::V1_21_11 => &["1.21.11"],
@@ -57,6 +59,8 @@ fn table(
     &'static [(&'static str, &'static [&'static str])],
 )> {
     Some(match version {
+        ServerVersion::V26_4 => (tables::v26_4::ABSENT, tables::v26_4::LACKING),
+        ServerVersion::V26_3 => (tables::v26_3::ABSENT, tables::v26_3::LACKING),
         ServerVersion::V26_2 => (tables::v26_2::ABSENT, tables::v26_2::LACKING),
         ServerVersion::V26_1 => (tables::v26_1_2::ABSENT, tables::v26_1_2::LACKING),
         ServerVersion::V1_21_11 => (tables::v1_21_11::ABSENT, tables::v1_21_11::LACKING),
@@ -78,6 +82,7 @@ fn stand_in(registry: &str, entry: &str) -> Option<&'static str> {
     Some(match (registry, entry) {
         (BIOMES, "minecraft:dappled_forest") => "minecraft:forest",
         (BIOMES, "minecraft:pale_garden") => "minecraft:dark_forest",
+        (BIOMES, "minecraft:ice_caves") => "minecraft:dripstone_caves",
         (BIOMES, "minecraft:sulfur_caves") => "minecraft:dripstone_caves",
         (BIOMES, _) => "minecraft:plains",
         (DAMAGE_TYPE, _) => "minecraft:generic",
@@ -134,6 +139,50 @@ pub(super) fn core_pack_up(version: ServerVersion, payload: &[u8]) -> Result<Vec
 /// Whether `registry` is a synchronised registry `version` doesn't have at all.
 pub(super) fn absent(version: ServerVersion, registry: &str) -> bool {
     table(version).is_some_and(|(absent, _)| absent.contains(&registry))
+}
+
+/// Whether a resource argument names a registry absent from an older client's command build
+/// context, even if no `registry_data` is involved: synchronised registries its release lacks,
+/// plus every reloadable and non-synchronised worldgen/server-only registry from 26.3's
+/// `RegistryDataLoader` (`RELOADABLE_REGISTRIES` and `WORLD_REGISTRIES \ SYNCHRONIZED_REGISTRIES`).
+/// 26.4 folded `ResourceKeyArgument` into `ResourceArgument`; clients through 26.3 build
+/// `ResourceArgument` / `ResourceOrTagArgument` via `CommandBuildContext.lookupOrThrow`, which
+/// disconnects when the registry is missing.
+pub(super) fn absent_command_registry(version: ServerVersion, registry: &str) -> bool {
+    absent(version, registry)
+        || matches!(
+            registry,
+            // RELOADABLE_REGISTRIES (8)
+            "minecraft:advancement"
+                | "minecraft:context_float_provider"
+                | "minecraft:context_int_provider"
+                | "minecraft:item_modifier"
+                | "minecraft:loot_table"
+                | "minecraft:predicate"
+                | "minecraft:recipe"
+                | "minecraft:slot_source"
+                // WORLD_REGISTRIES \ SYNCHRONIZED_REGISTRIES (19) + legacy configured_feature
+                | "minecraft:enchantment_provider"
+                | "minecraft:trade_set"
+                | "minecraft:trial_spawner"
+                | "minecraft:villager_trade"
+                | "minecraft:worldgen/carver"
+                | "minecraft:worldgen/configured_feature"
+                | "minecraft:worldgen/density_function"
+                | "minecraft:worldgen/feature"
+                | "minecraft:worldgen/flat_level_generator_preset"
+                | "minecraft:worldgen/material_condition"
+                | "minecraft:worldgen/material_rule"
+                | "minecraft:worldgen/multi_noise_biome_source_parameter_list"
+                | "minecraft:worldgen/noise"
+                | "minecraft:worldgen/noise_settings"
+                | "minecraft:worldgen/placed_feature"
+                | "minecraft:worldgen/processor_list"
+                | "minecraft:worldgen/structure"
+                | "minecraft:worldgen/structure_set"
+                | "minecraft:worldgen/template_pool"
+                | "minecraft:worldgen/world_preset"
+        )
 }
 
 /// Whether `payload` (a `registry_data`) is such a registry: it is not sent.
@@ -363,10 +412,11 @@ impl IdMap {
                 .for_each(|b| *b = self.down_or_first(*b));
             return out;
         }
-        let values: Vec<i32> = (0..chunk::BIOMES)
+        // Still the pinned container, a biome per block: `older_layout_down` makes it per quart cell after.
+        let values: Vec<i32> = (0..chunk::BLOCKS)
             .map(|i| self.down_or_first(p.get(i)))
             .collect();
-        Paletted::from_values(&values, Strategy::Biomes, self.global_bits())
+        Paletted::from_values(&values, Strategy::BlockBiomes, self.global_bits())
     }
 }
 
@@ -521,7 +571,7 @@ pub(super) fn chunks_biomes(map: &IdMap, payload: &[u8]) -> Result<Vec<u8>> {
         let mut r = Reader::new(&c.buffer);
         let mut biomes = Vec::new();
         while r.remaining() > 0 {
-            biomes.push(map.container(&Paletted::read(&mut r, Strategy::Biomes, 0)?));
+            biomes.push(map.container(&Paletted::read(&mut r, Strategy::BlockBiomes, 0)?));
         }
         *c = play::ChunkBiomeData::from_biomes(c.pos, &biomes);
     }
@@ -873,5 +923,81 @@ mod tests {
         let mut none = regs();
         tags(ServerVersion::V1_21_1, &IdMaps::new(), &mut none);
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn ice_caves_leaves_a_26_3_clients_biomes_and_the_ids_after_it_move_down() {
+        let biomes = [
+            "minecraft:badlands",
+            "minecraft:dripstone_caves",
+            "minecraft:ice_caves",
+            "minecraft:the_void",
+        ];
+        let (out, name, map) = registry_data(ServerVersion::V26_3, &registry(BIOMES, &biomes))
+            .unwrap()
+            .unwrap();
+        assert_eq!(name, BIOMES);
+        let sent = configuration::RegistryData::read(&mut Reader::new(&out)).unwrap();
+        let names: Vec<&str> = sent.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "minecraft:badlands",
+                "minecraft:dripstone_caves",
+                "minecraft:the_void"
+            ]
+        );
+        assert_eq!(map.down, [0, 1, 1, 2]);
+        assert_eq!(map.up, [0, 1, 3]);
+        assert!(
+            registry_data(ServerVersion::Current, &registry(BIOMES, &biomes))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_data_pack_registry_argument_is_absent_from_an_older_clients_command_context() {
+        for registry in [
+            "minecraft:advancement",
+            "minecraft:context_float_provider",
+            "minecraft:context_int_provider",
+            "minecraft:item_modifier",
+            "minecraft:loot_table",
+            "minecraft:predicate",
+            "minecraft:recipe",
+            "minecraft:slot_source",
+            "minecraft:worldgen/feature",
+            "minecraft:worldgen/configured_feature",
+            "minecraft:worldgen/placed_feature",
+            "minecraft:worldgen/structure",
+            "minecraft:worldgen/structure_set",
+            "minecraft:worldgen/template_pool",
+            "minecraft:worldgen/noise_settings",
+            "minecraft:worldgen/processor_list",
+            "minecraft:dispense_behavior",
+        ] {
+            assert!(
+                absent_command_registry(ServerVersion::V26_3, registry),
+                "{registry}"
+            );
+        }
+        for present in [
+            "minecraft:attribute",
+            "minecraft:block",
+            "minecraft:damage_type",
+            "minecraft:enchantment",
+            "minecraft:entity_type",
+            "minecraft:mob_effect",
+            "minecraft:point_of_interest_type",
+            "minecraft:timeline",
+            "minecraft:world_clock",
+            "minecraft:worldgen/biome",
+        ] {
+            assert!(
+                !absent_command_registry(ServerVersion::V26_3, present),
+                "{present}"
+            );
+        }
     }
 }

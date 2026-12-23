@@ -80,6 +80,32 @@ pub trait ClientViewClientHost {
     #[access(WorldOnly)]
     fn show_action_bar(&mut self, line: Text) -> Result<(), TextFormError>;
     /// Side: client.
+    /// Show styled `title` as this client's title (`Hud.setTitle`), restarting its
+    /// fade-in, stay and fade-out timer. One shared slot with the server, as with
+    /// [`Self::show_action_bar`]: a server title packet replaces a mod's title and
+    /// vice versa. Sends nothing to the server. An invalid component returns
+    /// [`TextFormError`] without changing the title.
+    #[access(WorldOnly)]
+    fn set_title(&mut self, title: Text) -> Result<(), TextFormError>;
+    /// Side: client.
+    /// Set this client's subtitle (`Hud.setSubtitle`). It shows only under a title
+    /// and setting it does not restart the title timer. An invalid component returns
+    /// [`TextFormError`] without changing the subtitle.
+    #[access(WorldOnly)]
+    fn set_subtitle(&mut self, subtitle: Text) -> Result<(), TextFormError>;
+    /// Side: client.
+    /// Set the title fade times in ticks (`Hud.setTimes`): defaults 10, 70, 20.
+    /// A negative value keeps the current time for that part. A title already
+    /// showing restarts its timer with the new times. Restoring the defaults is
+    /// `set_title_times(10, 70, 20)`.
+    #[access(WorldOnly)]
+    fn set_title_times(&mut self, fade_in: i32, stay: i32, fade_out: i32);
+    /// Side: client.
+    /// Clear this client's title and subtitle (`Hud.clearTitles`), whichever of
+    /// the server or a mod set them. The fade times stay as set.
+    #[access(WorldOnly)]
+    fn clear_titles(&mut self);
+    /// Side: client.
     /// The window's camera type (`Options.getCameraType`), including its latest pending request.
     #[access(ClientSetup)]
     fn camera_type(&self) -> CameraType;
@@ -110,6 +136,19 @@ pub trait ClientViewClientHost {
     /// reconfiguring.
     #[access(ClientSetup)]
     fn tick_rate(&self) -> Option<ClientTickRate>;
+    /// Side: client.
+    /// The saved data of filled map `id` as this client holds it: its centre, scale,
+    /// dimension, flags and 128 by 128 packed pixels ([`MapState::colors`]). None outside
+    /// a client world, for an id no map has and for a map this client has not received.
+    #[access(ClientSetup)]
+    fn map_data(&self, id: i32) -> Option<MapState>;
+    /// Side: client.
+    /// The 62 vanilla map base colours as ARGB integers, indexed by the upper six bits
+    /// of each packed pixel in [`MapState::colors`]. Entry 0 is transparent and entries
+    /// 1 to 61 are opaque. The lower two bits of a pixel are its shade (0 to 3);
+    /// `BlockStates::map_color_rgba` decodes a packed pixel to shaded RGBA bytes.
+    #[access(ClientSetup)]
+    fn map_palette(&self) -> Vec<u32>;
     /// Side: client.
     /// The first block along the view within `distance` (at most 1024), past the loaded chunks over the distant terrain.
     #[access(ClientSetup)]
@@ -195,6 +234,25 @@ pub trait ClientViewClientHost {
     /// `NotFinite`, changing nothing, for a NaN or infinite value; `NoWorld` outside a client world.
     #[access(WorldOnly)]
     fn set_local_rotation(&mut self, yaw: f32, pitch: f32) -> Result<(), LocalRotationError>;
+    /// Side: client.
+    /// Sets the local player's previous-frame view angles (`Entity.yRotO`, `Entity.xRotO`)
+    /// directly, as the fields are written: no wrapping or clamping, and the current view
+    /// ([`Self::set_local_rotation`]) is unchanged. The rendered model's previous head pitch and
+    /// the held lead's previous look follow the same value. `NotFinite`, changing nothing, for
+    /// a NaN or infinite value; `NoWorld` outside a client world.
+    #[access(WorldOnly)]
+    fn set_local_rotation_previous(
+        &mut self,
+        yaw: f32,
+        pitch: f32,
+    ) -> Result<(), LocalRotationError>;
+    /// Side: client.
+    /// The local player's body yaw as `[current, previous]`
+    /// (`LivingEntity.yBodyRot`, `yBodyRotO`), the body its model turns with; the head turns
+    /// against it. `[0.0, 0.0]` while the local body model has not been built yet. None outside
+    /// a logged-in client world or without a local player. Sends nothing.
+    #[access(ClientSetup)]
+    fn local_body_yaw(&self) -> Option<[f32; 2]>;
     /// Side: client.
     /// The entity the view follows (`Minecraft.getCameraEntity`): the entity a server attached
     /// the camera to, else the local player. None outside a client world.
@@ -291,6 +349,22 @@ pub trait ClientViewClientHost {
     /// native_view_hit, this never traces distant terrain.
     #[access(ClientSetup)]
     fn crosshair_target(&self) -> Option<CrosshairTarget>;
+
+    /// Side: client.
+    /// A read-only snapshot of the living entity `entity` as this client
+    /// holds it: the local player, or an entity the server tracks to this
+    /// window, for a Jade or WAILA style tooltip over the crosshair target.
+    /// `None` for a stale handle, an entity this client does not track, a
+    /// non-living entity (a dragon part included), or outside a client
+    /// world. Each field is filled only from state the client already
+    /// holds; a field the client was never sent, or that does not apply to
+    /// the kind, is `None` in the snapshot, never a seeded default. This
+    /// read asks the server for nothing and reveals no untracked entity.
+    /// It does not widen `Host::living`: on a client that still resolves
+    /// only the local player, because `LivingRef` carries writes and this
+    /// snapshot carries none.
+    #[access(ClientSetup)]
+    fn client_living_snapshot(&self, entity: EntityRef) -> Option<ClientLivingSnapshot>;
     /// Side: client.
     /// Current targeting controls. Stale entity overrides are omitted. Reach comes from the
     /// player's vanilla interaction-range attributes, including server and equipment modifiers:

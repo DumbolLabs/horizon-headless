@@ -159,6 +159,16 @@ pub trait ClientSession {
             crate::world::phase::LoadAccess::ClientSetup,
         )
     }
+    /// The listed players' skins as the Tab overlay draws them: each player's skin texture path
+    /// and whether it uses the slim model. What this client has been sent; None outside a
+    /// logged-in client world. Sends nothing.
+    fn client_player_skins(&self) -> Option<ClientPlayerSkins> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_player_skins",
+            "client_player_skins",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
     /// Side: client.
     /// Side: client.
     /// The title, subtitle and action bar on screen now. Each is None once its timer has run
@@ -214,6 +224,22 @@ pub trait ClientSession {
         crate::world::phase::unprovided(
             "ClientSession::client_dialog_view",
             "client_dialog_view",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
+    /// The last multiplayer disconnect: the reason as shown to the player, the
+    /// last server address, and a coarse kind (`UserQuit`, `Kicked`,
+    /// `ServerClosed`, `NetworkError` or `Other`). Readable on the disconnected
+    /// screen, where no logged-in world exists; None before any disconnect and
+    /// once a new connection starts. Sends nothing. Reconnect timing and caps
+    /// are mod policy; a mod must not retry a kick or a ban, and reconnect
+    /// automation can violate some servers' rules, so it belongs behind a
+    /// user setting that defaults off.
+    fn client_last_disconnect(&self) -> Option<ClientDisconnect> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_last_disconnect",
+            "client_last_disconnect",
             crate::world::phase::LoadAccess::ClientSetup,
         )
     }
@@ -622,6 +648,27 @@ pub trait RuntimeLevels {
         crate::world::phase::unprovided(
             "RuntimeLevels::reset_vanilla",
             "reset_vanilla",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
+    /// Side: server.
+    /// Save and close a level the open world had at startup (the Overworld, the Nether, the End, a
+    /// dimension registered at startup or a data pack's), keeping its files, once this server tick's
+    /// levels have ticked: `level_unload` fires then and the level is dropped from memory. It is
+    /// not disabled: anything that enters it opens it again from its files (`level_load` fires).
+    /// Refused with [`LevelUnloadError::NotPermitted`] unless the mod's manifest declares
+    /// `[native] level_unload`, with [`LevelUnloadError::NotWorldLevel`] for any other id (runtime
+    /// levels use `unload`), with [`LevelUnloadError::NoHoldingLevel`] when the mod has no runtime
+    /// level open to hold the server's active level meanwhile, and with
+    /// [`LevelUnloadError::PlayersInside`] while a player or an arrival not yet landed is in the
+    /// level, now and again when the request is applied. A level that is not loaded is already
+    /// unloaded and the request changes nothing. Calling it again while a request for the same
+    /// level is queued is [`LevelUnloadError::Busy`]. Deleting a vanilla or startup level's files
+    /// stays out of the mod API: use `reset_vanilla` to regenerate them.
+    fn unload_world(&mut self, id: &str) -> Result<(), LevelUnloadError> {
+        crate::world::phase::unprovided(
+            "RuntimeLevels::unload_world",
+            "unload_world",
             crate::world::phase::LoadAccess::WorldOnly,
         )
     }

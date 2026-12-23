@@ -82,6 +82,7 @@ fn state(name: &str, emission: u8, dampening: u8) -> StateFacts {
         waterlogged: false,
         random_offset: false,
         outline_offset: false,
+        spawn_terrain_particles: true,
         legacy_solid: false,
         sturdy_full: 0,
         classes: Arc::from([]),
@@ -104,7 +105,9 @@ fn tables() -> LightTables {
             state("minecraft:torch", 14, 0),
             state("minecraft:glowstone", 15, 0),
             state("minecraft:soul_lantern", 7, 0),
-        ],
+        ]
+        .into(),
+        contacts: Default::default(),
         air: BlockStateId(0),
         woods: HashMap::new(),
         sign_texts: HashMap::new(),
@@ -228,6 +231,8 @@ fn build_world(seed: u64, radius: i32) -> World {
             });
             let mut lit = (**chunk).clone();
             apply_lighting(&mut lit, light_chunk(&region, &tables, true));
+            // `relight` skips chunks that aren't lit.
+            lit.lit = true;
             ((cx, cz), Arc::new(lit))
         })
         .collect();

@@ -59,6 +59,7 @@ fn viewer<'a>(
         spectator: false,
         permission: 0,
         horizon: general_entity,
+        head_sync: false,
         general_entity,
         moved: true,
         position,
@@ -130,6 +131,12 @@ fn horizon_client_gets_spawn_and_vanilla_client_gets_nothing() {
         row.yaw = 45.0;
         row.pitch = -10.0;
         row.velocity = [0.25, 0.0, -0.5];
+        // A pickable override must reach a client that pairs after it was set.
+        row.meta = vec![(
+            general_entity::PICKABLE_DATA,
+            serializer::BOOLEAN,
+            Value::Bool(true),
+        )];
 
         let mut horizon_no_channel = viewer(
             3,
@@ -178,6 +185,10 @@ fn horizon_client_gets_spawn_and_vanilla_client_gets_nothing() {
         assert_eq!(spawns[0].yaw, 45.0);
         assert_eq!(spawns[0].pitch, -10.0);
         assert_eq!(spawns[0].velocity, [0.25, 0.0, -0.5]);
+        assert!(decode_packets(&out_horizon).iter().any(|p| matches!(
+            p,
+            C::SetEntityData(d) if d.id == 10 && d.values == row.meta
+        )));
     });
 }
 
@@ -406,6 +417,7 @@ fn general_rows_take_no_start_under_a_viewed_levels_cap() {
             spectator: false,
             permission: 0,
             horizon: true,
+            head_sync: false,
             general_entity: true,
             moved: true,
             position: [1.0e6, 64.0, 1.0e6],

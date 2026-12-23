@@ -5,8 +5,10 @@ import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
+import net.minecraft.client.InputType;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.components.inventory.SlotWidget;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
@@ -130,12 +132,14 @@ public final class VanillaCreativeSearchOracle {
         var inventory = allocate.invoke(unsafe, InventoryMenu.class);
         field(pickerType, "inventoryMenu").set(picker, inventory);
         field(AbstractContainerScreen.class, "menu").set(screen, picker);
-        field(AbstractContainerScreen.class, "itemSlotMouseActions").set(screen, List.of());
-        field(Screen.class, "minecraft").set(screen, allocate.invoke(unsafe, Minecraft.class));
+        var minecraft = (Minecraft) allocate.invoke(unsafe, Minecraft.class);
+        field(Minecraft.class, "lastInputType").set(minecraft, InputType.MOUSE);
+        field(Screen.class, "minecraft").set(screen, minecraft);
         field(screenClass, "searchBox").set(screen, new EditBox(null, Component.empty()));
         var container = (SimpleContainer) field(screenClass, "CONTAINER").get(null);
-        var slot = new Slot(container, 0, 0, 0);
-        var click = screenClass.getDeclaredMethod("slotClicked", Slot.class, int.class, int.class, ContainerInput.class);
+        var slot = new Slot(container, 0, 0, 0, net.minecraft.world.inventory.Slot.Section.CONTAINER);
+        var widget = new SlotWidget(slot, minecraft, 0, 0, 0, SlotWidget.defaultTooltip(minecraft));
+        var click = screenClass.getDeclaredMethod("slotClicked", SlotWidget.class, int.class, int.class, ContainerInput.class);
         click.setAccessible(true);
 
         var copies = new JsonArray();
@@ -143,7 +147,7 @@ public final class VanillaCreativeSearchOracle {
             String stack = entry.getAsString();
             container.setItem(0, ParityData.stack(stack));
             picker.setCarried(ItemStack.EMPTY);
-            click.invoke(screen, slot, 0, 2, ContainerInput.CLONE);
+            click.invoke(screen, widget, 0, 2, ContainerInput.CLONE);
             var copy = picker.getCarried();
             var result = new JsonObject();
             result.addProperty("stack", stack);

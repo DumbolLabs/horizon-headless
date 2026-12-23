@@ -32,6 +32,7 @@ most of its properties.
 import argparse
 import json
 import re
+import zipfile
 from pathlib import Path
 
 try:
@@ -74,34 +75,24 @@ REGISTRIES = [
 
 # Only ids interpreted directly by translators; the remaining entries use generated remap tables.
 PINNED_NAMES = {
-    "entity_type": """
-        acacia_boat acacia_chest_boat allay area_effect_cloud armadillo armor_stand arrow axolotl
-        bamboo_chest_raft bamboo_raft bat bee birch_boat birch_chest_boat blaze breeze camel camel_husk cat
-        cave_spider cherry_boat cherry_chest_boat chest_minecart chicken cod command_block_minecart cow
-        creaking creeper dark_oak_boat dark_oak_chest_boat dolphin donkey drowned elder_guardian ender_dragon
-        enderman endermite evoker experience_orb falling_block fox frog furnace_minecart ghast giant
-        glow_item_frame glow_squid goat guardian happy_ghast hoglin hopper_minecart horse husk illusioner
-        iron_golem item_frame jungle_boat jungle_chest_boat llama magma_cube mangrove_boat
-        mangrove_chest_boat mannequin minecart mooshroom mule nautilus oak_boat oak_chest_boat ocelot
-        painting panda parrot phantom pig piglin piglin_brute pillager player polar_bear pufferfish rabbit
-        ravager salmon sheep shulker silverfish skeleton skeleton_horse slime sniffer snow_golem
-        spawner_minecart spectral_arrow spider spruce_boat spruce_chest_boat squid stray strider tadpole tnt_minecart
-        trader_llama trident tropical_fish turtle vex villager vindicator wandering_trader warden witch wither
-        wither_skeleton wolf zoglin zombie zombie_horse zombie_nautilus zombie_villager zombified_piglin
-    """.split(),
+    # None selects every entry of the registry, in id order, with the NAMES table: an entity type or
+    # block entity type id read back to its name (an older client's entity_data carries it as `id`).
+    "entity_type": None,
+    "block_entity_type": None,
     "item": """
         barrier blast_furnace bolt_armor_trim_smithing_template campfire coast_armor_trim_smithing_template
         crafting_table dune_armor_trim_smithing_template eye_armor_trim_smithing_template
         flow_armor_trim_smithing_template furnace host_armor_trim_smithing_template
         raiser_armor_trim_smithing_template rib_armor_trim_smithing_template saddle
         sentry_armor_trim_smithing_template shaper_armor_trim_smithing_template
-        silence_armor_trim_smithing_template smithing_table smoker snout_armor_trim_smithing_template
+        silence_armor_trim_smithing_template smithing_table smoker snout_armor_trim_smithing_template snowball
         spire_armor_trim_smithing_template stonecutter tide_armor_trim_smithing_template
         vex_armor_trim_smithing_template ward_armor_trim_smithing_template
         wayfinder_armor_trim_smithing_template wild_armor_trim_smithing_template
     """.split(),
     "particle_type": """
-        dragon_breath effect entity_effect explosion explosion_emitter flash instant_effect
+        bubble_column_up current_down dragon_breath effect entity_effect explosion explosion_emitter flash
+        instant_effect item
     """.split(),
     # None selects every entry of the registry, in id order: the whole data component table, so a
     # version that registers more components needs no edit here.
@@ -132,6 +123,38 @@ SUBSTITUTES = [
     (("minecraft:sound_event",), r"entity\.cushion\.(break|place)", r"block.wool.\1"),
     (("minecraft:sound_event",), r"entity\.cushion\.\w+", "block.wool.step"),
     (("minecraft:sound_event",), r"block\.shelf_mushroom\.(\w+)", r"block.fungus.\1"),
+    # 26.4's winter content. White sets for snow, pale stone for calcite, prismarine's blue for packed ice.
+    (BLOCKS, r"snow_bricks", "snow_block"),
+    (BLOCKS, r"snow_brick_(slab|stairs)", r"smooth_quartz_\1"),
+    (BLOCKS, r"snow_brick_wall", "diorite_wall"),
+    (BLOCKS, r"polished_calcite_bricks", "quartz_bricks"),
+    (BLOCKS, r"polished_calcite_brick_(slab|stairs)", r"quartz_\1"),
+    (BLOCKS, r"calcite_pillar", "quartz_pillar"),
+    (BLOCKS, r"(polished_)?calcite_(slab|stairs)", r"polished_diorite_\2"),
+    (BLOCKS, r"polished_calcite", "polished_diorite"),
+    (BLOCKS, r"(polished_calcite_brick|polished_calcite|calcite)_wall", "diorite_wall"),
+    (BLOCKS, r"packed_ice_bricks", "prismarine_bricks"),
+    (BLOCKS, r"packed_ice_brick_(slab|stairs)", r"prismarine_brick_\1"),
+    (BLOCKS, r"packed_ice_brick_wall", "prismarine_wall"),
+    (BLOCKS, r"chiseled_packed_ice", "packed_ice"),
+    (BLOCKS, r"chiseled_soulshale", "chiseled_polished_blackstone"),
+    (BLOCKS, r"brittle_ice", "ice"),
+    (BLOCKS, r"ice_crystal", "amethyst_cluster"),
+    (BLOCKS, r"icicle", "pointed_dripstone"),
+    (("minecraft:item", "minecraft:entity_type"), r"ice_ball", "snowball"),
+    # A frostbite is a zombie, and its entity data is a zombie's.
+    (("minecraft:entity_type",), r"frostbite", "husk"),
+    (("minecraft:item",), r"frostbite_spawn_egg", "husk_spawn_egg"),
+    (("minecraft:item",), r"music_disc_flurry", "music_disc_13"),
+    (("minecraft:particle_type",), r"freezing", "snowflake"),
+    (("minecraft:sound_event",), r"block\.(?:blue_ice|brittle_ice|frosted_ice|ice|ice_crystal|icicle|packed_ice)"
+                                 r"\.(break|fall|hit|place|step)", r"block.glass.\1"),
+    (("minecraft:sound_event",), r"entity\.frostbite\.(ambient|death|hurt|step)", r"entity.husk.\1"),
+    (("minecraft:sound_event",), r"entity\.ice_ball\.throw", "entity.snowball.throw"),
+    (("minecraft:sound_event",), r"entity\.frostbite\.throw", "entity.snowball.throw"),
+    (("minecraft:sound_event",), r"(entity\.ice_ball|block\.brittle_ice)\.(break|crack)", "block.glass.break"),
+    (("minecraft:sound_event",), r"block\.ice_crystal\.ambient", "block.amethyst_block.chime"),
+    (("minecraft:sound_event",), r"block\.icicle\.land", "block.pointed_dripstone.land"),
     (("minecraft:sound_event",), r"block\.\w+\.(break|fall|hit|place|step)", r"block.grass.\1"),
 ]
 # Registries that get substitutes, as the Substitutes fields name them.
@@ -148,6 +171,23 @@ def substitute(registry, name, has):
             if has(found):
                 return found
     return None
+
+
+def lacked_names(old_reg, new_reg, lang):
+    """(pinned item id or -1, translation key, English name) for the items and mobs the older version lacks: what
+    it is told an entry's name is, where it has no translation of its own."""
+    out = []
+    old_items, old_entities = entries(old_reg, "minecraft:item"), entries(old_reg, "minecraft:entity_type")
+    for name, i in sorted(entries(new_reg, "minecraft:item").items(), key=lambda kv: kv[1]):
+        path = name.split(":", 1)[1]
+        key = next((k for k in (f"item.minecraft.{path}", f"block.minecraft.{path}") if k in lang), None)
+        if name not in old_items and key:
+            out.append((i, key, lang[key]))
+    for name, _ in sorted(entries(new_reg, "minecraft:entity_type").items(), key=lambda kv: kv[1]):
+        key = "entity.minecraft." + name.split(":", 1)[1]
+        if name not in old_entities and key in lang:
+            out.append((-1, key, lang[key]))
+    return out
 
 
 def substitutes(registry, old, new):
@@ -336,6 +376,8 @@ def main():
                         help="another prepared version: reuse its generated tables when registry ids match")
     parser.add_argument("--substitutes", action="store_true",
                         help="also write the stand-ins for pinned entries the older version lacks")
+    parser.add_argument("--lacked-names", action="store_true",
+                        help="also emit the English names of the pinned items and mobs the older version lacks")
     parser.add_argument("--rename", action="append", default=[], metavar="REGISTRY:OLD=NEW",
                         help="an entry the pinned version knows by another name, e.g. "
                              "minecraft:command_argument_type:minecraft:color=minecraft:team_color")
@@ -471,6 +513,15 @@ def main():
         lines.append("pub const DROPPED_COMPONENTS: &[(u16, &str)] = &[")
         lines.extend(f'    ({i}, "{name}"),' for i, name in dropped)
         lines.append("];")
+    # An inherited module numbers its particles otherwise, so every version lists its own.
+    old_particles = entries(old_reg, "minecraft:particle_type")
+    new_particles = entries(new_reg, "minecraft:particle_type")
+    known = renames.get("minecraft:particle_type", {})
+    lines.append(f"/// Particle types {old_info['id']} has and the pinned version lacks, by their {old_info['id']} id.")
+    lines.append("pub const DROPPED_PARTICLES: &[(u16, &str)] = &[")
+    lines.extend(f'    ({i}, "{name}"),' for name, i in sorted(old_particles.items(), key=lambda e: e[1])
+                 if name not in new_particles and name not in known)
+    lines.append("];")
     if args.substitutes:
         lines.append(f"/// Stand-ins for pinned block states {old_info['id']} lacks, in the pinned numbering.")
         lines.extend(rust_table("BLOCK_STATE_SUBSTITUTES", state_substitutes(old_blocks, new_blocks)))
@@ -483,10 +534,21 @@ def main():
             lacking = [by_id[i] for i, v in enumerate(table_) if v == NONE and by_id[i] not in o]
             if lacking:
                 print(f"{registry}: no stand-in for", ", ".join(lacking))
+    if args.lacked_names:
+        jar = args.new / "jars/client.jar" if args.new else lab.GAME / "jars/client.jar"
+        with zipfile.ZipFile(jar) as archive:
+            lang = json.loads(archive.read("assets/minecraft/lang/en_us.json"))
+        lines.append(f"/// The pinned items and mobs {old_info['id']}, the oldest release that may join, lacks: (pinned item id")
+        lines.append("/// or -1 for a mob, translation key, English name).")
+        lines.append("pub const LACKED_NAMES: &[(i32, &str, &str)] = &[")
+        lines.extend(f"    ({i}, {json.dumps(key)}, {json.dumps(name)}),"
+                     for i, key, name in lacked_names(old_reg, new_reg, lang))
+        lines.append("];")
     lines.append(f"/// Every table above, as the adapter reads them.")
     lines.append("pub const IDS: super::ids::Ids = super::ids::Ids {")
     if not inherit_components:
         lines.append("    dropped_components: DROPPED_COMPONENTS,")
+    lines.append("    dropped_particles: DROPPED_PARTICLES,")
     if args.substitutes:
         lines.append("    substitutes: super::ids::Substitutes {")
         lines.append("        block_state: BLOCK_STATE_SUBSTITUTES,")

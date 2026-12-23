@@ -42,7 +42,6 @@ Cases:
 - long_label: a label too wide for its button slides, beside its glyph.
 - every_screen_has_targets: the title's submenus and every options page give the focus something to land on.
 - pause_icon: the pause menu's icons are targets, and A presses one.
-- studio_rows: the D-pad walks Replay Studio's recordings to its buttons, and B leaves.
 - erase_checkbox: the D-pad reaches Optimize World's Erase Cached Data box, and A ticks it.
 - controller_settings_pad: Controller Settings on the settings shell, by the pad alone: its pages, the D-pad through
   every page and its rows, the strip describing the focused row, A changing Vibration, X undoing it, B leaving.
@@ -81,8 +80,17 @@ Cases:
 - creative_destroy_slot: the creative inventory's Destroy Item slot is a target: a held D-pad stops at the hotbar's
   end, a fresh press steps onto it, a drag doesn't; A and X there destroy the carried stack and no other, and Y
   empties the inventory.
-- osk_labels: the on-screen keyboard over chat draws its keys' labels, in Horizon's look and with no menu style given
-  (`HORIZON_MENU_STYLE=vanilla`, where the overlays have no fonts of their own and use the pack's).
+- osk_labels: the on-screen keyboard over chat draws its keys' labels in the game's look, where the overlays have no
+  fonts of their own and use the pack's.
+- first_press_lands: on an inventory opened from the keyboard, or after the mouse moved, the first press of the left
+  stick, View, A, X or Y lands the crosshair and changes nothing in the inventory; the next one acts.
+- keyboard_leaves_with_pad: the mouse taking over closes chat's on-screen keyboard and keeps chat and its text; the
+  pad again brings the keyboard back.
+- keyboard_closes_with_screen: dying with chat's keyboard up closes it: nothing is left over the death screen.
+- pointer_event_same_place: a pointer event at the place the mouse was already at keeps the pad's focus and pointer;
+  the mouse moving still takes them, and a click lands where the mouse is.
+- trigger_lost_pad: the pad going away with LT held over the crafting book changes no category.
+- drag_lost_pad: the pad going away with A or X held over a drag deals out none of the stack.
 Needs built fast binaries (`cargo build --profile fast -p horizon-game -p horizon-ctl --bins`)
 and prepared resources in .local/horizon-client/26.3. Exit status 0 when every case passes.
 - radial_commit: holding the opener shows the overlay and pauses nothing; the stick selects; releasing runs the action once.
@@ -1631,7 +1639,6 @@ OPTIONS_PAGES = ('main', 'video', 'sound', 'controls', 'keybinds', 'controller',
                  'graphics-hdr', 'extras', 'pvp', 'credits', 'horizon', 'agent')
 # Screens allowed to draw no target, and why. The pad falls back to the crosshair on these.
 TARGETS_WAIT = 5
-STUDIO_RECORDINGS, STUDIO_BUTTONS = 12, 3
 
 
 EXTRAS_ABOUT = 'Optional additions, all off by default'
@@ -2140,60 +2147,6 @@ def every_screen_has_targets(game, check, single, options, quit_game):
         game.ctl('options', page)
         time.sleep(SETTLE)
         check_has_targets(game, check, page)
-    game.ctl('options', 'horizon')
-    time.sleep(SETTLE)
-    click_widget(game, widget(game, 'studio'))
-    check_has_targets(game, check, 'studio')
-
-
-def seed_recordings(game_home):
-    """More saved recordings than the Studio page shows at once."""
-    folder = game_home / 'recordings'
-    folder.mkdir()
-    for i in range(STUDIO_RECORDINGS):
-        with zipfile.ZipFile(folder / f'run{i:02}.mcpr', 'w') as archive:
-            archive.writestr('metaData.json', json.dumps({'serverName': f'Server{i:02}', 'date': i, 'duration': 1000}))
-
-
-def studio_rows(args, name):
-    """The D-pad walks Replay Studio's recordings, scrolling the hidden ones, to its buttons."""
-    game = Game(args, name, seed=seed_recordings)
-    check = Check()
-    try:
-        game.wait_targets()
-        game.ctl('options', 'horizon')
-        time.sleep(SETTLE)
-        click_widget(game, widget(game, 'studio'))
-        time.sleep(SETTLE)
-        game.wait_targets()
-        first = game.rows()[0]['label']
-        for _ in range(4):
-            game.stick()
-        check(game.rows()[0]['label'] != first, f'the right stick did not scroll the list: {first} still on top')
-        for _ in range(8):
-            game.stick(1)
-        check(game.rows()[0]['label'] == first, f'the right stick did not scroll back: {game.rows()[0]["label"]} on top')
-        kinds = [t['kind'] for t in game.menu()['targets']]
-        check(kinds.count('row') > 0 and kinds.count('row') < STUDIO_RECORDINGS, f'recordings in view: {kinds}')
-        check(kinds.count('button') == STUDIO_BUTTONS, f'its buttons: {kinds}')
-        game.pad('down')
-        walked = set()
-        for _ in range(STUDIO_RECORDINGS + STUDIO_BUTTONS):
-            walked.add(game.focused_label())
-            before = game.focus()
-            kind = next((t['kind'] for t in game.menu()['targets'] if tuple(t['rect']) == before), None)
-            if kind == 'button':
-                break
-            game.pad('down')
-        check(kind == 'button', f'the D-pad never left the list for the buttons: on {kind}')
-        check(len(walked) >= STUDIO_RECORDINGS, f'the D-pad skipped hidden recordings: {sorted(map(str, walked))}')
-        check(game.menu()['actions'], 'Done declares no button')
-        game.pad('east')
-        time.sleep(SETTLE)
-        check(not any(w['id'] == 'open-folder' for w in game.widgets()), 'B stayed on the Studio page')
-    finally:
-        game.quit()
-    return check.failures
 
 
 def pause_icon(args, name):
@@ -2420,25 +2373,22 @@ def label_pixels(rows, width, channels, row, left, units):
 
 
 def osk_labels(args, name):
-    failures = []
-    for look, env in (('horizon', None), ('vanilla', {'HORIZON_MENU_STYLE': 'vanilla'})):
-        game = Game(args, f'{name}-{look}', world=True, env=env)
-        check = Check()
-        try:
-            game.pad('up')
-            time.sleep(SETTLE)
-            check(game.menu()['keyboard'], f'{look}: the keyboard did not open over chat')
-            path = game.home / 'keyboard.png'
-            game.ctl('screenshot', path, timeout=120)
-            shot(game, f'osk-labels-{look}')
-            rows, width, channels = png_rows(path)
-            for key, (row, left, units) in LABELLED_KEYS.items():
-                ink = label_pixels(rows, width, channels, row, left, units)
-                check(ink >= LABEL_PIXELS, f'{look}: the {key} key draws no label ({ink} bright pixels)')
-        finally:
-            game.quit()
-        failures += check.failures
-    return failures
+    game = Game(args, name, world=True)
+    check = Check()
+    try:
+        game.pad('up')
+        time.sleep(SETTLE)
+        check(game.menu()['keyboard'], 'the keyboard did not open over chat')
+        path = game.home / 'keyboard.png'
+        game.ctl('screenshot', path, timeout=120)
+        shot(game, 'osk-labels')
+        rows, width, channels = png_rows(path)
+        for key, (row, left, units) in LABELLED_KEYS.items():
+            ink = label_pixels(rows, width, channels, row, left, units)
+            check(ink >= LABEL_PIXELS, f'the {key} key draws no label ({ink} bright pixels)')
+    finally:
+        game.quit()
+    return check.failures
 
 def walk_to_field(game, check):
     """The D-pad, towards the screen's text field."""
@@ -3142,10 +3092,6 @@ def open_book(game, *recipes, player='@s', command=None):
         time.sleep(SETTLE)
     x, y, w, h = next(t for t in game.ctl('screen')['recipe_book']['targets'] if t[2:] == [25.0, 25.0])
     return x + w / 2, y + h / 2
-
-
-def counts(game):
-    return game.ctl('inventory')['counts']
 
 
 def grid(game):
@@ -5032,6 +4978,197 @@ def radial_actions(game, check):
     check(any('only available in multiplayer' in line.lower() for line in said), f'nothing said: {said}')
 
 
+def mouse_moves(game, x, y):
+    """The real mouse, moved to this place (GUI pixels): `scroll-at` with no steps is one pointer event."""
+    game.ctl('scroll-at', x, y, 0)
+    time.sleep(SETTLE)
+
+
+@world_case
+def first_press_lands(game, check):
+    game.ctl('command', 'gamemode survival @s')
+    game.ctl('key', 'e', 'tap')
+    time.sleep(SETTLE)
+    game.wait_targets()
+
+    def full_hand():
+        """A full stack in the held hotbar slot and nothing else, in the hand or on the ground to pick up."""
+        try:
+            game.ctl('command', 'kill @e[type=item]')
+        except RuntimeError:
+            pass  # Nothing was thrown.
+        # What a press picked up goes back into its slot first.
+        if game.ctl('inventory')['carried']:
+            game.ctl('click-slot', 0)
+        game.ctl('command', 'clear @s')
+        game.ctl('command', 'give @s stone 64')
+        time.sleep(1)
+        have = game.ctl('inventory')
+        check(have['counts'] == {'minecraft:stone': 64} and have['held'] and not have['carried'],
+              f"the stack is not in the hand: {have['counts']}, carrying {have['carried']}")
+        return have
+
+    # The first press comes with the inventory opened from the keyboard, the others after the mouse moved, each
+    # time somewhere else, clear of every slot.
+    presses = (('ls', 'the left stick click (throw the stack)'), ('select', 'View (throw one)'),
+               ('south', 'A (pick up)'), ('west', 'X (take half)'), ('north', 'Y (quick move)'))
+    for i, (button, what) in enumerate(presses):
+        full = full_hand()
+        if i:
+            mouse_moves(game, 300 + 8 * i, 20)
+        check(game.menu()['pointer'] is None, f'before {what} the pad still has the pointer')
+        game.pad(button)
+        check(game.menu()['pointer'] is not None, f'{what} did not land the crosshair')
+        now = game.ctl('inventory')
+        check(now == full, f"{what} acted as it landed the crosshair: {now['counts']}, carrying {now['carried']}, "
+                           f"hotbar {[s and s.get('count') for s in now['hotbar']]}")
+    # On the slot the crosshair landed on, the next press is the press.
+    full_hand()
+    mouse_moves(game, 300, 40)
+    game.pad('ls')
+    game.pad('ls')
+    left = game.ctl('inventory')['counts']
+    check(not left, f'with the crosshair shown, the stack was not thrown: {left}')
+    # The mouse moved onto the very place the crosshair is: it has the pointer all the same.
+    full = full_hand()
+    mouse_moves(game, *game.menu()['pointer'])
+    check(game.menu()['pointer'] is None, 'the mouse moving onto the crosshair left the pad the pointer')
+    game.pad('south')
+    check(game.ctl('inventory') == full, 'A took the stack as it landed the crosshair where the mouse was')
+
+
+@world_case
+def keyboard_leaves_with_pad(game, check):
+    game.pad('up')
+    time.sleep(1)
+    check(game.menu()['keyboard'], 'chat the pad opened has no keyboard')
+    game.pad('south')  # q
+    mouse_moves(game, 300, 20)
+    status = game.ctl('pad', 'status')
+    check(not status['in_use'], 'the mouse moving left the pad in use')
+    check(not status['menu']['keyboard'], 'the keyboard stayed up after the mouse took over')
+    shot(game, 'keyboard-after-mouse')
+    check(game.ctl('ui')['screen'] == 'chat', f"chat closed with the keyboard: {game.ctl('ui')['screen']}")
+    # The pad again: chat's keyboard is back, and what was typed is still in the box. Done sends it.
+    game.pad('down')
+    check(game.menu()['keyboard'], "back on the pad, chat's keyboard did not open again")
+    game.pad('start')
+    time.sleep(SETTLE)
+    lines = [str(line) for line in game.ctl('chat-log', 3)['chat']]
+    check(any(line.rstrip().endswith(' q') for line in lines), f'what was typed before the mouse moved was lost: {lines}')
+    # A pad that goes away takes its keyboard with it, and brings it back.
+    game.pad('up')
+    time.sleep(1)
+    check(game.menu()['keyboard'], 'chat opened again has no keyboard')
+    game.ctl('pad', 'connection', 'disconnected')
+    time.sleep(SETTLE)
+    check(not game.menu()['keyboard'], 'the keyboard stayed up after the pad disconnected')
+    check(game.ctl('ui')['screen'] == 'chat', f"chat closed with the pad: {game.ctl('ui')['screen']}")
+    game.pad('down')
+    check(game.menu()['keyboard'], "the pad back, chat's keyboard did not open again")
+
+
+@world_case
+def keyboard_closes_with_screen(game, check):
+    game.pad('up')
+    time.sleep(1)
+    check(game.menu()['keyboard'], 'chat the pad opened has no keyboard')
+    game.ctl('command', 'kill @s')
+    time.sleep(2)
+    screen = game.ctl('ui')['screen']
+    check(screen != 'chat', 'the player did not die: chat is still open')
+    shot(game, 'keyboard-over-death')
+    check(not game.menu()['keyboard'], f'the keyboard stayed up over the {screen} screen')
+    check(any(t['kind'] == 'button' for t in game.menu()['targets']), f'no button to press on the {screen} screen')
+
+
+@title_case
+def pointer_event_same_place(game, check, single, options, quit_game):
+    mouse_moves(game, 10, 10)
+    game.pad('down')
+    game.pad('down')
+    focus, pointer = game.focus(), game.menu()['pointer']
+    check(focus is not None and pointer is not None, f'the D-pad focused nothing: {focus}, pointer {pointer}')
+    # The window tells again where the mouse already was (the pointer back over it, the window mapped again).
+    mouse_moves(game, 10, 10)
+    check(game.focus() == focus, f'a pointer event that moved nothing took the focus: {game.focus()}, not {focus}')
+    check(game.menu()['pointer'] == pointer, f"and the pointer: {game.menu()['pointer']}, not {pointer}")
+    # The mouse moving still takes both.
+    mouse_moves(game, 30, 30)
+    check(game.focus() is None and game.menu()['pointer'] is None,
+          f"the mouse moving left the pad its focus {game.focus()} and pointer {game.menu()['pointer']}")
+    # A click with the mouse at rest lands where the mouse is, not on what the pad focused.
+    button = widget(game, 'multiplayer')
+    x, y, w, h = button['bounds']
+    mouse_moves(game, x + w / 2, y + h / 2)
+    game.pad('down')
+    at = game.menu()['pointer']
+    check(at is not None and not (x <= at[0] < x + w and y <= at[1] < y + h),
+          f'the pad is not on another button than the mouse: {at} in {x, y, w, h}')
+    click_widget(game, button)
+    ids = [found['id'] for found in game.widgets()]
+    check('proceed' in ids, f'the click did not land on Multiplayer, where the mouse was: {ids}')
+
+
+@world_case
+def trigger_lost_pad(game, check):
+    open_book(game, 'minecraft:oak_planks')
+    time.sleep(1)
+    tab = lambda: selected_tab(game)[0]
+    before = tab()
+    game.ctl('pad', 'trigger', 'left', 1)
+    time.sleep(1)
+    check(tab() == before, 'LT changed the category as it went down on the crafting book')
+    # The pad goes away with LT held: `pad release` is what the reader does when the pad in use changes or is
+    # unplugged.
+    game.ctl('pad', 'release')
+    time.sleep(1)
+    check(tab() == before, f'the pad going away with LT held changed the category from {before} to {tab()}')
+    # LT pulled and let go by a person still changes it.
+    was = tab()
+    quick_tap(game, 'left')
+    check(tab() != was, 'LT down and up no longer changes the category')
+
+
+@world_case
+def drag_lost_pad(game, check):
+    game.ctl('command', 'gamemode survival')
+    game.ctl('command', 'give @s dirt 16')
+    time.sleep(1)
+    game.ctl('key', 'e', 'tap')
+    time.sleep(SETTLE)
+    game.wait_targets()
+    for _ in range(12):
+        game.pad('down')
+    for _ in range(12):
+        game.pad('left')
+
+    def drag(button):
+        """The button held over three slots, the stack in the hand."""
+        game.pad(button, 'down')
+        game.pad('right')
+        game.pad('right')
+
+    def spread():
+        return [s['count'] for s in game.ctl('inventory')['main'] if s and s.get('count')]
+
+    game.pad('south')
+    held = game.ctl('inventory')['carried']
+    check(held and held['count'] == 16, f'A did not pick up the stack in the hotbar: {held}')
+    game.pad('up')
+    for button in ('south', 'west'):
+        drag(button)
+        # The pad goes away mid-drag: `pad release` is what the reader does when the pad in use changes or is unplugged.
+        game.ctl('pad', 'release')
+        time.sleep(SETTLE)
+        check(game.ctl('inventory')['carried'] == held and not spread(),
+              f"the pad lost with {button} held dealt out the stack: {spread()}, carrying {game.ctl('inventory')['carried']}")
+    # A drag let go by a person still deals it out.
+    drag('south')
+    game.pad('south', 'up')
+    check(len(spread()) == 3, f'the stack spread over {len(spread())} slots, not 3')
+
+
 CASES = {'idle_a': idle_a, 'idle_b': idle_b, 'idle_x': idle_x, 'release': release, 'move_cancels': move_cancels,
          'pad_release': pad_release, 'pause_y': pause_y, 'settings': settings, 'create_world': create_world,
          'world_options': world_options, 'key_row_b': key_row_b, 'lock_question': lock_question,
@@ -5065,7 +5202,7 @@ CASES = {'idle_a': idle_a, 'idle_b': idle_b, 'idle_x': idle_x, 'release': releas
          'controller_settings_keys': controller_settings_keys,
          'controller_notices': controller_notices,
          'every_screen_has_targets': every_screen_has_targets,
-         'studio_rows': studio_rows, 'pause_icon': pause_icon,
+         'pause_icon': pause_icon,
          'erase_checkbox': erase_checkbox,
          'extras_shell': extras_shell,
          'extras_shell_edges': extras_shell_edges,
@@ -5124,7 +5261,11 @@ CASES = {'idle_a': idle_a, 'idle_b': idle_b, 'idle_x': idle_x, 'release': releas
          'craft_release_a': craft_release_a, 'craft_release_lt': craft_release_lt,
          'craft_release_press': craft_release_press, 'craft_remainder': craft_remainder,
          'craft_full': craft_full, 'craft_grid': craft_grid, 'craft_carrying': craft_carrying,
-         'craft_lan_guest': craft_lan_guest, 'craft_dedicated': craft_dedicated}
+         'craft_lan_guest': craft_lan_guest, 'craft_dedicated': craft_dedicated,
+         'first_press_lands': first_press_lands, 'keyboard_leaves_with_pad': keyboard_leaves_with_pad,
+         'keyboard_closes_with_screen': keyboard_closes_with_screen,
+         'pointer_event_same_place': pointer_event_same_place, 'trigger_lost_pad': trigger_lost_pad,
+         'drag_lost_pad': drag_lost_pad}
 
 
 def main():

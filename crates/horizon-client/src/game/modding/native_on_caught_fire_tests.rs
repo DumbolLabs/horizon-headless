@@ -96,6 +96,7 @@ fn a_block_part_hears_it_burned_and_writes_the_level() {
             game.world.set(1, 64, 0, wool).unwrap();
             game.world.set(1, 65, 0, air).unwrap();
             game.options.dedicated = None;
+            game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
             assert_eq!(
                 burn(game, Direction::West),
                 air,

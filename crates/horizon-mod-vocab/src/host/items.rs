@@ -1,7 +1,7 @@
 //! Host method declarations; access defaults and game forwarders are generated.
 #![allow(unused_variables)]
-use crate::*;
 pub use crate::StorageSlot;
+use crate::*;
 /// The host's methods both sides share of the `items` area, implemented by the game and reached through [`Host`].
 #[horizon_mod_api_macros::host_area]
 pub trait ItemsHost {
@@ -230,6 +230,18 @@ pub trait ItemsServerHost {
         stack: ItemStack,
         remainder: ItemStack,
     ) -> Result<Option<ItemStack>, StackWriteError>;
+    /// Side: server.
+    /// Registered enchantments, in registry order, from the current world tables.
+    #[access(WorldOnly)]
+    fn enchantments(&self) -> Vec<EnchantmentInfo>;
+    /// Side: server.
+    /// `Enchantment.getMinCost(level)`: the enchanting power needed, or None for an unknown id.
+    #[access(WorldOnly)]
+    fn enchantment_min_cost(&self, id: &str, level: u32) -> Option<i32>;
+    /// Side: server.
+    /// Whether enchantment `id` can go on `item` (`Enchantment.isSupportedItem`).
+    #[access(WorldOnly)]
+    fn enchantment_supports(&self, id: &str, item: ItemKey) -> bool;
 }
 /// The client host's methods of the `items` area, implemented by the game and reached through [`crate::ClientHost`].
 #[horizon_mod_api_macros::host_area]
@@ -716,4 +728,9 @@ pub trait ItemsBackendMut {
     /// what it can't put back.
     #[access(WorldOnly)]
     fn drop_at(&mut self, pos: [i32; 3], stack: ItemStack) -> Result<(), StackWriteError>;
+    /// Side: server.
+    /// Records a committed-if-root mod-place write for `place` (`ItemPlace::Mod` or nested within
+    /// one) in `tx` so open menus backed by `MenuSlotPlace::ModItem` can refresh after commit.
+    #[access(WorldOnly)]
+    fn notice_place_write(&mut self, place: &ItemPlace, tx: &Transaction);
 }

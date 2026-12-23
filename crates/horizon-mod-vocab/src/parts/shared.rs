@@ -77,6 +77,7 @@ pub struct Parts {
     pub(crate) block_entity_kinds: HashMap<Box<str>, Vec<Attached<dyn BlockEntityPart>>>,
     pub(crate) items: HashMap<Box<str>, Vec<Attached<dyn ItemPart>>>,
     pub(crate) menus: HashMap<Box<str>, Vec<Attached<dyn MenuPart>>>,
+    pub(crate) inventory_slots: Vec<InventorySlotPart>,
     pub(crate) fluids: HashMap<Box<str>, Vec<Attached<dyn FluidPart>>>,
     /// Entity parts by entity type id (`minecraft:zombie`, `mymod:robot`), for the goal
     /// registration at every `Mob` construction and the scoped hooks the entity
@@ -99,6 +100,10 @@ pub struct Parts {
     /// Mod blocks whose container stacks don't scatter when their block entity goes, by block,
     /// with the mods that said so ([`DefaultCapabilitiesRegistrar::block_container_keeps_contents`]).
     pub(crate) kept_block_containers: HashMap<Box<str>, Vec<(usize, ())>>,
+    /// The block-state property a mod block's item slot faces turn with, by block.
+    pub(crate) block_container_facings: HashMap<Box<str>, Vec<(usize, StorageFacing)>>,
+    /// The block-state property a mod block's energy faces turn with, by block.
+    pub(crate) block_energy_facings: HashMap<Box<str>, Vec<(usize, StorageFacing)>>,
     pub(crate) default_item_containers:
         HashMap<Box<str>, Vec<(usize, Arc<dyn crate::ItemContainerProvider>)>>,
     /// Item capability providers by capability name, then by item, in registration order.
@@ -120,6 +125,8 @@ pub struct Parts {
     pub(crate) tooltip_appenders: Vec<TooltipAppenderPart>,
     /// The crash report lines, in registration order.
     pub(crate) crash_sections: Vec<CrashSectionPart>,
+    /// What a mod menu type's screens show beside their `Screen`, by menu type.
+    pub(crate) menu_screen_extras: HashMap<Box<str>, (usize, crate::ScreenExtras)>,
     /// Command argument types the mods registered, by namespaced id, in registration order.
     pub(crate) command_arguments: Vec<CommandArgumentInfo>,
     /// Separately declared mod recipe types.
@@ -211,14 +218,15 @@ pub(crate) fn installed() -> Option<&'static Installed> {
     INSTALLED.get()
 }
 
-/// Whether any installed part subscribes to a scoped hook.
+/// Whether any installed part subscribes to a scoped hook, or a mixin patched its native function.
 pub fn has_part_hook(hook: HookId) -> bool {
-    installed().is_some_and(|installed| installed.hook_bits[hook as usize])
+    crate::runtime::patched(hook)
+        || installed().is_some_and(|installed| installed.hook_bits[hook as usize])
 }
 
 /// Preserve the no-mod fast path for level hooks.
 pub fn has_scoped_hook(hook: HookId) -> bool {
-    !crate::mods().is_empty() && has_part_hook(hook)
+    crate::runtime::patched(hook) || (!crate::mods().is_empty() && has_part_hook(hook))
 }
 
 // no wire: process-local registration and dispatch storage contains trait objects and owning-mod identities.
@@ -561,6 +569,16 @@ pub(crate) fn add_tagged<P: ?Sized>(
     }
 }
 
+/// The hooks a mod or part is told of: all it has, but not an older one beside the hook that
+/// replaced it. A mod with both does the same in each, and the game would do it twice.
+pub(crate) fn heard(subscribed: &[Option<HookId>]) -> impl Iterator<Item = HookId> + '_ {
+    let has = |id: HookId| (subscribed.iter().flatten()).any(|hook| *hook as usize == id as usize);
+    subscribed.iter().flatten().copied().filter(move |hook| {
+        !(crate::generated::REPLACED.iter())
+            .any(|(old, new)| *old as usize == *hook as usize && has(*new))
+    })
+}
+
 impl Parts {
     pub(crate) fn for_hook(&self, hook: HookId) -> Option<&HookParts> {
         self.hooks.get(hook as usize).and_then(Option::as_ref)
@@ -571,9 +589,9 @@ impl Parts {
             ($field:ident, $method:ident) => {
                 for (key, parts) in &self.$field {
                     for part in parts {
-                        for hook in part.part.$method().iter().flatten() {
+                        for hook in heard(part.part.$method()) {
                             let table =
-                                self.hooks[*hook as usize].get_or_insert_with(HookParts::default);
+                                self.hooks[hook as usize].get_or_insert_with(HookParts::default);
                             table
                                 .$field
                                 .entry(key.clone())

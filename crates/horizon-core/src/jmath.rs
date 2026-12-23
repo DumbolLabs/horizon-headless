@@ -19,9 +19,8 @@
 //!   is `StrictMath`, which the Java SE API defines as fdlibm 5.3's results
 //!   ([`fdlibm`]).
 //!
-//! So these functions return what vanilla returns on the same machine, on
-//! Linux and on an Apple silicon Mac alike. They are JVM methods, not ports of
-//! a vanilla class, so the comments below name the Java function they compute.
+//! Measure remaining differences on the target JVM with `tools/jmath_oracle.py`.
+//! The comments below name the Java methods these helpers implement.
 
 pub mod fdlibm;
 
@@ -59,6 +58,20 @@ pub fn floor_i32(value: f64) -> i32 {
     // mispredicted step costs more than the call this replaces.
     let truncated = value as i32;
     truncated.saturating_sub(i32::from(value < f64::from(truncated)))
+}
+
+/// [`floor_i32`] for a value known to lie in `-2^31..=2^31 - 1`, in far fewer
+/// instructions: for a loop that has checked its range once and floors millions of values.
+///
+/// The casts of [`floor_i32`] saturate, which costs several compares each. Adding 1.5 * 2^52
+/// instead leaves the nearest integer (halves to even) in the sum's low bits, and stepping
+/// down when the value was below it gives the floor. Outside the range, or for `NaN`, the
+/// answer is meaningless.
+#[inline]
+pub fn floor_i32_in_range(value: f64) -> i32 {
+    const SHIFT: f64 = 6_755_399_441_055_744.0;
+    let nearest = (value + SHIFT).to_bits() as i32;
+    nearest.wrapping_sub(i32::from(value < f64::from(nearest)))
 }
 
 /// [`floor_i32`] as a method, so `x.floor_i32()` reads where `x.floor() as i32` did.
@@ -178,6 +191,10 @@ pub fn log10(x: f64) -> f64 {
 
 /// Java `pow`.
 pub fn pow(x: f64, y: f64) -> f64 {
+    // Host pow can quiet a signaling NaN before it checks the exponent.
+    if y == 0.0 {
+        return 1.0;
+    }
     // Java differs from C here: a NaN exponent, or |x| == 1 with an infinite
     // exponent, yields NaN (C returns 1.0). A zero exponent stays 1.0 for any x.
     if y.is_nan() || (x.abs() == 1.0 && y.is_infinite()) {
@@ -189,7 +206,8 @@ pub fn pow(x: f64, y: f64) -> f64 {
     }
 }
 
-/// Java `cbrt`.
+/// Java `cbrt`. On x86-64 HotSpot 25, the host library is closer to the
+/// Math intrinsic than StrictMath's fdlibm (see tools/jmath_oracle.py).
 pub fn cbrt(x: f64) -> f64 {
     if cfg!(target_arch = "aarch64") {
         fdlibm::cbrt(x)
@@ -622,6 +640,9 @@ mod tests {
         assert!(super::pow(2.0, f64::NAN).is_nan());
         assert_eq!(super::pow(f64::NAN, 0.0), 1.0);
         assert_eq!(super::pow(f64::NAN, -0.0), 1.0);
+        let signaling = f64::from_bits(0x7ff0_0000_0000_0001);
+        assert_eq!(super::pow(signaling, 0.0), 1.0);
+        assert_eq!(super::pow(-signaling, -0.0), 1.0);
         assert_eq!(super::pow(2.0, 3.0), 8.0);
         assert_eq!(super::pow(2.0, inf), inf);
     }
@@ -894,6 +915,7 @@ mod tests {
         check1(fdlibm::log10, (0x3fe735a40edf77ba, 0xbfc1da98cbb8974c));
         check1(fdlibm::log10, (0x3fe7febd9ca1bab0, 0xbfc000e8e3b0b56e));
         // cbrt
+        check1(fdlibm::cbrt, (0x7ff0000000000001, 0x7ff0000000000001));
         check1(fdlibm::cbrt, (0x401bb21f8568bd0c, 0x3ffe7ee30c7a56f9));
         check1(fdlibm::cbrt, (0x3fc59f3a45c8fb80, 0x3fe1b0791e0f8a74));
         check1(fdlibm::cbrt, (0xbfdd73cdc693ddab, 0xbfe8b4a6f43f1b73));
@@ -1038,6 +1060,44 @@ mod tests {
 #[cfg(test)]
 mod floor_tests {
     use super::Floor;
+
+    /// Integers, halves (which the shift rounds to even), their neighbours and the range's ends.
+    #[test]
+    fn floor_i32_in_range_matches_floor_i32_over_its_range() {
+        let check = |v: f64| {
+            if (-2_147_483_648.0..=2_147_483_647.0).contains(&v) {
+                assert_eq!(super::floor_i32_in_range(v), super::floor_i32(v), "{v:?}");
+            }
+        };
+        for whole in [
+            i32::MIN,
+            -30_000_000,
+            -65,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            319,
+            30_000_000,
+            i32::MAX,
+        ] {
+            for offset in [-1.0, -0.5, -1.0e-9, -0.0, 0.0, 1.0e-9, 0.5, 1.0, 1.5] {
+                let v = f64::from(whole) + offset;
+                [v.next_down(), v, v.next_up()].into_iter().for_each(check);
+            }
+        }
+        [-f64::from_bits(1), f64::from_bits(1), -1.0e-300]
+            .into_iter()
+            .for_each(check);
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        for _ in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            check((state as i32) as f64 + (state >> 32) as f64 / 4_294_967_296.0);
+        }
+    }
 
     /// It answers what `x.floor() as i32` answers, for every input: the halves, `-0.0`, the
     /// magnitudes where an f64 stops having a fraction, the saturating ends and NaN.

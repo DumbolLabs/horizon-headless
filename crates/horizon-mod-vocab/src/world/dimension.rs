@@ -134,7 +134,8 @@ pub struct FlatGenerator {
 /// and terrain over plains; the parts of a dimension type not named here are
 /// the Overworld's.
 #[derive(Clone, Debug, PartialEq)]
-// exhaustive: mods build it themselves as register_dimension's settings
+// exhaustive: mods build it with a literal, so a new field breaks those that list them all: give
+// it a call of its own, as `dimension_fixed_time` is
 #[derive(horizon_mod_api_macros::Wire)]
 pub struct DimensionSettings {
     /// The lowest block's y: a multiple of 16, from -2032.
@@ -152,6 +153,7 @@ pub struct DimensionSettings {
     /// settings only for the vanilla stages it asks for.
     pub generator: String,
     /// The layers and decoration of a `minecraft:flat` level; not read by any other generator.
+    #[wire(since = 3, absent = Default::default())]
     pub flat: FlatGenerator,
     /// The noise settings' id (`minecraft:overworld`, or a data pack's). A
     /// mod's chunk generator takes the surface, the carvers' aquifer and the
@@ -176,6 +178,8 @@ pub struct DimensionSettings {
     /// A `MultiNoise` source's preset: `minecraft:overworld` or `minecraft:nether`.
     pub biome_preset: String,
     /// `DimensionType.hasFixedTime`: the sky's time does not advance (the Nether's and the End's).
+    /// The level still follows its `day_cycle` clock: `Registrar::dimension_fixed_time` holds it
+    /// at one time of day.
     pub has_fixed_time: bool,
     /// `DimensionType.hasEnderDragonFight`: the level runs the End's dragon fight.
     pub has_ender_dragon_fight: bool,
@@ -196,10 +200,13 @@ pub struct DimensionSettings {
     /// The sky drawn: `overworld`, `end` or `none` (`DimensionType.skybox`).
     pub skybox: String,
     /// Hide the vanilla sun in this dimension's Overworld-style sky fallback.
+    #[wire(since = 3, absent = false)]
     pub hide_sun: bool,
     /// Hide the vanilla moon in this dimension's Overworld-style sky fallback.
+    #[wire(since = 3, absent = false)]
     pub hide_moon: bool,
     /// Hide the vanilla sunrise or sunset glow in this dimension's Overworld-style sky fallback.
+    #[wire(since = 3, absent = false)]
     pub hide_sunrise: bool,
     /// How block faces are lit by direction: `default` or `nether` (`DimensionType.cardinalLightType`).
     pub cardinal_light: String,
@@ -316,7 +323,8 @@ impl Default for DimensionSettings {
 /// of its environment), as `level.dimension_type(host)` reads it: the fields of
 /// [`DimensionSettings`] that apply, plus the type's id.
 #[derive(Clone, Debug, PartialEq)]
-// exhaustive: the game builds it with a literal; mods only read it
+// exhaustive: published SDKs let mods build it, so a new field breaks those that do: give it a
+// read of its own, as `LevelRef::fixed_time` is
 #[derive(horizon_mod_api_macros::Wire)]
 pub struct LevelDimensionType {
     /// The dimension type's id (`minecraft:the_nether`, or a mod's or pack's).
@@ -348,10 +356,13 @@ pub struct LevelDimensionType {
     /// `overworld`, `end` or `none`.
     pub skybox: String,
     /// Whether the vanilla sun is hidden in an Overworld-style sky fallback.
+    #[wire(since = 3, absent = false)]
     pub hide_sun: bool,
     /// Whether the vanilla moon is hidden in an Overworld-style sky fallback.
+    #[wire(since = 3, absent = false)]
     pub hide_moon: bool,
     /// Whether the vanilla sunrise or sunset glow is hidden in an Overworld-style sky fallback.
+    #[wire(since = 3, absent = false)]
     pub hide_sunrise: bool,
     /// `default` or `nether`.
     pub cardinal_light: String,
@@ -503,6 +514,18 @@ pub(crate) struct DimensionInfo {
     pub(crate) mod_id: &'static str,
     pub(crate) id: Box<str>,
     pub(crate) settings: DimensionSettings,
+    /// `Registrar::dimension_fixed_time`.
+    pub(crate) fixed_time: Option<i64>,
+}
+
+/// The time of day a registered dimension holds, if its mod gave one.
+// hidden: the game's pack-entry adapter reads it; mods set it through the registrar.
+#[doc(hidden)]
+pub fn dimension_fixed_time(id: &str) -> Option<i64> {
+    crate::parts::installed_dimension_list()
+        .iter()
+        .find(|dimension| *dimension.id == *id)?
+        .fixed_time
 }
 
 /// The dimensions registered at startup, for the game's pack-entry adapter.

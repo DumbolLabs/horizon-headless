@@ -195,13 +195,7 @@ fn level_format_from(
                 let env = base
                     .map(|base| {
                         let layers: Vec<_> = ids.iter().map(|id| &files.timelines[id]).collect();
-                        base.with_level_timelines(
-                            &json,
-                            Some(&spawn.dimension),
-                            None,
-                            &layers,
-                            &[],
-                        )
+                        base.with_level_timelines(&json, Some(&spawn.dimension), None, &layers, &[])
                     })
                     .transpose()?;
                 Ok((env, ids))
@@ -389,10 +383,8 @@ mod tests {
         let spawn = SpawnInfo {
             dimension_type: 0,
             dimension: "minecraft:overworld".into(),
-            seed: 0,
             game_type: 1,
             previous_game_type: None,
-            debug: false,
             flat: false,
             last_death: None,
             portal_cooldown: 0,

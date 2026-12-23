@@ -80,6 +80,13 @@ confidence interval of the mean, Student's t, null when `n` is 1). The unit is t
 
 | Name | What |
 | --- | --- |
+| `tnt.sprint_mspt`, `tnt.sprint_ms` | integrated server's reported mean tick time and estimated total (rounded MSPT × 400) |
+| `tnt.wall_s` | elapsed time from sprint request to observation of completion, including control latency |
+| `tnt.remaining_count`, `tnt.active_count` | TNT blocks in the original cube and active TNT entities visible after the sprint |
+| `tnt.baseline_fps`, `tnt.chain_fps`, `tnt.recovery_fps` | rendered frames divided by elapsed time in each [TNT phase](benchmark.md#single-point-tnt-chain) |
+| `tnt.min_interval_fps` | lowest counter-based rate over a sampled chain interval, including delayed replies |
+| `tnt.first_secondary_s`, `tnt.last_active_s`, `tnt.quiet_s` | seconds since ignition to first observed multiple active TNT, last active sample, and first sample of the final quiet period |
+| `tnt.peak_active_count` | highest sampled number of simultaneously primed TNT |
 | `startup.title_ms` | process start to the first frame of the title screen |
 | `startup.world_ms` | process start to in-world, every chunk around the spawn loaded and drawn |
 | `startup.first_chunk_ms` | Horizon `perf_bench.py` only: world open or server join to the first non-empty resident-chunk status; vanilla reports omit this diagnostic and it is not a comparison metric |
@@ -104,6 +111,8 @@ confidence interval of the mean, Student's t, null when `n` is 1). The unit is t
 | `launcher.install_ms`, `launcher.update_ms` | downloading and unpacking a version: a new one, an update |
 | `launcher.prepare_ms` | preparing a version's resources |
 | `launcher.play_to_game_frame_ms` | Play pressed to the game's first frame |
+| `launcher.play.assets_ms`, `.registry_ms`, `.sign_in_ms`, `.profile_ms`, `.jars_ms`, `.pre_launch_ms` | Play's steps before the game's process: the assets checked, registry mods updated, the owner gate and session, the instance's profile applied, the Java jars, the pre-launch command and wrapper |
+| `launcher.play.handoff_ms`, `launcher.play.spawn_to_frame_ms` | the start's thread handing the game to the window; the game's process started to its first frame |
 | `launcher.binary_bytes`, `game.binary_bytes` | size of the executables |
 
 New names can be added without a new version; the table lists the ones the tools write.

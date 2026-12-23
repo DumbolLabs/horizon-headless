@@ -980,6 +980,7 @@ mod tests {
                 .iter()
                 .map(|&(name, _, full)| state_facts(name, full))
                 .collect(),
+            contacts: Default::default(),
             air: BlockStateId(0),
             woods: Default::default(),
             sign_texts: Default::default(),
@@ -1140,7 +1141,7 @@ mod tests {
             nearest_player: None,
             others: &[],
             live_mobs: None,
-            dragon: None,
+            dragons: Vec::new(),
             armor_stands: &[],
             leash_boats: &[],
             who_lookup: None,
@@ -1182,6 +1183,7 @@ mod tests {
             asks_baby_spawn: false,
             asks_is_ladder: false,
             border: None,
+            compact_tickets: None,
             section_writer: None,
         };
         f(&w);
@@ -1226,6 +1228,7 @@ mod tests {
             waterlogged: false,
             random_offset: false,
             outline_offset: false,
+            spawn_terrain_particles: true,
             legacy_solid: full,
             // isFaceSturdy(FULL) on all six faces.
             sturdy_full: if full { 0b11_1111 } else { 0 },

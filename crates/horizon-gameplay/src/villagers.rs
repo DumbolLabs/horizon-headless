@@ -8,7 +8,10 @@ use horizon_client::{
     items::{ItemStack, Items},
     mobs::{Mob, Species, Who, villager, villager_brain, villager_types::VillagerType},
 };
-use horizon_core::{geometry::Vec3, position::BlockPos};
+use horizon_core::{
+    geometry::{Aabb, Vec3},
+    position::BlockPos,
+};
 
 fn block_of(p: Vec3) -> [i32; 3] {
     [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
@@ -176,11 +179,36 @@ pub fn try_spawn_iron_golem<L: VillagerLevel + ?Sized>(l: &mut L, start: [i32; 3
     };
     let id = l.parts().next_entity + 1;
     let mut random = l.parts().world.random.clone();
-    let golem = villager::summon_golem(&l.mob_world(), start, &mut random, |random, at, yaw| {
-        let mut m = Mob::new(id, kind.clone(), at, yaw);
-        villager::finalize_summoned_golem(&mut m, random);
-        m
-    });
+    // `LevelReader.isUnobstructed`'s population, gathered once for the search
+    // (attempts span start ±8 across and start -6..=+6 up; the area here is a
+    // superset) instead of per attempt.
+    let area = Aabb::new(
+        Vec3::new(
+            f64::from(start[0] - 9),
+            f64::from(start[1] - 7),
+            f64::from(start[2] - 9),
+        ),
+        Vec3::new(
+            f64::from(start[0] + 10),
+            f64::from(start[1] + 10),
+            f64::from(start[2] + 10),
+        ),
+    );
+    let mut blockers = l.building_blocker_boxes();
+    blockers.retain(|b| b.intersects(area));
+    let golem = villager::summon_golem(
+        &l.mob_world(),
+        start,
+        &blockers,
+        kind.width as f32,
+        kind.height as f32,
+        &mut random,
+        |random, at, yaw| {
+            let mut m = Mob::new(id, kind.clone(), at, yaw);
+            villager::finalize_summoned_golem(&mut m, random);
+            m
+        },
+    );
     l.parts().world.random = random;
     let Some(golem) = golem else {
         return false;
@@ -362,15 +390,12 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
         if m.species() != Species::Villager || !m.alive() || !p.ticked.contains(&m.id) {
             continue;
         }
-        let (id, pos, half) = (m.id, m.position, f64::from(m.width()) / 2.0 + 1.0);
-        let top = f64::from(m.height());
+        // `Mob.aiStep`: the item's box against the villager's grown by
+        // `ITEM_PICKUP_REACH`, so the item's own width counts too (#20559).
+        let (id, reach) = (m.id, m.bounds().inflate(Vec3::new(1.0, 0.0, 1.0)));
         if !l.entity_grief(id, griefing) {
             continue;
         }
-        let reach = horizon_core::geometry::Aabb::new(
-            Vec3::new(pos.x - half, pos.y - 0.25, pos.z - half),
-            Vec3::new(pos.x + half, pos.y + top, pos.z + half),
-        );
         let mut scan = {
             let p = l.parts();
             p.item_areas.scan(p.dropped, p.next_entity, reach)
@@ -386,11 +411,7 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
             let Some(e) = l.dropped().get(j) else {
                 break;
             };
-            let near = (e.position.x - pos.x).abs() <= half
-                && (e.position.z - pos.z).abs() <= half
-                && e.position.y >= pos.y - 0.25
-                && e.position.y <= pos.y + top;
-            if !near || e.pickup_delay > 0 {
+            if !reach.intersects(e.bounds()) || e.pickup_delay > 0 {
                 j += 1;
                 continue;
             }
@@ -495,16 +516,17 @@ pub fn villager_murdered<L: VillagerLevel + ?Sized>(
     victim: &Mob,
     by_player: bool,
     killer: Option<u32>,
-) {
+) -> Vec<u32> {
     if victim.species() != Species::Villager || !by_player {
-        return;
+        return Vec::new();
     }
     let Some(uuid) = l.player_uuid_of(killer) else {
-        return;
+        return Vec::new();
     };
     let snapshot: Vec<_> = l.mobs().iter().map(|m| m.seen(None, l.items())).collect();
     let witnesses =
         villager_brain::murder_witnesses(&mut victim.clone(), &l.mob_world_seen(&snapshot));
+    let mut told = Vec::new();
     for id in witnesses {
         let p = l.parts();
         let Some(m) = p.mobs.iter_mut().find(|m| m.id == id) else {
@@ -515,7 +537,9 @@ pub fn villager_murdered<L: VillagerLevel + ?Sized>(
             GossipType::MajorNegative,
             gossip::REPUTATION_CHANGE_PER_EVENT,
         );
+        told.push(id);
     }
+    told
 }
 
 /// Retain the accepted trade's actual player until the eligible mob AI
@@ -606,6 +630,7 @@ mod tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Arc::default(),
             item_stack_limits: Arc::default(),
             attribute_bounds: Default::default(),
@@ -616,6 +641,8 @@ mod tests {
             water_slowdown: 0.8,
             air_speed: 0.02,
             baby_scale: 0.5,
+            always_baby: false,
+            experience_multiplier: 1.0,
             head_rot_speed: 10.0,
             max_head_x_rot: 40.0,
             max_head_y_rot: 75.0,
@@ -647,8 +674,13 @@ mod tests {
             Vec3::ZERO,
             0.0,
         );
-        init_bred_child(&mut child, VillagerType::Vanilla(2), [4, 64, 8]);
-        assert_eq!(child.extra.variant, 2);
+        init_bred_child(
+            &mut child,
+            VillagerType::Custom("example:mars".into()),
+            [4, 64, 8],
+        );
+        assert_eq!(child.extra.variant, 0);
+        assert_eq!(child.extra.villager_type.as_deref(), Some("example:mars"));
         assert_eq!(child.extra.age, -24000);
         assert_eq!(child.extra.bed, Some([4, 64, 8]));
         assert!(villager::ext(&child).is_some_and(|e| e.data_finalized));

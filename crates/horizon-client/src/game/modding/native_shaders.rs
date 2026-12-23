@@ -63,6 +63,8 @@ pub(super) fn refused(path: &Path, stamp: Option<u64>) -> bool {
 pub(super) struct NativeShaders {
     /// The resolved pack path, of either kind (`game/interface/shader_packs.rs`); empty: none.
     pub picked: String,
+    /// Last server-tag-driven classic pack rebuild, shared across replacement PackIds.
+    pub classic_retagged_at: Option<Instant>,
     /// The pack's files when it was last read (`fingerprint`).
     stamp: Option<u64>,
     looked: Option<Instant>,
@@ -171,6 +173,7 @@ impl NativeShaders {
 
     pub fn select(&mut self, name: &str) {
         self.picked = name.to_owned();
+        self.classic_retagged_at = None;
         self.stamp = None;
         self.looked = None;
     }
@@ -549,6 +552,11 @@ impl Game<'_> {
                     layers.map(|(name, layer)| (name.as_str(), *layer))
                 };
                 let tags = pack.manifest.sprite_tags(sprites());
+                // A sprite the game failed to load has the missing texture's layer: for a
+                // `[[textures]] sprites` entry it is no sprite at all.
+                let loaded =
+                    || sprites().filter(|(name, _)| !render.missing_sprites.contains(*name));
+                let sprite_textures = pack.manifest.sprite_textures(loaded());
                 let mut materials = pack.manifest.sprite_materials(sprites());
                 // `blocks` lists: the sprites their models draw with, where no pattern named them.
                 let listed = pack.manifest.material_blocks();
@@ -610,14 +618,46 @@ impl Game<'_> {
                         }
                     }
                 }
+                // Each block state's texel of the blocks around the camera (`blocks = true`), where
+                // a pass's files name them: its model's `[[materials]]` id and its fluid.
+                let block_words = report.stages.iter().any(|s| s.reads_blocks()).then(|| {
+                    use horizon_client::gfx::block_grid;
+                    let catalog = &render.model_catalog;
+                    let origin = horizon_core::position::BlockPos::new(0, 0, 0);
+                    let facts = res.facts();
+                    let words: Vec<u32> = (facts.states.iter().enumerate())
+                        .map(|(id, state)| {
+                            let state_id = horizon_world::registry::BlockStateId(id as u32);
+                            let air = facts.is_air(state_id);
+                            let models = match air {
+                                true => Vec::new(),
+                                false => catalog.collect(state_id, origin).unwrap_or_default(),
+                            };
+                            let layers = models
+                                .iter()
+                                .flat_map(|(_, m)| m.faces.iter().map(|f| f.layer));
+                            let material = block_grid::material(layers, &materials);
+                            block_grid::word((state.fluid, state.fluid_level), air, material)
+                        })
+                        .collect();
+                    block_grid::Words::from(words)
+                });
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Vec::new());
                 }
                 Ok((
-                    (report, constants, tags, materials, (lights, sources)),
+                    (
+                        report,
+                        constants,
+                        tags,
+                        materials,
+                        sprite_textures,
+                        (lights, sources),
+                    ),
                     NativePackBuiltMeta {
                         manifest: pack.manifest,
                         translucent,
+                        block_words,
                     },
                 ))
             });
@@ -653,6 +693,9 @@ impl Game<'_> {
                 remember_look(&context.path, context.stamp, true, false, true);
                 self.sync_native_material_maps(meta.manifest.material.is_some());
                 self.set_translucent_layers(meta.translucent);
+                if let (Some(words), Some(renderer)) = (meta.block_words, &mut self.renderer) {
+                    renderer.set_block_words(words);
+                }
                 log::info!(
                     "shader pack {} {}: {} in {} ms",
                     meta.manifest.id,
@@ -747,6 +790,8 @@ struct NativePackJobContext {
 struct NativePackBuiltMeta {
     manifest: Manifest,
     translucent: Vec<bool>,
+    /// Each block state's texel of the blocks around the camera, for a pack that reads them.
+    block_words: Option<horizon_client::gfx::block_grid::Words>,
 }
 
 /// Validates a loaded pack snapshot against renderer compatibility (`not_drawn`) without a

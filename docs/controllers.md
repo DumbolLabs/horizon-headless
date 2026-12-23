@@ -28,6 +28,18 @@ is on ABS_Z/ABS_RX without that row), and corrects that pad by vendor/product
 when no SDL row matched. No second windowing or event stack: gilrs is polled
 once per loop iteration next to winit's events.
 
+On macOS there is one exception, a fallback rather than a second stack. Some
+Bluetooth pads (a Switch-mode pad in particular) arrive through an HID path
+gilrs' IOKit reader never sees, while Apple's GameController framework reads
+the same pad fine. When the reader opened but no pad has made input for two
+seconds and none is active, the game adopts the first attached controller
+(`horizon-gamecontroller`) and polls it once per frame instead; its input
+plays exactly like gilrs' own, and a pad that talks again cancels the
+takeover that frame. `pad status` lists the pads GameController's reader
+reads under `gamecontroller`, and the log says `Controller input via
+GameController ...` once per pad.
+The read is main-thread-only, which the game's poll already is.
+
 - The pure logic (mapping table, deadzones and curves, button edges, the
   settings file, glyph choice) lives in `crates/horizon-client-input/src/gamepad.rs`
   and is unit-tested. The game owns a thin gilrs backend and applies actions.
@@ -506,7 +518,9 @@ for the pad, the screens draw their highlight from the pointer, so the focus
 puts Horizon's pointer (not the OS one, which stays where the mouse left it
 and stays visible) on the focused widget, and Enter is a click there. Moving
 the mouse hands the pointer back; a click or a scroll first puts it back
-where the mouse is.
+where the mouse is. A pointer event that names the place the mouse was
+already at (the window telling it again) is no move: the pad or the keyboard
+keeps the pointer and its focus.
 
 Approximations:
 
@@ -538,6 +552,10 @@ Approximations:
   Shift + click, empties the whole inventory, as the mouse does.
 - A = left click, X = right click, Y = quick move, B = back; View and the left
   stick click throw, as in focus mode.
+- While the mouse has the pointer (it moved, or the screen was opened from the
+  keyboard), the first of those presses only lands the crosshair, as the D-pad's
+  first step does: nothing is picked up, moved or thrown from a slot the
+  crosshair wasn't shown on.
 - LB / RB switch tabs (creative, Statistics, Advancements); with the recipe book
   open they turn its pages, stopping at the ends, and LT / RT change its
   category. Right stick scrolls.
@@ -545,7 +563,8 @@ Approximations:
 - **The recipe book's categories**: RT changes to the next category as it goes down. LT changes to the previous one
   as it goes down on a furnace's, smoker's or blast furnace's book; on the crafting book (the inventory's and the
   crafting table's), where LT + A crafts, it changes it as it's let go instead, however long it was held, unless A
-  was pressed meanwhile.
+  was pressed meanwhile. A pad that goes away with LT held (unplugged, or another pad taking over) changes nothing.
+  Nor does one that goes away mid-drag: the stack stays in the hand.
 - **Direct crafting**: LT + A on a recipe crafts it once into the inventory.
   With both still held past the repeat delay it keeps crafting until either is
   let go, the items run out or the inventory is full. It's the recipe book's
@@ -637,6 +656,11 @@ LAN screen's port and its game rules, a server dialog's inputs, command blocks, 
 edit screens, Player Social's search, Debug Options' search and a focused text field on a native mod's
 own screen (`Screen::Mod`), whose keys and text reach the mod through its screen hooks.
 
+The keyboard is the pad's and belongs to the screen it opened over. When the mouse or a real keyboard
+takes over, or the pad is disconnected, it closes, so Tab and the arrows move the focus again; over chat or a
+sign it opens again once the pad is back. When another screen comes up under it (dying with chat open, a screen
+the server opens) it closes too. What was typed stays in the field either way.
+
 Done (Menu, or the keyboard's Done key) closes the keyboard, and on the way:
 
 - is Enter in chat (it sends), on command blocks (their Done) and game master blocks, on the options pages
@@ -683,9 +707,10 @@ specific physical button, without changing its position in Nintendo letter mode
 
 | Family | Art | Text |
 |---|---|---|
-| Xbox, also Auto, Steam Deck and anything unknown | `xb_*`: a b x y, lb rb lt rt, view menu, l3 r3, up down left right | none |
+| Xbox, also Auto and anything unknown | `xb_*`: a b x y, lb rb lt rt, view menu, l3 r3, up down left right | none |
 | PlayStation | `psx_*`: cross circle square triangle, l1 r1 l2 r2, create options, l3 r3, up down left right | none |
 | Nintendo | `nx_*`, by what the pad prints: b a y x at south, east, west and north, l r zl zr, minus plus, l3 r3, up down left right | none |
+| Steam | `st_*`: a b x y, l1 r1 l2 r2, view menu, l3 r3, up down left right | none |
 
 Each family has its own file for every picture, so a family's art can change without touching
 another's. L3 and R3 share an Xbox-style GreatDocBrown design with family-specific colours; each
@@ -721,7 +746,8 @@ clicks (`pad_cursor.rs`).
 The family comes from the pad's USB ids (`GlyphStyle::of_device`) unless Controller Settings > Device
 forces one: Sony 054c and a few licensed pads (HORIPAD 4 FPS and FPS Plus, Razer Raiju, Nacon Revolution
 Pro) are PlayStation; Nintendo 057e and a few licensed pads (HORIPAD for Nintendo Switch, PowerA Wired
-Plus, PDP Faceoff Wired Pro) are Nintendo; Microsoft, Valve's Steam Deck and Steam Input's virtual pad,
+Plus, PDP Faceoff Wired Pro) are Nintendo; Valve's own
+pads (28de) are Steam; Microsoft, Steam Input's virtual pad (28de:11ff)
 and everything else are Xbox.
 
 ## Options and remapping
@@ -1312,7 +1338,7 @@ real pad, which is how to check a change without the game.
   default "Gamepad" layout works with no setup; the trackpads stay mouse.
 - Started outside Steam on the Deck, the kernel's `hid-steam` driver exposes
   the controls as a gamepad too (while Steam isn't holding them), so it also
-  works out of the box.
+  works out of the box, with Steam's own glyphs.
 - Text entry uses Steam's keyboard (Steam + X).
 
 ## PR plan

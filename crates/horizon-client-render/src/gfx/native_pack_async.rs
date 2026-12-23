@@ -21,6 +21,7 @@ pub type NativePackData = (
     Vec<(String, f64)>,
     Vec<(u32, u32)>,
     Vec<(u32, u32)>,
+    Vec<Vec<Option<u32>>>,
     (LightTable, Sources),
 );
 
@@ -41,6 +42,7 @@ pub(in crate::gfx) struct OwnedTerrainShape {
     pub entity_maps: [Option<wgpu::Texture>; 2],
     pub looks_layout: Option<wgpu::BindGroupLayout>,
     pub mesh: Option<super::native_material::MeshShape>,
+    pub indirect: bool,
 }
 
 impl OwnedTerrainShape {
@@ -48,6 +50,7 @@ impl OwnedTerrainShape {
         &'a self,
         sprite_tags: &'a [(u32, u32)],
         sprite_materials: &'a [(u32, u32)],
+        sprite_textures: &'a [Vec<Option<u32>>],
         looks: Option<&'a wgpu::BindGroupLayout>,
     ) -> TerrainShape<'a> {
         TerrainShape {
@@ -61,6 +64,7 @@ impl OwnedTerrainShape {
             msaa: self.msaa,
             sprite_tags,
             sprite_materials,
+            sprite_textures,
             entities: &self.entities,
             retained_entities: &self.retained_entities,
             weather_groups: [&self.weather_groups[0], &self.weather_groups[1]],
@@ -68,6 +72,7 @@ impl OwnedTerrainShape {
             entity_maps: [self.entity_maps[0].as_ref(), self.entity_maps[1].as_ref()],
             looks,
             mesh: self.mesh.as_ref(),
+            indirect: self.indirect,
         }
     }
 }

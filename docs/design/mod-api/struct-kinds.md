@@ -3,12 +3,25 @@
 Contract for [arismoko/horizon#2862](https://github.com/arismoko/horizon/issues/2862). Every public struct in `horizon-mod-api`
 and its vocabulary crate that forms the mod-authoring surface is exactly one of two kinds.
 
-1. **A type a mod builds** (definitions, options, screens, declarations): public fields and `Default`. Write a
-   literal with `..Default::default()` at the end, so a field added later never breaks the mod:
+1. **A type a mod builds** (definitions, options, screens, declarations). Which form it has depends on whether a
+   published SDK has it:
 
-   ```rust,ignore
-   let screen = Screen { width: 176.0, height: 166.0, ..Screen::default() };
-   ```
+   - **A new type** is `#[non_exhaustive]` from its first SDK on, with public fields, a constructor that takes the
+     required fields, and chained methods or plain assignment for the rest. It can gain fields later and no mod breaks.
+     `BiomeSelector` and `ScreenExtras` are examples:
+
+     ```rust,ignore
+     let forests = BiomeSelector::including(["#minecraft:is_forest"]).excluding(["minecraft:dark_forest"]);
+     ```
+   - **A type that a published SDK lets mods write as a literal** (`ModContainer`, `ModEnergyBuffer`, `Screen`,
+     `DimensionSettings`) stays as it is. A new field breaks each literal that lists every field, and
+     `#[non_exhaustive]` breaks every literal, also one that ends in `..Default::default()`. What is new goes into a
+     call or type of its own ([what is published stays](direction.md#what-is-published-stays)). A mod should still end
+     its literal with `..Default::default()`:
+
+     ```rust,ignore
+     let screen = Screen { width: 176.0, height: 166.0, ..Screen::default() };
+     ```
 
    Where a field has no neutral value (an identity, such as a registry id), the type has a constructor that takes
    the required fields and leaves the rest at their defaults, and no `Default` that would invent one.
@@ -16,9 +29,17 @@ and its vocabulary crate that forms the mod-authoring surface is exactly one of 
    `#[non_exhaustive]`. A mod reads its fields but can't build it or match it without `..`. The game builds it
    through its crate's private built mirror and `From`.
 
-The two can't overlap: `#[non_exhaustive]` forbids struct literals outside the crate.
+A `#[non_exhaustive]` type that mods build has a constructor; one without is a type they only receive. A snapshot
+or event value that a mod's own code decides on (`ClientDisconnect`, `ClientLivingSnapshot`, `EntityTransform`) has one
+too, so the mod's tests can build it: `new` takes the fields the type has in its first SDK and stays as it is; a later
+field starts at a neutral value there and is set by assignment.
 
-## The check
+## The checks
+
+The surface gate (`tools/ci/surface_report.py`, in `verify (mod API)`) compares each pull request that changes the API's
+code with the last published SDK. A type that SDK lets mods write as a literal must keep its fields, and an exhaustive enum
+must not gain a variant. Event types are not compared. An exception is listed with its reason under `[allowed_shapes]` in
+`tools/ci/surface.toml`.
 
 `tools/mod_api_struct_kinds.py` reads the sources and lists the structs that are neither: a mod can build them
 with a literal (named fields, all `pub`, not `#[non_exhaustive]`), but they have no `Default` and no constructor.

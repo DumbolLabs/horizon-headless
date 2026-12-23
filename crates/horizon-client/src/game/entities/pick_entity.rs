@@ -8,8 +8,8 @@ use horizon_client::{
     save::uuid_text,
 };
 use horizon_core::geometry::Vec3;
-use std::collections::HashMap;
 use mod_api::{BlockPos, CrosshairTarget, EntityRef};
+use std::{cell::OnceCell, collections::HashMap};
 
 /// `Entity.canBePickedFromInside`, with `SulfurCube`'s override: a sulfur
 /// cube carrying a block cannot be picked when the view ray starts inside
@@ -27,8 +27,12 @@ pub(super) fn mob_can_be_picked_from_inside(m: &Mob) -> bool {
 /// vanilla recursion would not survive) resolves to the smallest id in the
 /// cycle, so every chain entering it shares one representative.
 pub(super) fn root_with_parents(id: u32, parent_of: &dyn Fn(u32) -> Option<u32>) -> u32 {
-    let mut path: Vec<u32> = Vec::new();
-    let mut current = id;
+    // Most entities ride nothing: their own root, without the cycle path's allocation.
+    let mut current = match parent_of(id) {
+        Some(parent) if parent != id => parent,
+        _ => return id,
+    };
+    let mut path: Vec<u32> = vec![id];
     loop {
         if let Some(at) = path.iter().position(|&seen| seen == current) {
             return *path[at..].iter().min().unwrap();
@@ -59,11 +63,7 @@ pub(super) fn pick_mob_within(
         // the root vehicle) and the camera entity the pick starts from. CAN_BE_PICKED
         // is isPickable, `!isRemoved` rather than alive (a health-0 fake player still
         // answers a click), and NO_SPECTATORS skips a player in spectator mode.
-        if m.removed
-            || m.extra.spectator
-            || skipped.contains(&Some(m.id))
-            || camera_root.is_some_and(|root| root_with_parents(m.id, parent_of) == root)
-        {
+        if m.removed || m.extra.spectator || skipped.contains(&Some(m.id)) {
             continue;
         }
         if m.extra.model_scale <= 1.0
@@ -73,6 +73,10 @@ pub(super) fn pick_mob_within(
                 || (m.position.z - eye[2]).abs() > cheap_limit
                 || (m.position.y - eye[1]).abs() > cheap_limit)
         {
+            continue;
+        }
+        // After the distance test: a skipped mob is skipped whichever test drops it.
+        if camera_root.is_some_and(|root| root_with_parents(m.id, parent_of) == root) {
             continue;
         }
         if let Some(t) = ray_box(eye, dir, reach, m.bounds())
@@ -136,6 +140,14 @@ impl Game<'_> {
         }
         if let Some(d) = self.text_displays.get(&(id as i32)) {
             return d.vehicle;
+        }
+        if let Some(row) = self.general_row(id)
+            && !self
+                .persist
+                .removals
+                .contains(&crate::game::commands::Target::General(id))
+        {
+            return row.mount;
         }
         None
     }
@@ -202,6 +214,16 @@ impl Game<'_> {
                 link(&mut parents, id, vehicle);
             }
         }
+        for row in self.resident_entities.general.rows.iter() {
+            if let Some(vehicle) = row.mount
+                && !self
+                    .persist
+                    .removals
+                    .contains(&crate::game::commands::Target::General(row.id))
+            {
+                link(&mut parents, row.id, vehicle);
+            }
+        }
         parents
     }
 
@@ -218,16 +240,89 @@ impl Game<'_> {
             .is_some_and(|root| self.pick_root_vehicle(id) == root)
     }
 
+    /// [`Self::same_camera_vehicle_chain`] for a pick over many candidates: the camera's root and
+    /// the parent links are read once, at the first candidate, not searched for again for each.
+    pub(super) fn camera_chain(&self) -> impl Fn(u32) -> bool + '_ {
+        let chain = OnceCell::new();
+        move |id| {
+            let (root, parents) = chain.get_or_init(|| {
+                let root = self.camera_root_vehicle();
+                let parents = root.map(|_| self.vehicle_parents()).unwrap_or_default();
+                (root, parents)
+            });
+            id != 0
+                && root.is_some_and(|root| {
+                    root_with_parents(id, &|id| parents.get(&id).copied()) == root
+                })
+        }
+    }
+
     /// `LocalPlayer.pick`: a live, tracked falling block is pickable using its 0.98 cube.
     pub(super) fn falling_block_hit(&self, reach: f64) -> Option<(&super::FallingBlock, f64)> {
         let (eye, direction) = self.aim()?;
+        let in_chain = self.camera_chain();
         self.falling
             .iter()
-            .filter(|f| f.id != 0 && !self.same_camera_vehicle_chain(f.id))
+            .filter(|f| f.id != 0 && !in_chain(f.id))
             .filter_map(|f| {
-                let distance =
-                    ray_box(eye, direction, reach, self.client_falling_block_bounds(f))?;
+                let distance = ray_box(eye, direction, reach, self.client_falling_block_bounds(f))?;
                 (distance < reach).then_some((f, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// Nearest opt-in pickable declared general entity along the crosshair ray
+    /// within `reach` (`Entity.isPickable`), skipping entities sharing the
+    /// camera's root vehicle chain.
+    pub(super) fn general_entity_hit(&self, reach: f64) -> Option<(i32, f64, [f64; 3])> {
+        let (eye, direction) = self.aim()?;
+        let in_chain = self.camera_chain();
+        if let Some(remote) = self.remote.as_ref() {
+            let catalog = super::general::general_type_catalog();
+            return remote
+                .general_entities
+                .shown_iter()
+                .filter(|row| {
+                    row.id > 0
+                        && row
+                            .pickable
+                            .unwrap_or_else(|| catalog.pickable(row.type_slot))
+                        && !in_chain(row.id as u32)
+                })
+                .filter_map(|row| {
+                    let (width, height) = catalog.dimensions(row.type_slot);
+                    let half = width / 2.0;
+                    let p = row.position;
+                    let bounds = horizon_core::geometry::Aabb::new(
+                        Vec3::new(p[0] - half, p[1], p[2] - half),
+                        Vec3::new(p[0] + half, p[1] + height, p[2] + half),
+                    );
+                    let distance = ray_box(eye, direction, reach, bounds)?;
+                    (distance < reach).then_some((row.id, distance, p))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+        }
+        use super::entity::Entity as _;
+        self.resident_entities
+            .general
+            .rows
+            .iter()
+            .filter(|row| {
+                row.id != 0
+                    && row.is_pickable()
+                    && !self
+                        .persist
+                        .removals
+                        .contains(&crate::game::commands::Target::General(row.id))
+                    && !in_chain(row.id)
+            })
+            .filter_map(|row| {
+                let distance = ray_box(eye, direction, reach, row.bounds())?;
+                (distance < reach).then_some((
+                    row.id as i32,
+                    distance,
+                    [row.position.x, row.position.y, row.position.z],
+                ))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
@@ -368,7 +463,7 @@ impl Game<'_> {
         {
             // LeashFenceKnotEntity.getPickResult: Items.LEAD.
             "minecraft:lead".to_owned()
-        } else if self.dragon.as_ref().is_some_and(|d| d.id == id)
+        } else if self.dragon.get(id).is_some()
             || self.level_dragon_part(id).is_some()
         {
             // EnderDragon extends Mob; EnderDragonPart.getPickResult delegates to parentMob.
@@ -528,6 +623,10 @@ mod tests {
         use mod_api::{EntityRef, WorldEpoch};
 
         with_game(|game| {
+            // The bare game has not opened a world with commands enabled.
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.set_difficulty_forced(2); // Normal permits the zombie summon.
             let pick_id = |game: &super::Game<'_>, entity: EntityRef| -> Option<String> {
                 entity.pick_result(game).map(|stack| stack.item().id(game))
             };
@@ -684,6 +783,7 @@ mod frame_pick_tests {
                 armor_toughness: 0.0,
                 knockback_resistance: 0.0,
                 jump_strength: 0.42,
+                spawn_reinforcements: 0.0,
                 attributes: Arc::default(),
                 item_stack_limits: Default::default(),
                 attribute_bounds: Default::default(),
@@ -694,6 +794,8 @@ mod frame_pick_tests {
                 water_slowdown: 0.8,
                 air_speed: 0.02,
                 baby_scale: 0.5,
+                always_baby: false,
+                experience_multiplier: 1.0,
                 head_rot_speed: 10.0,
                 max_head_x_rot: 40.0,
                 max_head_y_rot: 75.0,
@@ -784,5 +886,150 @@ mod frame_pick_tests {
         .expect("empty sulfur cube should be picked from inside");
         assert_eq!(empty_hit.0, 0);
         assert_eq!(empty_hit.1, 0.0);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn pickable_general_entities_join_crosshair_pick_use_and_attack() {
+        use crate::game::general::{GeneralRow, general_type_catalog, with_test_general_catalog};
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_core::geometry::Vec3;
+        use mod_api::{EntityInteractEvent, Flow, Hooks, InteractionResult, ServerHost};
+        use std::sync::{Arc, Mutex};
+
+        let mut opt_in = mod_api::__private::GeneralEntityTypeDeclaration {
+            mod_id: "pickmod".into(),
+            id: "pickmod:clickable".into(),
+            width: 1.0,
+            height: 2.0,
+            pickable: true,
+            ..Default::default()
+        };
+        opt_in.pickable = true;
+        let non_pickable = mod_api::__private::GeneralEntityTypeDeclaration {
+            mod_id: "pickmod".into(),
+            id: "pickmod:ghost".into(),
+            width: 1.0,
+            height: 2.0,
+            pickable: false,
+            ..Default::default()
+        };
+
+        struct Recorder {
+            interacted: Arc<Mutex<Vec<String>>>,
+            attacked: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[mod_api::__subscriptions]
+        impl Hooks for Recorder {
+            fn entity_interact(
+                &self,
+                _: mod_api::HostSide<'_>,
+                event: &mut EntityInteractEvent<'_>,
+            ) -> Option<InteractionResult> {
+                self.interacted.lock().unwrap().push(event.kind.to_owned());
+                Some(InteractionResult::Success)
+            }
+
+            fn attack_entity(
+                &self,
+                _: &mut dyn ServerHost,
+                event: &mut mod_api::AttackEntityEvent<'_>,
+            ) -> Flow {
+                self.attacked.lock().unwrap().push(event.kind.to_owned());
+                Flow::Continue
+            }
+        }
+
+        let interacted = Arc::new(Mutex::new(Vec::new()));
+        let attacked = Arc::new(Mutex::new(Vec::new()));
+        mod_platform::__private::initialize().expect("mod API runtime");
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "pickmod",
+            Box::new(Recorder {
+                interacted: interacted.clone(),
+                attacked: attacked.clone(),
+            }),
+        )]
+        .into();
+
+        with_test_general_catalog(&[opt_in, non_pickable], || {
+            mod_platform::testing::with_mods(mods, || {
+                let catalog = general_type_catalog();
+                let clickable_slot = catalog.slot("pickmod:clickable").unwrap();
+                let ghost_slot = catalog.slot("pickmod:ghost").unwrap();
+
+                with_game(|game| {
+                    // Place player at (0.5, 64.0, 0.5) looking along +Z (yaw = 0, pitch = 0).
+                    game.player = Some(
+                        horizon_client::motion::PlayerMotion::new(
+                            game.motion,
+                            Vec3::new(0.5, 64.0, 0.5),
+                        )
+                        .unwrap(),
+                    );
+                    game.yaw = 0.0;
+                    game.pitch = 0.0;
+                    let make_row = |id: u32, slot: usize, z: f64| GeneralRow {
+                        id,
+                        uuid: [id as i32, 0, 0, 1],
+                        join: horizon_client::join_seq::JoinSeq::UNJOINED,
+                        type_slot: slot,
+                        position: Vec3::new(0.5, 64.0, z),
+                        previous: Vec3::new(0.5, 64.0, z),
+                        velocity: Vec3::ZERO,
+                        rotation: [0.0, 0.0],
+                        previous_rotation: [0.0, 0.0],
+                        age: 0,
+                        dimensions_override: None,
+                        render_bounds_override: None,
+                        pickable_override: None,
+                        fall_distance: 0.0,
+                        payload_version: 1,
+                        payload_bytes: Vec::new(),
+                        custom_name: None,
+                        custom_name_visible: false,
+                        mount: None,
+                        vehicle_order: 0,
+                        boarding_cooldown: 0,
+                        attachment_lifetime: Default::default(),
+                        base: Default::default(),
+                    };
+
+                    // Non-pickable row closer than pickable row: crosshair skips the ghost
+                    // and picks the opt-in clickable row behind it.
+                    game.resident_entities
+                        .general
+                        .rows
+                        .push(make_row(9101, ghost_slot, 2.0));
+                    game.resident_entities
+                        .general
+                        .rows
+                        .push(make_row(9102, clickable_slot, 3.0));
+
+                    assert_eq!(game.pick_entity_hit(), Some(Some(9102)));
+
+                    // Singleplayer crosshair use and attack reach the mod with the declared kind.
+                    assert!(game.interact_entity(None).unwrap());
+                    assert_eq!(
+                        interacted.lock().unwrap().as_slice(),
+                        &["pickmod:clickable"]
+                    );
+
+                    assert!(game.attack());
+                    assert_eq!(attacked.lock().unwrap().as_slice(), &["pickmod:clickable"]);
+
+                    // Per-instance pickable override flips the nearer ghost on, so it now wins.
+                    let ghost_ref = game.entity(9101).unwrap();
+                    assert!(game.entity_set_pickable(ghost_ref, true));
+                    assert_eq!(game.pick_entity_hit(), Some(Some(9101)));
+
+                    // Riding the ghost puts it in the camera's vehicle chain, so it is skipped.
+                    game.riding = Some(9101);
+                    assert_eq!(game.pick_entity_hit(), Some(Some(9102)));
+                    game.riding = None;
+                });
+            });
+        });
     }
 }

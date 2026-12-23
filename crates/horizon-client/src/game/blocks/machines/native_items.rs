@@ -173,7 +173,9 @@ impl Game<'_> {
             // Reserve the offered item before writable insertion notices can re-enter.
             let reserved = game.take_one(source, slot).ok_or(())?;
             let went = part.insert_any(game, tx, &resource, 1);
-            let accepted = part.checked(went, 1, &at) == Some(1);
+            // A part answering more than it was offered (a mod bug) has its writes undone too:
+            // only aborting takes back what it stored of the item the source keeps.
+            let accepted = part.checked(went, 1, &at).ok_or(())? == 1;
             if !accepted {
                 match game.slot_mut_at(source, slot).ok_or(())? {
                     Some(held) if held.same_item_same_components(&reserved) => {
@@ -690,7 +692,7 @@ mod tests {
                 let lodestone = r.block_key("minecraft:lodestone");
                 let built = Arc::clone(&self.built);
                 let panics = Arc::clone(&self.panics);
-                r.block_capability_before_game(
+                r.block_capability_offer_before_game(
                     &mod_api::ITEMS,
                     &lodestone,
                     move |_, pos, _, _, _, _| {
@@ -700,7 +702,7 @@ mod tests {
                         }
                     },
                 );
-                r.block_capability(
+                r.block_capability_offer(
                     &mod_api::ITEMS,
                     &lodestone,
                     move |_, _, side, _, _, offer| {

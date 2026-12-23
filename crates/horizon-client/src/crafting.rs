@@ -14,7 +14,8 @@ use horizon_world::native_load_context::LoopContext;
 use horizon_world::{component_patch::Patch, loot::PackOverlay};
 mod snapshots;
 pub use snapshots::{
-    FireworkShapeIngredient, RecipeRule, RecipeSnapshot, RecipeTemplate, RecipeTrimPattern,
+    FireworkShapeIngredient, PotionIngredient, RecipeRule, RecipeSnapshot, RecipeTemplate,
+    RecipeTrimPattern,
 };
 mod cooking;
 mod dye_mix;
@@ -580,9 +581,8 @@ impl Special {
                     .collect();
                 // Any potion's tipped arrow.
                 let potions = |item: ItemStack| -> Vec<ItemStack> {
-                    crate::brewing::POTIONS
-                        .iter()
-                        .map(|p| item.clone().with_potion(&format!("minecraft:{}", p.id)))
+                    crate::brewing::all_potions()
+                        .map(|p| item.clone().with_potion(&p.namespaced_id()))
                         .collect()
                 };
                 let all = potions(result.create());
@@ -1289,10 +1289,7 @@ impl Special {
                     return None;
                 }
                 let mut out = result.over(target_stack, 0);
-                let explosion = out
-                    .data_mut()
-                    .firework_explosion
-                    .get_or_insert_with(FireworkExplosion::default);
+                let explosion = out.data_mut().firework_explosion.get_or_insert_default();
                 explosion.fade = colors;
                 out
             }
@@ -1326,8 +1323,14 @@ impl Special {
             crate::item_data::drop_prototype_values(&mut made, prototype);
         }
         made.tidy();
-        // ItemStackTemplate.validate: oversized stacks become empty.
-        (made.count > 0 && made.count <= ctx.max_stack(&made.item)).then_some(made)
+        // ItemStackTemplate.validate (`ItemStack.validateStrict`): oversized
+        // or broken (damage at max_damage) stacks become empty.
+        let info = ctx.facts(&made);
+        let max_damage = made.max_damage(info);
+        let broken = max_damage > 0
+            && made.effective_damage(info) >= max_damage
+            && !made.carries_component(info, "minecraft:unbreakable");
+        (made.count > 0 && made.count <= ctx.max_stack(&made.item) && !broken).then_some(made)
     }
 }
 #[derive(Clone, Debug)]
@@ -2157,7 +2160,8 @@ impl Recipes {
                 }
                 "minecraft:stonecutting"
                 | "minecraft:smithing_transform"
-                | "minecraft:smithing_trim" => None,
+                | "minecraft:smithing_trim"
+                | "minecraft:brewing" => None,
                 _ => {
                     parsed_by_game = false;
                     None
@@ -2260,6 +2264,14 @@ impl Recipes {
                     crate::stations::ParsedStationRecipe::Stonecutting(recipe) => {
                         (vec![&recipe.input], Some(recipe.result.item.as_ref()))
                     }
+                    crate::stations::ParsedStationRecipe::Brewing {
+                        input,
+                        reagent,
+                        result,
+                    } => (
+                        vec![&input.ingredient, &reagent.ingredient],
+                        Some(result.item.as_ref()),
+                    ),
                 };
                 warn_unknown_recipe_items(name, ingredients, result, items);
             }
@@ -2981,6 +2993,52 @@ pub(crate) mod tests {
         });
     }
 
+    /// A brewing recipe's snapshot carries its typed rule: the bottle and
+    /// reagent potion ingredients and the fixed output stack.
+    #[test]
+    fn brewing_recipes_carry_a_typed_rule() {
+        let file = Arc::new(
+            serde_json::from_str::<Value>(
+                r#"{"type":"minecraft:brewing",
+                    "input":{"item":"minecraft:potion","potion_contents":{"potions":"minecraft:water"}},
+                    "reagent":{"item":"minecraft:nether_wart"},
+                    "output":{"id":"minecraft:potion","components":{"minecraft:potion_contents":{"potion":"minecraft:awkward"}}}}"#,
+            )
+            .unwrap(),
+        );
+        let sources = ResolvedSources {
+            recipes: vec![ResolvedRecipe {
+                name: "brewing/test".into(),
+                resolved: file.clone(),
+                file,
+            }],
+            ..ResolvedSources::default()
+        };
+        let items = registry(&["potion", "nether_wart"]);
+        let recipes =
+            Recipes::from_resolved(&std::env::temp_dir(), &items, &PackOverlay::NONE, &sources)
+                .unwrap();
+        let brews = &recipes.by_type["minecraft:brewing"];
+        assert_eq!(brews.len(), 1);
+        let Some(crate::crafting::RecipeRule::Brewing {
+            input,
+            reagent,
+            result,
+        }) = &brews[0].rule
+        else {
+            panic!("missing brewing rule");
+        };
+        assert_eq!(input.ingredient.order, ["minecraft:potion"]);
+        assert_eq!(
+            input.potions.as_deref(),
+            Some(&["minecraft:water".to_owned()][..])
+        );
+        assert_eq!(reagent.ingredient.order, ["minecraft:nether_wart"]);
+        assert_eq!(reagent.potions, None);
+        assert_eq!(result.item.as_ref(), "minecraft:potion");
+        assert_eq!(result.potion(), Some("minecraft:awkward"));
+    }
+
     #[test]
     fn recipe_template_patch_survives_special_and_smithing_parse() {
         let items = registry(&["diamond", "white_banner", "shield", "stone"]);
@@ -3190,13 +3248,7 @@ pub(crate) mod tests {
         let parse = |s: &str| {
             Ingredient::parse(&serde_json::from_str::<Value>(s).unwrap(), &items).unwrap()
         };
-        let stack = |n: &str| ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: n.into(),
-            count: 1,
-            damage: 0,
-            extra: None,
-        };
+        let stack = |n: &str| ItemStack::new(n, 1);
         let compound = parse(
             r#"{"type":"neoforge:compound","children":["minecraft:oak_planks","minecraft:birch_planks"]}"#,
         );
@@ -3288,13 +3340,10 @@ pub(crate) mod tests {
                 category: "misc".into(),
                 group: String::new(),
                 kind: kinds[i % 4].into(),
-                ingredient: ingredient(
-                    &(0..1 + i % 12)
+                ingredient: Ingredient::of(
+                    (0..1 + i % 12)
                         .map(|k| format!("minecraft:item_{}", (i * 7 + k * 13) % 400))
-                        .collect::<Vec<_>>()
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>(),
+                        .collect(),
                 ),
                 result: ItemStack::new("minecraft:stone", 1),
                 experience: 0.1,
@@ -3836,6 +3885,26 @@ pub(crate) mod tests {
         assert_eq!(data.banner_patterns.len(), 1);
         // A shield that already has patterns cannot be decorated again.
         assert!(run(&recipe, &[banner, out]).is_none());
+    }
+    #[test]
+    fn shield_decoration_of_a_broken_shield_makes_nothing() {
+        let recipe = Special::ShieldDecoration {
+            banner: ingredient(&["minecraft:red_banner"]),
+            target: ingredient(&["minecraft:shield"]),
+            result: Template::parse(&serde_json::json!("minecraft:shield")).unwrap(),
+        };
+        let banner = patterned("minecraft:red_banner");
+        let mut shield = ItemStack::new("minecraft:shield", 1);
+        shield.damage = 5;
+        shield
+            .data_mut()
+            .other
+            .push(("minecraft:max_damage".to_owned(), Tag::Int(5)));
+        // ItemStackTemplate.validateStrict rejects the broken result stack.
+        assert!(run(&recipe, &[banner.clone(), shield.clone()]).is_none());
+        // One short of broken decorates.
+        shield.damage = 4;
+        assert!(run(&recipe, &[banner, shield]).is_some());
     }
     #[test]
     fn shapeless_matching_assigns_each_stack_one_ingredient() {

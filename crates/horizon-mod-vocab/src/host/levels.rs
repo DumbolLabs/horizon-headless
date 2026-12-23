@@ -96,6 +96,18 @@ pub trait LevelsBackend {
     /// holds).
     #[access(WorldOnly)]
     fn level_structures_at(&self, level: LevelRef, pos: [i32; 3]) -> Option<Vec<StructureAt>>;
+    /// Side: server.
+    /// The structure starts chunk `chunk` refers to (`LevelChunk.getAllReferences` and
+    /// `StructureManager.startsForStructure`), each once, with the chunk that owns the start and
+    /// its pieces as a save writes them. As `level_structures_at`, it loads no chunk and builds
+    /// no start. None on a client, for a stale level, for a chunk that isn't loaded and for one
+    /// whose references can't be resolved now (a start the generator no longer holds).
+    #[access(WorldOnly)]
+    fn level_structure_starts(
+        &self,
+        level: LevelRef,
+        chunk: [i32; 2],
+    ) -> Option<Vec<StructureStartAt>>;
     /// Side: both.
     /// The block entities in the box from `min` to `max`, maxima exclusive, in the chunks of it
     /// that are loaded (`LevelChunk.getBlockEntities` over those chunks; Paper's
@@ -242,6 +254,22 @@ pub trait LevelsBackend {
     /// (`Biome.ClimateSettings`). None for a stale handle or an unknown biome. Reads no chunks.
     #[access(WorldOnly)]
     fn level_biome_properties(&self, level: LevelRef, biome: &str) -> Option<BiomeProperties>;
+    /// Side: both.
+    /// `Biome.getHeightAdjustedTemperature` for the biome at `pos` (`LevelReader.getBiome`),
+    /// applying the biome's temperature modifier (such as `frozen`) and altitude cooling above
+    /// `sea_level + 17` using the level's sea level. Reads an active or parked server level,
+    /// or the client's current synchronized level. None for a stale or unavailable handle, or
+    /// an unloaded selected noise column. Never loads or generates chunks.
+    #[access(WorldOnly)]
+    fn level_temperature_at(&self, level: LevelRef, pos: [i32; 3]) -> Option<f32>;
+    /// Side: both.
+    /// `Biome.getPrecipitationAt` for the biome at `pos` (`LevelReader.getBiome`), using the
+    /// level's sea level: `None` if the biome has no precipitation, `Rain` if its
+    /// height-adjusted temperature at `pos` is at least `0.15`, else `Snow`. Reads an active
+    /// or parked server level, or the client's current synchronized level. None for a stale or
+    /// unavailable handle, or an unloaded selected noise column. Never loads or generates chunks.
+    #[access(WorldOnly)]
+    fn level_precipitation_at(&self, level: LevelRef, pos: [i32; 3]) -> Option<BiomePrecipitation>;
     /// Side: both.
     /// The dimension's logical height (`ServerLevel.getLogicalHeight`), which may differ
     /// from build height. Reads active and parked server levels or the client's current level.
@@ -743,11 +771,18 @@ pub trait LevelsBackend {
     fn level_dimension_shape(&self, level: LevelRef) -> Option<LevelDimensionShape>;
     /// Side: both.
     /// The level's dimension type (`Level.dimensionType()` and its gameplay attributes): coordinate
-    /// scale, ambient light, fixed time, infiniburn, monster spawn light, sky and the gameplay
-    /// switches a mod's `DimensionSettings` or a data pack sets. A level whose type neither gave
+    /// scale, ambient light, whether its time is fixed ([`Self::level_fixed_time`]), infiniburn,
+    /// monster spawn light, sky and the gameplay switches a mod's `DimensionSettings` or a data
+    /// pack sets. A level whose type neither gave
     /// fields for has the Overworld's. None for a stale handle; on a client, the level it shows.
     #[access(WorldOnly)]
     fn level_dimension_type(&self, level: LevelRef) -> Option<LevelDimensionType>;
+    /// Side: both.
+    /// The time of day the level holds still, in ticks, when its dimension type names one
+    /// (`Registrar::dimension_fixed_time`); every clock read of the level answers it. None for a
+    /// level whose clock runs and for a stale handle; on a client, for a level it doesn't show.
+    #[access(WorldOnly)]
+    fn level_fixed_time(&self, level: LevelRef) -> Option<i64>;
     /// Side: server.
     /// `Level.getSeaLevel`: 63 in the Overworld, 32 in the Nether, 0 in the End; for a level of the
     /// noise generator the `sea_level` of its noise settings (a data pack's too, when it replaces
@@ -834,8 +869,10 @@ pub trait LevelsBackend {
     /// None for a stale handle, an unavailable level or a client not logged in.
     #[access(WorldOnly)]
     fn level_weather(&self, level: LevelRef) -> Option<(f32, f32)>;
-    /// Side: server.
-    /// Whether it rains (`Level.isRaining`: a rain level above 0.2).
+    /// Side: both.
+    /// Whether it rains (`Level.isRaining`: a rain level above 0.2). Reads
+    /// any open server level or the client's current synchronized level;
+    /// None for a stale handle, an unavailable level or a client not logged in.
     #[access(WorldOnly)]
     fn level_is_raining(&self, level: LevelRef) -> Option<bool>;
     /// Side: server.
@@ -850,8 +887,11 @@ pub trait LevelsBackend {
     /// the world's flags. None for a stale handle and on a client.
     #[access(WorldOnly)]
     fn level_enabled_features(&self, level: LevelRef) -> Option<FeatureFlags>;
-    /// Side: server.
+    /// Side: both.
     /// Whether it thunders (`Level.isThundering`: a thunder level above 0.9).
+    /// Reads any open server level or the client's current synchronized
+    /// level; None for a stale handle, an unavailable level or a client not
+    /// logged in.
     #[access(WorldOnly)]
     fn level_is_thundering(&self, level: LevelRef) -> Option<bool>;
     /// Side: server.
@@ -1277,8 +1317,8 @@ pub trait LevelsBackendMut {
     /// scoped by (controller, owner, chunk), so two owners in one chunk, or
     /// two controllers, release separately. They are saved in
     /// `data/horizon/mod_chunk_tickets.dat` under the controller's id; when
-    /// the world loads, those of a controller no loaded mod registers are
-    /// discarded. False outside a mod's hook, for another mod's controller, on
+    /// the world loads, those of a controller no loaded mod registers stay
+    /// in the file and force nothing. False outside a mod's hook, for another mod's controller, on
     /// a client, for a chunk outside the world and for a level the server has
     /// not opened.
     #[access(WorldOnly)]
@@ -1306,6 +1346,23 @@ pub trait LevelsBackendMut {
         operation: u128,
         forced: bool,
         natural_spawning: bool,
+    ) -> bool;
+    /// Side: server.
+    /// `chunk_set_transient_forced` with natural spawning, for the chunk loader `loader` at a
+    /// block of this chunk: true when the controller's tickets changed. See [`ChunkLoader`] for
+    /// what a dedicated server does with a compact controller's ticket. A saved ticket whose
+    /// owner is a block in its chunk is a loader without this call, with monsters spawning. A
+    /// block outside the chunk counts as none. Release with `forced` false, or with
+    /// `chunk_set_transient_forced` and `natural_spawning` true. A ticket already held keeps its
+    /// loader: release it to change one.
+    #[access(WorldOnly)]
+    fn chunk_set_transient_loader(
+        &mut self,
+        chunk: ChunkRef,
+        controller: TicketController,
+        operation: u128,
+        loader: ChunkLoader,
+        forced: bool,
     ) -> bool;
     /// Side: server.
     /// The state `block` would take if placed with `context` (`Block.getStateForPlacement`),
@@ -2013,6 +2070,24 @@ pub trait LevelsBackendMut {
         count: i32,
     ) -> bool;
     /// Side: server.
+    /// `level_send_particles` for a mod's own particle type (`options` names it) with four
+    /// numbers of its own: a provider reads them as `ModParticle::state` when the particle
+    /// spawns, on this server's window and on each client that offers `horizon:mod_particle_data`
+    /// (a Horizon build without it draws the particle with zero state). False for a type
+    /// that is not a mod's, for a non-finite number, and for what `level_send_particles`
+    /// refuses. Block state is not taken: a mod's type has none. True means queued, not drawn.
+    #[access(WorldOnly)]
+    fn level_send_particles_data(
+        &mut self,
+        level: LevelRef,
+        options: &ParticleOptions,
+        data: [f32; 4],
+        at: [f64; 3],
+        spread: [f64; 3],
+        speed: f64,
+        count: i32,
+    ) -> bool;
+    /// Side: server.
     /// Plays level event `id` at `pos` with `data` for the players near it
     /// (`Level.levelEvent(null, id, pos, data)`): `1000`s are sounds, `2000`s
     /// particles, as vanilla's `LevelEvent` numbers them (`2001` breaks a
@@ -2417,6 +2492,16 @@ pub trait LevelsBackendMut {
         portal_pos: [i32; 3],
         size: [f64; 2],
     ) -> Result<PortalExit, PortalError>;
+    /// Side: both.
+    /// Place one of the biome's bone meal features (its flower patches, vanilla's
+    /// `getBoneMealFeatures`) at the air block `pos`, as the 12.5 % branch of
+    /// `GrassBlock.performBonemeal` does, for a block that runs the grass spread from its own
+    /// position (a mod's grass slab, whose own bone meal cannot ask the biome). The feature
+    /// is vanilla's, so a mod biome's flowers are included. False for a refused write, a block
+    /// that is not air, a biome with no such feature, a feature that did not place, a stale or parked handle
+    /// and a client.
+    #[access(WorldOnly)]
+    fn level_bone_meal_flower(&mut self, level: LevelRef, pos: [i32; 3]) -> bool;
 }
 /// The handles' client reads of the `levels` area, implemented by the game and reached through [`Backend`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait

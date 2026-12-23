@@ -114,8 +114,8 @@ impl StartupMenu {
     fn languages(&self) -> Vec<horizon_client::lang::LanguageInfo> {
         match &self.source {
             Some(source) => horizon_client::lang::available(&[source]),
-            None => horizon_client::lang::available(&[&
-                horizon_assets::resource_source::ResourceSource::directory(self.root.clone()),
+            None => horizon_client::lang::available(&[
+                &horizon_assets::resource_source::ResourceSource::directory(self.root.clone()),
             ]),
         }
     }
@@ -156,14 +156,10 @@ impl StartupMenu {
             );
             title.last_server = settings.file.string("lastServer");
             title.skip_multiplayer_warning = settings.file.bool("skipMultiplayerWarning");
-            // Gui.addInitialScreens: the accessibility onboarding comes first,
-            // and having queued it makes the initial title keep its logo
-            // through the fade-in (`new TitleScreen(true, LogoRenderer(keep))`).
-            let onboarding = settings.file.bool("onboardAccessibility");
-            if onboarding {
+            // Gui.addInitialScreens: the accessibility onboarding comes first.
+            if settings.file.bool("onboardAccessibility") {
                 title.start_onboarding();
             }
-            title.start_title_fade(onboarding);
             self.title = Some(title);
         }
         if let Some(title) = &mut self.title {
@@ -214,6 +210,8 @@ impl StartupMenu {
             game.options_from_title = true;
             game.dragging = self.dragging;
         }
+        // After the Options the menu had open are back, so it isn't asked behind them.
+        game.show_graphics_api_notice();
         if let Some(focus) = self.key_focus.take() {
             game.key_focus_adopt(focus, self.key_slider_edit);
         }
@@ -231,6 +229,7 @@ impl StartupMenu {
             let targets = key_focus::keyboard_targets(
                 key_focus::on_screen(key_focus::drawn_targets(), gui),
                 false,
+                true,
             );
             let screen = self.key_screen();
             self.key_focus = if screen == self.key_screen {
@@ -270,6 +269,31 @@ impl StartupMenu {
         self.key_origin = Some(focus.rect);
         self.key_nudge = None;
         true
+    }
+
+    /// Drop only the host's navigation state, not Title's UUID/column focus.
+    fn clear_key_focus(&mut self) {
+        self.key_focus = None;
+        self.key_origin = None;
+        self.key_nudge = None;
+        self.key_slider_edit = false;
+    }
+
+    /// The tab bar gets its shortcuts before generic focus navigation.
+    fn title_tab_key(&mut self, key: KeyCode) -> bool {
+        let ctrl = if cfg!(target_os = "macos") {
+            self.modifiers.super_key()
+        } else {
+            self.modifiers.control_key()
+        };
+        let handled = self
+            .title
+            .as_mut()
+            .and_then(|title| title.tab_bar_key(key, ctrl, self.modifiers.shift_key()));
+        if handled == Some(true) {
+            self.clear_key_focus();
+        }
+        handled.is_some()
     }
 
     fn queue_entry(&mut self, action: Action, player_name: String) {
@@ -362,6 +386,12 @@ impl StartupMenu {
         shortcut: Option<clipboard::EditShortcut>,
         viewport: (f32, f32),
     ) -> Action {
+        // `TabNavigationBar.keyPressed` comes before the open tab's own widgets.
+        if let PhysicalKey::Code(key) = physical_key
+            && self.title_tab_key(key)
+        {
+            return Action::None;
+        }
         let edit_ctrl = self.has_control_down_with_quirk();
         let Some(title) = &mut self.title else {
             return Action::None;
@@ -380,21 +410,6 @@ impl StartupMenu {
             }
             return Action::None;
         }
-        // `TabNavigationBar.keyPressed` comes before the open tab's own
-        // widgets: Ctrl plus a digit or Tab picks a tab instead of reaching
-        // them.
-        let ctrl = if cfg!(target_os = "macos") {
-            self.modifiers.super_key()
-        } else {
-            self.modifiers.control_key()
-        };
-        if let PhysicalKey::Code(key) = physical_key
-            && title
-                .tab_bar_key(key, ctrl, self.modifiers.shift_key())
-                .is_some()
-        {
-            return Action::None;
-        }
         match physical_key {
             PhysicalKey::Code(KeyCode::Escape) => title.escape(),
             PhysicalKey::Code(KeyCode::F5) => title.refresh_servers(),
@@ -407,7 +422,9 @@ impl StartupMenu {
             }
             PhysicalKey::Code(KeyCode::Space)
                 if !title.has_caret_field()
-                    && (title.list_focused() || title.focused_button.is_some()) =>
+                    && (title.list_focused()
+                        || title.focused_button.is_some()
+                        || title.player_action_focused()) =>
             {
                 return title.confirm_key_size(viewport).0;
             }
@@ -476,7 +493,7 @@ pub(super) fn spawn_loader(
     let vanilla_root = vanilla_root.to_path_buf();
     let mut mod_sources = options.mods.clone();
     mod_sources.capture_code_switches(&settings.mods.effective_disabled(&mod_sources.native));
-    let world = launch_world(options).map(str::to_owned);
+    let world = launch_world(options).map(std::borrow::Cow::into_owned);
     let progress = progress.clone();
     let handle = horizon_guest_stack::builder()
         .name("resource-loader".into())
@@ -501,11 +518,8 @@ pub(super) fn spawn_loader(
                         load_role,
                         &progress,
                         &mut |gui, root, source| {
-                            let _ = sender.send(LoaderMsg::Ui(
-                                gui,
-                                root.to_path_buf(),
-                                source.clone(),
-                            ));
+                            let _ =
+                                sender.send(LoaderMsg::Ui(gui, root.to_path_buf(), source.clone()));
                         },
                     )
                 })
@@ -635,7 +649,15 @@ impl Loading {
                 horizon_client::options_file::V::Bool(title.skip_multiplayer_warning),
             );
         }
-        self.settings.save(&Game::options_path());
+        let options = Game::options_path();
+        self.settings.save(&options);
+        if let Some(dir) = options.parent() {
+            horizon_client::gfx::api_trial::picked(
+                dir,
+                self.settings.horizon.api,
+                self.settings.startup_api,
+            );
+        }
     }
 
     fn open_menu_options(&mut self, page: Page) {
@@ -822,16 +844,6 @@ impl Loading {
                 | Event::ListMusicTracks
                 | Event::PlayMusicTrack(..)
                 | Event::Volume(..) => {}
-                Event::OpenStudioFolder => {
-                    let dir = std::path::PathBuf::from("recordings");
-                    let _ = std::fs::create_dir_all(&dir);
-                    packs::open_folder(&dir);
-                }
-                Event::OpenStudioReplay(path) => {
-                    self.menu.options_open = false;
-                    self.menu.dragging = false;
-                    self.menu.pending = Some(PendingWorldEntry::StudioReplay(path));
-                }
             }
         }
     }
@@ -989,6 +1001,7 @@ impl Loading {
         key_focus::keyboard_targets(
             key_focus::on_screen(key_focus::drawn_targets(), (batch.width, batch.height)),
             false,
+            true,
         )
     }
 
@@ -997,7 +1010,26 @@ impl Loading {
     /// pointer sits on the focus; a step past a list's visible rows doesn't
     /// scroll it here). Whether the key was used.
     fn menu_key_focus(&mut self, event_loop: &dyn EventLoopCtl, key: KeyCode) -> bool {
-        // This safety prompt owns its default and spatial navigation in Title.
+        if !self.menu.options_open
+            && self.gui.is_some()
+            && self.menu.pending.is_none()
+            && self.menu.win.is_none()
+            && self.menu.title_tab_key(key)
+        {
+            return true;
+        }
+        // Players owns UUID/column navigation; no old generic ring or click
+        // origin may survive that handoff. The safety prompt also owns its keys.
+        if !self.menu.options_open
+            && self
+                .menu
+                .title
+                .as_ref()
+                .is_some_and(Title::players_owns_keyboard)
+        {
+            self.menu.clear_key_focus();
+            return false;
+        }
         if !self.menu.options_open
             && self
                 .menu
@@ -1425,13 +1457,34 @@ impl Loading {
     }
 
     pub(super) fn draw_menu(&mut self, batch: &mut HudBatch) {
-        let logs = horizon_client::logging::recent_lines();
         let Some(gui) = &self.gui else {
-            // The pack's screens do not exist yet: the boot screen holds the
-            // window, the wordmark and the console's lines while they load.
-            horizon_client::ui_theme::draw_boot(&self.boot, batch, &logs);
+            // The pack's screens do not exist yet: the boot screen's animated
+            // wordmark holds the window while they load.
+            horizon_client::ui_theme::draw_boot(
+                &self.boot,
+                batch,
+                // The boot sound is a Horizon extra; a fork without them boots silent.
+                if cfg!(feature = "horizon-extras") {
+                    self.settings.master_volume
+                } else {
+                    0.0
+                },
+                &self.vanilla_root,
+                &self.settings.sound_device,
+            );
             return;
         };
+        // Players can also take over after a mouse tab switch, before another key.
+        if !self.menu.options_open
+            && self.menu.win.is_none()
+            && self
+                .menu
+                .title
+                .as_ref()
+                .is_some_and(Title::players_owns_keyboard)
+        {
+            self.menu.clear_key_focus();
+        }
         // `Gui.setScreen` clears the focus of the screen it leaves
         // (`Screen.clearFocus`): the title behind the options, and the one
         // that comes back, start with no button highlighted.
@@ -1483,6 +1536,9 @@ impl Loading {
                 .renderer
                 .as_ref()
                 .map_or(Default::default(), |r| r.output());
+            self.menu.options.nav_focus = self.menu.key_focus.map(|t| t.rect);
+            self.menu.options.mouse_input = self.menu.narration.input_type()
+                == horizon_client::screen_narrator::InputType::Mouse;
             self.menu
                 .options
                 .draw_background(&self.settings, output, batch, &gui.atlas);
@@ -1513,7 +1569,7 @@ impl Loading {
                 Some(Ok(loaded)) => Some(&*loaded.pack.item_renderer),
                 _ => None,
             };
-            title.set_title_banner_parallax(self.settings.extras.title_banner_parallax);
+            title.set_title_banner_mode(self.settings.extras.title_banner_mode);
             title.draw_with_items(
                 &gui.atlas,
                 items,
@@ -1602,6 +1658,7 @@ pub(super) fn list_menu_mods(mods: &mut horizon_client::mod_list::ModList) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::native_entity_refs::tests::with_client_game;
 
     #[test]
     #[ignore = "daily"]
@@ -1659,7 +1716,7 @@ mod tests {
             mod_platform::testing::with_mods(
                 vec![ModEntry::new("splash_replacement", Box::new(replacement))].into(),
                 || {
-                    crate::game::native_entity_refs::tests::with_client_game(|game| {
+                    with_client_game(|game| {
                         use horizon_client::{options_file::V, title::Mode};
 
                         let draw = |game: &mut Game<'_>, expected: Option<&str>| {
@@ -1822,11 +1879,7 @@ mod tests {
         let vanilla = root.join("vanilla");
         let pack = root.join("pack");
         std::fs::create_dir_all(vanilla.join("assets/minecraft/lang")).unwrap();
-        std::fs::write(
-            vanilla.join("assets/minecraft/lang/en_us.json"),
-            "{}",
-        )
-        .unwrap();
+        std::fs::write(vanilla.join("assets/minecraft/lang/en_us.json"), "{}").unwrap();
         std::fs::create_dir_all(pack.join("assets/minecraft/lang")).unwrap();
         std::fs::write(pack.join("assets/minecraft/lang/xx_yy.json"), "{}").unwrap();
         std::fs::write(
@@ -1902,6 +1955,67 @@ mod tests {
     }
 
     #[test]
+    fn tab_shortcuts_precede_startup_focus_and_discard_its_old_state() {
+        struct Loop;
+        impl EventLoopCtl for Loop {
+            fn exit(&self) {}
+            fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let mut title = Title::new(scratch.path().join("saves"), scratch.path(), "");
+        title.mode = horizon_client::title::Mode::Create {
+            name: "Test".into(),
+            seed: String::new(),
+            creative: false,
+            focus: 0,
+            options: Default::default(),
+        };
+        let (_, receiver) = std::sync::mpsc::channel();
+        let mut loading = loading(receiver);
+        loading.gui = Some(UiResources {
+            atlas: HudAtlas::boot(),
+            panorama: Arc::new(horizon_client::gfx::panorama::Faces::colour([0; 4])),
+            splashes: Arc::from(""),
+        });
+        loading.menu.title = Some(title);
+        let ctrl = if cfg!(target_os = "macos") {
+            ModifiersState::SUPER
+        } else {
+            ModifiersState::CONTROL
+        };
+        for (shift, expected) in [(false, 1), (true, 0)] {
+            let rect = [10.0, 20.0, 100.0, 20.0];
+            horizon_client::widgets::cover_frame();
+            horizon_client::widgets::record("Test", rect, true);
+            horizon_client::widgets::end_frame(1);
+            loading.menu.key_focus = Some(Target {
+                rect,
+                kind: Kind::Button,
+            });
+            loading.menu.key_origin = Some(rect);
+            loading.menu.key_nudge = Some((rect, 40.0));
+            loading.menu.key_slider_edit = true;
+            loading.menu.modifiers = ctrl
+                | if shift {
+                    ModifiersState::SHIFT
+                } else {
+                    ModifiersState::empty()
+                };
+            assert!(loading.menu_key_focus(&Loop, KeyCode::Tab));
+            let horizon_client::title::Mode::Create { options, .. } =
+                &loading.menu.title.as_ref().unwrap().mode
+            else {
+                panic!("create tab");
+            };
+            assert_eq!(options.tab, expected);
+            assert!(loading.menu.key_focus.is_none());
+            assert!(loading.menu.key_origin.is_none());
+            assert!(loading.menu.key_nudge.is_none());
+            assert!(!loading.menu.key_slider_edit);
+        }
+    }
+
+    #[test]
     #[ignore = "daily"]
     fn queued_creation_is_reconciled_at_handoff() {
         use horizon_client::gamerules::Value;
@@ -1918,7 +2032,7 @@ mod tests {
         }
         let mods: mod_api::Mods = vec![mod_api::ModEntry::new("example", Box::new(Mod))].into();
         mod_platform::testing::with_mods(mods, || {
-            super::super::native_entity_refs::tests::with_client_game(|game| {
+            with_client_game(|game| {
                 let saves = std::env::temp_dir()
                     .join(format!("horizon-startup-rules-{}", std::process::id()));
                 let _ = std::fs::remove_dir_all(&saves);
@@ -2083,7 +2197,7 @@ mod tests {
         );
         assert!(loading.settings.resource_packs.is_empty());
 
-        super::super::native_entity_refs::tests::with_client_game(|game| {
+        with_client_game(|game| {
             game.title = Some(game.new_title(PathBuf::from("saves")));
             game.open_options_at(true, Page::Packs);
             // `MouseHandler.onDrop` logs the input with the framerate tracker,
@@ -2155,7 +2269,11 @@ mod tests {
         let worker_root = root.clone();
         let worker = std::thread::spawn(move || {
             sender
-                .send(LoaderMsg::Ui(gui(&worker_root), worker_root.clone(), horizon_assets::resource_source::ResourceSource::directory(worker_root)))
+                .send(LoaderMsg::Ui(
+                    gui(&worker_root),
+                    worker_root.clone(),
+                    horizon_assets::resource_source::ResourceSource::directory(worker_root),
+                ))
                 .unwrap();
             published.send(()).unwrap();
             wait.recv().unwrap();
@@ -2180,7 +2298,11 @@ mod tests {
             options: Default::default(),
         };
         title.type_text("My world");
-        loading.set_ui(gui(&root), root.clone(), horizon_assets::resource_source::ResourceSource::directory(root));
+        loading.set_ui(
+            gui(&root),
+            root.clone(),
+            horizon_assets::resource_source::ResourceSource::directory(root),
+        );
         let action = loading.menu.title.as_ref().unwrap().create_action();
         loading.menu.queue_entry(action, "Player".into());
         assert!(
@@ -2283,10 +2405,8 @@ mod quirk_tests {
     /// where plain Ctrl would delete one character.
     #[test]
     fn a_word_modifier_backspace_deletes_the_word_on_the_title_search() {
-        let root = std::env::temp_dir().join(format!(
-            "horizon-editbox-quirk-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("horizon-editbox-quirk-{}", std::process::id()));
         let saves = root.join("saves");
         std::fs::create_dir_all(saves.join("World")).unwrap();
         crate::save::write_dat(

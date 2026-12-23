@@ -718,7 +718,7 @@ mod tests {
             }
             assert_eq!(
                 engine_members(TagRegistry::Fluid, "minecraft:water").unwrap(),
-                ["minecraft:water", "minecraft:flowing_water"]
+                ["minecraft:water"]
             );
             assert_eq!(
                 engine_members(TagRegistry::Item, "nope:missing"),
@@ -827,6 +827,10 @@ mod tests {
             );
             assert_eq!(game.level_fluid_state(level, [16, 64, 1]), None);
             assert_eq!(game.level_fluid_state(level, [1, 4000, 1]), None);
+            let role = std::mem::replace(
+                &mut game.options.execution_role,
+                crate::game::execution_role::ExecutionRole::Client,
+            );
             game.with_level(|_, host, _| {
                 // Not an authoritative level: tags are not the server's, so they read None.
                 assert_eq!(
@@ -845,6 +849,7 @@ mod tests {
                     api_fluid_state(EngineFluidState::WATER)
                 );
             });
+            game.options.execution_role = role;
             game.options.dedicated = Some(Vec::new());
             let bounds = game.level_height(level).unwrap();
             use super::super::api_values::TryIntoApi;

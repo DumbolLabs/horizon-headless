@@ -16,6 +16,9 @@ pub fn main() {
     let mut out = String::new();
     let mut handler = SteppedInterpolation::new(0);
     let mut entity = PosRot::default();
+    // `ClientLevel.getRelativeTickSpeed` for the current case; 1 at the
+    // normal tick rate (the default when a case line carries no speed).
+    let mut relative_tick_speed = 1.0f32;
     for line in input.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         let num = |i: usize| f[i].parse::<f64>().expect("number");
@@ -27,6 +30,7 @@ pub fn main() {
                     yaw: f[5].parse().expect("yaw"),
                     pitch: f[6].parse().expect("pitch"),
                 };
+                relative_tick_speed = f.get(7).map_or(1.0, |s| s.parse().expect("speed"));
                 "c"
             }
             "move" => {
@@ -36,7 +40,7 @@ pub fn main() {
                         i += 3;
                         Some(Path::Linear([num(2), num(3), num(4)]))
                     }
-                    "S" => {
+                    "S" | "I" => {
                         let n: usize = f[2].parse().expect("count");
                         i = 3;
                         let mut steps = Vec::new();
@@ -47,7 +51,7 @@ pub fn main() {
                             ));
                             i += 4;
                         }
-                        Some(Path::Stepped(steps))
+                        Some(Path::Stepped(steps, f[1] == "I"))
                     }
                     _ => None,
                 };
@@ -75,7 +79,7 @@ pub fn main() {
                 });
                 "d"
             }
-            "tick" => match handler.interpolate() {
+            "tick" => match handler.interpolate(relative_tick_speed) {
                 Some(at) => {
                     entity.position = at.position;
                     set_rot(&mut entity, at.yaw, at.pitch);

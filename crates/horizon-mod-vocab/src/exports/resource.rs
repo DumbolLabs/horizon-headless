@@ -5,4 +5,11 @@ pub use content::attached_storage::{
 pub use content::resource::{
     ComponentId, EnchantmentEffect, ItemAttackRange, ItemBar, ItemDamageSource, ItemRarity,
     ItemResource, Overanswered, PREVENT_ARMOR_CHANGE, ResourceHandler, move_resources,
+    move_resources_with_host,
+};
+pub use content::resource_wrappers::{
+    CombinedResourceHandler, ExtractionOnly, InsertionOnly, SingleIndex,
+};
+pub use content::storage_view::{
+    StorageView, StorageViews, non_empty_views, storage_view, storage_views,
 };

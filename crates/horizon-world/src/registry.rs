@@ -4,18 +4,15 @@ mod data;
 mod facts;
 mod intern;
 mod json;
+mod saved_cache;
 pub(crate) mod snapshot;
-use horizon_core::fast_hash::FxHashMap;
 pub use json::BlockStateJsonCodec;
 pub(crate) use json::java_integer;
 use std::{
     collections::{BTreeMap, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
     io,
-    sync::{
-        RwLock,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicUsize, Ordering},
 };
 use {
     crate::{DATA_VERSION, chunk::BlockState, compression::invalid},
@@ -42,15 +39,21 @@ pub struct BlockRegistry {
     /// Saved palette entries by the NBT they came from ([`Self::saved_state_id`]).
     /// A saved area repeats the same dozen states in every section of every
     /// column; this outlives one column, unlike the cache it replaces.
-    saved_states: RwLock<FxHashMap<Tag, Option<BlockStateId>>>,
+    saved_states: saved_cache::SavedStates,
 }
 // Bound retained cache entries across all registries, even registries leaked by
 // asset loading. Slots are not reclaimed when a registry is dropped.
 static SAVED_STATE_SLOTS: AtomicUsize = AtomicUsize::new(0);
 
+const MAX_SAVED_STATES: usize = 8192;
+
+fn saved_state_slots_left() -> bool {
+    SAVED_STATE_SLOTS.load(Ordering::Relaxed) < MAX_SAVED_STATES
+}
+
 fn reserve_saved_state_slot() -> bool {
     let mut count = SAVED_STATE_SLOTS.load(Ordering::Relaxed);
-    while count < 8192 {
+    while count < MAX_SAVED_STATES {
         match SAVED_STATE_SLOTS.compare_exchange_weak(
             count,
             count + 1,
@@ -62,6 +65,10 @@ fn reserve_saved_state_slot() -> bool {
         }
     }
     false
+}
+
+fn release_saved_state_slot() {
+    SAVED_STATE_SLOTS.fetch_sub(1, Ordering::Relaxed);
 }
 
 // Bound both the count and size of cached keys. Unusual or oversized NBT is
@@ -245,7 +252,7 @@ impl BlockRegistry {
             mod_worker_resource: std::sync::OnceLock::new(),
             code_block_owners: std::sync::OnceLock::new(),
             structure_block_entity_transform: std::sync::OnceLock::new(),
-            saved_states: RwLock::new(FxHashMap::default()),
+            saved_states: Default::default(),
         })
     }
     /// An identity for caching derived data from this immutable numeric state table.
@@ -286,21 +293,12 @@ impl BlockRegistry {
     /// spellings of one string) simply get their own entries with the same id.
     pub fn saved_state_id(&self, tag: &Tag) -> Option<BlockStateId> {
         let cacheable = cacheable_saved_state(tag);
-        if cacheable
-            && let Some(&hit) = self
-                .saved_states
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(tag)
-        {
+        if cacheable && let Some(hit) = self.saved_states.get(tag) {
             return hit;
         }
         let id = self.tolerant_state_id_from_nbt(tag);
         if cacheable {
-            let mut cache = self.saved_states.write().unwrap_or_else(|e| e.into_inner());
-            if !cache.contains_key(tag) && reserve_saved_state_slot() {
-                cache.insert(tag.clone(), id);
-            }
+            self.saved_states.insert(tag, id);
         }
         id
     }
@@ -566,6 +564,48 @@ mod tests {
     use super::*;
     use horizon_core::nbt::{Compound, JavaString};
 
+    /// The whole pack (`HORIZON_TEST_RESOURCES`: a prepared resource root):
+    /// every state the registry holds, from `facts.json` and from the
+    /// registry snapshot, has the name and the properties `facts.json` lists
+    /// for it, as an independent parse of the file reads them.
+    #[test]
+    #[ignore = "daily"]
+    fn every_state_of_the_pack_reads_the_properties_of_facts_json() {
+        let root = std::path::PathBuf::from(
+            std::env::var("HORIZON_TEST_RESOURCES").expect("HORIZON_TEST_RESOURCES"),
+        );
+        let bytes = std::fs::read(root.join("facts.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let rows = json["states"].as_array().unwrap();
+        let check = |registry: &BlockRegistry| {
+            assert_eq!(registry.len(), rows.len());
+            for (i, row) in rows.iter().enumerate() {
+                let state = registry.state(BlockStateId(i as u32)).unwrap();
+                let wanted = &row[4];
+                let (name, properties) = match wanted {
+                    serde_json::Value::String(name) => (name.as_str(), BTreeMap::new()),
+                    _ => (
+                        wanted["id"].as_str().unwrap(),
+                        wanted["properties"]
+                            .as_object()
+                            .map(|map| {
+                                map.iter()
+                                    .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned()))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    ),
+                };
+                assert_eq!(state.name, name, "state {i}");
+                assert_eq!(state.properties.len(), properties.len(), "state {i}");
+                assert!(state.properties.iter().eq(properties.iter()), "state {i}");
+                assert_eq!(registry.id(state), Some(BlockStateId(i as u32)));
+            }
+        };
+        let (from_json, _) = crate::level::data::load_registry_with_flags(&root).unwrap();
+        check(&from_json);
+    }
+
     fn state(name: &str, properties: &[(&str, &str)]) -> Tag {
         let mut map = Compound::new();
         map.insert(JavaString::from("id"), Tag::String(name.into()));
@@ -798,6 +838,16 @@ mod tests {
     #[test]
     fn saved_cache_is_bounded_and_registry_local_under_concurrency() {
         let registry = registry();
+        // Retained entries answer for their own NBT only.
+        for _ in 0..2 {
+            for (axis, id) in [("x", 2), ("y", 3), ("z", 4)] {
+                assert_eq!(
+                    registry.saved_state_id(&state("test:log", &[("axis", axis)])),
+                    Some(BlockStateId(id))
+                );
+            }
+        }
+        assert_eq!(registry.saved_states.len(), 3);
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
@@ -812,7 +862,7 @@ mod tests {
                 });
             }
         });
-        assert!(registry.saved_states.read().unwrap().len() <= 8192);
+        assert!(registry.saved_states.len() <= 8192);
         assert!(SAVED_STATE_SLOTS.load(Ordering::Relaxed) <= 8192);
         let oversized = state(&"x".repeat(129), &[]);
         assert!(!cacheable_saved_state(&oversized));

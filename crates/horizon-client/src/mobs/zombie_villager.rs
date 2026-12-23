@@ -178,7 +178,7 @@ pub fn write_nbt(m: &Mob, map: &mut Compound) {
 /// `VillagerDataFinalized` nor `VillagerData` keeps the constructor's random
 /// profession and stays unfinalized.
 pub fn read_nbt(m: &mut Mob, tag: &Tag) {
-    let saved = matches!(tag.get("VillagerData"), Some(Tag::Compound(_)));
+    let saved = crate::mobs::villager::professions::save::has_decoded_villager_data(tag);
     let finalized = saved || crate::entity_nbt::flag(tag, "VillagerDataFinalized");
     // `readAdditionalSaveData` redraws only for a finalized save that carries
     // no `VillagerData` (`orElseGet(initializeZombieVillagerData)`); every
@@ -321,6 +321,50 @@ mod tests {
         );
     }
 
+    /// A malformed `profession` field defaults to none through the
+    /// `orElseGet` wrapper while the record still decodes: the zombie is
+    /// finalized with profession none (its constructor draw is *not*
+    /// redrawn — seed 42 would redraw to 3). A malformed `level` likewise
+    /// takes its default 1 (the lenient optional field) and the record
+    /// still decodes, so the saved profession applies as written.
+    #[test]
+    fn a_malformed_profession_defaults_to_none_without_a_redraw() {
+        let types = std::collections::HashMap::from([("minecraft:zombie_villager".into(), kind())]);
+        let load = |snbt: &str| {
+            let tag = horizon_core::nbt::parse_snbt(snbt).unwrap().0;
+            crate::entity_nbt::mob_from_nbt_with_random(
+                &tag,
+                &types,
+                1,
+                None,
+                horizon_core::random::EntityRandom::own(LegacyRandom::new(42)),
+            )
+            .expect("zombie villager")
+        };
+
+        let defaulted = load(
+            r#"{id:"minecraft:zombie_villager",Pos:[0.0d,64.0d,0.0d],
+                VillagerData:{type:"minecraft:taiga",profession:3,level:2},VillagerDataFinalized:1b}"#,
+        );
+        assert_eq!(defaulted.extra.profession.index(), Some(0));
+        assert_eq!(defaulted.extra.variant, 6);
+        assert_eq!(defaulted.extra.villager_level, 2);
+        assert_eq!(
+            crate::entity_nbt::mob_to_nbt(&defaulted, [1, 2, 3, 4], None, None, |_| None)
+                .get("VillagerDataFinalized"),
+            Some(&Tag::Byte(1))
+        );
+
+        let level_defaulted = load(
+            r#"{id:"minecraft:zombie_villager",Pos:[0.0d,64.0d,0.0d],
+                VillagerData:{type:"minecraft:taiga",profession:"minecraft:farmer",level:"two"},
+                VillagerDataFinalized:1b}"#,
+        );
+        assert_eq!(level_defaulted.extra.profession.id(), "minecraft:farmer");
+        assert_eq!(level_defaulted.extra.variant, 6);
+        assert_eq!(level_defaulted.extra.villager_level, 1);
+    }
+
     #[test]
     fn loading_a_cure_starts_converting() {
         let mut m = zombie_villager();
@@ -414,7 +458,7 @@ mod tests {
             controlling_player_movement: None,
             nearest_player: None,
             others: &[],
-            dragon: None,
+            dragons: Vec::new(),
             armor_stands: &[],
             leash_boats: &[],
             who_lookup: None,
@@ -455,6 +499,7 @@ mod tests {
             asks_baby_spawn: false,
             asks_is_ladder: false,
             border: None,
+            compact_tickets: None,
             section_writer: None,
         };
         for no_ai in [false, true] {

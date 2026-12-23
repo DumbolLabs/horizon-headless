@@ -109,9 +109,9 @@ const SPEAR_SOURCE: HurtSource<'static> = HurtSource {
 
 impl Game<'_> {
     /// The players the guest `actor` could stab now: in their level, placed,
-    /// alive and no spectators (`canBeHitByProjectile`), allowed by
-    /// `canHarmPlayer` (the `pvp` game rule and the victim's team), and not
-    /// sharing the attacker's root vehicle
+    /// alive and no spectators (`canBeHitByProjectile`), not invulnerable to
+    /// a piercing weapon, allowed by `canHarmPlayer` (the `pvp` game rule and
+    /// the victim's team), and not sharing the attacker's root vehicle
     /// (`PiercingWeapon.canHitEntity`'s `isPassengerOfSameVehicle`).
     pub(super) fn stab_players_for(&self, actor: u32) -> Vec<StabPlayer> {
         let Some(host) = self.lan.as_ref() else {
@@ -137,6 +137,10 @@ impl Game<'_> {
                     && g.loaded
                     && !g.dead
                     && !g.spectator()
+                    && host.hub.guests_can_melee(attacker, g)
+                    && g.motion.as_ref().is_none_or(|m| {
+                        !m.health.permanently_invulnerable && m.health.invulnerable_time <= 0
+                    })
                     && !super::spear::shares_root_vehicle(
                         &self.mobs,
                         own,
@@ -168,8 +172,19 @@ impl Game<'_> {
         deals_damage: bool,
         deals_knockback: bool,
         dismounts: bool,
+        hand: Hand,
     ) -> Option<PlayerStab> {
-        let victim = self.stab_players.get(target)?.conn;
+        let candidate = *self.stab_players.get(target)?;
+        let victim = candidate.conn;
+        let at = self.lan.as_ref()?.hub.guest(victim)?.position;
+        if !self.secondary_attack_allowed(
+            self.lan_acting,
+            candidate.entity_id,
+            "minecraft:player",
+            at,
+        ) {
+            return None;
+        }
         let from = self
             .player
             .as_ref()
@@ -178,7 +193,7 @@ impl Game<'_> {
             "minecraft:player",
             Some(self.stab_players[target].entity_id as u32),
         );
-        let (base_damage, magic_boost) = if self.using.is_none() {
+        let (base_damage, magic_boost) = if self.stab_scales(hand) {
             let scale = self.attack_strength_scale();
             (
                 base_damage * (0.2 + scale * scale * 0.8),
@@ -194,7 +209,9 @@ impl Game<'_> {
         };
         let (xd, zd) = self.extra_knockback_direction();
         let strength = if deals_knockback {
-            // causeExtraKnockback: the attacker stops sprinting.
+            // causeExtraKnockback twice: the attacker's own 0.6 horizontal
+            // slowdown and sprint stop with the 0.4 push and with the
+            // weapon's Knockback, when there is any.
             let (strength, _) = self.extra_knockback(
                 "minecraft:player",
                 self.lan
@@ -203,7 +220,10 @@ impl Game<'_> {
                     .map(|g| g.position),
                 0.0,
             );
-            self.stop_sprint_after_extra_knockback();
+            self.special_attack_slowdown(0.4);
+            if strength > 0.0 {
+                self.special_attack_slowdown(strength);
+            }
             strength
         } else {
             0.0
@@ -279,10 +299,12 @@ impl Game<'_> {
         let host = self.lan.as_ref()?;
         let g = host.hub.guest(s.victim).filter(|g| !g.dead)?;
         let id = g.entity_id;
-        let (attacker_id, attacker_name) = host
+        // Either side may have vanished since the jab queued this stab.
+        let a = host
             .hub
             .guest(attacker)
-            .map(|a| (a.entity_id, self.player_text(&a.name, a.uuid)))?;
+            .filter(|a| host.hub.guests_can_melee(a, g))?;
+        let (attacker_id, attacker_name) = (a.entity_id, self.player_text(&a.name, a.uuid));
         let attack = self.attack_of(attacker_id);
         let land = |g: &mut Self| {
             g.with_attack(attack.clone(), |g| {

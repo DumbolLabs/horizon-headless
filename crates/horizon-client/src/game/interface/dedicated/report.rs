@@ -1,5 +1,5 @@
 //! `horizon-report [SECONDS]` and `horizon-trace [SECONDS]` on the dedicated server's console, and `HORIZON_TRACE`: record a window of ticks into `reports/profile-<time>Z.hzperf`; the words they take live in `horizon_gameplay::dedicated::report`.
-use super::super::memory::{MEMORY_EVERY_S, flatten_report};
+use super::super::memory::MEMORY_EVERY_S;
 use super::super::{
     Dim, Game,
     perf_remote::{Asked, Done},
@@ -240,6 +240,7 @@ impl Game<'_> {
         let t = state.perf_epoch.elapsed().as_secs_f64();
         match state.perf.start_capture(t, Path::new("reports"), options) {
             Ok(path) => {
+                state.perf.record_regions(&self.regions.tasks.profile);
                 log::info!("Horizon: capturing to {}", path.display());
                 Some(path)
             }
@@ -283,13 +284,7 @@ impl Game<'_> {
             mods: self.perf_mods(),
             game_rules: Some(server_perf::game_rules(&self.ui.rules)),
             horizon_options: Some(horizon),
-            players: self.lan.as_ref().map_or(0, |h| {
-                h.hub
-                    .guests
-                    .iter()
-                    .filter(|g| g.participates_online())
-                    .count() as u32
-            }),
+            players: self.perf_players(),
             ..Start::default()
         };
         CaptureOptions {
@@ -307,7 +302,7 @@ impl Game<'_> {
         }
     }
 
-    fn active_perf_view(&self) -> super::super::levels::EntityCountView<'_> {
+    pub(in crate::game) fn active_perf_view(&self) -> super::super::levels::EntityCountView<'_> {
         super::super::levels::entity_count_view!(
             self,
             &self.creatures.projectiles,
@@ -321,21 +316,29 @@ impl Game<'_> {
         self.active_perf_view().total()
     }
 
-    /// Health samples count every typed family using lengths only.
+    pub(in crate::game) fn perf_players(&self) -> u32 {
+        let home = self.lan.as_ref().map_or(0, |h| {
+            h.hub
+                .guests
+                .iter()
+                .filter(|g| g.participates_online())
+                .count()
+        });
+        (home + self.away_status_players().count()) as u32
+    }
+
+    /// The main thread owns only part of each level while regions are resident.
     pub(in crate::game) fn perf_world_counts(&self) -> WorldCounts {
-        let (mut chunks, mut entities) = (self.world.chunks.len(), self.perf_entity_count());
-        for (_, world, view) in self.levels.parked_perf_views() {
-            chunks += world.chunks.len();
-            entities += view.total();
+        let (mut chunks, mut entities) = self.resident_totals(self.dim);
+        chunks += self.world.chunks.len();
+        entities += self.perf_entity_count();
+        for (dim, world, view) in self.levels.parked_perf_views() {
+            let (away_chunks, away_entities) = self.resident_totals(dim);
+            chunks += world.chunks.len() + away_chunks;
+            entities += view.total() + away_entities;
         }
         WorldCounts {
-            players: self.lan.as_ref().map_or(0, |h| {
-                h.hub
-                    .guests
-                    .iter()
-                    .filter(|g| g.participates_online())
-                    .count() as u32
-            }),
+            players: self.perf_players(),
             chunks: chunks as u32,
             entities: entities as u32,
         }
@@ -350,10 +353,19 @@ impl Game<'_> {
             for entity in world.block_entities.values() {
                 *block_entities.entry(entity.id().to_owned()).or_default() += 1;
             }
+            let (away_chunks, _) = self.resident_totals(dim);
+            let mut entities = BTreeMap::<String, u32>::from_iter(view.registry_counts());
+            if let Some(set) = self.regions.resident.get(&dim) {
+                for slot in &set.games {
+                    for (id, count) in &slot.entity_types {
+                        *entities.entry(id.clone()).or_default() += count;
+                    }
+                }
+            }
             LevelCounts {
                 dimension: dim.id().to_owned(),
-                chunks: world.chunks.len() as u32,
-                entities: view.registry_counts(),
+                chunks: (world.chunks.len() + away_chunks) as u32,
+                entities: entities.into_iter().collect(),
                 block_entities: block_entities.into_iter().collect(),
             }
         };
@@ -386,7 +398,7 @@ impl Game<'_> {
     }
 
     fn take_server_memory_snapshot(&self, state: &mut super::ServerState, label: &str) {
-        let rows = flatten_report(&self.memory_value());
+        let rows = self.capture_memory_rows(None);
         let t = state.perf_epoch.elapsed().as_secs_f64();
         state.perf.memory_snapshot(t, label, &rows);
     }

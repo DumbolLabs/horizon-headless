@@ -114,8 +114,8 @@ impl RecipeWell {
 pub struct RecipeView {
     /// How the recipe is drawn.
     pub layout: RecipeLayout,
-    /// The grid's size (`Grid` only), 1 to 3 each; slots past it continue in
-    /// rows under it, 27 in all.
+    /// The grid's size (`Grid` only), 1 to 9 each; slots past it continue in
+    /// rows under it, 81 in all.
     pub width: u32,
     /// The grid's height, as `width`.
     pub height: u32,
@@ -133,8 +133,10 @@ pub struct RecipeView {
     pub fluid_outputs: Vec<FluidStack>,
     /// Generic extra input wells (e.g. chemicals, energy, custom sprites),
     /// at most `RecipeView::MAX_WELLS` (8).
+    #[wire(since = 3, absent = Vec::new())]
     pub extra_inputs: Vec<RecipeWell>,
     /// Generic extra output wells, at most `RecipeView::MAX_WELLS` (8).
+    #[wire(since = 3, absent = Vec::new())]
     pub extra_outputs: Vec<RecipeWell>,
     /// A short line under the recipe (a cooking time), or "".
     pub note: String,

@@ -105,10 +105,26 @@ calls refuse immediately rather than waiting. This is the caller's contract, not
 queueing performed by the handler itself; it adds no detached retry worker.
 
 Busy retries retain the existing 16 MiB physical ingress reservations across work
-and main-thread moves. One connection-owned receiving turn spans MAIN root
-publication or rollback. Pooled server receivers retry on their existing tick;
-dedicated client and configuration receivers use timed condition-variable wakes,
-so progress requires neither another network frame nor a detached worker.
+and main-thread moves. On the client, a play MAIN payload holds its connection-owned
+receiving turn until its event is published to the ordered main queue and then
+releases it: the main queue keeps later gameplay and MAIN inputs behind that
+handler's root transaction, and the ingress budget bounds payloads queued ahead of
+it. In server play, MAIN roots follow each other into the player's ordered inbox
+without waiting for the one before to finish, at most 64 of a connection and 256 KiB
+at once (a single larger one goes alone), because players share the LAN host inbox. A
+NETWORK handler runs once everything received before it has been handed over, without
+waiting for the MAIN roots to run, as on the client and in NeoForge. While a payload
+waits on the connection, the player's own packets received after it wait behind it,
+charged to the game's queue from the start. An export fence lifts the limit for what came
+before it, because the export grants the next tick only once the fence is echoed.
+Configuration MAIN payloads keep the receiving turn until their handlers finish: their
+batch has no ordered per-connection inbox. A Busy retry deferred on the connection also
+keeps the turn at the head until it completes; one refused on the main thread goes back
+to the head of its player's inbox, follows the player into another region, and is tried
+again each tick.
+Pooled server receivers retry on their existing tick; dedicated client and
+configuration receivers use timed condition-variable wakes, so progress requires
+neither another network frame nor a detached worker.
 
 ## Acceptance and the amendment to arismoko/horizon#813
 

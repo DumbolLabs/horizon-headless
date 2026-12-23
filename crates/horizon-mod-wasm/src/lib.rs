@@ -24,6 +24,7 @@ mod prepared;
 mod registration_capabilities;
 mod runtime;
 // Why this thread's last guest call answered nothing, for the generated proxies' errors.
+use horizon_mod_package::manifest::UsedCalls;
 use runtime::{LoadCallFailure, take_refusal as wasm_call_refusal};
 #[allow(
     dead_code,
@@ -72,6 +73,12 @@ pub(crate) fn native_only_hook(name: &str) -> Option<&'static str> {
         "http_response" => Some(
             "http_response: HTTP requests are native-only (`http_get` needs a native package's `[native] http`)",
         ),
+        "client_http_response" => Some(
+            "client_http_response: HTTP requests are native-only (`http_get` needs a native package's `[native] http`)",
+        ),
+        "websocket_event" => Some(
+            "websocket_event: WebSockets are native-only (`websocket_open` needs a native package's `[native] websocket`)",
+        ),
         _ => None,
     }
 }
@@ -87,6 +94,9 @@ pub struct WasmPackage {
     pub manifest: Manifest,
     pub module: Vec<u8>,
 }
+
+/// By mod id, the API's calls its package says it uses (`uses.json`).
+type UsesById = BTreeMap<String, UsedCalls>;
 
 /// Why a wasm mod doesn't load, for the Mods page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -545,6 +555,7 @@ pub fn load_installed(
                     .map(std::sync::Arc::new),
             })
             .collect();
+    let mut uses = UsesById::new();
     let packages: Vec<WasmPackage> =
         horizon_mod_package::selection::content_packages_with_snapshot(
             game_dir,
@@ -564,10 +575,15 @@ pub fn load_installed(
                 return None;
             }
             match selected.package.wasm(&selected.path) {
-                Ok(module) => Some(WasmPackage {
-                    manifest: selected.package.manifest.clone(),
-                    module,
-                }),
+                Ok(module) => {
+                    if let Some(used) = horizon_mod_package::Package::used_calls(&selected.path) {
+                        uses.insert(selected.package.manifest.id.clone(), wrapped(used));
+                    }
+                    Some(WasmPackage {
+                        manifest: selected.package.manifest.clone(),
+                        module,
+                    })
+                }
                 Err(why) => {
                     refused.push((selected.package.manifest.id.clone(), Refusal::Package(why)));
                     None
@@ -591,6 +607,7 @@ pub fn load_installed(
             load_available_std(
                 std.as_deref(),
                 packages,
+                &uses,
                 Some(&cache),
                 memory_cap_mib,
                 launch.installation_side(),
@@ -689,12 +706,13 @@ fn initialize_modules(modules: &[WasmMod], inventory: &[mod_api::PackageInfo]) -
 fn load_available_std(
     std: Option<&[u8]>,
     packages: Vec<WasmPackage>,
+    uses: &UsesById,
     cache: Option<&module_cache::ModuleCache>,
     memory_cap_mib: u32,
     side: horizon_mod_package::manifest::Side,
 ) -> Loaded {
     match std {
-        Some(std) => load_with_cache(std, packages, cache, memory_cap_mib, side),
+        Some(std) => load_with_cache(std, packages, uses, cache, memory_cap_mib, side),
         None => Loaded {
             refused: packages
                 .into_iter()
@@ -710,6 +728,7 @@ pub fn load(std_member: &[u8], packages: Vec<WasmPackage>) -> Loaded {
     load_with_cache(
         std_member,
         packages,
+        &UsesById::new(),
         None,
         horizon_mod_package::manifest::MAX_WASM_MEMORY_MIB,
         horizon_mod_package::manifest::Side::Both,
@@ -738,9 +757,29 @@ fn group_memory(manifests: &[(&str, &Manifest)], cap_mib: u32) -> Result<u32, Re
     }
 }
 
+/// `used` with the calls the mod makes through the API's own functions. A denied call isn't
+/// changed: a mod whose text field can copy stays loaded, as when it doesn't name the call.
+fn wrapped(used: UsedCalls) -> UsedCalls {
+    let denied = horizon_mod_package::manifest::WASM_DENIED_CALLS;
+    used.with_wrapped(boundary::WRAPPERS.iter().map(|(item, calls)| {
+        let changing = calls.iter().filter(|call| !denied.contains(call));
+        (*item, changing)
+    }))
+}
+
+/// What the group's mods use together, or `None` when one of them doesn't say.
+fn group_uses<'a>(uses: &UsesById, ids: impl Iterator<Item = &'a str>) -> Option<UsedCalls> {
+    let mut all = UsedCalls::default();
+    for id in ids {
+        all.add(uses.get(id)?);
+    }
+    Some(all)
+}
+
 fn load_with_cache(
     std_member: &[u8],
     packages: Vec<WasmPackage>,
+    uses: &UsesById,
     cache: Option<&module_cache::ModuleCache>,
     memory_cap_mib: u32,
     side: horizon_mod_package::manifest::Side,
@@ -780,7 +819,10 @@ fn load_with_cache(
             .map(|(&i, name)| (name.as_str(), &packages[i].manifest))
             .collect();
         let result = group_memory(&manifests, memory_cap_mib)
-            .and_then(|memory_mib| WasmMod::instantiate(&engine, memory_mib, &members, cache))
+            .and_then(|memory_mib| {
+                let used = group_uses(uses, manifests.iter().map(|(_, m)| m.id.as_str()));
+                WasmMod::instantiate_using(&engine, memory_mib, &members, cache, used.as_ref())
+            })
             .and_then(|mods| {
                 if mods.len() != indices.len() {
                     return Err(Refusal::Runtime("missing mod boundary exports".into()));
@@ -805,6 +847,14 @@ fn load_with_cache(
                             })
                         })?;
                     registration_capabilities::check(&subscriptions)?;
+                    let hooks: Vec<String> =
+                        subscriptions.iter().map(|(name, ..)| name.clone()).collect();
+                    if let Some(call) = module.changed_subscription("Hooks", &hooks) {
+                        return Err(Refusal::Call {
+                            call,
+                            changed: true,
+                        });
+                    }
                     module
                         .check_prepared_hooks(
                             &subscriptions
@@ -899,6 +949,7 @@ mod tests {
         let loaded = load_available_std(
             None,
             vec![package("missing_std_mod", "1.0.0", "", 'a', "t", "")],
+            &UsesById::new(),
             None,
             horizon_mod_package::manifest::MAX_WASM_MEMORY_MIB,
             horizon_mod_package::manifest::Side::Both,
@@ -1188,6 +1239,7 @@ mod tests {
                 declaring("big_lib", 'a', Some(2048)),
                 package("addon", "1.0.0", "big_lib = \"1\"\n", 'b', "t", ""),
             ],
+            &UsesById::new(),
             None,
             1024,
             horizon_mod_package::manifest::Side::Both,

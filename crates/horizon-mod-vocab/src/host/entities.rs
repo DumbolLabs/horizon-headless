@@ -342,6 +342,40 @@ pub trait EntitiesBackend {
     /// 379.
     #[access(WorldOnly)]
     fn entity_on_ground(&self, entity: EntityRef) -> Option<bool>;
+    /// Side: server.
+    /// Whether the living entity collided horizontally on its last move
+    /// (`Entity.horizontalCollision`): a mob's last move, or a server player's
+    /// last accepted movement report (`ServerboundMovePlayerPacket` flags) or
+    /// server displacement. `None` on a client, for a stale handle, or for
+    /// non-living entities and kinds without move collision tracking.
+    #[access(WorldOnly)]
+    fn entity_horizontal_collision(&self, entity: EntityRef) -> Option<bool>;
+    /// Side: server.
+    /// Whether the living entity collided vertically on its last move
+    /// (`Entity.verticalCollision`): a mob's last move, or a server player's
+    /// last accepted movement (updated when moving vertically or spectating,
+    /// preserved across horizontal-only moves as in vanilla). `None` on a
+    /// client, for a stale handle, or for non-living entities and kinds
+    /// without move collision tracking.
+    #[access(WorldOnly)]
+    fn entity_vertical_collision(&self, entity: EntityRef) -> Option<bool>;
+    /// Side: server.
+    /// Whether the living entity collided vertically from above a surface on
+    /// its last move (`Entity.verticalCollisionBelow`): true when vertical
+    /// collision occurred while moving downward. A mob answers from its last
+    /// move, and a server player from its last accepted movement (updated when
+    /// moving vertically or spectating, preserved across horizontal-only
+    /// moves as in vanilla). `None` on a client, for a stale handle, or for
+    /// non-living entities and kinds without move collision tracking.
+    #[access(WorldOnly)]
+    fn entity_vertical_collision_below(&self, entity: EntityRef) -> Option<bool>;
+    /// Side: server.
+    /// How many blocks the living entity has fallen (`Entity.fallDistance`):
+    /// pairs with `entity_set_fall_distance` and `entity_reset_fall_distance`
+    /// for mobs and server players (including guests). `None` on a client, for
+    /// a stale handle, or for other entity kinds.
+    #[access(WorldOnly)]
+    fn entity_fall_distance(&self, entity: EntityRef) -> Option<f64>;
     /// Side: both.
     /// The entity's box (`Entity.getBoundingBox`): its lowest and highest
     /// corner. A display has coincident corners at its position; its width and
@@ -986,6 +1020,21 @@ pub trait EntitiesBackendMut {
     #[access(WorldOnly)]
     fn entity_reset_fall_distance(&mut self, entity: EntityRef) -> bool;
     /// Side: server.
+    /// Recalculates the entity's size the way vanilla's `Entity.refreshDimensions` does,
+    /// asking `entity_size` again even though the entity's pose and vanilla size did not
+    /// change: for a form change that resizes it while the cached answer would still hold.
+    /// The new answer's width, height and eye height take effect at once. A mob whose box
+    /// grew is moved to the nearest free spot where it fits, as vanilla's
+    /// `fudgePositionAfterSizeChange` does for a small mob past its first tick; a player is
+    /// never fudged, so it keeps its feet, and its box is re-centred where it stands
+    /// (`reapplyPosition`). For a mob and a player (the server's own player and each guest).
+    /// The server's copy is resized, where collision and movement read it. A client is not
+    /// sent an arbitrary answer: as with `entity_size`, each side computes its own, so a
+    /// guest's own client takes the answer on its next pose or `minecraft:scale` change.
+    /// False for another kind, a stale handle, or on a client.
+    #[access(WorldOnly)]
+    fn entity_refresh_dimensions(&mut self, entity: EntityRef) -> bool;
+    /// Side: server.
     /// Sets whether a player is swimming (`Entity.setSwimming`), the flag the next water
     /// update reads: a swimming player keeps the swimming pose and its swim speed until the
     /// water says otherwise. Server players and guests; a mob's swim is its own AI's and
@@ -1313,7 +1362,8 @@ pub trait EntitiesBackendMut {
     ///
     /// Players and mobs can ride a mob, boat, minecart or generic seat entity
     /// (an armor stand, display, marker or interaction). General entities
-    /// can ride a mob, boat or minecart. Returns false for
+    /// can ride a mob, boat, minecart or another general entity, stacked at
+    /// most 16 riders deep (what a save can hold). Returns false for
     /// unsupported entity pairs, stale or held-out handles, a full stored
     /// vehicle, a cycle, or a canceled mount or dismount. Mob vehicle capacity
     /// follows its species; minecarts store one passenger and boats store one
@@ -1407,6 +1457,21 @@ pub trait EntitiesBackendMut {
     /// Unlike this operation, `clear_fire` is always silent and draws no random.
     #[access(WorldOnly)]
     fn entity_extinguish_fire(&mut self, entity: EntityRef) -> bool;
+    /// Side: server.
+    /// `Entity.thunderHit` for one entity, as if a harmless visual-only bolt
+    /// struck it alone: asks `entity_struck_by_lightning` first with `entity`
+    /// and a synthetic bolt handle (no LightningBolt is added to the level and
+    /// nothing flashes or sounds), then applies the target's lightning effect.
+    /// Mobs follow their override (`Pig`, `Villager`, `MushroomCow`, `Creeper`,
+    /// `Turtle`, `CopperGolem`), and the base hit adds 8 seconds of fire and 5
+    /// lightning damage. With `burn` false the entity's fire ticks are put back
+    /// as they were before the hit; true keeps the hit's fire ticks. Supports
+    /// players, guests, living mobs, dropped items, boats, minecarts,
+    /// experience orbs and cushions, and never hits another entity. `None` for
+    /// a stale or unsupported handle; `Some(false)` when the hook cancelled the
+    /// hit; `Some(true)` when the target's `thunderHit` ran.
+    #[access(WorldOnly)]
+    fn entity_thunder_hit(&mut self, entity: EntityRef, burn: bool) -> Option<bool>;
     /// Side: server.
     /// Sets the entity's air (`Entity.setAirSupply`).
     #[access(WorldOnly)]
@@ -1504,6 +1569,13 @@ pub trait EntitiesBackendMut {
         entity: EntityRef,
         bounds: Option<[[f64; 3]; 2]>,
     ) -> bool;
+    /// Side: server.
+    /// Sets whether a declared general entity is pickable by the player crosshair
+    /// (`Entity.isPickable`), overriding its declared type default. Overrides are session-only:
+    /// they are not saved and revert to the declared type default on reload. False for any other
+    /// entity kind, a stale handle, or on a client.
+    #[access(WorldOnly)]
+    fn entity_set_pickable(&mut self, entity: EntityRef, pickable: bool) -> bool;
     /// Side: server.
     /// Sets the entity's no-gravity flag (`Entity.setNoGravity`).
     /// Dropped items answer too, and mark themselves for syncing so clients

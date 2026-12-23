@@ -1,0 +1,14 @@
+ids = [
+    "method:prelude::ScoreboardServerHost::entity_team",
+    "method:prelude::ScoreboardServerHost::entity_is_allied_to",
+    "method:prelude::ScoreboardServerHost::team_of",
+    "method:prelude::ScoreboardServerHost::team_set_friendly_fire",
+    "method:prelude::ScoreboardClientHost::entity_team",
+    "method:prelude::ScoreboardClientHost::team_see_friendly_invisibles",
+    "method:prelude::ScoreboardClientHost::entity_is_invisible_to",
+    "handle:TeamRef::color",
+    "handle:TeamRef::friendly_fire",
+    "type:TeamColorSetting",
+]
+why = "Reads the scoreboard teams a mod could only write: an entity's or a holder's team, whether two entities are allied, a team's colour and friendly fire option and, on a client, who an invisible entity is hidden from. Sets the friendly fire option."
+migrate = "Additive. No change needed."

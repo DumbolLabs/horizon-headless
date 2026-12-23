@@ -10,7 +10,8 @@
 //! - **the End's dragon fight** belongs to the game that owns the island's centre, kept whole ([`FIGHT_ANCHOR`]
 //!   chunks, the 192 blocks `EnderDragonFight.validPlayer` reaches) while the dragon lives or a respawn runs. The
 //!   region that owns it ticks the fight, the dragon, its crystals and breath on its own thread; every other game of
-//!   the End holds a fight marked as elsewhere, which neither ticks nor writes;
+//!   the End holds a fight marked as elsewhere, which neither ticks nor writes. Any other dragon goes with the
+//!   ground it stands in, as every entity does;
 //! - **the raids file** (`raids.dat`) is written by whichever game saves its raids, from every game's last copy
 //!   under one lock, so no save drops a raid another region holds.
 //!
@@ -37,6 +38,11 @@ pub(super) const RAID_ANCHOR: i32 = 8;
 /// Chunks around the End's centre that stay in one region while the fight runs: `EnderDragonFight.validPlayer`'s
 /// 192 blocks.
 pub(super) const FIGHT_ANCHOR: i32 = 12;
+/// Chunks around a forced chunk (`/forceload` or a mod's forced ticket) that stay in one region: its 1-chunk
+/// block-ticking ring plus one full region section (`1 << SECTION_SHIFT` chunks), so every section overlapping
+/// its 3×3 block-ticking (and 1×1 entity-ticking) footprint has all eight neighbour sections owned by the same
+/// region and is never paused by [`Game::pause_border_sections`], and its 5×5 `FULL` ring stays whole.
+pub(super) const FORCED_ANCHOR: i32 = 1 + (1 << super::regions::SECTION_SHIFT);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -116,12 +122,9 @@ impl FightWriter {
                         let guard = lock(&state);
                         guard.epochs.get(&job.dim).copied().unwrap_or(0) == job.expected_epoch
                     };
-                    let ok = horizon_client::save::write_dat_fenced(
-                        &job.path,
-                        job.tag,
-                        allow_commit,
-                    )
-                    .unwrap_or(false);
+                    let ok =
+                        horizon_client::save::write_dat_fenced(&job.path, job.tag, allow_commit)
+                            .unwrap_or(false);
                     let _ = job.reply.send(ok);
                 }
             })
@@ -214,8 +217,9 @@ impl Game<'_> {
         (self.dim, self.region_id().unwrap_or(SERVER))
     }
 
-    /// The areas this game must keep whole in one region: each raid whose centre it holds, and the End's island
-    /// while it holds a fight that runs. As (chunk, radius in chunks) for [`super::regions::Regions::with_anchors`].
+    /// The areas this game must keep whole in one region: each raid whose centre it holds, the End's island
+    /// while it holds a fight that runs, and each forced chunk's ticking footprint and non-pause border. As
+    /// (chunk, radius in chunks) for [`super::regions::Regions::with_anchors`].
     pub(super) fn level_anchors(&self) -> Vec<((i32, i32), i32)> {
         let mut out = Vec::new();
         if self.raiding.raids_in(self.dim) {
@@ -228,6 +232,14 @@ impl Game<'_> {
         }
         if self.dimension_type().has_ender_dragon_fight && self.fight.keeps_arena_whole() {
             out.push(((0, 0), FIGHT_ANCHOR));
+        }
+        if let Some(link) = &self.regions.link {
+            link.shared
+                .extend_forced_anchors(&self.streaming.forced, &mut out);
+        } else {
+            for &c in &self.streaming.forced {
+                out.push((c, FORCED_ANCHOR));
+            }
         }
         out
     }
@@ -267,7 +279,9 @@ impl Game<'_> {
 
     /// Region game `w`'s raids and fight back in this game: `w` came home, or merged into this one.
     pub(super) fn take_level_owned_back(&mut self, w: &mut Game<'_>) {
-        if w.holds_fight() && !self.holds_fight() {
+        // The server keeps the End's fight across level swaps. A fresh Overworld
+        // worker's default fight must not take ownership while the island is away.
+        if w.dimension_type().has_ender_dragon_fight && w.holds_fight() && !self.holds_fight() {
             let moving = w.take_fight_out();
             self.put_fight_in(moving);
         }
@@ -283,31 +297,33 @@ impl Game<'_> {
 
     /// The fight and its dragon out of this game, which then holds a fight marked as elsewhere.
     pub(super) fn take_fight_out(&mut self) -> FightMove {
-        use horizon_client::join_seq::Joined as _;
-
+        let own = self.fight.dragon_uuid;
         let fight = std::mem::replace(&mut self.fight, super::dragon::Fight::elsewhere());
-        let dragon = self.dragon.extract();
+        let uuids = &self.persist.uuids;
+        let dragon = self
+            .dragon
+            .extract_if(|d| own.is_some() && uuids.get(&d.id).copied() == own)
+            .pop();
         let mut memory = Vec::new();
-        if let Some(d) = &dragon {
-            self.dragon.retire_extracted(d.id, d.join_seq());
-            if d.id != 0 {
-                for id in d.id..=d.id.saturating_add(8) {
-                    let live = self
-                        .persist
-                        .live
-                        .binary_search_by_key(&id, |entry| entry.0)
-                        .ok()
-                        .map(|i| self.persist.live.remove(i).1);
-                    memory.push((
-                        id,
-                        DragonMemory {
-                            uuid: self.persist.uuids.remove(&id),
-                            raw: self.persist.raw.remove(&id),
-                            attached: self.entity_attachments.remove(&id),
-                            live,
-                        },
-                    ));
-                }
+        if let Some(d) = &dragon
+            && d.id != 0
+        {
+            for id in d.id..=d.id.saturating_add(8) {
+                let live = self
+                    .persist
+                    .live
+                    .binary_search_by_key(&id, |entry| entry.0)
+                    .ok()
+                    .map(|i| self.persist.live.remove(i).1);
+                memory.push((
+                    id,
+                    DragonMemory {
+                        uuid: self.persist.uuids.remove(&id),
+                        raw: self.persist.raw.remove(&id),
+                        attached: self.entity_attachments.remove(&id),
+                        live,
+                    },
+                ));
             }
         }
         let pending_gateways = std::mem::take(&mut self.end.pending_gateways);
@@ -348,7 +364,7 @@ impl Game<'_> {
             if unannounced && d.join.is_joined() {
                 self.persist.joined_seq = self.persist.joined_seq.min(d.join.saturating_prev());
             }
-            self.dragon.replace(d);
+            self.dragon.push(d);
         }
         for pos in moving.pending_gateways {
             if !self.end.pending_gateways.contains(&pos) {

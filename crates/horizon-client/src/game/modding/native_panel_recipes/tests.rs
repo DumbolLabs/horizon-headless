@@ -523,9 +523,12 @@ fn hover_indexing_and_tall_recipe_slicing() {
     let slices = pages.cached(&tight);
     for i in 0..3 {
         let y = wells.extra_input_pos(i).1;
-        assert!(slices.slices.iter().any(|slice| {
-            slice.offset <= y && y + SLOT + FLUID_TEXT <= slice.offset + 30.0
-        }));
+        assert!(
+            slices
+                .slices
+                .iter()
+                .any(|slice| { slice.offset <= y && y + SLOT + FLUID_TEXT <= slice.offset + 30.0 })
+        );
     }
     drop(slices);
 
@@ -541,4 +544,85 @@ fn hover_indexing_and_tall_recipe_slicing() {
     drop(cached_short);
     // Pointer below the viewport (over the search box) must not hit anything.
     assert!(pages.hover_at(&short, (4.0, bottom + 2.0)).is_none());
+}
+
+/// A page's recipe is cut to 9 x 9 and 81 slots; one with fewer slots than cells keeps its count,
+/// so a click still reports results after the slots the mod gave.
+#[test]
+fn a_recipe_page_keeps_grids_up_to_nine_by_nine() {
+    let view = |side, slots| BrowserRecipe {
+        layout: BrowserLayout::Grid,
+        width: side,
+        height: side,
+        slots: vec![Vec::new(); slots],
+        results: Vec::new(),
+        fluid_inputs: Vec::new(),
+        fluid_outputs: Vec::new(),
+        extra_inputs: Vec::new(),
+        extra_outputs: Vec::new(),
+        note: String::new(),
+        action: None,
+    };
+    let page = RecipePage::new(
+        "Grid",
+        Vec::new(),
+        0,
+        vec![view(9, 81), view(12, 144), view(3, 1)],
+    )
+    .unwrap();
+    let seen: Vec<_> = page
+        .recipes
+        .iter()
+        .map(|r| (r.width, r.height, r.slots.len()))
+        .collect();
+    assert_eq!(seen, [(9, 9, 81), (9, 9, 81), (3, 3, 1)]);
+}
+
+/// Every cell of a 9 x 9 grid is inside the panel and is the one its middle hits, with 18 px cells
+/// where they fit and smaller ones in a narrower panel.
+#[test]
+fn a_nine_by_nine_grid_fits_and_hits_its_cells() {
+    mod_platform::__private::part_tests::install_parts_fixture(&[]).unwrap();
+    mod_api::__private::resolve_items(["minecraft:stone"]).unwrap();
+    let stone = BrowserStack {
+        item: mod_api::__private::item_key("minecraft:stone").unwrap(),
+        count: 1,
+        components: String::new(),
+    };
+    let pages = Pages {
+        title: "Grid".into(),
+        tabs: Vec::new(),
+        tab: 0,
+        recipes: vec![Shown {
+            layout: BrowserLayout::Grid,
+            width: 9,
+            height: 9,
+            slots: vec![vec![(stone, ItemStack::new("minecraft:stone", 1))]; 82],
+            chances: vec![None],
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
+            extra_inputs: Vec::new(),
+            extra_outputs: Vec::new(),
+            note: String::new(),
+            action: None,
+        }],
+        page: 0,
+        since: Instant::now(),
+        cache: RefCell::new(None),
+    };
+    for (columns, side) in [(12, 18.0), (9, 18.0), (5, 10.0)] {
+        let layout = test_layout(columns, 400.0);
+        let top = pages.cached(&layout).top;
+        let slots = pages.recipes[0].slot_layout(layout.width());
+        for k in 0..82 {
+            let (x, y) = slots.slot_pos(k).unwrap();
+            let size = if k < 81 { side } else { 18.0 };
+            assert!(x + size <= layout.width(), "slot {k} of {columns} columns");
+            let middle = (layout.grid.0 + x + size / 2.0, top + y + size / 2.0);
+            assert!(
+                matches!(pages.hover_at(&layout, middle), Some(RecipeHover::Slot { slot, .. }) if slot == k),
+                "slot {k} of {columns} columns"
+            );
+        }
+    }
 }

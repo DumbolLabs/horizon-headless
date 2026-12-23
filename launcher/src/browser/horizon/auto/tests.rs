@@ -42,6 +42,7 @@ fn index_of(versions: &[(&str, &str, &Path)]) -> Index {
             capabilities: vec![horizon_platform::mod_package::Capability::Registries].into(),
             game: (*game).into(),
             requires: Vec::new(),
+            dependencies: Vec::new(),
             file: index::File {
                 name: path.file_name().unwrap().to_string_lossy().into_owned(),
                 url: format!("file://{}", path.display()),
@@ -64,6 +65,17 @@ fn index_of(versions: &[(&str, &str, &Path)]) -> Index {
 
 const PLAY: Context = Context { in_pack: false };
 
+/// [`BATCH`] is process-global: a test publishing a batch and a test calling [`at_play_with`]
+/// would take each other's batch if they ran together, though their folders differ. Hold this
+/// lock for a whole such test, and start from no batch left over.
+static AT_PLAY_LOCK: Mutex<()> = Mutex::new(());
+
+fn at_play_lock() -> std::sync::MutexGuard<'static, ()> {
+    let guard = AT_PLAY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *BATCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    guard
+}
+
 /// The browser's entry for `ruby` at `version`.
 fn entry(version: &str) -> installed::Entry {
     installed::Entry {
@@ -81,6 +93,8 @@ fn entry(version: &str) -> installed::Entry {
         verdict: None,
         skipped: Vec::new(),
         namespaces: Vec::new(),
+        required_deps: Vec::new(),
+        pinned_deps: Default::default(),
     }
 }
 
@@ -246,11 +260,7 @@ fn updates_holds_and_keeps_the_replaced_file_until_the_next_start() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
-#[test]
-fn wasm_update_waits_for_the_player() {
-    let dir = scratch("auto-wasm");
-    let home = dir.join("home");
-    let old = ruby(&dir, "1.0.0", &["lamp"], &[]);
+fn wasm_ruby(dir: &Path, declarations: &str) -> PathBuf {
     // The smallest shared group member the package check accepts, as bytes: header, `dylink.0` with
     // memory info, one `() -> ()` type, three functions exported as `horizon_layout`, `horizon_in`
     // and `horizon_hook`, and their empty bodies.
@@ -267,7 +277,7 @@ fn wasm_update_waits_for_the_player() {
         10, 10, 3, 2, 0, 0x0b, 2, 0, 0x0b, 2, 0, 0x0b,
     ];
     let manifest = format!(
-        "{MANIFEST}version = \"1.1.0\"\n[wasm]\nsha512 = \"{}\"\ntoolchain = \"1.99.1\"\nbuilt_with = \"test\"\n",
+        "{MANIFEST}version = \"1.1.0\"\n{declarations}\n[wasm]\nsha512 = \"{}\"\ntoolchain = \"1.99.1\"\nbuilt_with = \"test\"\n",
         horizon_platform::mod_package::manifest::sha512_of(module)
     );
     let new = dir.join("ruby-1.1.0.hmod");
@@ -277,6 +287,43 @@ fn wasm_update_waits_for_the_player() {
             .unwrap(),
     )
     .unwrap();
+    new
+}
+
+#[test]
+fn previous_game_wasm_must_not_declare_internals() {
+    let dir = scratch("previous-wasm");
+    let home = dir.join("home");
+    let install = |declarations| {
+        let file = wasm_ruby(&dir, declarations);
+        let index = index_of(&[("1.1.0", "26.3", &file)]);
+        let p = index.project("ruby").unwrap();
+        crate::browser::horizon::install_version(
+            &index,
+            &Files::LOCAL,
+            p,
+            &p.versions[0],
+            &home,
+            &|_, _| {},
+        )
+    };
+    let error = install("[[internals]]\nkind='fn'\npath='game::helper'").unwrap_err();
+    assert!(error.contains("uses game internals"), "{error}");
+    assert!(installed::Installed::load(&home)
+        .unwrap()
+        .entries
+        .is_empty());
+    install("").unwrap();
+    assert_eq!(installed_ruby(&home).0, "1.1.0");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn wasm_update_waits_for_the_player() {
+    let dir = scratch("auto-wasm");
+    let home = dir.join("home");
+    let old = ruby(&dir, "1.0.0", &["lamp"], &[]);
+    let new = wasm_ruby(&dir, "");
     let first = index_of(&[("1.0.0", GAME, &old)]);
     let p = first.project("ruby").unwrap();
     install_version_guarded(
@@ -407,7 +454,7 @@ fn an_update_cut_short_is_rolled_back_at_the_next_start() {
     k.pid = 0;
     save_kept(&home, &[k]).unwrap();
     fs::write(home.join(&old.file), b"half").unwrap();
-    assert!(run(&home, &PLAY, false, &|_, _| {}).is_none());
+    assert!(run(&home, &PLAY, false, &AtomicBool::new(false), &|_, _| {}).is_none());
     assert_eq!(
         installed_ruby(&home),
         ("1.0.0".into(), fs::read(&v1).unwrap())
@@ -655,4 +702,225 @@ fn auto_update_does_not_revive_concurrently_removed_mod() {
     assert_eq!(ruby_entry.version, "1.1.0");
 
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_update_that_needs_another_mod_waits_for_the_player() {
+    let dir = scratch("auto-new-dependency");
+    let v1 = ruby(&dir, "1.0.0", &["a"], &[]);
+    let v2 = dir.join("ruby-1.1.0.hmod");
+    let manifest = format!("{MANIFEST}version = \"1.1.0\"\n[dependencies]\ncore = \"^1\"\n");
+    let block = [("data/ruby/horizon/block/a.json", BLOCK)];
+    let bytes = horizon_platform::mod_package::Package::write_files(&manifest, &block).unwrap();
+    fs::write(&v2, bytes).unwrap();
+    let home = with_ruby(&dir, &v1);
+
+    let mut index = index_of(&[("1.1.0", GAME, &v2), ("1.0.0", GAME, &v1)]);
+    let mut core = index.project("ruby").unwrap().clone();
+    core.id = "core".into();
+    core.name = "Core".into();
+    core.versions.truncate(1);
+    core.versions[0].version = "1.0.0".into();
+    index.projects.push(core);
+    let ruby = index.projects.iter_mut().find(|p| p.id == "ruby").unwrap();
+    ruby.versions[0].dependencies = vec![index::Requirement {
+        id: "core".into(),
+        version: "^1".into(),
+        sha256: String::new(),
+    }];
+
+    let report = run_with(&index, &Files::LOCAL, &home, &PLAY, &|_, _| {});
+    assert_eq!(installed_ruby(&home).0, "1.0.0", "{report:?}");
+    assert!(report.held[0].contains("also needs Core"), "{report:?}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// App's update needs Ruby ^1 and goes first: Ruby 2.0.0, in the same pass, would break it.
+#[test]
+fn an_update_another_installed_mod_cant_use_waits_for_the_player() {
+    let dir = scratch("auto-dependent");
+    let app = |version: &str, dependencies: &str| {
+        let manifest = format!(
+            "id = \"app\"\nname = \"App\"\napi = \"0.2\"\nside = \"both\"\n\
+             capabilities = [\"registries\"]\nversion = \"{version}\"\n{dependencies}"
+        );
+        let block = [("data/app/horizon/block/a.json", BLOCK)];
+        let bytes = horizon_platform::mod_package::Package::write_files(&manifest, &block).unwrap();
+        let path = dir.join(format!("app-{version}.hmod"));
+        fs::write(&path, bytes).unwrap();
+        path
+    };
+    let (app1, app2) = (
+        app("1.0.0", ""),
+        app("1.1.0", "[dependencies]\nruby = \"^1\"\n"),
+    );
+    let ruby1 = ruby(&dir, "1.0.0", &["a"], &[]);
+    let ruby2 = ruby(&dir, "2.0.0", &["a"], &[]);
+    let mut index = index_of(&[("2.0.0", GAME, &ruby2), ("1.0.0", GAME, &ruby1)]);
+    let listed = index_of(&[("1.1.0", GAME, &app2), ("1.0.0", GAME, &app1)]);
+    let mut app = listed.project("ruby").unwrap().clone();
+    (app.id, app.name) = ("app".into(), "App".into());
+    app.versions[0].dependencies = vec![index::Requirement {
+        id: "ruby".into(),
+        version: "^1".into(),
+        sha256: String::new(),
+    }];
+    index.projects.push(app);
+
+    let home = dir.join("home");
+    for id in ["app", "ruby"] {
+        let p = index.project(id).unwrap();
+        let first = &p.versions[1];
+        let on = |_: &Path| Ok(Some(true));
+        install_version_guarded(&index, &Files::LOCAL, p, first, &home, on, &|_, _| {}).unwrap();
+    }
+    let report = run_with(&index, &Files::LOCAL, &home, &PLAY, &|_, _| {});
+    assert_eq!(report.updated, ["App 1.1.0"], "{report:?}");
+    assert_eq!(installed_ruby(&home).0, "1.0.0", "{report:?}");
+    assert!(report.held[0].contains("App can't use"), "{report:?}");
+    // Nothing else needs it back: with App off, Ruby updates.
+    java::set_enabled(&home, "app", false).unwrap();
+    let report = run_with(&index, &Files::LOCAL, &home, &PLAY, &|_, _| {});
+    assert_eq!(report.updated, ["Ruby 2.0.0"], "{report:?}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The game goes by a mod's manifest id, so a file put in by hand can have any name.
+#[test]
+fn an_update_waits_for_an_installed_mod_whatever_its_file_is_called() {
+    let dir = scratch("auto-dependent-file");
+    let ruby1 = ruby(&dir, "1.0.0", &["a"], &[]);
+    let ruby2 = ruby(&dir, "2.0.0", &["a"], &[]);
+    let home = with_ruby(&dir, &ruby1);
+    let manifest = "id = \"app\"\nname = \"App\"\napi = \"0.2\"\nside = \"both\"\n\
+                    capabilities = [\"registries\"]\nversion = \"1.0.0\"\n\
+                    [dependencies]\nruby = \"^1\"\n";
+    let block = [("data/app/horizon/block/a.json", BLOCK)];
+    let bytes = horizon_platform::mod_package::Package::write_files(manifest, &block).unwrap();
+    fs::write(home.join(java::MODS_DIR).join("app-1.0.hmod"), bytes).unwrap();
+    java::set_enabled(&home, "app", true).unwrap();
+
+    let index = index_of(&[("2.0.0", GAME, &ruby2), ("1.0.0", GAME, &ruby1)]);
+    let report = run_with(&index, &Files::LOCAL, &home, &PLAY, &|_, _| {});
+    assert_eq!(installed_ruby(&home).0, "1.0.0", "{report:?}");
+    assert!(report.held[0].contains("App can't use"), "{report:?}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Ruby 1.0.0 installed in a new game folder in `dir`, from its file `v1`.
+fn with_ruby(dir: &Path, v1: &Path) -> PathBuf {
+    let home = dir.join("home");
+    let first = index_of(&[("1.0.0", GAME, v1)]);
+    let p = first.project("ruby").unwrap();
+    install_version_guarded(
+        &first,
+        &Files::LOCAL,
+        p,
+        &p.versions[0],
+        &home,
+        |_: &Path| Ok(None),
+        &|_, _| {},
+    )
+    .unwrap();
+    home
+}
+
+/// Play fetches no index for a folder with no registry project installed, nor for one a run
+/// went through in the last ten minutes.
+#[test]
+fn play_fetches_no_index_without_registry_projects_or_after_a_recent_run() {
+    let _at_play = at_play_lock();
+    let dir = scratch("auto-at-play");
+    let never = || -> Result<Loaded, String> { panic!("the index was fetched") };
+    let empty = dir.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let ran = at_play_with(&empty, &PLAY, true, &never, &|_, _| {});
+    assert_eq!((ran.0, ran.1), (None, false));
+
+    let v1 = ruby(&dir, "1.0.0", &["lamp"], &[]);
+    let home = with_ruby(&dir, &v1);
+    went_through(&home);
+    let ran = at_play_with(&home, &PLAY, true, &never, &|_, _| {});
+    assert_eq!((ran.0, ran.1), (None, false));
+    assert_eq!(installed_ruby(&home).0, "1.0.0");
+
+    // The shortcut still recovers an interrupted update a crash left here, as every Play did
+    // before it: the file it half-wrote is put back, still without fetching the index.
+    let old = installed::Installed::load(&home)
+        .unwrap()
+        .find(SourceId::Horizon, "ruby")
+        .unwrap()
+        .clone();
+    let mut kept = keep(&home, &old).unwrap();
+    kept.pid = 0;
+    save_kept(&home, &[kept]).unwrap();
+    fs::write(home.join(&old.file), b"half").unwrap();
+    let ran = at_play_with(&home, &PLAY, false, &never, &|_, _| {});
+    assert_eq!((ran.0, ran.1), (None, false));
+    assert_eq!(
+        installed_ruby(&home),
+        ("1.0.0".into(), fs::read(&v1).unwrap())
+    );
+    assert!(kept_list(&home).is_empty());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A stop asked during a mod's update lets that mod finish and starts no other; Play asks it of
+/// the start's batch and has the updates run again after the game.
+#[test]
+fn a_stopped_run_ends_between_two_mods() {
+    let _at_play = at_play_lock();
+    let dir = scratch("auto-stop");
+    let v1 = ruby(&dir, "1.0.0", &["lamp"], &[]);
+    let v2 = ruby(&dir, "1.1.0", &["lamp", "ore"], &[]);
+    let v3 = ruby(&dir, "1.2.0", &["lamp", "ore", "brick"], &[]);
+    let home = with_ruby(&dir, &v1);
+    let index = index_of(&[("1.1.0", GAME, &v2), ("1.0.0", GAME, &v1)]);
+    let stop = AtomicBool::new(false);
+    let report = run_until(&index, &Files::LOCAL, &home, &PLAY, &stop, &|_, _| {
+        stop.store(true, Ordering::Relaxed)
+    });
+    assert_eq!(report.updated, ["Ruby 1.1.0"], "the mod it was on finishes");
+    assert_eq!(
+        installed_ruby(&home),
+        ("1.1.0".into(), fs::read(&v2).unwrap())
+    );
+    let index = index_of(&[
+        ("1.2.0", GAME, &v3),
+        ("1.1.0", GAME, &v2),
+        ("1.0.0", GAME, &v1),
+    ]);
+    let report = run_until(&index, &Files::LOCAL, &home, &PLAY, &stop, &|_, _| {});
+    assert_eq!(report, Report::default(), "no other starts");
+    assert_eq!(installed_ruby(&home).0, "1.1.0");
+
+    let batch = Batch::start();
+    let never = || -> Result<Loaded, String> { panic!("the index was fetched") };
+    let ran = at_play_with(&home, &PLAY, true, &never, &|_, _| {});
+    assert_eq!((ran.0, ran.1), (None, true), "again after the game");
+    assert!(batch.stop().load(Ordering::Relaxed));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn auto_update_skips_incompatible_wasm_versions() {
+    let dir = scratch("auto-incompatible-wasm");
+    let v1 = ruby(&dir, "1.0.0", &["lamp"], &[]);
+    let v2 = ruby(&dir, "1.1.0", &["lamp", "ore"], &[]);
+    let home = with_ruby(&dir, &v1);
+    let mut index = index_of(&[("1.1.0", GAME, &v2), ("1.0.0", GAME, &v1)]);
+    let ruby_proj = index.projects.iter_mut().find(|p| p.id == "ruby").unwrap();
+    ruby_proj.versions[0].wasm = Some(index::Wasm {
+        denied_calls: vec!["ClientHost::clipboard_text".into()],
+        unused_denied_calls: Vec::new(),
+        legacy_transport: false,
+        sdk: None,
+    });
+    let entry = installed::Installed::load(&home)
+        .unwrap()
+        .find(SourceId::Horizon, "ruby")
+        .unwrap()
+        .clone();
+    assert_eq!(decide(&index, &entry, &PLAY), Decision::Skip);
+    let _ = fs::remove_dir_all(&dir);
 }

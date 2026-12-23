@@ -267,7 +267,16 @@ fn a_queued_stab_keeps_the_spear_after_a_hand_swap() {
                 g.stab_players = targets;
                 g.attack_ticks = 40;
                 *g.held_mut() = Some(enchanted_weapon("minecraft:iron_spear"));
-                let stab = g.queue_player_stab(0, 4.0, true, false, false).unwrap();
+                let stab = g
+                    .queue_player_stab(
+                        0,
+                        4.0,
+                        true,
+                        false,
+                        false,
+                        horizon_client::first_person::Hand::Main,
+                    )
+                    .unwrap();
                 let kinetic = horizon_client::spear::Kinetic::of("minecraft:iron_spear").unwrap();
                 g.keep_player_stabs(kinetic, false, true, vec![stab]);
                 *g.held_mut() = Some(ItemStack::new("minecraft:stick", 1));
@@ -356,6 +365,7 @@ fn an_armed_mobs_hit_on_a_mob_tells_the_wielder() {
                 target: victim,
                 amount: 3.0,
                 source,
+                motion: None,
             }])
             .unwrap();
 
@@ -395,7 +405,7 @@ fn an_armed_mobs_hit_on_a_player_tells_the_wielder_and_the_player() {
                 .unwrap()
                 .extra
                 .set_main_hand_stack(Some(enchanted_weapon("minecraft:iron_sword")));
-            game.handle_mob_events(vec![MobEvent::AttackPlayer(3.0, at, zombie)])
+            game.handle_mob_events(vec![MobEvent::AttackPlayer(3.0, at, zombie, None)])
                 .unwrap();
 
             let heard = listener.0.lock().unwrap();
@@ -506,6 +516,7 @@ fn an_armed_mobs_spear_stab_on_a_mob_runs_custom_post_attack_once() {
                     target: victim,
                     amount: 3.0,
                     source,
+                    motion: None,
                 },
                 MobEvent::StabPostAttack {
                     attacker,

@@ -77,6 +77,13 @@ impl ClientSession for Game<'_> {
         );
         self.native_client_fishing_hook()
     }
+    fn client_player_skins(&self) -> Option<ClientPlayerSkins> {
+        mod_api::__private::check_access(
+            "client_player_skins",
+            mod_api::__private::LoadAccess::ClientSetup,
+        );
+        self.native_client_player_skins()
+    }
     fn client_lectern(&self, pos: BlockPos) -> Option<ClientLectern> {
         mod_api::__private::check_access(
             "client_lectern",
@@ -90,6 +97,13 @@ impl ClientSession for Game<'_> {
             mod_api::__private::LoadAccess::ClientSetup,
         );
         self.native_client_dialog_view()
+    }
+    fn client_last_disconnect(&self) -> Option<ClientDisconnect> {
+        mod_api::__private::check_access(
+            "client_last_disconnect",
+            mod_api::__private::LoadAccess::ClientSetup,
+        );
+        self.native_client_last_disconnect()
     }
     fn client_frame_stats(&self) -> Option<ClientFrameStats> {
         mod_api::__private::check_access(
@@ -290,6 +304,10 @@ impl RuntimeLevels for Game<'_> {
             mod_api::__private::LoadAccess::WorldOnly,
         );
         self.queue_level_reset(seed)
+    }
+    fn unload_world(&mut self, id: &str) -> Result<(), LevelUnloadError> {
+        mod_api::__private::check_access("unload_world", mod_api::__private::LoadAccess::WorldOnly);
+        self.queue_world_unload(id)
     }
 }
 impl RenderAssets for Game<'_> {

@@ -691,6 +691,19 @@ fn sea_level_takes_a_host(host: &dyn Host, level: LevelRef) -> Option<i32> {
     level.sea_level(host)
 }
 
+/// Compile-only: a mod reads positional temperature and precipitation from a handle on a shared host.
+#[allow(dead_code)]
+fn level_climate_takes_a_host(
+    host: &dyn Host,
+    level: LevelRef,
+    pos: [i32; 3],
+) -> (Option<f32>, Option<crate::BiomePrecipitation>) {
+    (
+        level.temperature_at(host, pos),
+        level.precipitation_at(host, pos),
+    )
+}
+
 /// Compile-only: a client mod reads column heights of the world its window shows.
 #[allow(dead_code)]
 fn client_heights_take_a_client_host(host: &dyn ClientHost) -> Result<Vec<Option<i32>>, String> {
@@ -1030,4 +1043,69 @@ fn level_clip_without_backend_is_stale_level() {
         ),
         Err(ClipError::StaleLevel)
     );
+}
+
+/// The leave carries vanilla's reason and, for an item entity, the stack it held.
+#[test]
+fn entity_leave_level_carries_the_reason_and_the_item_stack() {
+    use crate::prelude::ItemsHost;
+    use std::sync::{Arc, Mutex};
+
+    let heard: Arc<Mutex<Vec<(u32, LeaveReason, Option<u32>)>>> = Arc::default();
+    struct Observer(Arc<Mutex<Vec<(u32, LeaveReason, Option<u32>)>>>);
+    #[mod_api::__subscriptions]
+    impl Hooks for Observer {
+        fn entity_leave_level(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut EntityLeaveLevelEvent<'_>,
+        ) {
+            self.0.lock().unwrap().push((
+                event.entity,
+                event.reason,
+                event.stack.map(|stack| stack.count()),
+            ));
+        }
+    }
+
+    testing::with_dispatch(
+        vec![ModEntry::new(
+            "leave_observer",
+            Box::new(Observer(heard.clone())),
+        )]
+        .into(),
+        || {
+            let mut host = FakeHost::new();
+            let diamond = Identifier::parse("minecraft:diamond").unwrap();
+            host.registries.resolve_items([diamond.clone()]).unwrap();
+            let stack = ItemStack::new(host.item_key(&diamond).unwrap(), 3).unwrap();
+            dispatch_entity_leave_level(
+                &mut host,
+                "minecraft:overworld",
+                9,
+                "minecraft:item",
+                LeaveReason::UnloadedToChunk,
+                Some(&stack),
+            );
+            dispatch_entity_leave_level(
+                &mut host,
+                "minecraft:overworld",
+                10,
+                "minecraft:zombie",
+                LeaveReason::Killed,
+                None,
+            );
+        },
+    );
+    assert_eq!(
+        *heard.lock().unwrap(),
+        vec![
+            (9, LeaveReason::UnloadedToChunk, Some(3)),
+            (10, LeaveReason::Killed, None)
+        ]
+    );
+    assert!(LeaveReason::Killed.should_destroy());
+    assert!(!LeaveReason::UnloadedToChunk.should_destroy());
+    assert!(LeaveReason::UnloadedToChunk.should_save());
+    assert!(!LeaveReason::ChangedDimension.should_save());
 }

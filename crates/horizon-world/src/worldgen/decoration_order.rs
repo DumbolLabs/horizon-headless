@@ -78,14 +78,27 @@ impl DecorationOrder {
     /// Whether a lower-ranked chunk within two of `(x, z)` still has to be
     /// decorated (`pending`) first.
     pub fn blocked(&self, x: i32, z: i32, pending: impl Fn(i32, i32) -> bool) -> bool {
+        self.blocked_stored(x, z, |x, z| (x, z), pending)
+    }
+
+    /// [`Self::blocked`] on an aliased level (`horizon_core::chunk_alias`): each neighbour is
+    /// looked up at its stored chunk (`stored`), so the ranks across an aliased edge are the
+    /// stored chunks' and the order stays acyclic (an alias's key and its stored chunk's could
+    /// each wait for the other).
+    pub fn blocked_stored(
+        &self,
+        x: i32,
+        z: i32,
+        stored: impl Fn(i32, i32) -> (i32, i32),
+        pending: impl Fn(i32, i32) -> bool,
+    ) -> bool {
         let Some(own) = self.rank(x, z) else {
             return false;
         };
         (-2..=2).any(|dz| {
             (-2..=2).any(|dx| {
-                (dx, dz) != (0, 0)
-                    && self.rank(x + dx, z + dz).is_some_and(|r| r < own)
-                    && pending(x + dx, z + dz)
+                let n = stored(x + dx, z + dz);
+                n != (x, z) && self.rank(n.0, n.1).is_some_and(|r| r < own) && pending(n.0, n.1)
             })
         })
     }
@@ -93,6 +106,14 @@ impl DecorationOrder {
     /// Forget the ranks `keep` rejects.
     pub fn retain(&mut self, mut keep: impl FnMut(i32, i32) -> bool) {
         self.rank.retain(|&(x, z), _| keep(x, z));
+    }
+
+    /// Shrinks backing storage after a large view settles.
+    pub fn shrink_to_fit(&mut self) {
+        if self.rank.is_empty() || self.rank.capacity() > self.rank.len().saturating_mul(2).max(256)
+        {
+            self.rank.shrink_to_fit();
+        }
     }
 
     /// Every ranked chunk, lowest rank first.
@@ -442,6 +463,19 @@ mod tests {
     }
 
     #[test]
+    fn ranks_across_an_aliased_edge_never_block_each_other_in_a_circle() {
+        // X repeating every 1024 chunks: -2 is 1022 and 1024 is 0. Ranked under both keys, 1022
+        // waited for "1024" and 0 for "-2": each blocked the other for ever.
+        let mut order = DecorationOrder::default();
+        for x in [1024, -2, 1022, 0] {
+            order.rank_or_append(x, 0);
+        }
+        assert!(order.blocked(1022, 0, |_, _| true) && order.blocked(0, 0, |_, _| true));
+        let stored = |x: i32, z: i32| (x.rem_euclid(1024), z);
+        assert!(!order.blocked_stored(1022, 0, stored, |_, _| true));
+    }
+
+    #[test]
     fn blocked_by_lower_ranks_within_two() {
         let mut order = DecorationOrder::default();
         order.reassign((0, 0), 2, |_, _| false);
@@ -460,5 +494,19 @@ mod tests {
         order.reassign((10, 0), 1, |x, _| x < 5);
         assert_eq!(order.rank(0, 0), before);
         assert!(order.rank(10, 0) > order.rank(2, 2));
+    }
+
+    #[test]
+    fn shrink_to_fit_releases_excess_rank_capacity() {
+        let mut order = DecorationOrder::default();
+        order.reassign((0, 0), 20, |_, _| false);
+        let cap_before = order.rank.capacity();
+        assert!(cap_before >= 1600);
+        order.retain(|x, z| x.abs() <= 2 && z.abs() <= 2);
+        order.shrink_to_fit();
+        assert!(order.rank.capacity() < cap_before);
+        order.retain(|_, _| false);
+        order.shrink_to_fit();
+        assert_eq!(order.rank.capacity(), 0);
     }
 }

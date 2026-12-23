@@ -3,6 +3,7 @@
 //! The launcher's own controls fit in: the filter and Update all in the head, a mod's update
 //! and its on/off `Toggle` at the row's end. Dark appearance only.
 use super::*;
+use crate::a11y::A11yName;
 use crate::glass_ui::{self as ui, white};
 use build_mode::ModKind;
 use glass_home_lists::Listener;
@@ -22,10 +23,10 @@ impl Launcher {
             .map(|i| i.name.clone())
             .unwrap_or_default();
         let m = &self.instance_mods;
-        let (fresh, count) = (m.fresh, m.list.len());
+        let count = m.list.len();
         let mut body = div().flex().flex_col();
         body = body.children(self.mods_busy_plate());
-        if !fresh {
+        if !m.listed() {
             return body
                 .child(ui::empty().child(tr("Reading the mods…")))
                 .child(m.pending_list(&self.content_scroll.handle));
@@ -235,14 +236,21 @@ impl Launcher {
             self.instance_mods.cull.clone(),
             self.content_scroll.handle.clone(),
         );
+        let native_snapshot = native.then(|| self.native_row_snapshot(cx));
         let list = cull.column(
             &scroll,
             rows.len(),
             0.,
             |_| false,
             |i| {
-                self.glass_mod_row(rows[i].clone(), &left_out, busy, cx)
-                    .into_any_element()
+                self.glass_mod_row(
+                    rows[i].clone(),
+                    &left_out,
+                    native_snapshot.as_ref(),
+                    busy,
+                    cx,
+                )
+                .into_any_element()
             },
         );
         body.child(list)
@@ -252,6 +260,7 @@ impl Launcher {
         &mut self,
         row: ModRow,
         left_out: &[native_mods::LeftOut],
+        native_snapshot: Option<&build_mode::NativeRowSnapshot>,
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -266,13 +275,8 @@ impl Launcher {
                 .as_ref()
                 .is_some_and(|e| self.project_icon(e).is_some());
         let icon = if known {
-            div()
+            self.mod_icon(row.entry.as_ref(), row.icon.clone(), 36., 9.)
                 .relative()
-                .flex_none()
-                .size(px(36.))
-                .rounded(px(9.))
-                .overflow_hidden()
-                .child(self.mod_icon(row.entry.as_ref(), row.icon.clone(), 36.))
                 .into_any_element()
         } else {
             glass_home_lists::picture(None, "puzzle")
@@ -281,17 +285,31 @@ impl Launcher {
             tr("File missing").to_string()
         } else if let Some(error) = &row.error {
             error.clone()
-        } else if let Some(origin) = row.native.as_ref().and_then(|n| n.origin.as_ref()) {
-            trf("from GitHub: {source}", &[("source", &origin.label())])
         } else {
-            match &row.entry {
-                Some(e) if e.dependency => trf(
-                    "{source} · needed by another mod",
-                    &[("source", e.source.label())],
-                ),
-                Some(e) => e.source.label().to_string(),
-                None => tr("Local file").to_string(),
+            let base = if let Some(origin) = row.native.as_ref().and_then(|n| n.origin.as_ref()) {
+                trf("from GitHub: {source}", &[("source", &origin.label())])
+            } else {
+                match &row.entry {
+                    Some(e) => e.source.label().to_string(),
+                    None => tr("Local file").to_string(),
+                }
+            };
+            let mut parts = vec![base];
+            if !row.required_by.is_empty() {
+                parts.push(trf(
+                    "Needed by {mods}",
+                    &[("mods", &row.required_by.join(", "))],
+                ));
+            } else if row.entry.as_ref().is_some_and(|e| e.dependency) {
+                parts.push(tr("needed by another mod").to_string());
             }
+            if !row.missing_deps.is_empty() {
+                parts.push(trf(
+                    "Missing: {deps}",
+                    &[("deps", &row.missing_deps.join(", "))],
+                ));
+            }
+            parts.join(" · ")
         };
         let note = match row.version.is_empty() {
             true => source,
@@ -299,11 +317,14 @@ impl Launcher {
         };
         let update = row.entry.as_ref().filter(|_| !row.missing).and_then(|e| {
             let key = (e.source, e.project.clone());
-            let number = self.mods.updates.get(&key)?.clone();
+            let offer = self.mods.updates.get(&key)?.clone();
             let (source, id) = key;
             let chip = ui::quiet(
                 SharedString::from(format!("mod-update-{id}")),
-                trf("Update {version}", &[("version", &number)]),
+                match offer.back {
+                    true => offer.label(),
+                    false => trf("Update {version}", &[("version", &offer.number)]),
+                },
                 32.,
                 &t,
             );
@@ -318,7 +339,17 @@ impl Launcher {
                 })),
             })
         });
-        let status = self.mod_status(&row, left_out, cx);
+        let status = self.mod_status(&row, left_out, native_snapshot, cx);
+        // Switched off or on, the row eases between its looks with the switch: the status fades
+        // in anew, and an off mod's icon and name dim. A missing file has no switch to follow.
+        let switched = row.on || row.missing;
+        let fresh = motion::became(&format!("mod-on-{}", row.file), switched, motion::POP);
+        let lit = motion::settle(
+            &format!("mod-lit-{}", row.file),
+            switched,
+            horizon_theme::MOVE,
+        );
+        let dim = 0.5 + 0.5 * lit.clamp(0., 1.);
         // A GitHub mod keeps its Update (or Check for updates) and Source on the row.
         let github = row
             .native
@@ -334,7 +365,8 @@ impl Launcher {
                 tr("Remove"),
                 32.,
                 &t,
-            );
+            )
+            .a11y_name(trf("Remove {name}", &[("name", &row.name)]));
             div().child(match busy {
                 true => chip.opacity(0.4).cursor_default(),
                 false => chip.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -346,6 +378,7 @@ impl Launcher {
             div().children(row.has_switch().then(|| {
                 ui::toggle(
                     SharedString::from(format!("mod-switch-{}", row.file)),
+                    row.name.clone(),
                     row.on,
                     self.look.accent,
                     self.look.on_accent,
@@ -389,17 +422,25 @@ impl Launcher {
                 },
             )),
         };
-        ui::list_row(key, hovered, hover, &t)
+        ui::list_row_static(key, hovered, hover, &t)
+            .a11y_name(row.name.clone())
             .child(select)
-            .child(icon)
-            .child(ui::list_text(row.name.clone(), note))
+            .child(div().flex_none().opacity(dim).child(icon))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .opacity(dim)
+                    .child(ui::list_text(row.name.clone(), note)),
+            )
             .children(row.kind.as_ref().map(|(kind, _)| {
                 self.with_reason(
                     kind_pill(*kind).id(SharedString::from(format!("kind-{}", row.file))),
                     kind.hint(),
                 )
             }))
-            .child(status.relative())
+            .child(status.relative().opacity(fresh.clamp(0., 1.)))
             .children(update.map(|u| u.relative()))
             .children(github.map(|g| g.relative()))
             .child(
@@ -420,20 +461,30 @@ impl Launcher {
         &self,
         row: &ModRow,
         left_out: &[native_mods::LeftOut],
+        native_snapshot: Option<&build_mode::NativeRowSnapshot>,
         cx: &mut Context<Self>,
     ) -> Div {
         let id = row.native_id().map(str::to_owned);
         let mine = self
             .selected_instance()
             .is_some_and(|i| self.native_for.as_deref() == Some(i.id.as_str()));
-        let unbuilt = id.as_deref().and_then(|id| self.native_mod_unbuilt(id, cx));
+        let unbuilt = id
+            .as_deref()
+            .and_then(|id| native_snapshot.and_then(|snap| snap.mod_unbuilt(id)));
         let left = id
             .as_deref()
             .and_then(|id| left_out.iter().find(|l| l.id == id));
+        let refused = self.instance_mods.refused.get(&row.file);
         let (word, color) = match id.as_deref() {
             _ if row.missing => (tr("File missing"), ui::warn()),
             _ if !row.on => (tr("Off"), white(ink::QUIET)),
             _ if row.error.is_some() => (tr("Failed"), ui::danger()),
+            _ if !row.missing_deps.is_empty() => (tr("Missing dependency"), ui::warn()),
+            // The game refuses to load it.
+            None if refused.is_some() => (tr("Does not fit"), ui::warn()),
+            None if self.instance_mods.unchecked.contains(&row.file) => {
+                (tr("Unchecked"), white(ink::QUIET))
+            }
             None => (tr("Ready"), ui::live()),
             // The last build left it out: the card above says why, with Switch off.
             Some(_) if left.is_some() => (tr("Left out"), ui::warn()),
@@ -447,11 +498,7 @@ impl Launcher {
             Some(_) if self.settings.native_mods_allowed_at.is_none() => {
                 (tr("Needs permission"), ui::warn())
             }
-            Some(id)
-                if self.native_routes(cx).mods.iter().any(|(m, route)| {
-                    m == id && matches!(route, native_mods::Route::Invalid { .. })
-                }) =>
-            {
+            Some(id) if native_snapshot.is_some_and(|snap| snap.route_is_invalid(id)) => {
                 (tr("Does not fit"), ui::warn())
             }
             Some(_) if unbuilt.is_none() => (tr("Reading the mods…"), white(ink::QUIET)),
@@ -473,6 +520,20 @@ impl Launcher {
         // Nothing here grants the permission: say where it is asked for.
         let shown = match left {
             Some(left) => self.with_reason(shown, &left.label()),
+            None if word == tr("Missing dependency") => self.with_reason(
+                shown,
+                &trf(
+                    "Missing required dependencies: {deps}",
+                    &[("deps", &row.missing_deps.join(", "))],
+                ),
+            ),
+            None if word == tr("Does not fit") && id.is_none() => {
+                self.with_reason(shown, refused.map_or("", String::as_str))
+            }
+            None if word == tr("Unchecked") => self.with_reason(
+                shown,
+                horizon_launcher::browser::horizon::wasm::not_comparable(),
+            ),
             None if word == tr("Needs permission") => self.with_reason(
                 shown,
                 tr("Native mods need your permission before they build. Build asks you first."),
@@ -485,7 +546,11 @@ impl Launcher {
             .as_deref()
             // Its menu can turn the mod off: not from a row that may not switch that id.
             .filter(|_| row.on && row.has_switch())
-            .and_then(|id| self.route_facts(id, cx).map(|facts| (id.to_owned(), facts)));
+            .and_then(|id| {
+                native_snapshot
+                    .and_then(|snap| self.route_facts_in(id, snap))
+                    .map(|facts| (id.to_owned(), facts))
+            });
         let Some((id, facts)) = facts else {
             return div().child(shown);
         };
@@ -544,6 +609,8 @@ impl Launcher {
         self.mods.message = horizon_launcher::browser::java::set_enabled(&home, &native.id, !on)
             .err()
             .map(Err);
+        let id = native.id.clone();
+        self.mark_switched(!on, |r| r.native.as_ref().is_some_and(|n| n.id == id));
         self.instance_mods_changed();
     }
 
@@ -566,6 +633,7 @@ impl Launcher {
         let confirming = self.mods.route_open.as_deref() == Some(again.as_str());
         let button = ui::icon_button(
             format!("mod-more-{}", row.file),
+            trf("More for {name}", &[("name", &row.name)]),
             "more-vertical",
             32.,
             18.,
@@ -594,7 +662,7 @@ impl Launcher {
         let item = |name: &str, label: SharedString, note: String, locked: bool| {
             ui::menu_item(format!("mod-menu-{name}"), label, note, locked, &t)
         };
-        let mut menu = ui::popover(260.)
+        let mut menu = ui::drop_in("mod-menu", ui::popover(260.))
             .bg(if ui::light() {
                 gpui::white().opacity(0.94)
             } else {
@@ -661,26 +729,36 @@ impl Launcher {
         } else {
             tr("Remove")
         };
+        let remove_note = if !row.required_by.is_empty() {
+            if confirming {
+                trf(
+                    "Required by {mods}. Click again to remove.",
+                    &[("mods", &row.required_by.join(", "))],
+                )
+            } else {
+                trf("Needed by {mods}", &[("mods", &row.required_by.join(", "))])
+            }
+        } else {
+            tr("Takes it out of this instance").to_string()
+        };
         let doomed = row.clone();
         menu = menu.child(
-            item(
-                "remove",
-                label.into(),
-                tr("Takes it out of this instance").to_string(),
-                busy,
-            )
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if confirming && doomed.missing {
-                    this.forget_missing_mods(Some(&doomed.file));
-                    this.mods.route_open = None;
-                } else if confirming {
-                    this.remove_mod_row(&doomed);
-                    this.mods.route_open = None;
-                } else {
-                    this.mods.route_open = Some(again.clone());
-                }
-                cx.notify();
-            })),
+            item("remove", label.into(), remove_note, busy)
+                .when(confirming && !row.required_by.is_empty(), |d| {
+                    d.text_color(ui::danger())
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if confirming && doomed.missing {
+                        this.forget_missing_mods(Some(&doomed.file));
+                        this.mods.route_open = None;
+                    } else if confirming {
+                        this.remove_mod_row(&doomed);
+                        this.mods.route_open = None;
+                    } else {
+                        this.mods.route_open = Some(again.clone());
+                    }
+                    cx.notify();
+                })),
         );
         wrap = wrap.child(
             gpui::deferred(
@@ -815,24 +893,53 @@ fn kind_pill(kind: ModKind) -> Div {
 impl Launcher {
     /// Under Home's head: a build that stopped or was refused, with its remedy, even when the
     /// Mods tab is not the one open (Build and play starts from the Play button).
-    pub(super) fn glass_build_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn glass_build_notice(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let mine = self
             .selected_instance()
             .is_some_and(|i| self.native_for.as_deref() == Some(i.id.as_str()));
-        if !mine
-            || self.home_tab == home_tabs::HomeTab::Mods
-            || (self.native_error.is_none() && self.native_worlds.is_none())
-        {
+        if !mine || (self.native_error.is_none() && self.native_worlds.is_none()) {
+            return None;
+        }
+        // The tab the strip has open, not the one asked for: right after startup that is
+        // Overview, which the glass look doesn't have, and Installed mods is open with the card
+        // in it (#25695) -- once its list is drawn; while it is read, or when it isn't there to
+        // read, the tab shows no card and this one stays.
+        let shown = self.home_tab_list(cx).into_iter().map(|(tab, _)| tab);
+        let open = crate::glass_home_tabs::open_tab(shown, self.home_tab);
+        let m = &self.instance_mods;
+        if !notice_above_tabs(open, m.fresh && !m.list.is_empty()) {
             return None;
         }
         let card = self.native_build(cx)?;
-        Some(crate::glass::plate(radius::PANEL).p(px(20.)).child(card))
+        // Its own id, so its buttons are never the same elements as a card drawn elsewhere.
+        Some(
+            crate::glass::plate(radius::PANEL)
+                .id("glass-build-notice")
+                .p(px(20.))
+                .child(card),
+        )
     }
+}
+
+/// Whether the build notice goes above Home's tabs: not while Installed mods is `open` with its
+/// list drawn (`mods_listed`), which carries the same card (`glass_instance_mods`).
+fn notice_above_tabs(open: home_tabs::HomeTab, mods_listed: bool) -> bool {
+    !(open == home_tabs::HomeTab::Mods && mods_listed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One build card on Home: the tab's while Installed mods is open with its list drawn,
+    /// the one above the tabs otherwise, a list still being read included (#25695).
+    #[test]
+    fn the_build_notice_goes_above_the_tabs_only_while_the_mods_tab_has_no_card() {
+        use home_tabs::HomeTab::*;
+        assert!(!notice_above_tabs(Mods, true));
+        assert!(notice_above_tabs(Mods, false), "the list is being read");
+        assert!(notice_above_tabs(Worlds, true));
+    }
 
     #[test]
     fn kept_missing_row_maps_to_changed_error() {

@@ -614,7 +614,6 @@ fn file_facts<'t>(file: &str, text: &'t str) -> Result<FileFacts<'t>, ScanError>
 
 /// Every `use` statement's imports, which tokens lie in one, and whether one holds a
 /// metavariable; a `use` nested deeper than [`MAX_USE_NESTING`] cannot be judged.
-#[allow(clippy::type_complexity)]
 fn use_statements<'t>(file: &str, tokens: &Tokens<'t>) -> Result<UseStatements<'t>, ScanError> {
     let mut in_use = vec![false; tokens.len()];
     let mut imports = Vec::new();
@@ -706,7 +705,6 @@ fn impl_order(syntax: &Syntax<'_>) -> Vec<(usize, Option<usize>)> {
 
 /// What macro bodies write, which the parser leaves as tokens: paths, the structs, enums and
 /// unions they define, and `type` aliases.
-#[allow(clippy::type_complexity)]
 fn macro_bodies<'t>(
     tokens: &Tokens<'t>,
     in_macro: &[bool],
@@ -796,7 +794,6 @@ fn macro_bodies<'t>(
 
 /// Every macro call (its path, or `["$"]` for one named by a metavariable), every attribute's
 /// token range, and every `macro_rules!` name.
-#[allow(clippy::type_complexity)]
 fn calls<'t>(
     tokens: &Tokens<'t>,
     path_starts: &[usize],
@@ -2638,13 +2635,12 @@ pub fn fits_with_game<'a>(
     for m in &target.macros {
         public_paths.insert(&m.id, &m.paths);
     }
-    let entries: Vec<&Entry> = entries.into_iter().collect();
     // What each trait a member is reached from leads to in the target, along references built
     // once: a table's `reached_from` strings are many and its own, the surface's size is not.
     let refs = target.refs(true);
     let mut leads: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     let mut misfits = Vec::new();
-    for entry in &entries {
+    for entry in entries {
         let id = entry.id.as_str();
         let mut misfit = |change| {
             misfits.push(Misfit {
@@ -2787,6 +2783,81 @@ impl std::fmt::Display for UsesError {
 
 impl std::error::Error for UsesError {}
 
+/// The calls a mod's source uses, each as `Owner::method` ([`UsesTable::calls`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UsedCalls {
+    /// As name and owner.
+    calls: BTreeSet<(String, String)>,
+    /// The other items that may make a call inside, as `fn:name`, `type:Name` and `macro:name`.
+    items: BTreeSet<String>,
+}
+
+impl UsedCalls {
+    /// Whether the mod may use the wasm call `key`: it names a method of that name whose owner
+    /// may be the call's. A part of a trait counts as the trait (`ItemsClientHost` for
+    /// `ClientHost`), and any method as one the game's own `Backend` traits answer.
+    pub fn may_use(&self, key: &str) -> bool {
+        let (owner, name) = owner_and_name(key);
+        self.calls
+            .range((name.clone(), String::new())..)
+            .take_while(|(used, _)| *used == name)
+            .any(|(_, used)| {
+                owner.contains("Backend") || used.contains(&owner) || owner.contains(used)
+            })
+    }
+
+    /// Adds the calls another mod uses.
+    pub fn add(&mut self, other: &Self) {
+        self.calls.extend(other.calls.iter().cloned());
+        self.items.extend(other.items.iter().cloned());
+    }
+
+    /// Adds the calls it makes through the API's own functions: `wrappers` is a game's list of
+    /// those with the calls each makes ([`Boundary::wrappers`](crate::boundary::Boundary::wrappers)).
+    pub fn with_wrapped<'a, C>(mut self, wrappers: impl IntoIterator<Item = (&'a str, C)>) -> Self
+    where
+        C: IntoIterator<Item: AsRef<str>>,
+    {
+        let made: Vec<_> = (wrappers.into_iter())
+            .filter(|(item, _)| match item.split_once("::") {
+                Some((owner, name)) => self.calls.contains(&(name.to_owned(), owner.to_owned())),
+                None => self.items.contains(*item),
+            })
+            .flat_map(|(_, calls)| calls)
+            .map(|call| {
+                let (owner, name) = owner_and_name(call.as_ref());
+                (name, owner)
+            })
+            .collect();
+        self.calls.extend(made);
+        self
+    }
+}
+
+impl<S: AsRef<str>> FromIterator<S> for UsedCalls {
+    fn from_iter<I: IntoIterator<Item = S>>(calls: I) -> Self {
+        Self {
+            calls: calls
+                .into_iter()
+                .map(|call| {
+                    let (owner, name) = owner_and_name(call.as_ref());
+                    (name, owner)
+                })
+                .collect(),
+            items: BTreeSet::new(),
+        }
+    }
+}
+
+/// `path::Owner<Args>::name` as `Owner` and `name`.
+fn owner_and_name(call: &str) -> (String, String) {
+    let (owner, name) = call.rsplit_once("::").unwrap_or(("", call));
+    let owner = owner.split('<').next().unwrap_or(owner);
+    let owner = owner.rsplit("::").next().unwrap_or(owner);
+    let owner = owner.strip_prefix("held-").unwrap_or(owner);
+    (owner.to_owned(), name.to_owned())
+}
+
 impl UsesTable {
     /// Reads a table: refuses an oversized document, an unknown schema, malformed JSON and
     /// repeated ids, and unknown fields: the table is this crate's own format, and a field a newer
@@ -2815,6 +2886,29 @@ impl UsesTable {
             return Err(UsesError::DuplicateId(pair[0].id.clone()));
         }
         Ok(table)
+    }
+
+    /// The methods and hooks the mod uses. A wasm module imports every call of its SDK, so this
+    /// is what says which of them the mod's source names.
+    pub fn calls(&self) -> UsedCalls {
+        let mut calls: UsedCalls = self
+            .entries
+            .iter()
+            .filter_map(|entry| match entry.id.split_once(':')? {
+                ("hook", name) if !name.contains('.') => Some(format!("Hooks::{name}")),
+                ("method" | "handle" | "assoc", path) => Some(path.to_owned()),
+                _ => None,
+            })
+            .collect();
+        calls.items = (self.entries.iter())
+            .filter_map(|entry| match entry.id.split_once(':')? {
+                (kind @ ("fn" | "type" | "macro"), path) => {
+                    Some(format!("{kind}:{}", owner_and_name(path).1))
+                }
+                _ => None,
+            })
+            .collect();
+        calls
     }
 
     /// The table as written: pretty JSON, entries sorted by id, ending in a newline.

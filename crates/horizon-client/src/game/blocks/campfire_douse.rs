@@ -25,7 +25,10 @@ impl Game<'_> {
             .assets
             .registry
             .state(self.world.block(pos[0], pos[1], pos[2]))?;
-        let campfire = matches!(&*state.name, "minecraft:campfire" | "minecraft:soul_campfire");
+        let campfire = matches!(
+            &*state.name,
+            "minecraft:campfire" | "minecraft:soul_campfire"
+        );
         let lit = state.properties.get("lit").map(String::as_str) == Some("true");
         let dry = state.properties.get("waterlogged").map(String::as_str) != Some("true");
         (campfire && lit && dry)
@@ -94,7 +97,6 @@ impl Game<'_> {
 
     /// Shared `BlockState.getToolModifiedState` plumbing (`ToolModifiedState` block part and
     /// `block_tool_modification` hook) for `ability` on `pos` with `stack`.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn hit_tool_modification(
         &self,
         pos: [i32; 3],

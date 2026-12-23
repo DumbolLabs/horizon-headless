@@ -38,6 +38,10 @@ impl crate::LevelHost for ServerLevelView<'_> {
     fn block_entity_data(&self, entity: crate::BlockEntityRef) -> Option<crate::Compound> {
         crate::backend_of(self.host)?.block_entity_data(entity)
     }
+    fn block_entity_data_at(&self, pos: [i32; 3]) -> Option<crate::Compound> {
+        let entity = self.host.block_entity(self.level, pos)?;
+        crate::backend_of(self.host)?.block_entity_data(entity)
+    }
     fn block_state(&self, pos: [i32; 3]) -> Option<crate::BlockState> {
         self.level.block_state(self.host, pos)
     }
@@ -117,6 +121,22 @@ impl crate::LevelHost for ServerLevelView<'_> {
             .and_then(|backend| backend.level_enabled_features(self.level))
             .unwrap_or_else(|| crate::FeatureFlags::new(Arc::from([])))
     }
+}
+
+/// A provider that only builds handlers, as the table keeps it: it has no discovery.
+pub(super) fn acquiring<T: ?Sized + 'static>(
+    provider: impl Fn(&mut dyn ServerHost, BlockSide) -> Option<Box<T>> + Send + Sync + 'static,
+) -> BlockProviderOf {
+    struct Acquiring<F>(F);
+    impl<T: ?Sized, F> BlockCapabilityProvider<T> for Acquiring<F>
+    where
+        F: Fn(&mut dyn ServerHost, BlockSide) -> Option<Box<T>> + Send + Sync,
+    {
+        fn provide(&self, host: &mut dyn ServerHost, at: BlockSide) -> Option<Box<T>> {
+            (self.0)(host, at)
+        }
+    }
+    BlockProviderOf::of(Arc::new(Acquiring(provider)) as Arc<dyn BlockCapabilityProvider<T>>)
 }
 
 struct BlockEntityProviderAdapter<T: ?Sized + 'static, F> {
@@ -229,6 +249,9 @@ pub(crate) fn resolved_block_entity_types()
 /// no cached set to refresh. The game asks per block entity per frame, so a block with no part
 /// for the hook skips the work that leads to it.
 pub fn block_entity_listens(hook: HookId, block: &str) -> bool {
+    if crate::runtime::patched(hook) {
+        return true;
+    }
     if !has_part_hook(hook) {
         return false;
     }
@@ -372,14 +395,41 @@ impl dyn Registrar + '_ {
         self.block_entity_part(kind, part)
             .map_err(crate::BlockEntityStateError::Part)
     }
-    /// Answer capability `key` for block entity type `kind` with `provider`, which inspects
-    /// the read-only [`LevelHost`] view, position and side and calls `offer.offer(|host, at| ...)`
-    /// when it provides a handler:
-    /// `r.block_entity_capability(&ITEMS, &press, |_, _, _, offer| offer.offer(|_, _| Box::new(PressItems)))`.
+    /// Answer capability `key` for block entity type `kind` with `provider`, which gives
+    /// a handler for one block entity and side, or none:
+    /// `r.block_entity_capability(&ITEMS, &press, |_, _| Some(Box::new(PressItems)))`.
     /// Like NeoForge's `RegisterCapabilitiesEvent`, providers add up: in the fork's chosen order
     /// (NeoForge's javadoc states none), the game's own is asked first, then the mods' in
     /// registration order, and the first to answer wins.
+    ///
+    /// It runs only for a caller that takes the handler. `LevelHost::has_item_capability` does
+    /// not see it: register with [`Self::block_entity_capability_offer`] for that.
     pub fn block_entity_capability<T: ?Sized + 'static>(
+        &mut self,
+        key: &CapabilityKey<T>,
+        kind: &crate::BlockEntityTypeKey,
+        provider: impl Fn(&mut dyn ServerHost, BlockSide) -> Option<Box<T>> + Send + Sync + 'static,
+    ) {
+        self.provide_block_entity_capability(key.name, kind, false, acquiring(provider));
+    }
+    /// `block_entity_capability`, asked ahead of the game's own
+    /// provider (NeoForge's priority), as a mod that replaces how a block entity's slots are
+    /// reached.
+    pub fn block_entity_capability_before_game<T: ?Sized + 'static>(
+        &mut self,
+        key: &CapabilityKey<T>,
+        kind: &crate::BlockEntityTypeKey,
+        provider: impl Fn(&mut dyn ServerHost, BlockSide) -> Option<Box<T>> + Send + Sync + 'static,
+    ) {
+        self.provide_block_entity_capability(key.name, kind, true, acquiring(provider));
+    }
+    /// Answer capability `key` for block entity type `kind` with `provider`, as
+    /// [`Self::block_entity_capability`] does, for a provider that also answers
+    /// [`LevelHost::has_item_capability`](crate::LevelHost::has_item_capability): it inspects the
+    /// read-only [`LevelHost`](crate::LevelHost) view, position and side and calls
+    /// `offer.offer(|host, at| ...)` when it provides a handler:
+    /// `r.block_entity_capability_offer(&ITEMS, &press, |_, _, _, offer| offer.offer(|_, _| Box::new(PressItems)))`.
+    pub fn block_entity_capability_offer<T: ?Sized + 'static>(
         &mut self,
         key: &CapabilityKey<T>,
         kind: &crate::BlockEntityTypeKey,
@@ -395,10 +445,10 @@ impl dyn Registrar + '_ {
         let (provider, discovery) = block_entity_provider(provider);
         self.discoverable_block_entity_capability(key.name, kind, false, provider, discovery);
     }
-    /// `block_entity_capability`, asked ahead of the game's own
+    /// `block_entity_capability_offer`, asked ahead of the game's own
     /// provider (NeoForge's priority), as a mod that replaces how a block entity's slots are
     /// reached.
-    pub fn block_entity_capability_before_game<T: ?Sized + 'static>(
+    pub fn block_entity_capability_offer_before_game<T: ?Sized + 'static>(
         &mut self,
         key: &CapabilityKey<T>,
         kind: &crate::BlockEntityTypeKey,

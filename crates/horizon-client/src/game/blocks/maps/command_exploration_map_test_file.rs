@@ -70,8 +70,9 @@ mod command_exploration_map_tests {
         assert_eq!(game.inventory[1].as_ref().unwrap().count, 2);
         assert!(game.maps.data.is_empty());
         assert!(game.maps.last_id.is_none());
+        // `ItemCommands.modifyItems` fails only with no slot selected; an empty one is one.
         assert!(
-            !game.run_command(
+            game.run_command(
                 "item modify entity @s hotbar.2 {type:\"minecraft:set_count\",count:2}"
             )
         );
@@ -260,7 +261,8 @@ mod added_preservation_tests {
         std::fs::create_dir_all(&path).unwrap();
         let first = json!({"type":"minecraft:set_count","count":2});
         let second = json!({"type":"minecraft:set_count","count":1,"add":true});
-        let ordered = json!([
+        // A registry file holds one typed function (`LootItemFunctions.TYPED_CODEC`), not a list.
+        let ordered = json!({"type":"minecraft:sequence","functions":[
             "mapcmd:first",
             {"type":"minecraft:sequence","functions":[
                 {"type":"minecraft:exploration_map","destination":"#mapcmd:empty","skip_existing_chunks":false},
@@ -268,7 +270,7 @@ mod added_preservation_tests {
                 {"type":"minecraft:filtered","item_filter":{"items":"minecraft:map","count":3},
                  "on_pass":{"type":"minecraft:set_count","count":5},"on_fail":{"type":"minecraft:discard"}}
             ]}
-        ]);
+        ]});
         for (name, body) in [
             ("first", &first),
             ("second", &second),
@@ -309,7 +311,7 @@ mod added_preservation_tests {
             game.fns.store.item_modifiers.get("mapcmd:ordered"),
             Some(&ordered)
         );
-        assert!(!game.run_command("item modify entity @s hotbar.2 mapcmd:ordered"));
+        assert!(game.run_command("item modify entity @s hotbar.2 mapcmd:ordered"));
         assert!(game.inventory[2].is_none());
         assert!(game.run_command("item modify entity @s hotbar.0 [{type:\"minecraft:discard\"},{type:\"minecraft:exploration_map\",destination:\"#mapcmd:empty\"}]"));
         assert!(game.inventory[0].is_none());

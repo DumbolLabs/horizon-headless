@@ -99,6 +99,12 @@ impl DensitySampler for CachingDensitySampler {
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(vec![&self.input])
     }
+    fn scalar_matches_volume_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        Some(vec![&self.input])
+    }
+    fn caches_scalar_volume_mismatch(&self) -> bool {
+        !scalar_matches_volume(&self.input)
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,
@@ -144,10 +150,8 @@ impl DensitySampler for CachingDensitySampler {
             return Ok(());
         }
         let mut cached = std::mem::take(&mut cell.buffer);
-        if cached.capacity() == 0
-            && let Some(recycled) = context.cache_buffers.pop()
-        {
-            cached = recycled;
+        if cached.capacity() == 0 {
+            cached = super::take_fitting(&mut context.cache_buffers, volume.size());
         }
         cached.resize(volume.size(), 0.0);
         // Unwritten values after a failed child are deterministic. Differential

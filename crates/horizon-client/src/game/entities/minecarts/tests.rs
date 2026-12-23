@@ -847,6 +847,8 @@ fn a_pass_with_carts_blowing_up_plays_the_same_with_and_without_the_boxes_taken_
                 .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
                 .unwrap();
             assert!(game.run_command("forceload add 0 0"));
+            // The carts' own ids are taken: what their wrecks drop gets the next ones.
+            game.next_entity = 40;
             for k in 0..40u32 {
                 let at = horizon_core::geometry::Vec3::new(
                     2.0 + f64::from(k % 8) * 0.9,

@@ -213,12 +213,23 @@ impl NavStrip {
                     }
                 });
             });
-        crate::glass::plate(radius::LARGE)
+        // Keep a focused tab clear of the fade and button on either shown edge.
+        let left_inset = if left_alpha > 0. { px(ARROW) } else { px(0.) };
+        let right_inset = if right_alpha > 0. { px(ARROW) } else { px(0.) };
+        // Flush on the top bar: no plate of its own.
+        div()
+            .relative()
             .p(px(4.))
             .min_w_0()
             .flex_shrink(1.)
             .overflow_hidden()
-            .child(tabs)
+            .child(crate::pad_nav::viewport_scope_inset(
+                tabs,
+                left_inset,
+                right_inset,
+                px(0.),
+                px(0.),
+            ))
             .children((left_alpha > 0.).then(|| self.arrow(false, left_alpha, left, t)))
             .children((right_alpha > 0.).then(|| self.arrow(true, right_alpha, right, t)))
     }
@@ -272,15 +283,8 @@ impl NavStrip {
             // reach the tab under it.
             button
         };
-        // The plate's own colour: its solid fill in Performance mode, else what the glass is
-        // tinted with.
-        let shade = crate::glass::plain_fill().unwrap_or_else(|| {
-            if ui::light() {
-                gpui::white()
-            } else {
-                ui::color(ui::look().base)
-            }
-        });
+        // The top bar's own colour, so the tabs fade into it.
+        let shade = crate::glass::frame_fill();
         div()
             .absolute()
             .top(px(4.))

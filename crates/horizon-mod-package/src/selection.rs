@@ -144,17 +144,10 @@ mod tests {
     use super::*;
     use std::fs;
 
-    struct Scratch(PathBuf);
+    struct Scratch(tempfile::TempDir);
     impl Scratch {
         fn new() -> Self {
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let home = std::env::temp_dir()
-                .join(format!("package-selection-{}-{nonce}", std::process::id()));
-            fs::create_dir_all(&home).unwrap();
-            Self(home)
+            Self(tempfile::tempdir().unwrap())
         }
         fn package(&self, folder: &str, id: &str, code: bool) -> PathBuf {
             let mut manifest = format!(
@@ -173,19 +166,13 @@ mod tests {
             } else {
                 &[]
             };
-            let directory = self.0.join(folder);
+            let directory = self.0.path().join(folder);
             fs::create_dir_all(&directory).unwrap();
             let path = directory.join(format!("{id}.hmod"));
             fs::write(&path, Package::write_files(&manifest, source).unwrap()).unwrap();
             path
         }
     }
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn content_toggles_apply_in_both_folders() {
         let home = Scratch::new();
@@ -194,7 +181,7 @@ mod tests {
         home.package("horizon-mods", "disabled", false);
         home.package("horizon-native-mods", "also_disabled", false);
         let enabled = BTreeSet::from(["first".into(), "second".into()]);
-        let selected: Vec<_> = content_packages(&home.0, &enabled, &[])
+        let selected: Vec<_> = content_packages(home.0.path(), &enabled, &[])
             .map(|p| p.path)
             .collect();
         assert_eq!(selected, [first, second]);
@@ -208,9 +195,10 @@ mod tests {
         let plain = home.package("horizon-native-mods", "plain", false);
         let external = home.package("workspace", "external", false);
         let enabled = BTreeSet::from(["native".into(), "other_native".into(), "plain".into()]);
-        let selected: Vec<_> = content_packages(&home.0, &enabled, &[native, external.clone()])
-            .map(|p| p.path)
-            .collect();
+        let selected: Vec<_> =
+            content_packages(home.0.path(), &enabled, &[native, external.clone()])
+                .map(|p| p.path)
+                .collect();
         assert_eq!(selected, [plain, external]);
     }
 
@@ -219,11 +207,11 @@ mod tests {
         let home = Scratch::new();
         let discovered = home.package("horizon-mods", "discovered", false);
         let external = home.package("workspace", "external", false);
-        let invalid = home.0.join("horizon-mods/invalid.hmod");
+        let invalid = home.0.path().join("horizon-mods/invalid.hmod");
         fs::write(&invalid, b"not a package").unwrap();
         let enabled = BTreeSet::from(["discovered".into(), "invalid".into()]);
         let dev = [discovered.clone(), external.clone(), invalid];
-        let selected: Vec<_> = content_packages(&home.0, &enabled, &dev)
+        let selected: Vec<_> = content_packages(home.0.path(), &enabled, &dev)
             .map(|p| p.path)
             .collect();
         assert_eq!(selected, [discovered, external]);
@@ -232,8 +220,8 @@ mod tests {
     #[test]
     fn a_launch_keeps_the_checked_packages_while_live_selection_reads_current_files() {
         let home = Scratch::new();
-        let good = home.0.join("good");
-        let bad = home.0.join("bad");
+        let good = home.0.path().join("good");
+        let bad = home.0.path().join("bad");
         let write = |dir: &Path, id: &str, version: &str| {
             fs::create_dir_all(dir).unwrap();
             fs::write(
@@ -249,7 +237,7 @@ mod tests {
         write(&good, "good", "'2'");
         write(&bad, "bad", "'1'");
         let enabled = BTreeSet::new();
-        let boot = content_packages_with_snapshot(&home.0, &enabled, &dev, Some(&startup))
+        let boot = content_packages_with_snapshot(home.0.path(), &enabled, &dev, Some(&startup))
             .map(|p| {
                 (
                     p.package.manifest.id.clone(),
@@ -258,7 +246,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(boot, [("good".to_owned(), "1".to_owned())]);
-        let live = content_packages(&home.0, &enabled, &dev)
+        let live = content_packages(home.0.path(), &enabled, &dev)
             .map(|p| {
                 (
                     p.package.manifest.id.clone(),
@@ -288,16 +276,16 @@ mod tests {
             )
             .unwrap();
         };
-        let scanned = home.0.join("scanned");
+        let scanned = home.0.path().join("scanned");
         write(&scanned, "scanned");
         // Only `scanned` was in the launch scan; `late` appears afterwards
         // (or is reached under a path the scan did not key).
         let startup = StartupPackages::read(std::slice::from_ref(&scanned));
-        let late = home.0.join("late");
+        let late = home.0.path().join("late");
         write(&late, "late");
         let dev = [scanned, late.clone()];
         let selected: Vec<_> =
-            content_packages_with_snapshot(&home.0, &BTreeSet::new(), &dev, Some(&startup))
+            content_packages_with_snapshot(home.0.path(), &BTreeSet::new(), &dev, Some(&startup))
                 .map(|p| p.path)
                 .collect();
         assert_eq!(selected.len(), 2);

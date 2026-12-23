@@ -8,10 +8,10 @@
 //! failed write, or inputs that can't be fingerprinted all use the normal
 //! build. The key covers everything the build reads:
 //! - the build itself (the executable's path, length and modification time);
-//! - the installed mods with their versions. A code mod (native or wasm) runs
-//!   its own code during the load (registered serializers, load conditions),
-//!   which a version string doesn't pin, so with one installed the snapshot is
-//!   never read or written;
+//! - the installed mods with their versions. A mod's recipe serializer or
+//!   load condition is its own code run during the load, which a version string
+//!   doesn't pin, so with one registered the snapshot is never read or
+//!   written. A code mod's ingredient answers are in the recipe sources below;
 //! - the load's conditions (enabled packages, feature flags) and the world's
 //!   data packs' files (`PackOverlay`);
 //! - the resource root: the contents of its top-level files up to 256 KB and of
@@ -21,6 +21,9 @@
 //! - the item defaults, the damage registry's ids and tags, and the resolved
 //!   recipe sources: each file as written and with the mods' `ingredient`
 //!   answers in place.
+//!
+//! The mods' `recipe_property_sets` answers are not part of the copy: the
+//! packet's sets are written from each load's own sources.
 use horizon_client::crafting::ResolvedSources;
 use horizon_world::{item_defaults::ItemDefaults, loot::PackOverlay};
 use sha2::{Digest, Sha256};
@@ -57,6 +60,7 @@ pub fn set_cache_dir(dir: PathBuf) {
 
 #[cfg(test)]
 thread_local! {
+    static TEST_MEMO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static TEST_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -74,6 +78,97 @@ fn dir() -> Option<PathBuf> {
 /// its own. With no snapshot at all (a first start) the key is computed beside
 /// the build, so that start takes no longer than without the cache.
 pub(super) fn network_recipes(
+    resources: &Path,
+    overlay: &PackOverlay,
+    defaults: &ItemDefaults,
+    sources: &ResolvedSources,
+    damage: horizon_client_core::registries::RegistryIds,
+) -> crate::Result<NetworkRecipes> {
+    use crate::spans::startup;
+    // The same inputs as the last build of this process (a server's data read beside the world's
+    // preparation, then again for a world whose packs add nothing the copy reads): its output.
+    let memo_key = memo_enabled()
+        .then(|| {
+            startup::time("sync.network_recipes.memo_key", || {
+                key_with(resources, overlay, defaults, sources, &damage, true)
+            })
+        })
+        .flatten();
+    if let Some(key) = &memo_key
+        && let Some(found) = MEMO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(memo, _)| memo == key)
+            .map(|(_, built)| built.clone())
+    {
+        log::info!("Horizon: the network recipes of this process are reused");
+        #[cfg(test)]
+        TEST_HITS.set(TEST_HITS.get() + 100);
+        return Ok(found);
+    }
+    log::info!(
+        "Horizon: the network recipes are built ({} pack files, inert packs: {})",
+        overlay.files.len(),
+        overlay_is_inert(overlay)
+    );
+    let built = network_recipes_built(resources, overlay, defaults, sources, damage)?;
+    if let Some(key) = memo_key {
+        *MEMO.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, built.clone()));
+    }
+    Ok(built)
+}
+
+/// The last copy this process built and the key of its inputs (memory only).
+static MEMO: std::sync::Mutex<Option<([u8; 32], NetworkRecipes)>> = std::sync::Mutex::new(None);
+
+fn memo_enabled() -> bool {
+    #[cfg(test)]
+    return TEST_MEMO.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    true
+}
+
+/// Whether the packs add nothing the network copy reads: only kinds of file it never opens
+/// (functions, predicates, item modifiers, slot sources, dialogs, dimension types, data maps,
+/// villager trades) and no filter hiding the root's files. Such packs give the copy of no packs.
+fn overlay_is_inert(overlay: &PackOverlay) -> bool {
+    const INERT: [&str; 9] = [
+        "function",
+        "predicate",
+        "item_modifier",
+        "slot_source",
+        "dialog",
+        "dimension_type",
+        "data_maps",
+        "villager_trade",
+        "trade_set",
+    ];
+    // Tags of registries the copy never reads through a pack (`tags/<ns>:<registry>/<path>`):
+    // fluid tags only reach spawn rules and raids, the rest are worldgen and events. Block tags
+    // are read: `neoforge:block_tag` ingredients list their members.
+    const INERT_TAGS: [&str; 5] = [
+        "fluid/",
+        "worldgen/",
+        "game_event/",
+        "point_of_interest_type/",
+        "function/",
+    ];
+    overlay.hidden.is_empty()
+        && overlay.files.iter().all(|(name, _)| {
+            let Some((kind, id)) = name.split_once('/') else {
+                return false;
+            };
+            if kind == "tags" {
+                return id
+                    .split_once(':')
+                    .is_some_and(|(_, path)| INERT_TAGS.iter().any(|reg| path.starts_with(reg)));
+            }
+            INERT.contains(&kind)
+        })
+}
+
+fn network_recipes_built(
     resources: &Path,
     overlay: &PackOverlay,
     defaults: &ItemDefaults,
@@ -135,8 +230,8 @@ pub(super) fn network_recipes(
 }
 
 /// The snapshot's key, or `None` when the inputs can't be fingerprinted (a
-/// code mod is installed, a file can't be read): the copy is then built and
-/// nothing is stored.
+/// mod's recipe serializer is installed, a file can't be read): the copy is
+/// then built and nothing is stored.
 fn key(
     resources: &Path,
     overlay: &PackOverlay,
@@ -144,20 +239,37 @@ fn key(
     sources: &ResolvedSources,
     damage: &horizon_client_core::registries::RegistryIds,
 ) -> Option<[u8; 32]> {
-    if !sources.errors.is_empty()
-        || !mod_api::__private::mods().is_empty()
-        || overlay.conditions.has_registered()
-    {
+    key_with(resources, overlay, defaults, sources, damage, false)
+}
+
+/// [`key`]; with `in_memory` the key also exists with recipe serializers installed, for a copy
+/// that never leaves this process (their code stays the same).
+fn key_with(
+    resources: &Path,
+    overlay: &PackOverlay,
+    defaults: &ItemDefaults,
+    sources: &ResolvedSources,
+    damage: &horizon_client_core::registries::RegistryIds,
+    in_memory: bool,
+) -> Option<[u8; 32]> {
+    if !sources.errors.is_empty() || overlay.conditions.has_registered() {
+        return None;
+    }
+    // A mod's recipe serializer decodes recipes during the build, and nothing in the key pins
+    // what it answers. Without one the build runs no mod code: the mods' ingredient answers are
+    // already in `sources`.
+    if !in_memory && !mod_api::__private::parts_installation::recipe_serializers().is_empty() {
         return None;
     }
     let mods = mod_api::__private::loaded_mods();
-    if mods
-        .iter()
-        .any(|package| package.kind() == mod_api::PackageKind::Code)
-    {
-        return None;
-    }
     let mut h = Hashing(Sha256::new());
+    let mut marks = String::new();
+    let mut mark = |h: &Hashing, part: &str| {
+        if in_memory {
+            let d: [u8; 32] = h.0.clone().finalize().into();
+            marks += &format!(" {part}={:02x}{:02x}{:02x}", d[0], d[1], d[2]);
+        }
+    };
     h.str("horizon network recipes 1");
     h.str(env!("CARGO_PKG_VERSION"));
     let exe = std::env::current_exe().ok()?;
@@ -168,6 +280,7 @@ fn key(
         h.str(package.version());
         h.0.update([overlay.conditions.mod_loaded(package.id()) as u8]);
     }
+    mark(&h, "mods");
     h.str("features");
     for flag in overlay
         .conditions
@@ -177,21 +290,35 @@ fn key(
     {
         h.str(flag);
     }
+    mark(&h, "features");
     h.str("packs");
-    h.len(overlay.files.len());
-    for (name, versions) in overlay.files {
-        h.str(name);
-        h.len(versions.len());
-        for bytes in versions {
-            h.bytes(bytes);
+    if in_memory {
+        // Filters hide the resource root's files from the copy while `files` may be equal.
+        let mut hidden = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(overlay.hidden, &mut hidden);
+        h.0.update(std::hash::Hasher::finish(&hidden).to_le_bytes());
+    }
+    if in_memory && overlay_is_inert(overlay) {
+        h.str("inert");
+    } else {
+        h.len(overlay.files.len());
+        for (name, versions) in overlay.files {
+            h.str(name);
+            h.len(versions.len());
+            for bytes in versions {
+                h.bytes(bytes);
+            }
         }
     }
+    mark(&h, "packs");
     if let Err(error) = resources_digest(&mut h, resources) {
         log::debug!("network recipe snapshot skipped: {error}");
         return None;
     }
+    mark(&h, "resources");
     h.str("defaults");
     serde_json::to_writer(&mut h, defaults.entries()).ok()?;
+    mark(&h, "defaults");
     h.str("damage");
     h.len(damage.ids.len());
     for id in &damage.ids {
@@ -211,6 +338,10 @@ fn key(
             serde_json::to_writer(&mut h, &*recipe.resolved).ok()?;
         }
         h.str("");
+    }
+    mark(&h, "recipes");
+    if in_memory {
+        log::info!("Horizon: network recipes key:{marks}");
     }
     Some(h.0.finalize().into())
 }
@@ -451,5 +582,133 @@ mod tests {
                 .advancements
                 .recipes_added(&ids, &from_snapshot)
         );
+    }
+
+    /// A code mod doesn't stop the snapshot; one that decodes recipes itself does.
+    #[test]
+    fn only_a_recipe_serializer_keeps_code_mods_from_the_snapshot() {
+        struct Quiet;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Quiet {}
+        let root = std::env::temp_dir().join(format!("horizon-recipe-key-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("items.json"), "{}").unwrap();
+        let defaults = horizon_world::item_defaults::read(&root).unwrap();
+        let sources = ResolvedSources::default();
+        let keyed = || {
+            key(
+                &root,
+                &PackOverlay::NONE,
+                &defaults,
+                &sources,
+                &Default::default(),
+            )
+            .is_some()
+        };
+        let quiet = vec![mod_api::ModEntry::new("quiet", Box::new(Quiet))];
+        mod_platform::testing::with_mods(quiet.into(), || assert!(keyed()));
+        mod_platform::testing::with_recipe_types(&["test:kind"], || assert!(!keyed()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The sets a mod adds to are not in the snapshot: a load that reads it still sends what
+    /// the mod answers this time.
+    #[test]
+    fn a_snapshot_hit_sends_this_loads_recipe_property_sets() {
+        struct Adds(std::sync::Arc<std::sync::Mutex<&'static str>>);
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Adds {
+            fn recipe_property_sets(
+                &self,
+                _: &dyn mod_api::DataLoadContext,
+                event: &mut mod_api::RecipePropertySetsEvent<'_>,
+            ) {
+                event.additions.push(mod_api::RecipePropertyAddition::new(
+                    "minecraft:furnace_input",
+                    vec![(*self.0.lock().unwrap()).into()],
+                ));
+            }
+        }
+        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.local/horizon-client")
+                    .join(horizon_core::VANILLA_VERSION)
+            });
+        if !root.join("registries.json").exists() {
+            return;
+        }
+        let none = &PackOverlay::NONE;
+        let defaults = horizon_world::item_defaults::read(&root).unwrap();
+        let cache =
+            std::env::temp_dir().join(format!("horizon-property-sets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache);
+        TEST_DIR.with_borrow_mut(|dir| *dir = Some(cache.clone()));
+        let added = std::sync::Arc::new(std::sync::Mutex::new("minecraft:stick"));
+        let mods = vec![mod_api::ModEntry::new(
+            "adds",
+            Box::new(Adds(added.clone())),
+        )];
+        mod_platform::testing::with_mods(mods.into(), || {
+            let load = || {
+                let sources = crate::test_resources::server_sources(&root, none);
+                SyncData::load(&root, none, &defaults, &sources).unwrap()
+            };
+            // The first build keys beside the build, on a thread without this test's mods.
+            load();
+            let stick = load();
+            let hits = TEST_HITS.get();
+            assert_eq!(load().recipes, stick.recipes);
+            *added.lock().unwrap() = "minecraft:bone";
+            let bone = load();
+            assert_eq!(TEST_HITS.get(), hits + 2, "both loads read the snapshot");
+            assert_ne!(bone.recipes, stick.recipes);
+        });
+        TEST_DIR.with_borrow_mut(|dir| *dir = None);
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    /// A server's data read for no packs serves a world whose packs add nothing the network copy
+    /// reads (functions, predicates, ...): the copy is the one built before, not built again.
+    #[test]
+    fn packs_of_inert_files_reuse_the_copy_built_for_no_packs() {
+        let files = vec![("function/test:f".to_owned(), vec![b"say hi".to_vec()])];
+        assert!(overlay_is_inert(&PackOverlay::new(&files)));
+        let loot = vec![("loot_table/test:f".to_owned(), vec![b"{}".to_vec()])];
+        assert!(!overlay_is_inert(&PackOverlay::new(&loot)));
+        let block_tag = vec![("tags/t:block/surface".to_owned(), vec![b"{}".to_vec()])];
+        assert!(!overlay_is_inert(&PackOverlay::new(&block_tag)));
+        let item_tag = vec![("tags/t:item/gems".to_owned(), vec![b"{}".to_vec()])];
+        assert!(!overlay_is_inert(&PackOverlay::new(&item_tag)));
+        assert!(overlay_is_inert(&PackOverlay::NONE));
+        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.local/horizon-client")
+                    .join(horizon_core::VANILLA_VERSION)
+            });
+        if !root.join("registries.json").exists() {
+            return;
+        }
+        let defaults = horizon_world::item_defaults::read(&root).unwrap();
+        TEST_MEMO.set(true);
+        *MEMO.lock().unwrap() = None;
+        let none = &PackOverlay::NONE;
+        let sources = crate::test_resources::server_sources(&root, none);
+        let fresh = SyncData::load(&root, none, &defaults, &sources).unwrap();
+        assert_eq!(TEST_HITS.get(), 0);
+        let inert = PackOverlay::new(&files);
+        let sources = crate::test_resources::server_sources(&root, &inert);
+        let again = SyncData::load(&root, &inert, &defaults, &sources).unwrap();
+        assert_eq!(
+            TEST_HITS.get(),
+            100,
+            "the second load reused the first copy"
+        );
+        assert_eq!(fresh.recipes, again.recipes);
+        TEST_MEMO.set(false);
+        *MEMO.lock().unwrap() = None;
     }
 }

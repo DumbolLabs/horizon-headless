@@ -17,6 +17,7 @@ pub use {
         AttachmentType, AttachmentValue, AttachmentWrite, Holder,
     },
 };
+pub use horizon_mod_runtime::attachments::OwnerAttachmentType;
 // hidden: the game's maps behind the store, not part of the mod surface
 #[doc(hidden)]
 pub use horizon_mod_runtime::attachments::{AttachmentAccess, AttachmentHost, Attachments};

@@ -54,6 +54,10 @@ impl Game<'_> {
     pub(in crate::game) fn damage_tilt_strength(&self) -> f64 {
         damage_tilt_strength_snapshot(&self.settings)
     }
+    /// `Options.darkMojangStudiosBackground`: the dark loading screen theme.
+    pub(in crate::game) fn dark_mojang_studios_background(&self) -> bool {
+        dark_mojang_studios_background_snapshot(&self.settings)
+    }
     /// A snapshot of the current chat preferences.
     pub(in crate::game) fn chat_options(&self) -> ClientChatOptions {
         let s = &self.settings;
@@ -91,6 +95,14 @@ impl Game<'_> {
         self.settings.extras.fullbright = on;
         self.settings.save(&Self::options_path());
         true
+    }
+    /// Whether a shader pack is active in the current world (`IrisApi.isShaderPackInUse()`).
+    pub(in crate::game) fn shader_pack_active(&self) -> bool {
+        self.title.is_none()
+            && self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.shader_pack_kind().is_some())
     }
     /// Applies one validated vanilla option change, as the Options screen would:
     /// only this option changes, and the normal live side effects and save run.
@@ -239,6 +251,11 @@ fn damage_tilt_strength_snapshot(s: &horizon_client::settings::Settings) -> f64 
     s.file.double("damageTiltStrength")
 }
 
+/// The current `darkMojangStudiosBackground` option.
+fn dark_mojang_studios_background_snapshot(s: &horizon_client::settings::Settings) -> bool {
+    s.file.bool("darkMojangStudiosBackground")
+}
+
 /// `Window.getGuiScale` for a framebuffer (`None` without a window): the
 /// window's own `GuiSize` resolution, the same one it draws with.
 fn resolved_gui_scale(framebuffer: Option<[u32; 2]>, gui_scale: u32, unicode: bool) -> Option<u32> {
@@ -296,6 +313,19 @@ mod tests {
                 horizon_client::options_file::V::Double(strength),
             );
             assert_eq!(damage_tilt_strength_snapshot(&settings), strength);
+        }
+    }
+
+    #[test]
+    fn dark_mojang_studios_background_follows_the_option() {
+        let mut settings = horizon_client::settings::Settings::default();
+        assert!(!dark_mojang_studios_background_snapshot(&settings));
+        for enabled in [true, false, true] {
+            settings.file.set(
+                "darkMojangStudiosBackground",
+                horizon_client::options_file::V::Bool(enabled),
+            );
+            assert_eq!(dark_mojang_studios_background_snapshot(&settings), enabled);
         }
     }
 
@@ -387,7 +417,10 @@ mod tests {
         let mut keys = std::collections::HashSet::new();
         for (option, _) in every_option() {
             let (key, _) = client_option_key(option);
-            assert!(keys.insert(key), "{option:?} and another option share {key}");
+            assert!(
+                keys.insert(key),
+                "{option:?} and another option share {key}"
+            );
         }
     }
 
@@ -405,12 +438,9 @@ mod tests {
     #[test]
     fn valid_values_still_snap_to_their_step() {
         let settings = horizon_client::settings::Settings::default();
-        let (_, max_fps) = client_option_update(
-            &settings,
-            ClientOption::MaxFps,
-            ClientOptionValue::Int(125),
-        )
-        .unwrap();
+        let (_, max_fps) =
+            client_option_update(&settings, ClientOption::MaxFps, ClientOptionValue::Int(125))
+                .unwrap();
         assert_eq!(max_fps.max_fps, 120);
         let (_, entity_distance) = client_option_update(
             &settings,
@@ -424,12 +454,9 @@ mod tests {
     #[test]
     fn one_option_leaves_the_others_alone() {
         let before = horizon_client::settings::Settings::default();
-        let (_, after) = client_option_update(
-            &before,
-            ClientOption::Fov,
-            ClientOptionValue::Float(90.0),
-        )
-        .unwrap();
+        let (_, after) =
+            client_option_update(&before, ClientOption::Fov, ClientOptionValue::Float(90.0))
+                .unwrap();
         assert_eq!(after.fov, 90.0);
         assert_eq!(after.render_distance, before.render_distance);
         assert_eq!(after.chat_scale, before.chat_scale);
@@ -448,7 +475,10 @@ mod tests {
             (ClientOption::Fov, ClientOptionValue::Float(200.0)),
             (ClientOption::RenderDistance, ClientOptionValue::Int(1)),
             (ClientOption::Particles, ClientOptionValue::Int(3)),
-            (ClientOption::MainHand, ClientOptionValue::Text("middle".into())),
+            (
+                ClientOption::MainHand,
+                ClientOptionValue::Text("middle".into()),
+            ),
             (ClientOption::MaxFps, ClientOptionValue::Int(261)),
             (ClientOption::EntityDistance, ClientOptionValue::Float(5.1)),
             (

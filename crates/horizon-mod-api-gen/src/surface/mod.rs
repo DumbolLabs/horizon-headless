@@ -247,26 +247,19 @@ fn export_here(root: &Path) -> Result<Export, String> {
 
 /// The `///` text of `attrs`, one line each, a leading space dropped.
 fn doc(attrs: &[syn::Attribute]) -> String {
-    let lines: Vec<String> = attrs
-        .iter()
-        .filter_map(|attr| match &attr.meta {
-            syn::Meta::NameValue(pair) if pair.path.is_ident("doc") => match &pair.value {
-                syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(text),
-                    ..
-                }) => Some(text.value()),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
-    lines
-        .iter()
-        .map(|line| line.strip_prefix(' ').unwrap_or(line))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_owned()
+    let mut result = String::new();
+    for attr in attrs {
+        if let syn::Meta::NameValue(pair) = &attr.meta
+            && pair.path.is_ident("doc")
+            && let syn::Expr::Lit(lit) = &pair.value
+            && let syn::Lit::Str(text) = &lit.lit
+        {
+            let line = text.value();
+            result.push_str(line.strip_prefix(' ').unwrap_or(&line));
+            result.push('\n');
+        }
+    }
+    result.trim().to_owned()
 }
 
 /// A doc's `Not on wasm: <why>`, to the end of its paragraph.
@@ -841,10 +834,21 @@ pub(crate) fn build(
     }
 
     if let Some(calls) = &mut calls {
+        let earlier = layouts.earlier();
+        let mut earlier: Vec<_> = earlier.iter().map(Shapes::new).collect();
         let mut fill = |owned: &mut mod_surface::boundary::Owned| {
-            owned.shape = owned_keys
-                .get(&owned.path)
-                .and_then(|key| shapes.shape(key).ok());
+            let Some(key) = owned_keys.get(&owned.path) else {
+                return;
+            };
+            owned.shape = shapes.shape(key).ok();
+            for shapes in &mut earlier {
+                if let Ok(was) = shapes.shape(key)
+                    && owned.shape.as_ref().is_some_and(|now| *now != was)
+                    && !owned.older.contains(&was)
+                {
+                    owned.older.push(was);
+                }
+            }
         };
         calls.core_owned.iter_mut().for_each(&mut fill);
         calls

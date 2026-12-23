@@ -37,6 +37,15 @@ fn fs_blit_color(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     return textureLoad(source, vec2<i32>(i32(p.x), size.y - 1 - i32(p.y)), 0);
 }
 
+// Exports pack depthtex0 (GL rows, GL [0..1] depth) back into Horizon's world_depth
+// (screen rows, reversed-Z [1..0]) so post-pack consumers depth-test against pack geometry.
+@fragment
+fn fs_export_depth(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
+    let size = vec2<i32>(textureDimensions(world_depth));
+    let at = clamp(vec2<i32>(i32(p.x), size.y - 1 - i32(p.y)), vec2<i32>(0), size - 1);
+    return 1.0 - textureLoad(world_depth, at, 0).r;
+}
+
 @group(0) @binding(2) var linear: sampler;
 
 struct Full {
@@ -98,4 +107,14 @@ fn fs_down(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
     return sum;
+}
+
+// Fast path for even-by-even mip transitions (`above.x % 2 == 0 && above.y % 2 == 0`):
+// one hardware bilinear sample at `((2x + 1) / (2w), (2y + 1) / (2h))` = `p.xy * 2 / above`
+// averages the exact 2x2 source block (`0.25` each, matching standard hardware mipmap generation
+// rather than sequential float accumulation order) with a single texture fetch.
+@fragment
+fn fs_down_even(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let above = vec2<f32>(textureDimensions(source));
+    return textureSampleLevel(source, linear, p.xy * 2.0 / above, 0.0);
 }

@@ -45,7 +45,7 @@ MOD_API_GEN = [
     "crates/horizon-mod-api", "crates/horizon-mod-api-macros", "crates/horizon-mod-package/src",
     "crates/horizon-mod-render", "crates/horizon-mod-runtime/src", "crates/horizon-mod-vocab/behaviours",
     "crates/horizon-mod-vocab/src", "crates/horizon-world", "packaging/executable_link.rs",
-    "tools/layering/mod_vocab_state.json",
+    "tools/layering/mod_vocab_state.json", "crates/horizon-mod-surface/compatible-codecs.txt",
 ]
 READERS = {
     "cargo-horizon-mod": [
@@ -69,6 +69,8 @@ READERS = {
         "crates/horizon-client/assets/horizon/lang", "crates/horizon-client/assets/horizon/textures/gui",
         "crates/horizon-shader-api/packs/horizon_hdr",
     ],
+    # The pad cursor's PNG is packed into the glyph atlas.
+    "horizon-controllers": ["crates/horizon-client/assets/horizon/textures/gui/controller/crosshair_inv.png"],
     # The daily Character comparator reads the original public-JDK API helper.
     "horizon-core": ["tools/JavaCharacterTables.java"],
     # The generated-reference test reads the reference; launch reads the research lock.
@@ -107,6 +109,8 @@ READERS = {
     ],
     "horizon-server-launch": ["docs/hosting.md"],
     "horizon-shader-api": ["docs/api/shaders-reference-0.2.md", "tools/fixtures/shaderpacks"],
+    # The preset-pack catalog test reads the packs under tools/fixtures.
+    "horizon-world": ["tools/fixtures/worldgen_preset_packs"],
     # Commands (tokens, icons, package), not tests: listed so the scan finds nothing unexplained.
     "xtask": [
         "LICENSES/GPL-3.0.txt", "crates/horizon-client/src", "crates/horizon-mod-vocab/src/hooks",
@@ -134,6 +138,7 @@ NOT_READS = {
         "crates/horizon-client/src/lib.rs",
         "crates/horizon-engine-slots/Cargo.toml",
         "crates/horizon-mod-api-gen/internals.txt",
+        "docs/design/mod-api/struct-kinds.md",
     },
     "horizon-world": {"Cargo.lock"},
 }

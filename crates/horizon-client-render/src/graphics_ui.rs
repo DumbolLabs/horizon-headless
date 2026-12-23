@@ -9,7 +9,8 @@ use crate::{
     graphics::{
         EntityCullingMode, FarDetail, FrameGeneration, GpuCullingMode, GraphicsApi, HdrLook,
         HdrMode, HdrSetup as Setup, LeafCullingMode, Overlay, Pacing, ParallelTickMode,
-        ParticleCullingMode, PresentMode, Preset, RayTracingMode, TerrainPipelineMode, Upscaling,
+        ParticleCullingMode, PresentMode, Preset, RayTracingMode, SIMPLE_DISTANT_STEPS,
+        TerrainPipelineMode, Upscaling,
     },
     graphics_style::Cost,
     lang,
@@ -21,8 +22,8 @@ use crate::{
 
 mod benchmark;
 pub use benchmark::{
-    BenchmarkAction, BenchmarkChange, BenchmarkOutcome, BenchmarkResult, BenchmarkRow,
-    BenchmarkView,
+    BenchmarkAction, BenchmarkChange, BenchmarkLimit, BenchmarkOutcome, BenchmarkPreset,
+    BenchmarkPresetView, BenchmarkReason, BenchmarkResult, BenchmarkRow, BenchmarkView,
 };
 
 /// The language key of the screen's name.
@@ -113,6 +114,7 @@ pub enum H {
     ParticleCulling,
     LeafCulling,
     OpaqueIce,
+    GreedyMeshing,
     CacheShulkerBoxes,
     CacheSigns,
     CacheDecoratedPots,
@@ -127,6 +129,7 @@ pub enum H {
     Weather,
     AnimatedTextures,
     DitherCutoutMips,
+    SimpleDistantChunks,
     PresentMode,
     Pacing,
     Workers,
@@ -238,6 +241,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             H::FarDetail,
                             Medium,
                             "Reduced draws far terrain coarser, for GPUs it slows down.",
+                        ),
+                        h(
+                            H::SimpleDistantChunks,
+                            Medium,
+                            "Farther chunks lose small plants and see-through leaves.",
                         ),
                         v(
                             Opt::SimulationDistance,
@@ -514,6 +522,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             Saves,
                             "Draws ice in the solid pass, without its see-through texture.",
                         ),
+                        h(
+                            H::GreedyMeshing,
+                            Saves,
+                            "Merges matching opaque cube faces when Smooth Lighting is Off and Blend is 0.",
+                        ),
                     ],
                 ),
                 (
@@ -770,6 +783,18 @@ fn estimated_mesh_memory_gb(distance: i32) -> u32 {
     (columns * 300.0 * 1024.0 / 1e9).round() as u32
 }
 
+fn displayed_pipeline(mode: TerrainPipelineMode) -> TerrainPipelineMode {
+    match mode {
+        TerrainPipelineMode::Flat if !crate::graphics::flat_pipeline_offered() => {
+            TerrainPipelineMode::Mdi
+        }
+        TerrainPipelineMode::Mesh if crate::graphics::mesh_pipeline_offer().reason().is_some() => {
+            TerrainPipelineMode::Mdi
+        }
+        other => other,
+    }
+}
+
 /// The description beside `item` where it depends on [`setup`]; `text` otherwise.
 fn description(
     item: Item,
@@ -801,20 +826,9 @@ fn description(
             "Auto: tries it where your CPU limits the frame, keeps it if frames get faster."
         }
         (Item::Horizon(H::TerrainPipeline), _) => {
-            let effective = match s.horizon.terrain_pipeline {
-                TerrainPipelineMode::Flat if !crate::graphics::flat_pipeline_offered() => {
-                    TerrainPipelineMode::Mdi
-                }
-                TerrainPipelineMode::Mesh
-                    if crate::graphics::mesh_pipeline_offer().reason().is_some() =>
-                {
-                    TerrainPipelineMode::Mdi
-                }
-                other => other,
-            };
-            match effective {
+            match displayed_pipeline(s.horizon.terrain_pipeline) {
                 TerrainPipelineMode::Auto => {
-                    "Auto: benchmarks MDI, Flat, and Mesh Shaders (when supported) on your GPU. Next start."
+                    "Auto: MDI, or Mesh Shaders where they are faster on your GPU. Next start."
                 }
                 TerrainPipelineMode::Mdi => {
                     "Standard per-section multi-draw indirect terrain pipeline. Next start."
@@ -986,6 +1000,7 @@ impl H {
             H::ParticleCulling => labelled("Particle Culling", g.particle_culling.label()),
             H::LeafCulling => labelled("Leaf Culling", g.leaf_culling.label()),
             H::OpaqueIce => labelled("Opaque Ice", on_off(g.opaque_ice)),
+            H::GreedyMeshing => labelled("Greedy Meshing", on_off(g.greedy_meshing)),
             H::ParallelTick => labelled("Parallel Tick", g.parallel_tick.label()),
             H::CacheShulkerBoxes => labelled("Shulker Boxes", on_off(g.cache_shulker_boxes)),
             H::CacheSigns => labelled("Signs", on_off(g.cache_signs)),
@@ -1012,6 +1027,10 @@ impl H {
             H::Weather => labelled("Weather", on_off(g.weather)),
             H::AnimatedTextures => labelled("Animated Textures", on_off(g.animated_textures)),
             H::DitherCutoutMips => labelled("Distant Plant Dither", on_off(g.dither_cutout_mips)),
+            H::SimpleDistantChunks => match g.simple_distant_chunks {
+                0 => labelled("Simple Distant Chunks", "Off"),
+                n => labelled("Simple Distant Chunks", lang::tr("%s chunks", &[&n])),
+            },
             H::PresentMode => labelled("Present Mode", g.present_mode.label()),
             H::Pacing => labelled(
                 "Frame Pacing",
@@ -1081,17 +1100,9 @@ impl H {
             H::GraphicsApi => labelled("Graphics API", g.api.label()),
             H::TerrainPipeline => labelled(
                 "Terrain Pipeline",
-                match g.terrain_pipeline {
+                match displayed_pipeline(g.terrain_pipeline) {
                     TerrainPipelineMode::Auto => {
                         crate::graphics::mesh_pipeline_auto_pick().auto_label()
-                    }
-                    TerrainPipelineMode::Flat if !crate::graphics::flat_pipeline_offered() => {
-                        TerrainPipelineMode::Mdi.label()
-                    }
-                    TerrainPipelineMode::Mesh
-                        if crate::graphics::mesh_pipeline_offer().reason().is_some() =>
-                    {
-                        TerrainPipelineMode::Mdi.label()
                     }
                     other => other.label(),
                 },
@@ -1168,7 +1179,11 @@ impl H {
             H::LeafCulling => {
                 g.leaf_culling = step(&LeafCullingMode::ALL, g.leaf_culling, back);
             }
+            H::SimpleDistantChunks => {
+                g.simple_distant_chunks = step(&SIMPLE_DISTANT_STEPS, g.simple_distant_chunks, back)
+            }
             H::OpaqueIce => g.opaque_ice = !g.opaque_ice,
+            H::GreedyMeshing => g.greedy_meshing = !g.greedy_meshing,
             H::ParallelTick => {
                 g.parallel_tick = step(&ParallelTickMode::ALL, g.parallel_tick, back)
             }
@@ -1315,6 +1330,7 @@ fn graphics_key_item(key: &str) -> Option<H> {
         "particleCulling" => H::ParticleCulling,
         "leafCulling" => H::LeafCulling,
         "opaqueIce" => H::OpaqueIce,
+        "greedyMeshing" => H::GreedyMeshing,
         "blockEntityCacheShulkerBoxes" => H::CacheShulkerBoxes,
         "blockEntityCacheSigns" => H::CacheSigns,
         "blockEntityCacheDecoratedPots" => H::CacheDecoratedPots,
@@ -1329,6 +1345,7 @@ fn graphics_key_item(key: &str) -> Option<H> {
         "weather" => H::Weather,
         "animatedTextures" => H::AnimatedTextures,
         "ditherCutoutMips" => H::DitherCutoutMips,
+        "simpleDistantChunks" => H::SimpleDistantChunks,
         "presentMode" => H::PresentMode,
         "framePacing" => H::Pacing,
         "workers" => H::Workers,
@@ -1462,6 +1479,9 @@ impl Item {
             return Some("This feature is not yet available in Horizon.");
         }
         match self {
+            Item::Horizon(H::GreedyMeshing) if s.smooth_lighting || s.biome_blend != 0 => {
+                Some("Requires Smooth Lighting: Off and Biome Blend: 0.")
+            }
             Item::Horizon(
                 H::Hdr
                 | H::HdrCalibrate
@@ -1547,6 +1567,7 @@ impl Item {
         Some(match self {
             Item::Horizon(H::CaveCulling) => g.cave_culling,
             Item::Horizon(H::OpaqueIce) => g.opaque_ice,
+            Item::Horizon(H::GreedyMeshing) => g.greedy_meshing,
             Item::Horizon(H::CacheShulkerBoxes) => g.cache_shulker_boxes,
             Item::Horizon(H::CacheSigns) => g.cache_signs,
             Item::Horizon(H::CacheDecoratedPots) => g.cache_decorated_pots,
@@ -2084,13 +2105,19 @@ mod tests {
         assert_eq!(ui.current_page(&s, SIZE), Some(Page::Quality));
         // Groups sit apart: each name follows the gap under the panel before it.
         let (lines, _) = ui.lines_at(&s, SIZE);
-        let names: Vec<_> = lines.iter().filter(|l| l.group.is_some()).collect();
+        let names: Vec<_> = (0..lines.len())
+            .filter(|&i| lines[i].group.is_some())
+            .collect();
         assert!(names.len() > 1);
         for pair in names.windows(2) {
-            let (_, panel) = pair[0].group.unwrap();
+            let rows = lines[pair[0] + 1..pair[1]]
+                .iter()
+                .filter(|l| l.setting.is_some())
+                .count();
+            let panel = rows as f32 * style::ROW;
             assert_eq!(
-                pair[1].y,
-                pair[0].y + style::GROUP_ROW + panel + style::GROUP_GAP
+                lines[pair[1]].y,
+                lines[pair[0]].y + style::GROUP_ROW + panel + style::GROUP_GAP
             );
         }
         // Opened at a page (Advanced..., the HDR key), it shows that page.

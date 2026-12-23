@@ -206,7 +206,8 @@ class HostedTests(unittest.TestCase):
                   "local_only": {"save_roundtrip": "vscreen"}, "named_only": {"lan": "slow"}}
         names = ["food", "sculk", "datafix#1", "save_roundtrip", "lan"]
         self.assertEqual(parity_plan.hosted_left_out(names, config, known_failing=True),
-                         {"datafix#1": "old worlds", "save_roundtrip": "local only: vscreen", "lan": "named only: slow"})
+                         {"datafix#1": "known failing: #1: worlds", "save_roundtrip": "known failing: #3: keys",
+                          "lan": "named only: slow"}, "known failing on any runner: none has to run it for a pass")
         self.assertEqual(parity_plan.hosted_left_out(names, config)["sculk"], "known failing: #2: orbs")
 
     def test_the_known_failing_flag_reaches_the_hosted_selection(self):

@@ -121,6 +121,64 @@ fn standing_pets_follow_a_remote_owner_only_to_safe_ground() {
     });
 }
 
+/// `ThrownTrident.playerTouch` and its Loyalty: a trident whose thrower stands elsewhere on the server is still
+/// theirs and flies after them. Anybody may take it, and nothing pulls it, while `getOwner()` finds nobody: the
+/// thrower watches the End credits or has left the server.
+#[test]
+#[ignore = "daily"]
+fn a_trident_stays_its_throwers_while_another_region_holds_them() {
+    use horizon_client::lan::playerdata::uuid_ints;
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, spare, _shared, spares| {
+            let [x, y, z] = a.lan.as_ref().unwrap().hub.guest(12).unwrap().position;
+            let mut id = 700;
+            // One trident at player 12's feet, one with Loyalty out of their reach, both thrown by player 13.
+            let mut check = |a: &mut Game<'_>, owned: bool, case: &str| {
+                a.tridents.retain(|_| false);
+                for (dx, loyalty) in [(0.0, 0), (4.0, 3)] {
+                    id += 1;
+                    let at = Vec3::new(x + dx, y + 0.5, z);
+                    let mut t = super::trident::ThrownTrident::remote(id, at, 0.0, 0.0);
+                    t.stack = horizon_client::items::ItemStack::new("minecraft:trident", 1);
+                    (t.owner_uuid, t.guest) = (Some(uuid_ints(13)), Some(13));
+                    (t.no_physics, t.dealt_damage, t.loyalty) = (true, true, loyalty);
+                    t.pickup = horizon_client::arrows::Pickup::Allowed;
+                    a.tridents.push(t);
+                }
+                a.tick_tridents();
+                let left = if owned { 2 } else { 1 };
+                assert_eq!(a.tridents.len(), left, "{case}: player 12 takes it");
+                let loyal = &a.tridents[left - 1];
+                assert_eq!(loyal.loyalty, 3, "{case}");
+                assert_eq!(loyal.velocity.x > 0.0, owned, "{case}: Loyalty pulls");
+            };
+            let credits = |game: &mut Game<'_>, on| {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.update_guest(13, |g| g.won_game = on).unwrap();
+                hub.publish_places();
+            };
+            check(a, true, "same region");
+            credits(a, true);
+            check(a, false, "same region, credits");
+            credits(a, false);
+            check(a, true, "same region, respawned");
+
+            spares.give(spare);
+            let mut b = a.region_topology().born.into_iter().next().unwrap().game;
+            b.lan.as_ref().unwrap().hub.publish_roster();
+            let hub = &a.lan.as_ref().unwrap().hub;
+            assert!(hub.guest(13).is_none(), "the thrower is in the other region");
+            check(a, true, "other region");
+            credits(&mut b, true);
+            check(a, false, "other region, credits");
+            credits(&mut b, false);
+            check(a, true, "other region, respawned");
+            a.lan.as_ref().unwrap().hub.lan.shared.roster_remove(13);
+            check(a, false, "left the server");
+        });
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn entities_crossing_between_regions_a_thousand_times_are_neither_lost_nor_doubled() {
@@ -878,12 +936,7 @@ fn save_all_flush_handles_parked_panic_and_save_failure_without_spinning() {
                 limit.set(Some(std::time::Duration::from_secs(10)));
             });
             {
-                let _scope = a
-                    .regions
-                    .resident
-                    .get(&a.dim)
-                    .unwrap()
-                    .games[0]
+                let _scope = a.regions.resident.get(&a.dim).unwrap().games[0]
                     .game
                     .as_deref()
                     .unwrap()
@@ -913,7 +966,10 @@ fn save_all_flush_handles_parked_panic_and_save_failure_without_spinning() {
                 "panicking parked inbox task must report SaveWait::Gone"
             );
             assert!(
-                matches!(slot.cell.watch(), super::region_cell::Watch::Failed(_, Some(_))),
+                matches!(
+                    slot.cell.watch(),
+                    super::region_cell::Watch::Failed(_, Some(_))
+                ),
                 "panicking parked inbox task must mark cell failed and retain game for watchdog rescue"
             );
         });
@@ -938,22 +994,24 @@ fn abandoned_region_cannot_overwrite_recovered_raids_or_dragon_fight() {
             let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             b.regions.abandoned = Some(std::sync::Arc::clone(&abandoned));
 
-            // 1. Raids: B holds stale raid #1 (center x=100), server recovers and writes newer
-            // state for raid #1 (center x=999). Abandoned B must not overwrite `raids.dat`.
+            // 1. Raids: B holds a stale raid (center x=100), server recovers and writes newer
+            // state for it (center x=999). Abandoned B must not overwrite `raids.dat`.
             let raids_path = a.raids_path(a.dim);
-            let stale_raid = horizon_client::raid::Raid::new([100, 64, 0], 2, 1);
             b.load_raids();
-            b.raiding.raids.map.insert(1, stale_raid);
-            b.raiding.raids.next_id = 1;
-            b.raiding.raids.dirty = true;
+            let (id, _) = b.raiding.raids.create_or_extend([100, 64, 0], 2, None, 1);
             b.post_raids_copy();
 
             abandoned.store(true, std::sync::atomic::Ordering::Release);
             a.recover_level_owned(born.id);
             a.load_raids();
+            assert_eq!(
+                a.raiding.raids.map.get(&id).map(|r| r.center),
+                Some([100, 64, 0]),
+                "the server takes the abandoned region's raid back"
+            );
             let mut newer_raid = horizon_client::raid::Raid::new([999, 64, 0], 2, 2);
             newer_raid.groups_spawned = 3;
-            a.raiding.raids.map.insert(1, newer_raid);
+            a.raiding.raids.map.insert(id, newer_raid);
             a.raiding.raids.dirty = true;
             assert!(a.write_shared_raids(&raids_path));
 
@@ -968,7 +1026,7 @@ fn abandoned_region_cannot_overwrite_recovered_raids_or_dragon_fight() {
                 .map(|d| horizon_client::raid::Raids::from_nbt(&d, 0))
                 .expect("raids.dat must exist");
             assert_eq!(
-                disk_raids.map.get(&1).map(|r| (r.center, r.groups_spawned)),
+                disk_raids.map.get(&id).map(|r| (r.center, r.groups_spawned)),
                 Some(([999, 64, 0], 3)),
                 "abandoned region must not overwrite newer recovered raids.dat"
             );
@@ -1169,6 +1227,12 @@ fn list_command_includes_worker_region_players_and_respects_cross_region_vanish(
             let mut b = a.region_topology().born.into_iter().next().unwrap().game;
             b.regions.worker = true;
 
+            // Make a the global command host. Otherwise it forwards /list to an absent server.
+            a.regions.worker = false;
+            a.regions.link = None;
+            // This fixture skips the ticks that publish the guests to other hubs.
+            a.lan.as_ref().unwrap().hub.publish_roster();
+            b.lan.as_ref().unwrap().hub.publish_roster();
             let list_ctx = a.ui.dispatcher.0.parse("list", &a.ui.registries).context;
 
             // Server console `/list` on `a`: `a` holds guest 12 locally, `b` holds guest 13 in a
@@ -1199,9 +1263,7 @@ fn list_command_includes_worker_region_players_and_respects_cross_region_vanish(
                 .hub
                 .update_guest(12, |g| g.permission = 0)
                 .unwrap();
-            let guest_count = a
-                .as_guest(12, |g| g.cmd_list(&list_ctx).unwrap())
-                .unwrap();
+            let guest_count = a.as_guest(12, |g| g.cmd_list(&list_ctx).unwrap()).unwrap();
             assert_eq!(
                 guest_count, 1,
                 "non-privileged guest /list must exclude cross-region vanished players"
@@ -1214,14 +1276,9 @@ fn list_command_includes_worker_region_players_and_respects_cross_region_vanish(
                 .unwrap();
             assert!(console_ran);
             assert!(
-                console_lines
-                    .iter()
-                    .any(|line| line.plain().contains("2")),
+                console_lines.iter().any(|line| line.plain().contains("2")),
                 "console /list during a guest turn must list both players, got: {:?}",
-                console_lines
-                    .iter()
-                    .map(|l| l.plain())
-                    .collect::<Vec<_>>()
+                console_lines.iter().map(|l| l.plain()).collect::<Vec<_>>()
             );
 
             // Far player 13 (in worker region `b`) must be classified as online by SERVER's
@@ -1241,6 +1298,102 @@ fn list_command_includes_worker_region_players_and_respects_cross_region_vanish(
                 missing_count, 0,
                 "missing acting guest must fail closed instead of leaking hidden players"
             );
+        });
+    });
+}
+
+/// An ender pearl player 12 threw, hanging in the air at `x` in `game`.
+fn hanging_pearl(game: &mut Game<'_>, x: f64) {
+    let (tag, _) = horizon_core::nbt::parse_snbt(&format!(
+        "{{id:\"minecraft:ender_pearl\",Pos:[{x}d,101.0d,5.5d],Motion:[0d,0d,0d],NoGravity:1b,\
+         UUID:[I;7,7,7,1],Owner:[I;0,0,0,12]}}"
+    ))
+    .unwrap();
+    game.load_throwable(tag, Some([7, 7, 7, 1]), None);
+}
+
+/// The chunk and remaining ticks of each `ENDER_PEARL` ticket `game` holds.
+fn pearl_tickets(game: &Game<'_>) -> Vec<((i32, i32), i64)> {
+    game.tickets
+        .ender_pearl_tickets()
+        .iter()
+        .map(|t| (t.chunk, t.ticks_left))
+        .collect()
+}
+
+/// A tick of `game` as far as its tickets and projectiles go.
+fn tick_pearls(game: &mut Game<'_>) {
+    game.update_chunk_tickets();
+    game.tickets.tick_portal(|_| true);
+    game.tick_projectiles_now().unwrap();
+}
+
+/// A region that splits: the pearl's ticket goes with the pearl, survives the server's settings the new
+/// region gets before its first tick, and stays behind neither in the region it left nor, from the server's
+/// own tickets, in the new one.
+#[test]
+#[ignore = "daily"]
+fn a_split_takes_an_ender_pearls_ticket_along_and_leaves_no_copy() {
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, spare, _shared, spares| {
+            let mut server = super::regions::tests::spare_game(a);
+            hanging_pearl(a, FAR + 5.5);
+            a.tickets.add_ender_pearl((300, 0));
+            // The first tick renews: 40, then nine ticks run down.
+            for _ in 0..10 {
+                tick_pearls(a);
+            }
+            assert_eq!(pearl_tickets(a), [((300, 0), 31)]);
+
+            spares.give(spare);
+            let mut b = a.region_topology().born.into_iter().next().unwrap().game;
+            server.tickets.add_ender_pearl((0, 0));
+            b.copy_tick_settings_from(&server);
+            assert_eq!(pearl_tickets(&b), [((300, 0), 31)]);
+
+            a.hand_off_strays(None);
+            assert_eq!(pearl_tickets(a), [], "a stale copy stayed behind");
+        });
+    });
+}
+
+/// A pearl that flies over a border into ground no player is near goes on ticking there and renews its
+/// ticket, and its sender keeps none.
+#[test]
+#[ignore = "daily"]
+fn an_ender_pearl_goes_on_ticking_past_a_region_border_with_nobody_near() {
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, spare, _shared, spares| {
+            spares.give(spare);
+            let mut b = a.region_topology().born.into_iter().next().unwrap().game;
+            a.lan.as_ref().unwrap().hub.publish_roster();
+            b.lan.as_mut().unwrap().hub.guests.remove(0);
+            b.update_chunk_tickets();
+            assert!(!b.tickets.levels().entity_ticking(300, 0));
+
+            hanging_pearl(a, FAR - 0.3);
+            a.creatures
+                .projectiles
+                .for_each_mut(|p| p.velocity.x = 0.5);
+            a.tickets.add_ender_pearl((299, 0));
+            tick_pearls(a);
+            a.hand_off_strays(None);
+            assert_eq!(a.creatures.projectiles.iter().count(), 0);
+            assert_eq!(pearl_tickets(a), [], "the sender kept a ticket");
+
+            b.run_region_tasks();
+            assert_eq!(pearl_tickets(&b), [((300, 0), 40)]);
+            b.creatures.projectiles.for_each_mut(|p| p.velocity.x = 0.0);
+            // Longer than one ticket lasts.
+            for tick in 0..60 {
+                tick_pearls(&mut b);
+                b.update_chunk_tickets();
+                assert!(
+                    b.tickets.levels().entity_ticking(300, 0),
+                    "the pearl froze after {tick} ticks"
+                );
+            }
+            assert_eq!(b.creatures.projectiles.iter().count(), 1);
         });
     });
 }

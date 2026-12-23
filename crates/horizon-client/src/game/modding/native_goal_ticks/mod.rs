@@ -44,6 +44,19 @@ pub(super) struct GoalCx<'a, 'w> {
     host: &'a dyn Host,
 }
 
+impl Game<'_> {
+    /// [`mod_api::GoalContext::set_target`] for a caller outside a goal: the
+    /// same target rules, events and refusals, over the mob's tick.
+    pub(in crate::game) fn set_mob_target(
+        &self,
+        m: &mut Mob,
+        w: &MobWorld<'_>,
+        target: Option<LivingRef>,
+    ) -> bool {
+        GoalCx { m, w, host: self }.set_target(target)
+    }
+}
+
 /// What a handle names in the goal view: the ticking mob itself, the player
 /// the tick sees, another mob in the snapshot, or the separately simulated
 /// dragon. The ticking mob's own id never consults the taken list — the
@@ -84,10 +97,8 @@ impl GoalCx<'_, '_> {
         {
             return Some(Resolved::Player);
         }
-        if let Some((dragon, info)) = self.w.dragon
-            && dragon == id
-        {
-            return Some(Resolved::Dragon(info));
+        if let Some((_, info)) = self.w.dragons.iter().find(|d| d.0 == id) {
+            return Some(Resolved::Dragon(*info));
         }
         if let Some(mobs) = self.w.live_mobs {
             // When the tick has a live view, it is authoritative. Falling

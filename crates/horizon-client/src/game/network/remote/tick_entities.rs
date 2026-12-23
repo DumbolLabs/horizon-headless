@@ -473,6 +473,9 @@ impl Game<'_> {
                     .map(|m| m.id)
                     .collect()
             });
+        // `SteppedInterpolationHandler.doInterpolate` advances by the level's
+        // relative tick speed, so a hot remote tick rate speeds the walk.
+        let relative_tick_speed = self.clock.relative_tick_speed();
         let Some(r) = self.remote.as_mut() else {
             return;
         };
@@ -617,7 +620,7 @@ impl Game<'_> {
             // Entity.tick: the SteppedInterpolationHandler's step.
             if let Some(at) = stepped
                 .get_mut(&(m.id as i32))
-                .and_then(|h| h.interpolate())
+                .and_then(|h| h.interpolate(relative_tick_speed))
             {
                 place_interpolated(m, at);
             }
@@ -882,18 +885,18 @@ impl Game<'_> {
         self.flash = self.flash.saturating_sub(1);
         if running && drawn {
             self.guardian_bubbles();
-            // The dragon: LivingEntity's interpolation, inside its aiStep.
-            let dragon_lerp = self
-                .dragon
-                .as_ref()
-                .and_then(|d| lerps.get_mut(&(d.id as i32)))
-                .filter(|l| l.steps > 0)
-                .map(|l| {
-                    let steps = l.steps;
-                    l.steps -= 1;
-                    (l.target, l.rotation.map(|r| r.0), steps)
-                });
-            self.tick_remote_dragon(dragon_lerp);
+            let dragon_ids: Vec<_> = self.dragon.iter().map(|dragon| dragon.id).collect();
+            for id in dragon_ids {
+                let dragon_lerp = lerps
+                    .get_mut(&(id as i32))
+                    .filter(|l| l.steps > 0)
+                    .map(|l| {
+                        let steps = l.steps;
+                        l.steps -= 1;
+                        (l.target, l.rotation.map(|r| r.0), steps)
+                    });
+                self.with_dragon(id, |game| game.tick_remote_dragon(dragon_lerp));
+            }
             // Armor stands: ClientLevel.tickNonPassenger's setOldPosAndRot,
             // then their SteppedInterpolationHandler's step, as the mobs'.
             if let Some(r) = self.remote.as_mut() {
@@ -901,7 +904,7 @@ impl Game<'_> {
                     let step = r
                         .stepped
                         .get_mut(&(a.id as i32))
-                        .and_then(|h| h.interpolate());
+                        .and_then(|h| h.interpolate(relative_tick_speed));
                     a.interpolate(step.map(|at| {
                         let p = at.position;
                         (Vec3::new(p[0], p[1], p[2]), at.yaw)

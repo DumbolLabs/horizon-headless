@@ -61,6 +61,8 @@ pub fn installed(patched: &[(&str, &[&str], bool)]) {
     if !refusals.is_empty() {
         std::process::exit(game::exit_code::ERROR);
     }
+    let targets: Vec<&str> = patched.iter().map(|(target, _, _)| *target).collect();
+    mod_api::__private::note_patched(&targets);
 }
 
 fn installation_refusals(patched: &[(&str, &[&str], bool)]) -> Vec<String> {
@@ -242,7 +244,7 @@ pub fn start<G>(
     }
     // Tank-only fluids a mod declared are in no registry export; the
     // engine's fluid tag check asks here for the ids it may name (#22352).
-    horizon_items::items::install_declared_fluids(mod_api::__private::declared_fluid_ids);
+    horizon_world::tag_layers::install_declared_fluids(mod_api::__private::declared_fluid_ids);
     install_client_hooks();
     raise_open_file_limit();
     if let Err(error) = game::run_with(options, native, packages) {
@@ -274,6 +276,7 @@ pub fn start<G>(
     }
     horizon_hooks::engine::shutdown();
     logging::flush();
+    horizon_client::spans::startup::mark("stop.exit");
     // `/restart`: the world is saved; the supervisor reads this code as "start the game again".
     if game::exit_code::restart_requested() {
         std::process::exit(game::exit_code::RESTART);
@@ -302,13 +305,13 @@ pub(crate) fn install_client_hooks() {
         item_stacked_on_other: |context, event, canceled| {
             game::api_values::stacked_on_other(context, event, canceled);
         },
-        living_heal: |context, entity, amount, cancel| {
+        living_heal: |context, entity, living, amount, cancel| {
             if !mod_api::__private::listened(mod_api::HookId::LivingHeal) {
                 return;
             }
             let reader = horizon_client_render::api_context::LoopReader(context);
             let context = reader.context();
-            mod_api::dispatch_living_heal(&context, entity, amount, cancel);
+            mod_api::dispatch_living_heal(&context, entity, living, amount, cancel);
         },
         living_heal_cause: |context, entity, cause, amount| {
             if !mod_api::__private::listened(mod_api::HookId::LivingHealCause) {
@@ -422,29 +425,29 @@ pub(crate) fn install_client_hooks() {
             let context = reader.context();
             mod_api::dispatch_living_jump_velocity(&context, entity, kind, velocity);
         },
-        living_jump_power: |context, entity, kind, power| {
+        living_jump_power: |context, entity, kind, living, power| {
             if !mod_api::__private::listened(mod_api::HookId::LivingJumpPower) {
                 return;
             }
             let reader = horizon_client_render::api_context::LoopReader(context);
             let context = reader.context();
-            mod_api::dispatch_living_jump_power(&context, entity, kind, power);
+            mod_api::dispatch_living_jump_power(&context, entity, kind, living, power);
         },
-        living_speed: |context, entity, kind, speed| {
+        living_speed: |context, entity, kind, living, speed| {
             if !mod_api::__private::listened(mod_api::HookId::LivingSpeed) {
                 return;
             }
             let reader = horizon_client_render::api_context::LoopReader(context);
             let context = reader.context();
-            mod_api::dispatch_living_speed(&context, entity, kind, speed);
+            mod_api::dispatch_living_speed(&context, entity, kind, living, speed);
         },
-        living_flying_speed: |context, entity, kind, speed| {
+        living_flying_speed: |context, entity, kind, living, speed| {
             if !mod_api::__private::listened(mod_api::HookId::LivingFlyingSpeed) {
                 return;
             }
             let reader = horizon_client_render::api_context::LoopReader(context);
             let context = reader.context();
-            mod_api::dispatch_living_flying_speed(&context, entity, kind, speed);
+            mod_api::dispatch_living_flying_speed(&context, entity, kind, living, speed);
         },
         can_swim_in_fluid_listened: || {
             mod_api::__private::listened(mod_api::HookId::CanSwimInFluid)

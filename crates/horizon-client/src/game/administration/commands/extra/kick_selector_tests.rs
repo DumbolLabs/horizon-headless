@@ -128,6 +128,14 @@ fn failure_key(line: &Text) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The text of a literal component; a team member's name sits between its team's prefix and
+/// suffix (`PlayerTeam.formatNameForTeam`).
+fn literal(component: &serde_json::Value) -> String {
+    let own = component.as_str().or_else(|| component["text"].as_str());
+    let extra = component["extra"].as_array().into_iter().flatten();
+    own.unwrap_or_default().to_owned() + &extra.map(literal).collect::<String>()
+}
+
 /// `commands.kick.success`'s name: who the issuer was told was kicked. None
 /// for any other line (a failure).
 fn kicked_name(line: &Text) -> Option<String> {
@@ -137,8 +145,7 @@ fn kicked_name(line: &Text) -> Option<String> {
     line.component()["with"]
         .as_array()
         .and_then(|a| a.first())
-        .and_then(|first| first["text"].as_str())
-        .map(str::to_owned)
+        .map(literal)
 }
 
 /// One `/kick` and what came of it.

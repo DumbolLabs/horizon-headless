@@ -255,8 +255,8 @@ impl Game<'_> {
                 e.position = Some([stand.position.x, stand.position.y, stand.position.z]);
                 Some(e)
             }
-            Target::Dragon(_) => {
-                let dragon = self.dragon.as_ref()?;
+            Target::Dragon(id) => {
+                let dragon = self.dragon.get(id)?;
                 let mut e = LootEntity::new("minecraft:ender_dragon");
                 e.position = Some([dragon.position.x, dragon.position.y, dragon.position.z]);
                 Some(e)
@@ -768,8 +768,7 @@ mod tests {
         // 5. Client refusal. The client fixture tracks no entity, but the
         // refusal precedes target resolution, so a current-epoch handle suffices.
         with_client_game(|client_game| {
-            let client_pig =
-                EntityRef::new(client_game.native_lifecycle.epoch().unwrap(), 4242);
+            let client_pig = EntityRef::new(client_game.native_lifecycle.epoch().unwrap(), 4242);
             assert_eq!(
                 client_pig.roll_death_loot(
                     client_game,

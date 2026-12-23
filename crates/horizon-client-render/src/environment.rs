@@ -27,6 +27,14 @@ pub struct Environment {
     source: ResourceSource,
     dimension: String,
     packs: PackModifiers,
+    /// The time a level's dimension type holds (`fixed_time`): every timeline reads it,
+    /// whichever clock it names.
+    held: Option<i64>,
+}
+
+/// A dimension type's `horizon.fixed_time`, if it names one.
+fn fixed_time_of(json: &Json) -> Option<i64> {
+    json["horizon"]["fixed_time"].as_i64()
 }
 
 /// The dimension types (their `attributes` and `timelines`) of the levels a mod or a data pack
@@ -847,61 +855,62 @@ fn biome_tag(
 
 /// The timeline ids a dimension type's `timelines` names: an id, a `#tag` or a list,
 /// tags resolved through `tags/timeline/` (their entries may be `{"id", "required"}`).
-fn timeline_ids(root: &ResourceSource, json: &Json, out: &mut Vec<String>, depth: u32) {
-    // An entry's id and whether it removes (`TagLoader.EntryWithSource.remove`).
-    let entry = |e: &Json| {
-        e.as_str()
-            .or_else(|| e.get("id").and_then(Json::as_str))
-            .map(|id| {
-                (
-                    id.to_owned(),
-                    e.get("remove").and_then(Json::as_bool) == Some(true),
-                )
-            })
-    };
-    let items: Vec<(String, bool)> = match json {
-        Json::Array(list) => list.iter().filter_map(entry).collect(),
-        other => entry(other).into_iter().collect(),
-    };
-    for (item, removes) in items {
-        if let Some(tag) = item.strip_prefix('#') {
-            let (namespace, path) = tag.split_once(':').unwrap_or(("minecraft", tag));
-            let file = format!("data/{namespace}/tags/timeline/{path}.json");
-            if depth < 8
-                && let Ok(tag) = root
-                    .read(&file)
-                    .map_err(|e| e.to_string())
-                    .and_then(|bytes| {
-                        serde_json::from_slice::<Json>(&bytes).map_err(|e| e.to_string())
-                    })
-            {
-                let mut members = Vec::new();
-                members.extend(horizon_world::tag_layers::TagLayers::from_file(&tag).build(
-                    |inner| {
-                        let mut child = Vec::new();
-                        timeline_ids(
-                            root,
-                            &Json::String(format!("#{inner}")),
-                            &mut child,
-                            depth + 1,
-                        );
-                        child
-                    },
-                ));
-                if removes {
-                    out.retain(|kept| !members.contains(kept));
-                } else {
-                    for id in members {
-                        if !out.contains(&id) {
-                            out.push(id);
-                        }
+fn timeline_ids(root: &ResourceSource, json: &Json, out: &mut Vec<String>) {
+    use horizon_assets::resource_source::read_resource_stack;
+    use horizon_world::tag_layers::TagLayers;
+
+    let mut bound = None;
+    let specs = json
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(json), Vec::as_slice);
+    for spec in specs {
+        let Some(id) = horizon_world::tag_layers::entry_id(spec) else {
+            continue;
+        };
+        let removes = spec.get("remove").and_then(Json::as_bool) == Some(true);
+        let mut apply = |member: &str| {
+            if removes {
+                out.retain(|kept| kept != member);
+            } else if !out.iter().any(|kept| kept == member) {
+                out.push(member.to_owned());
+            }
+        };
+        let Some(tag) = id.strip_prefix('#') else {
+            apply(id);
+            continue;
+        };
+        let tags = bound.get_or_insert_with(|| {
+            let mut raw = HashMap::<String, TagLayers>::new();
+            for path in root.list_under("data", &["tags/timeline"]) {
+                let Some((namespace, file)) =
+                    path.strip_prefix("data/").and_then(|p| p.split_once('/'))
+                else {
+                    continue;
+                };
+                let Some(name) = file
+                    .strip_prefix("tags/timeline/")
+                    .and_then(|p| p.strip_suffix(".json"))
+                else {
+                    continue;
+                };
+                for bytes in read_resource_stack(&[root], &path, u64::MAX) {
+                    match serde_json::from_slice(&bytes) {
+                        Ok(file) => raw
+                            .entry(format!("{namespace}:{name}"))
+                            .or_default()
+                            .push(&file),
+                        Err(e) => log::warn!("timeline tag {path} skipped: {e}"),
                     }
                 }
             }
-        } else if removes {
-            out.retain(|kept| kept != &item);
-        } else if !out.contains(&item) {
-            out.push(item);
+            TagLayers::resolve_all(raw, |id| {
+                let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+                root.contains(&format!("data/{namespace}/timeline/{path}.json"))
+            })
+        });
+        let tag = horizon_core::identifier::parse_or_keep(tag);
+        for member in tags.get(&tag).into_iter().flatten() {
+            apply(member);
         }
     }
 }
@@ -1071,7 +1080,7 @@ impl Environment {
                 builder.timeline_layer(timeline);
             }
         } else {
-            timeline_ids(root, &json["timelines"], &mut ids, 0);
+            timeline_ids(root, &json["timelines"], &mut ids);
         }
         for id in ids {
             let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", &id));
@@ -1103,6 +1112,7 @@ impl Environment {
         builder.biome_post_layer(post.values());
         builder.constant_layer(&dimension_post);
         Ok(Self {
+            held: fixed_time_of(extra).or_else(|| fixed_time_of(&json)),
             system: builder.build(),
             source: root.clone(),
             dimension: dimension.to_owned(),
@@ -1146,6 +1156,15 @@ impl Environment {
             })
             .collect();
         *LEVELS.write().unwrap_or_else(|e| e.into_inner()) = table;
+    }
+
+    /// The dimension types [`set_level_attributes`](Self::set_level_attributes) holds, by level.
+    pub fn level_types() -> Vec<(String, &'static Json)> {
+        let table = LEVELS.read().unwrap_or_else(|e| e.into_inner());
+        table
+            .iter()
+            .map(|(id, entry)| (id.clone(), &entry.0))
+            .collect()
     }
 
     /// `base` with the attributes a level's dimension type set over it, for a level a mod or a
@@ -1243,10 +1262,10 @@ impl Environment {
     pub fn value(&self, id: &str, at: &Sample) -> Option<Value> {
         let attribute = attribute(id)?;
         let biome = |_full_resolution: bool| at.biome;
-        let day_time = at.day_time;
+        let day_time = self.held.unwrap_or(at.day_time);
         let clock = |clock: &str| match at.clock {
-            Some(resolve) => resolve(clock),
-            None => day_time,
+            Some(resolve) if self.held.is_none() => resolve(clock),
+            _ => day_time,
         };
         let post_biome = |_full_resolution: bool| at.post_biome;
         let conditions = Conditions {
@@ -1297,12 +1316,13 @@ impl Environment {
         let attribute = attribute(id)?;
         let biome = |full_resolution: bool| biomes[usize::from(full_resolution)];
         let post_biome = |full_resolution: bool| post[usize::from(full_resolution)];
+        let clock = |name: &str| self.held.unwrap_or_else(|| clock(name));
         let conditions = Conditions {
             rain: weather.0,
             thunder: weather.1,
             blend: None,
             biome: &biome,
-            clock,
+            clock: &clock,
             post_blend: None,
             post_biome: Some(&post_biome),
         };
@@ -1467,6 +1487,66 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn layered_timeline_tags_apply_only_successful_stacks_to_the_sky() {
+        use horizon_assets::resource_source::Resource;
+        use std::collections::BTreeMap;
+        let file = |v: Json| Resource::bytes(v.to_string().into_bytes());
+        let path = "data/minecraft/tags/timeline/sky.json";
+        let dimension = "data/minecraft/dimension_type/overworld.json";
+        let moon = |value| {
+            file(
+                serde_json::json!({"clock":"minecraft:overworld","period_ticks":24000,
+            "tracks":{"minecraft:visual/moon_phase":{"keyframes":[{"ticks":0,"value":value}]}}}),
+            )
+        };
+        let base = ResourceSource::indexed(BTreeMap::from([(
+            path.into(),
+            file(serde_json::json!({"values":["#missing"]})),
+        )]));
+        let source = ResourceSource::layered_stack(
+            BTreeMap::from([
+                (
+                    dimension.into(),
+                    file(serde_json::json!({"attributes":{},"timelines":"#sky"})),
+                ),
+                (
+                    path.into(),
+                    file(serde_json::json!({"values":[],"remove":["test:other"]})),
+                ),
+                (
+                    "data/test/tags/timeline/nested.json".into(),
+                    file(serde_json::json!({"values":[
+                {"id":"test:moon","required":false}, {"id":"missing","required":false},"test:other"]})),
+                ),
+                (
+                    "data/test/tags/timeline/broken.json".into(),
+                    file(serde_json::json!({"values":["test:moon","missing"]})),
+                ),
+                ("data/test/timeline/moon.json".into(), moon("new_moon")),
+                (
+                    "data/test/timeline/other.json".into(),
+                    moon("first_quarter"),
+                ),
+            ]),
+            BTreeMap::from([(
+                path.into(),
+                vec![file(
+                    serde_json::json!({"replace":true,"values":["#test:nested"]}),
+                )],
+            )]),
+            base,
+        );
+        let environment = Environment::load(&source).unwrap();
+        assert_eq!(environment.sample(&Sample::default()).moon_phase, 4);
+        let broken = Environment::with_type(
+            &environment,
+            &serde_json::json!({"timelines":"#test:broken"}),
+        )
+        .unwrap();
+        assert_eq!(broken.sample(&Sample::default()).moon_phase, 0);
     }
 
     /// A moon timeline naming its own clock is sampled on that clock, not the
@@ -1635,7 +1715,7 @@ mod tests {
 
     fn overworld() -> Option<Environment> {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         root.join("data/minecraft/timeline/day.json")
             .exists()
             .then(|| Environment::load(&ResourceSource::directory(root)).unwrap())

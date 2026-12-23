@@ -11,6 +11,10 @@
 //! Derive [`Wire`](crate::Wire) on types that cross a target boundary. The derive encodes
 //! fields in declaration order; checked constructors can use `#[wire(via = T)]`.
 //! Hand-written implementations must keep their layout identity consistent with their encoding.
+//!
+//! A type that a published SDK has grows without refusing the mods built before: mark the new
+//! field or enum case `#[wire(since = N, absent = value)]` with the next [`REVISION`]. The game
+//! then speaks to each mod in the revision it was built with.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::sync::Arc;
@@ -107,6 +111,18 @@ protocol! {
     NO_STATIC_ID: u32 = u32::MAX;
 }
 
+/// The wire form's revision, one more with each SDK that has new `#[wire(since)]` marks. A mark
+/// takes the number after the last published SDK's:
+///
+/// 1. `11cd4438` (2026-12-06), 2. `7ec3f5b4` (2026-12-13), 3. `c666da0c` (2026-12-19),
+/// 4. the next one
+///
+/// No mod says which one it was built with: the game finds the revision whose call hashes are the
+/// mod's own (`horizon-mod-wasm`'s `calls`), so a wrong mark refuses a mod instead of misreading it.
+// hidden: transport plumbing used by the Wire derive.
+#[doc(hidden)]
+pub const REVISION: u32 = 4;
+
 /// [`INIT`]'s input.
 // hidden: transport plumbing used by generated boundary code.
 // no wire: an alias; the type it names has its codec.
@@ -175,6 +191,8 @@ pub enum WireError {
     Invalid(&'static str),
     /// Bytes left over after the value.
     Trailing,
+    /// An enum case (`Type::Case`) added after the mod it is meant for was built.
+    Newer(&'static str),
 }
 
 impl std::fmt::Display for WireError {
@@ -187,6 +205,7 @@ impl std::fmt::Display for WireError {
             Self::Depth => f.write_str("values are nested too deeply"),
             Self::Invalid(why) => f.write_str(why),
             Self::Trailing => f.write_str("data left over after the value"),
+            Self::Newer(what) => write!(f, "`{what}` is newer than the mod"),
         }
     }
 }
@@ -195,19 +214,98 @@ impl std::error::Error for WireError {}
 
 // exhaustive: wasm boundary plumbing that generated code builds field by field
 /// A buffer values are written to. Reuse one to keep the allocation.
-#[derive(Default)]
 // no wire: owns a live encoding buffer and resource context.
 pub struct Writer {
     bytes: Vec<u8>,
     error: Option<WireError>,
     limit: Option<usize>,
     depth: u16,
+    /// The [`REVISION`] its reader has.
+    revision: u32,
+    /// The last value left out of a list because its reader has no such case.
+    left_out: Option<&'static str>,
+}
+
+impl Default for Writer {
+    fn default() -> Self {
+        Self::for_revision(REVISION)
+    }
 }
 
 impl Writer {
     /// Creates an empty writer with no byte limit.
     pub fn new() -> Self {
         Self::default()
+    }
+    /// Creates an empty writer for a reader built with `revision` of the wire form.
+    // hidden: transport plumbing used by the wasm runtime.
+    #[doc(hidden)]
+    pub fn for_revision(revision: u32) -> Self {
+        Self {
+            bytes: Vec::new(),
+            error: None,
+            limit: None,
+            depth: 0,
+            revision,
+            left_out: None,
+        }
+    }
+    /// The revision its reader was built with; `clear` and `replace` keep it.
+    // hidden: transport plumbing used by generated boundary code.
+    #[doc(hidden)]
+    pub fn revision(&self) -> u32 {
+        self.revision
+    }
+    /// Whether its reader has what `revision` added.
+    // hidden: transport plumbing used by the Wire derive.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn knows(&self, revision: u32) -> bool {
+        self.revision >= revision
+    }
+    /// Case `index`'s number to its reader: less the cases before it that the reader lacks.
+    /// `added` lists the cases with the revision that added each, in order.
+    // hidden: transport plumbing used by the Wire derive.
+    #[doc(hidden)]
+    #[inline]
+    pub fn case(&self, index: u32, added: &[(u32, u32)]) -> u32 {
+        if self.knows(REVISION) {
+            return index;
+        }
+        let missing = (added.iter())
+            .filter(|(case, since)| *case < index && !self.knows(*since))
+            .count();
+        index - missing as u32
+    }
+    /// The last value it left out of a list since the last call, as [`WireError::Newer`] names it.
+    // hidden: transport plumbing used by the wasm runtime.
+    #[doc(hidden)]
+    pub fn take_left_out(&mut self) -> Option<&'static str> {
+        self.left_out.take()
+    }
+    /// A list for an older reader: a value it has no case for is left out, as its own SDK's game
+    /// would have.
+    #[cold]
+    fn put_known<T>(&mut self, items: impl ExactSizeIterator<Item = T>, put: fn(T, &mut Self)) {
+        let count = self.bytes.len();
+        self.put_len(items.len());
+        let mut kept = 0u32;
+        for item in items {
+            let start = self.bytes.len();
+            put(item, self);
+            match self.error {
+                Some(WireError::Newer(what)) => {
+                    self.error = None;
+                    self.left_out = Some(what);
+                    self.bytes.truncate(start);
+                }
+                Some(_) => return,
+                None => kept += 1,
+            }
+        }
+        if let Some(count) = self.bytes.get_mut(count..count + 4) {
+            count.copy_from_slice(&kept.to_le_bytes());
+        }
     }
     /// Empties it, keeping its allocation and resetting any per-call error and byte limit.
     pub fn clear(&mut self) {
@@ -507,6 +605,9 @@ impl Wire for &str {
 
 impl<T: Put> Put for [T] {
     fn put_to(&self, out: &mut Writer) {
+        if !out.knows(REVISION) {
+            return out.put_known(self.iter(), |item, out| out.put(item));
+        }
         out.put_len(self.len());
         for item in self {
             out.put(item);
@@ -520,12 +621,119 @@ impl<T: Put> Put for [T] {
 pub struct Reader<'a> {
     data: &'a [u8],
     depth: u16,
+    /// The [`REVISION`] its writer has.
+    revision: u32,
 }
 
 impl<'a> Reader<'a> {
     /// Reads values from a borrowed buffer without copying it.
     pub fn new(data: &'a [u8]) -> Self {
-        Self { data, depth: 0 }
+        Self::for_revision(data, REVISION)
+    }
+    /// Reads values that a side built with `revision` of the wire form wrote.
+    // hidden: transport plumbing used by generated boundary code.
+    #[doc(hidden)]
+    pub fn for_revision(data: &'a [u8], revision: u32) -> Self {
+        Self {
+            data,
+            depth: 0,
+            revision,
+        }
+    }
+    /// Whether its writer has what `revision` added.
+    // hidden: transport plumbing used by the Wire derive.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn knows(&self, revision: u32) -> bool {
+        self.revision >= revision
+    }
+    /// The case its writer's number stands for: the reverse of [`Writer::case`].
+    // hidden: transport plumbing used by the Wire derive.
+    #[doc(hidden)]
+    #[inline]
+    pub fn case(&mut self, added: &[(u32, u32)]) -> Result<u32, WireError> {
+        let mut case = self.take::<u32>()?;
+        if !self.knows(REVISION) {
+            for (index, since) in added {
+                if !self.knows(*since) && case >= *index {
+                    case = case.checked_add(1).ok_or(WireError::Tag(case))?;
+                }
+            }
+        }
+        Ok(case)
+    }
+    /// The value a call gives back for `held`, which it was sent. A mod built before `T` grew
+    /// knows only part of it: when `held` has more than that, its answer would lose the rest, so
+    /// `held` stays as it is.
+    // hidden: transport plumbing used by generated boundary code.
+    #[doc(hidden)]
+    #[inline]
+    pub fn take_back<T: Wire>(&mut self, held: &T) -> Result<T, WireError> {
+        if self.knows(REVISION) {
+            return self.take();
+        }
+        self.take_back_older(held)
+    }
+    /// [`take_back`](Self::take_back) for a `held` that is written as a `T`.
+    // hidden: transport plumbing used by generated boundary code.
+    #[doc(hidden)]
+    #[inline]
+    pub fn take_back_as<T: Wire>(&mut self, held: &impl Put) -> Result<T, WireError> {
+        if self.knows(REVISION) {
+            return self.take();
+        }
+        self.take_back_older(held)
+    }
+    /// [`take_back`](Self::take_back) for an optional value: the answer has one when `held` does.
+    // hidden: transport plumbing used by generated boundary code.
+    #[doc(hidden)]
+    pub fn take_back_opt<T: Wire>(
+        &mut self,
+        held: Option<&impl Put>,
+    ) -> Result<Option<T>, WireError> {
+        match (self.take::<bool>()?, held) {
+            (true, Some(held)) => self.take_back_as(held).map(Some),
+            (false, None) => Ok(None),
+            _ => Err(WireError::Tag(u32::MAX)),
+        }
+    }
+    /// What a mod built before `T` grew was sent of the list `held`; `None` when that was all of
+    /// it. A mod that adds to a list hands these back before its own entries.
+    // hidden: transport plumbing used by generated boundary code.
+    #[doc(hidden)]
+    #[inline]
+    pub fn known_of<T: Wire>(&self, held: &[T]) -> Result<Option<Vec<T>>, WireError> {
+        if self.knows(REVISION) || held.is_empty() || !grown::<T>(self.revision)? {
+            return Ok(None);
+        }
+        let mut sent = Writer::for_revision(self.revision);
+        sent.put(held);
+        if let Some(error) = sent.error {
+            return Err(error);
+        }
+        Reader::for_revision(sent.bytes(), self.revision)
+            .take()
+            .map(Some)
+    }
+    #[cold]
+    fn take_back_older<T: Wire>(&mut self, held: &(impl Put + ?Sized)) -> Result<T, WireError> {
+        let answer = self.take()?;
+        if !grown::<T>(self.revision)? {
+            return Ok(answer);
+        }
+        let (mut whole, mut sent) = (Writer::new(), Writer::for_revision(self.revision));
+        whole.put(held);
+        sent.put(held);
+        if let Some(error) = whole.error.or(sent.error) {
+            return Err(error);
+        }
+        // What the mod knew of `held`, written out again: the same bytes when that was all of it.
+        let mut known = Writer::new();
+        known.put(&Reader::for_revision(sent.bytes(), self.revision).take::<T>()?);
+        if known.bytes == whole.bytes {
+            return Ok(answer);
+        }
+        Reader::decode(&whole.bytes)
     }
     /// The bytes not yet read.
     pub fn rest(&self) -> &'a [u8] {
@@ -564,6 +772,7 @@ impl<'a> Reader<'a> {
         let mut inner = Self {
             data: &data[..len],
             depth: self.depth,
+            revision: self.revision,
         };
         let value = read(&mut inner);
         self.data = &data[len - inner.data.len()..];
@@ -679,6 +888,54 @@ pub const fn layout_mix(mut hash: u64, child: u64) -> u64 {
 }
 
 thread_local! {
+    /// The revision [`layout`](Wire::layout) describes.
+    static LAYOUT_REVISION: std::cell::Cell<u32> = const { std::cell::Cell::new(REVISION) };
+}
+
+/// Whether the layout being described has what `revision` added.
+// hidden: the Wire derive's and the hand-written codecs' side of `layouts_of`.
+#[doc(hidden)]
+pub fn layout_knows(revision: u32) -> bool {
+    LAYOUT_REVISION.get() >= revision
+}
+
+/// Runs `describe`, in which every [`layout`](Wire::layout) is as `revision` had it.
+// hidden: load-time compatibility identity of the mods built before.
+#[doc(hidden)]
+pub fn layouts_of<R>(revision: u32, describe: impl FnOnce() -> R) -> R {
+    struct Restore(u32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LAYOUT_REVISION.set(self.0);
+        }
+    }
+    let _restore = Restore(LAYOUT_REVISION.replace(revision));
+    describe()
+}
+
+/// Whether `T` has parts that `revision` lacks; an error for one that holds a resource too, whose
+/// bytes can't be compared.
+fn grown<T: Wire>(revision: u32) -> Result<bool, WireError> {
+    thread_local! {
+        static GROWN: std::cell::RefCell<HashMap<(&'static str, u32), Result<bool, WireError>>> =
+            std::cell::RefCell::default();
+    }
+    let name = std::any::type_name::<T>();
+    if let Some(known) = GROWN.with_borrow(|grown| grown.get(&(name, revision)).copied()) {
+        return known;
+    }
+    let (now, resource) = resource_layout::<T>();
+    let then = layouts_of(revision, || T::layout(&mut Vec::new()));
+    let grown = match now == then {
+        true => Ok(false),
+        false if resource => Err(WireError::Newer(name)),
+        false => Ok(true),
+    };
+    GROWN.with_borrow_mut(|known| known.insert((name, revision), grown));
+    grown
+}
+
+thread_local! {
     /// Set while a layout walk (`resource_layout`) reaches a resource handle's encoding.
     static RESOURCE_REACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -743,6 +1000,9 @@ pub trait Wire: Sized {
     /// Internal list codec; primitive numbers override this with a contiguous codec.
     #[doc(hidden)]
     fn put_list(items: &[Self], out: &mut Writer) {
+        if !out.knows(REVISION) {
+            return out.put_known(items.iter(), |item, out| item.put(out));
+        }
         out.put_len(items.len());
         for item in items {
             item.put(out);
@@ -751,6 +1011,9 @@ pub trait Wire: Sized {
     // hidden: internal list encoding preserves per-item resource ownership transfer
     #[doc(hidden)]
     fn put_owned_list(items: Vec<Self>, out: &mut Writer) {
+        if !out.knows(REVISION) {
+            return out.put_known(items.into_iter(), |item, out| out.put_owned(item));
+        }
         out.put_len(items.len());
         for item in items {
             out.put_owned(item);
@@ -1219,7 +1482,8 @@ impl Wire for std::time::Duration {
 // Checked encodings declare their written fields here rather than relying on the
 // Rust representation (which may contain caches or validated constructor state).
 macro_rules! layout_fields {
-    ($($field:literal => $ty:ty),* $(,)?) => {
+    // `=> since N` marks a case the wire form's revision N added.
+    ($($field:literal => $ty:ty $(=> since $since:literal)?),* $(,)?) => {
         #[cfg(test)]
         fn __field_layouts() -> Option<Vec<(&'static str, u64)>> {
             Some(vec![$(($field, <$ty as $crate::wire::Wire>::layout(&mut vec![]))),*])
@@ -1229,7 +1493,12 @@ macro_rules! layout_fields {
             if visiting.contains(&identity) { return crate::wire::layout_name("recursive"); }
             visiting.push(identity);
             let hash = Self::LAYOUT_SEED;
-            $(let hash = crate::wire::layout_mix(crate::wire::layout_mix(hash, crate::wire::layout_name($field)), <$ty as $crate::wire::Wire>::layout(visiting));)*
+            $($(const { assert!($since <= crate::wire::REVISION) };)?)*
+            $(let hash = if true $(&& crate::wire::layout_knows($since))? {
+                crate::wire::layout_mix(crate::wire::layout_mix(hash, crate::wire::layout_name($field)), <$ty as $crate::wire::Wire>::layout(visiting))
+            } else {
+                hash
+            };)*
             visiting.pop();
             hash
         }
@@ -1253,439 +1522,19 @@ fn hook_id_runtime_reference() -> u64 {
 mod fieldless_enum_goldens;
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn derive_shapes_roundtrip_with_golden_bytes() {
-        #[derive(horizon_mod_api_macros::Wire, Debug, PartialEq)]
-        struct Named {
-            x: u32,
-            text: String,
-        }
-        #[derive(horizon_mod_api_macros::Wire, Debug, PartialEq)]
-        struct Tuple(u32);
-        #[derive(horizon_mod_api_macros::Wire, Debug, PartialEq)]
-        struct Unit;
-        #[derive(horizon_mod_api_macros::Wire, Debug, PartialEq)]
-        enum Plain {
-            First = 7,
-            Second = 9,
-        }
-        #[derive(horizon_mod_api_macros::Wire, Debug, PartialEq)]
-        enum Payload {
-            Unit,
-            Tuple(u8),
-            Named { value: u32 },
-        }
-        #[derive(horizon_mod_api_macros::Wire, Debug, PartialEq)]
-        struct Generic<T> {
-            value: T,
-        }
-        #[derive(horizon_mod_api_macros::Wire, Debug, PartialEq)]
-        struct Recursive {
-            children: Vec<Recursive>,
-        }
-        fn check<T: super::Wire + std::fmt::Debug + PartialEq>(value: T, bytes: &[u8]) {
-            let mut out = super::Writer::new();
-            out.put(&value);
-            assert_eq!(out.bytes(), bytes);
-            assert_eq!(super::Reader::decode::<T>(bytes).unwrap(), value);
-            let mut owned = super::Writer::new();
-            owned.put_owned(value);
-            assert_eq!(owned.bytes(), bytes);
-        }
-        check(
-            Named {
-                x: 7,
-                text: "ab".into(),
-            },
-            &[7, 0, 0, 0, 2, 0, 0, 0, 97, 98],
-        );
-        check(Tuple(7), &[7, 0, 0, 0]);
-        check(Unit, &[]);
-        // Independent FNV-1a fixture: enum shape, Plain seed, First then Second.
-        // Explicit discriminants do not replace declaration-order wire tags.
-        assert_eq!(Plain::layout(&mut vec![]), 0xc2ea_ba70_1b5e_e4a0);
-        let mut visiting = vec![std::any::type_name::<Plain>()];
-        assert_eq!(Plain::layout(&mut visiting), 0x1923_c164_45af_9a57);
-        assert_eq!(visiting, [std::any::type_name::<Plain>()]);
-        check(Plain::First, &[0, 0, 0, 0]);
-        check(Plain::Second, &[1, 0, 0, 0]);
-        check(Payload::Tuple(5), &[1, 0, 0, 0, 5]);
-        check(Payload::Named { value: 7 }, &[2, 0, 0, 0, 7, 0, 0, 0]);
-        check(Generic { value: 5u8 }, &[5]);
-        check(Recursive { children: vec![] }, &[0, 0, 0, 0]);
-        assert_ne!(Recursive::LAYOUT_SEED, 0);
-        assert_ne!(
-            Generic::<u8>::layout(&mut vec![]),
-            Generic::<u32>::layout(&mut vec![])
-        );
-    }
-    #[test]
-    fn derived_layout_handles_mutual_recursion_and_encoding_equivalence() {
-        #[derive(mod_api::Wire)]
-        struct Text {
-            content: Content,
-            children: Vec<Text>,
-        }
-        #[derive(mod_api::Wire)]
-        enum Content {
-            Literal(String),
-            Translate {
-                arguments: Vec<Text>,
-                separator: Option<Box<Text>>,
-            },
-        }
-        let mut visiting = vec![];
-        assert_ne!(Text::layout(&mut visiting), 0);
-        assert!(visiting.is_empty());
-        assert_ne!(Content::layout(&mut visiting), 0);
-        assert!(visiting.is_empty());
-        assert_eq!(
-            Vec::<u8>::layout(&mut visiting),
-            VecDeque::<u8>::layout(&mut visiting)
-        );
-        assert_eq!(
-            Vec::<u8>::layout(&mut visiting),
-            Box::<[u8]>::layout(&mut visiting)
-        );
-        assert_eq!(
-            Vec::<u8>::layout(&mut visiting),
-            Arc::<[u8]>::layout(&mut visiting)
-        );
-        assert_ne!(
-            Vec::<u8>::layout(&mut visiting),
-            Vec::<u32>::layout(&mut visiting)
-        );
-        assert_eq!(String::layout(&mut visiting), <&str>::layout(&mut visiting));
-        assert_eq!(
-            String::layout(&mut visiting),
-            Box::<str>::layout(&mut visiting)
-        );
-        assert_eq!(
-            String::layout(&mut visiting),
-            Arc::<str>::layout(&mut visiting)
-        );
-        assert_eq!(
-            String::layout(&mut visiting),
-            std::borrow::Cow::<str>::layout(&mut visiting)
-        );
-        assert_eq!(
-            u32::layout(&mut visiting),
-            Box::<u32>::layout(&mut visiting)
-        );
-        assert_eq!(
-            u32::layout(&mut visiting),
-            Arc::<u32>::layout(&mut visiting)
-        );
-        assert_eq!(
-            BTreeMap::<u8, u32>::layout(&mut visiting),
-            HashMap::<u8, u32>::layout(&mut visiting)
-        );
-    }
+mod tests;
 
-    #[test]
-    fn recursive_layout_tracks_deep_changes_and_field_order() {
-        macro_rules! pair {
-            ($module:ident, $value:ty) => {
-                mod $module {
-                    use crate::wire::Wire;
-                    #[derive(mod_api::Wire)]
-                    struct Text {
-                        content: Content,
-                    }
-                    #[derive(mod_api::Wire)]
-                    enum Content {
-                        Child(Vec<Text>),
-                        Value($value),
-                    }
-                    pub fn hash() -> u64 {
-                        Text::layout(&mut vec![])
-                    }
-                }
-            };
-        }
-        pair!(byte, u8);
-        pair!(word, u32);
-        assert_ne!(byte::hash(), word::hash());
-        assert_eq!(byte::hash(), byte::hash());
-        macro_rules! shape {
-            ($module:ident, $($field:ident: $ty:ty),*) => {
-                mod $module {
-                    use crate::wire::Wire;
-                    #[derive(mod_api::Wire)]
-                    struct Node { $($field: $ty),* }
-                    pub fn hash() -> u64 { Node::layout(&mut vec![]) }
-                }
-            };
-        }
-        shape!(list, children: Vec<Node>);
-        shape!(optional, children: Option<Box<Node>>);
-        shape!(renamed, descendants: Vec<Node>);
-        shape!(forward, first: u8, last: u32);
-        shape!(reversed, last: u32, first: u8);
-        assert_ne!(list::hash(), optional::hash());
-        assert_ne!(list::hash(), renamed::hash());
-        assert_ne!(forward::hash(), reversed::hash());
-    }
-
-    #[test]
-    fn derive_field_hygiene_and_unknown_tags() {
-        #[derive(mod_api::Wire, Debug, PartialEq)]
-        struct Names {
-            out: u8,
-            input: u32,
-        }
-        #[derive(mod_api::Wire, Debug, PartialEq)]
-        enum Event {
-            Data { out: u8, input: u32 },
-        }
-        round(Names { out: 3, input: 7 });
-        round(Event::Data { out: 3, input: 7 });
-        assert_eq!(
-            Reader::decode::<Event>(&[9, 0, 0, 0]),
-            Err(WireError::Tag(9))
-        );
-        assert!(Reader::decode::<Names>(&[3, 7]).is_err());
-    }
-
-    #[test]
-    fn derive_via_checks_its_constructor() {
-        #[derive(horizon_mod_api_macros::Wire, Debug, PartialEq)]
-        #[wire(via = String)]
-        struct Nonempty(String);
-        impl From<&Nonempty> for String {
-            fn from(value: &Nonempty) -> Self {
-                value.0.clone()
-            }
-        }
-        impl TryFrom<String> for Nonempty {
-            type Error = ();
-            fn try_from(value: String) -> Result<Self, Self::Error> {
-                if value.is_empty() {
-                    Err(())
-                } else {
-                    Ok(Self(value))
-                }
-            }
-        }
-        #[derive(mod_api::Wire, Debug, PartialEq)]
-        struct Outer {
-            first: u8,
-            checked: Nonempty,
-            last: u32,
-        }
-        assert_eq!(
-            Reader::decode::<Outer>(&[1, 0, 0, 0, 0]),
-            Err(WireError::Invalid("Nonempty"))
-        );
-        assert_eq!(Nonempty::layout(&mut vec![]), String::layout(&mut vec![]));
-        let mut out = Writer::new();
-        out.put(&Nonempty("ab".into()));
-        assert_eq!(out.bytes(), &[2, 0, 0, 0, 97, 98]);
-        assert_eq!(
-            Reader::decode::<Nonempty>(out.bytes()).unwrap(),
-            Nonempty("ab".into())
-        );
-        assert_eq!(
-            Reader::decode::<Nonempty>(&[0, 0, 0, 0]),
-            Err(WireError::Invalid("Nonempty"))
-        );
-    }
-
-    #[test]
-    fn derived_owned_fields_forward_ownership() {
-        struct Resource;
-        impl Wire for Resource {
-            const MIN: usize = 1;
-            const LAYOUT_SEED: u64 = layout_name("test resource");
-            fn put(&self, out: &mut Writer) {
-                out.put(&1u8);
-            }
-            fn put_owned(self, out: &mut Writer) {
-                out.put(&2u8);
-            }
-            fn take(input: &mut Reader<'_>) -> Result<Self, WireError> {
-                let _: u8 = input.take()?;
-                Ok(Self)
-            }
-        }
-        #[derive(mod_api::Wire)]
-        struct Owned {
-            resource: Resource,
-        }
-        #[derive(mod_api::Wire)]
-        enum Payload {
-            Resource(Resource),
-        }
-        let mut out = Writer::new();
-        out.put(&Owned { resource: Resource });
-        assert_eq!(out.bytes(), &[1]);
-        out.clear();
-        out.put_owned(Owned { resource: Resource });
-        assert_eq!(out.bytes(), &[2]);
-        out.clear();
-        out.put_owned(Payload::Resource(Resource));
-        assert_eq!(out.bytes(), &[0, 0, 0, 0, 2]);
-    }
-
-    #[test]
-    fn handwritten_seeds_do_not_depend_on_source_paths() {
-        assert_eq!(
-            layout_seed("Identifier"),
-            layout_seed("crate::text::Identifier")
-        );
-        assert_eq!(
-            layout_seed("Identifier"),
-            layout_seed("other :: Identifier")
-        );
-        assert_ne!(layout_seed("Identifier"), layout_seed("LevelKey"));
-    }
-
-    #[test]
-    fn golden_value_bytes() {
-        fn bytes<T: super::Wire>(value: T, expected: &[u8]) {
-            let mut out = super::Writer::new();
-            out.put(&value);
-            assert_eq!(out.error(), None);
-            assert_eq!(out.bytes(), expected);
-            let mut owned = super::Writer::new();
-            owned.put_owned(value);
-            assert_eq!(owned.error(), None);
-            assert_eq!(owned.bytes(), expected);
-        }
-        bytes(
-            crate::Vec3 {
-                x: 1.0,
-                y: 2.0,
-                z: -0.5,
-            },
-            &[
-                0, 0, 0, 0, 0, 0, 240, 63, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 224, 191,
-            ],
-        );
-        bytes(crate::Direction::North, &[2, 0, 0, 0]);
-        bytes(crate::BlockStateId(7), &[7, 0, 0, 0]);
-        bytes(crate::Tag::Byte(5), &[1, 0, 0, 0, 5]);
-        bytes(Some(1u16), &[1, 1, 0]);
-        bytes(vec!["ab".to_owned()], &[1, 0, 0, 0, 2, 0, 0, 0, 97, 98]);
-        bytes(serde_json::json!(1), &[1, 0, 0, 0, 49]);
-    }
-
-    use super::*;
-
-    fn round<T: Wire + PartialEq + std::fmt::Debug>(value: T) {
-        let mut out = Writer::new();
-        out.put(&value);
-        assert_eq!(Reader::decode::<T>(out.bytes()), Ok(value));
-    }
-
-    #[test]
-    fn reduction_adjustments_survive_wire_in_order() {
-        use crate::{Reduction::*, ReductionChange::*};
-        let changes = vec![
-            (Armor, Add(2.5)),
-            (Enchantments, Scale(0.5)),
-            (MobEffects, AtLeast(3.0)),
-            (Absorption, AtMost(4.0)),
-            (Invulnerability, Add(-1.0)),
-            (InnateResistance, Scale(2.0)),
-        ];
-        round(changes);
-        assert!(Reader::decode::<crate::Reduction>(&[6]).is_err());
-        assert!(Reader::decode::<crate::ReductionChange>(&[4, 0, 0, 0, 0]).is_err());
-    }
-
-    #[test]
-    fn provider_particle_state_survives_the_wire() {
-        round(crate::ModParticle {
-            position: [1.25, -2.5, 3.75],
-            previous: [0.0, -1.0, 2.0],
-            velocity: [0.1, 0.2, -0.3],
-            age: 7,
-            lifetime: 31,
-            size: 0.5,
-            rgba: [0.25, 0.5, 0.75, 1.0],
-            frame: 3,
-            removed: true,
-            state: [8.0, -9.0, 10.0, 11.0],
-        });
-    }
-
-    #[test]
-    fn values_survive_a_round_trip() {
-        round(7u32);
-        round(-3i64);
-        round(1.5f64);
-        round(u128::MAX);
-        round(true);
-        round('x');
-        round(String::from("héllo"));
-        round(Some(vec![1u8, 2, 3]));
-        round(None::<u16>);
-        round((1u8, String::from("a"), [3u16; 4]));
-        round(BTreeMap::from([
-            (1u8, String::from("one")),
-            (2, String::from("two")),
-        ]));
-        round(std::time::Duration::new(5, 7));
-        round(vec![Some(Box::new(4i32)), None]);
-    }
-
-    #[test]
-    fn bad_input_is_an_error_not_a_panic_or_a_huge_allocation() {
-        // A list that promises four billion items in six bytes.
-        assert_eq!(
-            Reader::decode::<Vec<u64>>(&[0xff, 0xff, 0xff, 0xff, 0, 0]),
-            Err(WireError::Length)
-        );
-        assert_eq!(Reader::decode::<u32>(&[1, 2]), Err(WireError::Eof));
-        assert_eq!(Reader::decode::<bool>(&[2]), Err(WireError::Tag(2)));
-        assert_eq!(Reader::decode::<Option<u8>>(&[9]), Err(WireError::Tag(9)));
-        assert_eq!(
-            Reader::decode::<String>(&[2, 0, 0, 0, 0xff, 0xfe]),
-            Err(WireError::Utf8)
-        );
-        assert_eq!(Reader::decode::<u8>(&[1, 2]), Err(WireError::Trailing));
-        assert!(Reader::decode::<char>(&0xd800u32.to_le_bytes()).is_err());
-        assert!(
-            Reader::decode::<std::time::Duration>(
-                &[0; 8]
-                    .iter()
-                    .chain(&[0xff; 4])
-                    .copied()
-                    .collect::<Vec<u8>>()
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn nesting_past_the_limit_is_refused() {
-        let mut bytes = vec![1u8; MAX_DEPTH as usize + 1];
-        bytes.push(0);
-        let mut shallow = bytes[bytes.len() - MAX_DEPTH as usize..].to_vec();
-        shallow.push(0);
-        // `Box<Option<…>>` chains are not a real type; a depth guard is exercised directly.
-        let mut reader = Reader::new(&bytes);
-        fn dive(reader: &mut Reader<'_>, left: usize) -> Result<(), WireError> {
-            match left {
-                0 => Ok(()),
-                _ => reader.nested(|r| dive(r, left - 1)),
-            }
-        }
-        assert_eq!(dive(&mut reader, MAX_DEPTH as usize), Ok(()));
-        assert_eq!(
-            dive(&mut reader, MAX_DEPTH as usize + 1),
-            Err(WireError::Depth)
-        );
-        // The depth unwinds: a refused read leaves the reader reusable.
-        assert_eq!(dive(&mut reader, 3), Ok(()));
-    }
-}
+#[cfg(test)]
+mod revision_tests;
 
 #[cfg(test)]
 mod depth_tests;
 mod json_tree;
+// hidden: the generated host glue calls it.
+#[doc(hidden)]
+pub mod published {
+    pub use crate::published_forms::*;
+}
 mod tag_tree;
 mod text_tree;
 pub(crate) mod wire_handlers;

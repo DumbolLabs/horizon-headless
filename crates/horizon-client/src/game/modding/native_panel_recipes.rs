@@ -19,6 +19,8 @@ use mod_api::Stack as BrowserStack;
 use std::{cell::RefCell, time::Instant};
 
 const SLOT: f32 = 18.0;
+/// The most columns and rows of a recipe's grid.
+const RECIPE_SIDE: u32 = 9;
 /// The title row's height, and the gap under each recipe.
 const TITLE: f32 = 18.0;
 /// A tab's step: an 18 px slot and a gap.
@@ -38,7 +40,7 @@ const CHANCE_STEP: f32 = 26.0;
 
 /// Recipes a page may show, slots in one, stacks a slot cycles, and tabs.
 const RECIPES: usize = 256;
-const RECIPE_SLOTS: usize = 27;
+const RECIPE_SLOTS: usize = 81;
 const RESULTS: usize = 4;
 const FLUIDS: usize = 8;
 const EXTRA_WELLS: usize = mod_api::RecipeView::MAX_WELLS;
@@ -71,8 +73,8 @@ impl RecipePage {
             .into_iter()
             .take(RECIPES)
             .map(|r| BrowserRecipe {
-                width: r.width.clamp(1, 3),
-                height: r.height.clamp(1, 3),
+                width: r.width.clamp(1, RECIPE_SIDE),
+                height: r.height.clamp(1, RECIPE_SIDE),
                 slots: r.slots.into_iter().take(RECIPE_SLOTS).map(cycle).collect(),
                 results: r
                     .results
@@ -371,7 +373,8 @@ impl Pages {
                     let Some((sx, sy)) = slots.slot_pos(k) else {
                         continue;
                     };
-                    if inside(cursor, [x + sx, y + sy, SLOT, SLOT])
+                    let side = slots.slot_side(k);
+                    if inside(cursor, [x + sx, y + sy, side, side])
                         && let Some((sent, stack)) = self.slot_now(i, k).cloned()
                     {
                         return Some(RecipeHover::Slot {
@@ -437,6 +440,8 @@ struct SlotLayout {
     grid_h: usize,
     input_count: usize,
     result_count: usize,
+    /// An input cell's size (`grid_cell`).
+    cell: f32,
     arrow: (f32, f32),
     first_result: (f32, f32),
     result_step: f32,
@@ -454,8 +459,8 @@ impl SlotLayout {
         match self.layout {
             BrowserLayout::Grid => (i < self.grid_w * self.grid_h).then(|| {
                 (
-                    (i % self.grid_w) as f32 * SLOT,
-                    (i / self.grid_w) as f32 * SLOT,
+                    (i % self.grid_w) as f32 * self.cell,
+                    (i / self.grid_w) as f32 * self.cell,
                 )
             }),
             BrowserLayout::Cooking | BrowserLayout::Single => (i == 0).then_some((0.0, 0.0)),
@@ -481,6 +486,23 @@ impl SlotLayout {
             None
         }
     }
+
+    /// The size slot `k` is drawn and hit at: only a grid's inputs shrink.
+    fn slot_side(&self, k: usize) -> f32 {
+        if k < self.input_count {
+            self.cell
+        } else {
+            SLOT
+        }
+    }
+}
+
+/// A grid's cell size: 18 px, less where more than three columns don't fit in `room`.
+fn grid_cell(columns: usize, room: f32) -> f32 {
+    if columns <= 3 {
+        return SLOT;
+    }
+    (room / columns as f32).clamp(1.0, SLOT)
 }
 
 /// Placement calculator for fluid wells and generic extra wells without
@@ -530,14 +552,15 @@ impl Shown {
     }
 
     /// The inputs' block size and grid dimensions.
-    fn input_block_size(&self) -> ((f32, f32), usize, usize) {
+    fn input_block_size(&self, room: f32) -> ((f32, f32), usize, usize) {
         let inputs = self.slots.len() - self.chances.len();
         match self.layout {
             BrowserLayout::Grid => {
                 // Slots past the grid continue in rows under it.
                 let w = self.width.max(1);
                 let h = self.height.max(1).max(inputs.div_ceil(w));
-                ((w as f32 * SLOT, h as f32 * SLOT), w, h)
+                let cell = grid_cell(w, room);
+                ((w as f32 * cell, h as f32 * cell), w, h)
             }
             // The input over the flame.
             BrowserLayout::Cooking => ((SLOT, 2.0 * SLOT), 1, 1),
@@ -556,7 +579,7 @@ impl Shown {
         if !self.chances.iter().any(Option::is_some) {
             return (SLOT, 0.0);
         }
-        let first = self.input_block_size().0.0 + 32.0;
+        let first = self.input_block_size(room).0.0 + 32.0;
         if first + n.saturating_sub(1) as f32 * CHANCE_STEP + SLOT <= room {
             (CHANCE_STEP, 1.0)
         } else {
@@ -565,7 +588,12 @@ impl Shown {
     }
 
     fn slot_layout(&self, room: f32) -> SlotLayout {
-        let ((w, h), grid_w, grid_h) = self.input_block_size();
+        let ((w, h), grid_w, grid_h) = self.input_block_size(room);
+        let cell = if self.layout == BrowserLayout::Grid {
+            grid_cell(grid_w, room)
+        } else {
+            SLOT
+        };
         let input_count = self.slots.len() - self.chances.len();
         let result_count = self.chances.len();
         // A narrow panel may not fit even one result beside the inputs. In
@@ -606,6 +634,7 @@ impl Shown {
             grid_h,
             input_count,
             result_count,
+            cell,
             arrow,
             first_result,
             result_step,
@@ -849,7 +878,13 @@ impl Game<'_> {
             let atlas = &self.gui.atlas;
             for k in 0..r.slots.len() {
                 if let Some((sx, sy)) = slots.slot_pos(k) {
+                    let side = slots.slot_side(k);
+                    let start = batch.vertices.len();
                     batch.sprite(atlas, "gui/sprites/container/slot", x + sx, y + sy);
+                    if side != SLOT {
+                        let scale = side / SLOT;
+                        batch.scale_since(start, x + sx, y + sy, scale, scale);
+                    }
                 }
             }
             if cooking {
@@ -915,7 +950,14 @@ impl Game<'_> {
                 else {
                     continue;
                 };
-                self.draw_item(batch, &stack, x + sx + 1.0, y + sy + 1.0);
+                let side = slots.slot_side(k);
+                let scale = side / SLOT;
+                let (inset, icon) = (scale, 16.0 * scale);
+                let start = batch.vertices.len();
+                self.draw_item(batch, &stack, x + sx + inset, y + sy + inset);
+                if side != SLOT {
+                    batch.scale_since(start, x + sx + inset, y + sy + inset, scale, scale);
+                }
                 let chance = k.checked_sub(inputs).and_then(|j| r.chances[j].as_deref());
                 if let Some(text) = chance {
                     let atlas = &self.gui.atlas;
@@ -931,20 +973,20 @@ impl Game<'_> {
                     );
                     batch.text(atlas, text, at.0, at.1, rgba(255, 255, 85, 255), true);
                 }
-                if cursor_in_viewport && inside(cursor, [x + sx, y + sy, SLOT, SLOT]) {
+                if cursor_in_viewport && inside(cursor, [x + sx, y + sy, side, side]) {
                     batch.fill(
                         &self.gui.atlas,
-                        x + sx + 1.0,
-                        y + sy + 1.0,
-                        16.0,
-                        16.0,
+                        x + sx + inset,
+                        y + sy + inset,
+                        icon,
+                        icon,
                         rgba(255, 255, 255, 128),
                     );
                 }
                 let name = self.pack.names.display_item(&stack.item);
                 horizon_client::widgets::record_as(
                     &format!("{name} {i}:{k}"),
-                    [x + sx + 1.0, y + sy + 1.0, 16.0, 16.0],
+                    [x + sx + inset, y + sy + inset, icon, icon],
                     true,
                     horizon_client::widgets::Kind::Button,
                 );

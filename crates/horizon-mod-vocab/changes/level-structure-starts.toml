@@ -1,0 +1,3 @@
+ids = ["type:StructureStartAt", "handle:LevelRef::structure_starts"]
+why = "Reads the structure starts a loaded chunk refers to, with the chunk that owns each and its pieces as a save writes them."
+migrate = "Additive. Call `level.structure_starts(host, [chunk_x, chunk_z])` on a server host; it returns None where the chunk is not loaded or a start is not held."

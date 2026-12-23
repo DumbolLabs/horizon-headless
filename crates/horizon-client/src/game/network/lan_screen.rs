@@ -6,6 +6,7 @@
 //! Restrictions opens RestrictionsScreen.
 //! Parity reference: https://mcsrc.dev/2/26.3/net/minecraft/client/gui/screens/WorldOptionsScreen
 use super::{Game, Screen, integrated::ServerOptions, lan::LanSettings};
+use horizon_client::lan::{desired_port_value, port_error, valid_port};
 use horizon_client::{
     font::Font,
     game_rules_screen::{Exit, RulesScreen},
@@ -14,7 +15,6 @@ use horizon_client::{
     ui::{self, EditBox},
     widgets::{self, Narratable, join_for_narration},
 };
-use horizon_client::lan::{desired_port_value, port_error, valid_port};
 use horizon_protocol::packets::play::{self, Serverbound as S};
 use winit::{event::KeyEvent, keyboard::PhysicalKey};
 
@@ -204,7 +204,13 @@ impl WorldOptions {
     /// shows there too; a remote world has no such box.
     fn port_tooltip(&self, cursor: (f32, f32)) -> Option<Text> {
         if self.remote
-            || !ui::hovered(cursor, self.port.x, self.port.y, self.port.width, self.port.height)
+            || !ui::hovered(
+                cursor,
+                self.port.x,
+                self.port.y,
+                self.port.width,
+                self.port.height,
+            )
         {
             return None;
         }
@@ -898,7 +904,7 @@ impl Game<'_> {
                 self.send(S::SetGameRule(play::SetGameRule {
                     entries: changes
                         .into_iter()
-                        .map(|(name, value)| play::GameRuleEntry {
+                        .map(|(name, value)| play::SetGameRuleEntry {
                             name,
                             value: value.to_string(),
                         })
@@ -1922,7 +1928,10 @@ impl Game<'_> {
             self.level.difficulty_locked = true;
         }
         if wanted.default_mode != before.default_mode {
+            // IntegratedServer.setWorldGameType: the world's mode, and the
+            // players it forces.
             self.set_default_game_mode(wanted.default_mode);
+            self.update_game_mode_based_on_permission();
         }
         if wanted.personal_mode != before.personal_mode {
             if self.serving() {
@@ -2217,11 +2226,7 @@ mod tests {
         for bad in ["0", "80", "70000", "abc", "-1"] {
             o.port.set_value(bad);
             o.port_check = None;
-            assert_eq!(
-                tip(&o).as_deref(),
-                Some("lanServer.port.invalid"),
-                "{bad}"
-            );
+            assert_eq!(tip(&o).as_deref(), Some("lanServer.port.invalid"), "{bad}");
         }
         for good in ["1024", "25565", "65535"] {
             o.port.set_value(good);
@@ -2254,7 +2259,10 @@ mod tests {
         for bad in ["1023", "70000", "abc", "-1"] {
             assert_eq!(valid_port(bad, 0, free, || 30001), None, "{bad}");
         }
-        assert_eq!(port_error("30000", taken), Some("lanServer.port.unavailable"));
+        assert_eq!(
+            port_error("30000", taken),
+            Some("lanServer.port.unavailable")
+        );
         assert_eq!(port_error("30000", free), None);
         assert_eq!(port_error("80", free), Some("lanServer.port.invalid"));
         assert_eq!(port_error("", taken), None);

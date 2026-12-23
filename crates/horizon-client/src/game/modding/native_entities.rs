@@ -174,7 +174,7 @@ enum Apart {
     Painting(usize),
     Frame(usize),
     Other(usize),
-    Dragon,
+    Dragon(usize),
 }
 
 /// One entity a mod is told of: in the walk, or apart from it.
@@ -410,8 +410,8 @@ impl Game<'_> {
         for (i, f) in self.item_frames.iter().enumerate() {
             offer(Slot::Apart(Apart::Frame(i)), f.id, f.join);
         }
-        if let Some(d) = self.dragon.as_ref() {
-            offer(Slot::Apart(Apart::Dragon), d.id, d.join);
+        for (index, d) in self.dragon.iter().enumerate() {
+            offer(Slot::Apart(Apart::Dragon(index)), d.id, d.join);
         }
         // A toss still being asked (`item_toss`) ends the flush: it and what joined after wait.
         Some(best.filter(|&(_, id, _)| !self.native_lifecycle.held_joins.contains(&id)))
@@ -473,8 +473,8 @@ impl Game<'_> {
                 offer(Slot::Apart(Apart::Other(i)), o.id, o.join);
             }
         }
-        if let Some(d) = self.dragon.as_ref() {
-            offer(Slot::Apart(Apart::Dragon), d.id, d.join);
+        for (index, d) in self.dragon.iter().enumerate() {
+            offer(Slot::Apart(Apart::Dragon(index)), d.id, d.join);
         }
         // A toss still being asked (`item_toss`) ends the flush: it and what joined after wait.
         best.filter(|&(_, id, _)| !self.native_lifecycle.held_joins.contains(&id))
@@ -521,9 +521,12 @@ impl Game<'_> {
                 let o = &self.others[i];
                 (o.kind.clone().into(), o.position)
             }
-            Slot::Apart(Apart::Dragon) => (
+            Slot::Apart(Apart::Dragon(index)) => (
                 "minecraft:ender_dragon".into(),
-                self.dragon.as_ref().map_or(Vec3::ZERO, |d| d.position),
+                self.dragon
+                    .iter()
+                    .nth(index)
+                    .map_or(Vec3::ZERO, |d| d.position),
             ),
         }
     }
@@ -536,7 +539,11 @@ impl Game<'_> {
             Slot::Apart(Apart::Painting(i)) => drop(self.paintings.remove(i)),
             Slot::Apart(Apart::Frame(i)) => drop(self.item_frames.remove(i)),
             Slot::Apart(Apart::Other(i)) => drop(self.others.remove(i)),
-            Slot::Apart(Apart::Dragon) => self.discard_resident_dragon(),
+            Slot::Apart(Apart::Dragon(index)) => {
+                if let Some(id) = self.dragon.iter().nth(index).map(|d| d.id) {
+                    self.remove_resident_dragon(id);
+                }
+            }
         }
     }
     /// Entities that were moved, not added (a portal's arrival keeps being
@@ -563,9 +570,44 @@ impl Game<'_> {
         if let Ok(i) = self.persist.live.binary_search_by_key(&id, |l| l.0) {
             self.persist.live.remove(i);
         }
+        self.persist.leave_reasons.remove(&id);
+        self.persist.leave_items.remove(&id);
     }
-    /// Entity `id` has left the level: told once, if mods were told it joined.
-    pub(super) fn native_entity_left(&mut self, id: u32) {
+    /// Remembers that announced entity `id` leaves for `reason`, and an item
+    /// entity's stack when `stack` is given (or, without it, the stack the
+    /// level still holds for it), for its leave. Nothing is remembered for an
+    /// entity no join announced, or after its leave was told; a reason or
+    /// stack already remembered stays.
+    pub(in crate::game) fn note_leave(
+        &mut self,
+        id: u32,
+        reason: mod_api::LeaveReason,
+        stack: Option<&horizon_client::items::ItemStack>,
+    ) {
+        if self
+            .persist
+            .live
+            .binary_search_by_key(&id, |l| l.0)
+            .is_err()
+        {
+            return;
+        }
+        self.persist.leave_reasons.entry(id).or_insert(reason);
+        let stack = stack.cloned().or_else(|| {
+            self.dropped
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.stack.clone())
+        });
+        if let Some(stack) = stack.filter(|stack| !stack.is_empty()) {
+            self.persist.leave_items.entry(id).or_insert(stack);
+        }
+    }
+    /// Entity `id` has left the level for `reason`: told once, if mods were
+    /// told it joined. An item entity's stack is remembered now, while its
+    /// list may still hold it, for the leave.
+    pub(super) fn native_entity_left(&mut self, id: u32, reason: mod_api::LeaveReason) {
+        self.note_leave(id, reason, None);
         if self.remote.is_some()
             || self.hold_announcement(super::transactions::Announcement::Left(id))
         {
@@ -580,7 +622,13 @@ impl Game<'_> {
         if let Ok(i) = self.persist.live.binary_search_by_key(&id, |l| l.0) {
             let (id, kind, _) = self.persist.live.remove(i);
             let dimension = self.dim.id();
-            self.native_entity_leave_level(dimension, id, &kind);
+            let reason = self
+                .persist
+                .leave_reasons
+                .remove(&id)
+                .unwrap_or(mod_api::LeaveReason::Discarded);
+            let item = self.persist.leave_items.remove(&id);
+            self.native_entity_leave_level(dimension, id, &kind, reason, item.as_ref());
         }
     }
     /// Tells `native_entity_leave_level` for every announced entity that is
@@ -660,7 +708,13 @@ impl Game<'_> {
                 let (id, kind, _) = self.persist.live.remove(i);
                 self.entity_section_forget(id);
                 let dimension = self.dim.id();
-                self.native_entity_leave_level(dimension, id, &kind);
+                let reason = self
+                    .persist
+                    .leave_reasons
+                    .remove(&id)
+                    .unwrap_or(mod_api::LeaveReason::Discarded);
+                let item = self.persist.leave_items.remove(&id);
+                self.native_entity_leave_level(dimension, id, &kind, reason, item.as_ref());
             }
         }
         true
@@ -690,7 +744,7 @@ impl Game<'_> {
                 .item_frames
                 .locate(join)
                 .is_some_and(|i| self.item_frames[i].id == id),
-            Kind::Dragon => self.dragon.as_ref().is_some_and(|d| d.id == id),
+            Kind::Dragon => self.dragon.get(id).is_some(),
             kind => match kind {
                 Kind::Mob
                 | Kind::Item
@@ -737,14 +791,18 @@ impl Game<'_> {
         self.paintings.iter().for_each(|p| seen(p.id));
         self.item_frames.iter().for_each(|f| seen(f.id));
         self.others.iter().for_each(|o| seen(o.id));
-        if let Some(d) = self.dragon.as_ref() {
-            seen(d.id);
-        }
+        self.dragon.iter().for_each(|d| seen(d.id));
         while let Some(i) = self.persist.live.iter().position(|l| !l.2) {
             let (id, kind, _) = self.persist.live.remove(i);
             self.entity_section_forget(id);
             let dimension = self.dim.id();
-            self.native_entity_leave_level(dimension, id, &kind);
+            let reason = self
+                .persist
+                .leave_reasons
+                .remove(&id)
+                .unwrap_or(mod_api::LeaveReason::Discarded);
+            let item = self.persist.leave_items.remove(&id);
+            self.native_entity_leave_level(dimension, id, &kind, reason, item.as_ref());
         }
     }
 }
@@ -1063,7 +1121,7 @@ mod tests {
                 game.mobs.push(Mob::new(base + 3, sheep, Vec3::ZERO, 0.0));
                 assert!(!game.native_joins_flush(true, base + 3));
                 assert!(!game.mobs.iter().any(|mob| mob.id == base + 3));
-                game.native_entity_left(base + 3);
+                game.native_entity_left(base + 3, mod_api::LeaveReason::Discarded);
                 assert!(leaves.lock().unwrap().is_empty());
                 assert_eq!(
                     joins.lock().unwrap().last(),
@@ -1163,6 +1221,7 @@ mod tests {
                     fall_distance: 0.0,
                     owner: None,
                     guest: None,
+                    primer: None,
                     no_gravity: false,
                     power: 4.0,
                     used_portal: false,

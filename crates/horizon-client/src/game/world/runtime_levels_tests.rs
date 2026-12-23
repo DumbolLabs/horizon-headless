@@ -269,10 +269,7 @@ fn delete_as(
     game.runtime_level_delete(id)
 }
 
-/// Generate the chunk (0, 0) of the open level `id`, put `block` at (1, -50, 1) and leave the
-/// level again.
-fn place_block(game: &mut super::Game<'_>, id: &str, block: &str) {
-    let state = game.pack.assets.registry.default_state(block).unwrap();
+fn enter_origin(game: &mut super::Game<'_>, id: &str) {
     let dim = super::Dim::extra(id).unwrap();
     game.enter_level(dim).unwrap();
     game.streaming.forced.insert((0, 0));
@@ -283,6 +280,13 @@ fn place_block(game: &mut super::Game<'_>, id: &str, block: &str) {
         }
         game.streaming.wait(std::time::Duration::from_millis(5));
     }
+}
+
+/// Generate the chunk (0, 0) of the open level `id`, put `block` at (1, -50, 1) and leave the
+/// level again.
+fn place_block(game: &mut super::Game<'_>, id: &str, block: &str) {
+    let state = game.pack.assets.registry.default_state(block).unwrap();
+    enter_origin(game, id);
     assert!(
         game.world.chunks.contains_key(&(0, 0)),
         "the chunk generated"
@@ -293,16 +297,7 @@ fn place_block(game: &mut super::Game<'_>, id: &str, block: &str) {
 
 /// The block at (1, -50, 1) of the open level `id`, loading it as `place_block` does.
 fn block_at(game: &mut super::Game<'_>, id: &str) -> horizon_world::registry::BlockStateId {
-    let dim = super::Dim::extra(id).unwrap();
-    game.enter_level(dim).unwrap();
-    game.streaming.forced.insert((0, 0));
-    for _ in 0..2000 {
-        game.update_world();
-        if game.world.chunks.contains_key(&(0, 0)) {
-            break;
-        }
-        game.streaming.wait(std::time::Duration::from_millis(5));
-    }
+    enter_origin(game, id);
     assert!(game.world.chunks.contains_key(&(0, 0)), "the chunk loaded");
     let block = game.world.block(1, -50, 1);
     game.enter_level(super::Dim::Overworld).unwrap();
@@ -508,16 +503,7 @@ fn a_reopened_level_comes_back_from_its_folder_with_its_block() {
             .unwrap();
         tick_post(game);
         game.apply_runtime_levels();
-        let dim = super::Dim::extra("keep:a").unwrap();
-        game.enter_level(dim).unwrap();
-        game.streaming.forced.insert((0, 0));
-        for _ in 0..2000 {
-            game.update_world();
-            if game.world.chunks.contains_key(&(0, 0)) {
-                break;
-            }
-            game.streaming.wait(std::time::Duration::from_millis(5));
-        }
+        enter_origin(game, "keep:a");
         assert!(
             game.world.chunks.contains_key(&(0, 0)),
             "the chunk generated"
@@ -534,16 +520,7 @@ fn a_reopened_level_comes_back_from_its_folder_with_its_block() {
         seen.answers.lock().unwrap().clear();
         tick_post(game);
         game.apply_runtime_levels();
-        let dim = super::Dim::extra("keep:a").unwrap();
-        game.enter_level(dim).unwrap();
-        game.streaming.forced.insert((0, 0));
-        for _ in 0..2000 {
-            game.update_world();
-            if game.world.chunks.contains_key(&(0, 0)) {
-                break;
-            }
-            game.streaming.wait(std::time::Duration::from_millis(5));
-        }
+        enter_origin(game, "keep:a");
         assert_eq!(game.world.block(1, -50, 1), stone);
         game.enter_level(super::Dim::Overworld).unwrap();
         unload_as(game, "keep", "keep:a").unwrap();
@@ -1374,6 +1351,145 @@ fn reopening_one_id_with_any_seed_reuses_the_metadata_its_first_open_leaked() {
     });
 }
 
+/// A mod's unload of a world level is refused without permission, without a runtime level of its own to hold the
+/// place, while a player is in the level, or for an id that is not a world level, and a second queued request for
+/// the same level is busy.
+#[test]
+#[ignore = "daily"]
+fn a_world_level_unload_is_refused_until_the_mod_can_hold_the_place_and_nobody_is_inside() {
+    use mod_api::LevelUnloadError;
+    with_opener("uwl", "uwl:hold", flat(), |game, _| {
+        assert_eq!(
+            game.check_world_unload(Some("uwl"), "minecraft:overworld", false),
+            Err(LevelUnloadError::NotPermitted)
+        );
+        assert_eq!(
+            game.check_world_unload(None, "minecraft:overworld", true),
+            Err(LevelUnloadError::NotPermitted)
+        );
+        // No runtime level of the mod is open yet, and unknown ids are not world levels.
+        assert_eq!(
+            game.check_world_unload(Some("uwl"), "minecraft:overworld", true),
+            Err(LevelUnloadError::NoHoldingLevel)
+        );
+        assert_eq!(
+            game.check_world_unload(Some("uwl"), "minecraft:nowhere", true),
+            Err(LevelUnloadError::NotWorldLevel)
+        );
+        tick_post(game);
+        game.apply_runtime_levels();
+        assert_eq!(
+            game.check_world_unload(Some("uwl"), "uwl:hold", true),
+            Err(LevelUnloadError::NotWorldLevel),
+            "a runtime level is closed with unload"
+        );
+        // A player in the Overworld.
+        game.player = Some(
+            horizon_client::motion::PlayerMotion::new(
+                game.motion,
+                horizon_core::geometry::Vec3::new(0.5, 80.0, 0.5),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            game.check_world_unload(Some("uwl"), "minecraft:overworld", true),
+            Err(LevelUnloadError::PlayersInside)
+        );
+        game.player = None;
+        assert_eq!(
+            game.check_world_unload(Some("uwl"), "minecraft:overworld", true),
+            Ok(())
+        );
+        assert_eq!(
+            game.check_world_unload(Some("uwl"), "minecraft:overworld", true),
+            Err(LevelUnloadError::Busy)
+        );
+        assert_eq!(
+            game.check_world_unload(Some("uwl"), "minecraft:the_nether", true),
+            Ok(()),
+            "another world level can be queued"
+        );
+    });
+}
+
+/// A world level unload saves and closes the level, fires `level_unload`, keeps its files and lets it open again;
+/// unloading the level in use moves to the mod's runtime level first, and an unloaded level is already unloaded.
+#[test]
+#[ignore = "daily"]
+fn a_world_level_unload_saves_closes_and_reopens_the_vanilla_level() {
+    with_opener("uwl2", "uwl2:hold", flat(), |game, seen| {
+        // The world opened in the Overworld: only a level whose open was heard is closed to the mods.
+        game.native_world_opened(super::Dim::Overworld);
+        tick_post(game);
+        game.apply_runtime_levels();
+        let hold = super::Dim::extra("uwl2:hold").unwrap();
+        let overworld = super::Dim::Overworld;
+        let folder = game.world_root.join("dimensions/minecraft/overworld");
+        let file = folder.join("region/r.0.0.mca");
+        write_file(&file);
+        // The mod's level holds the active place; the Overworld is parked.
+        game.enter_level(hold).unwrap();
+        assert!(game.levels.parked.contains_key(&overworld));
+        let unloads_before = seen.unloads.lock().unwrap().len();
+        game.levels.request_save(overworld);
+        assert!(game.levels.save_pending(overworld));
+        assert_eq!(
+            game.check_world_unload(Some("uwl2"), "minecraft:overworld", true),
+            Ok(())
+        );
+        assert!(
+            game.levels.parked.contains_key(&overworld),
+            "still open until the queue is applied"
+        );
+        game.apply_runtime_levels();
+        assert!(
+            !game.levels.save_pending(overworld),
+            "saving and closing satisfies the queued save"
+        );
+        assert!(!game.levels.parked.contains_key(&overworld));
+        assert_eq!(game.dim, hold);
+        {
+            let unloads = seen.unloads.lock().unwrap();
+            assert_eq!(unloads.len(), unloads_before + 1);
+            assert_eq!(unloads.last().unwrap(), "minecraft:overworld");
+        }
+        assert!(file.is_file(), "the files are kept, not deleted");
+        // The Overworld opens again from its files and fires level_load.
+        let loads_before = seen.loads.lock().unwrap().len();
+        game.enter_level(overworld).unwrap();
+        assert_eq!(game.dim, overworld);
+        assert!(game.levels.parked.contains_key(&hold));
+        {
+            let loads = seen.loads.lock().unwrap();
+            assert_eq!(loads.len(), loads_before + 1);
+            assert_eq!(loads.last().unwrap(), "minecraft:overworld");
+        }
+        // Unloading the level in use moves to the mod's runtime level before closing it.
+        assert_eq!(
+            game.check_world_unload(Some("uwl2"), "minecraft:overworld", true),
+            Ok(())
+        );
+        game.apply_runtime_levels();
+        assert_eq!(game.dim, hold);
+        assert!(!game.levels.parked.contains_key(&overworld));
+        // A level that is not loaded is already unloaded: the request changes nothing.
+        let unloads_before = seen.unloads.lock().unwrap().len();
+        game.levels.request_save(overworld);
+        assert!(game.levels.save_pending(overworld));
+        assert_eq!(
+            game.check_world_unload(Some("uwl2"), "minecraft:overworld", true),
+            Ok(())
+        );
+        game.apply_runtime_levels();
+        assert!(
+            !game.levels.save_pending(overworld),
+            "a redundant unload does not leave a request that would reopen the level"
+        );
+        assert_eq!(game.dim, hold);
+        assert_eq!(seen.unloads.lock().unwrap().len(), unloads_before);
+    });
+}
+
 /// A mod's reset of the vanilla levels is refused when it has no permission, no level to hold the place of the one in
 /// use, or a player in one of the three levels, and queued once.
 #[test]
@@ -1481,4 +1597,93 @@ fn a_reset_regenerates_the_vanilla_levels_from_the_new_seed_and_keeps_the_world_
         }
         assert!(game.level.world_spawn.is_some());
     });
+}
+
+/// A reset refused because a vanilla level's save is still in use leaves the old seed in force, on disk too, and is
+/// refused again for as long as that save is open: the level it had dropped is not there to say so any more.
+#[test]
+#[ignore = "daily"]
+fn a_native_reset_refused_for_a_save_in_use_is_refused_until_it_closes() {
+    with_opener("rst5", "rst5:hold", flat(), |game, seen| {
+        tick_post(game);
+        game.apply_runtime_levels();
+        let hold = super::Dim::extra("rst5:hold").unwrap();
+        game.level.seed = 7;
+        game.player = None;
+        game.enter_level(super::Dim::Nether).unwrap();
+        let reader = Arc::clone(&game.save);
+        game.enter_level(hold).unwrap();
+        write_file(&game.world_root.join(horizon_client::save::NATIVE_LEVEL));
+        let region = game
+            .world_root
+            .join("dimensions/minecraft/the_nether/region/r.0.0.mca");
+        write_file(&region);
+        let seed_on_disk = |game: &super::Game<'_>| {
+            horizon_client::save::read_saved_dat(
+                &game.world_root.join("data/minecraft/world_gen_settings.dat"),
+            )
+            .and_then(|t| t.get("data")?.get("seed").cloned())
+        };
+        for attempt in ["first", "second"] {
+            assert_eq!(game.check_level_reset(Some("rst5"), 99, true), Ok(()));
+            game.apply_runtime_levels();
+            assert!(region.exists(), "{attempt}: the terrain stays");
+            assert_eq!(game.level.seed, 7, "{attempt}");
+            assert_eq!(seed_on_disk(game), Some(horizon_core::nbt::Tag::Long(7)), "{attempt}");
+        }
+        assert!(seen.resets.lock().unwrap().is_empty());
+        drop(reader);
+        assert_eq!(game.check_level_reset(Some("rst5"), 99, true), Ok(()));
+        game.apply_runtime_levels();
+        assert!(!region.exists(), "the terrain is removed");
+        assert_eq!(seed_on_disk(game), Some(horizon_core::nbt::Tag::Long(99)));
+        assert_eq!(seen.resets.lock().unwrap().len(), 1);
+    });
+}
+
+/// A native world is reset only once nothing holds a vanilla level's save: the far ring that read it for its
+/// players and the generator the server published to its window let go of theirs.
+#[test]
+#[ignore = "daily"]
+fn a_native_reset_is_not_held_up_by_the_far_ring_or_the_published_generator() {
+    for (name, id, far_ring) in [("rst3", "rst3:hold", true), ("rst4", "rst4:hold", false)] {
+        with_opener(name, id, flat(), |game, seen| {
+            tick_post(game);
+            game.apply_runtime_levels();
+            let hold = super::Dim::extra(id).unwrap();
+            // Kept for as long as the server runs, as the window's handle is.
+            let window = (!far_ring).then(|| super::integrated::serve_in_place(game));
+            // This window draws no far terrain: it has answered every eviction already.
+            if let Some(window) = &window {
+                window.ack_lod_eviction(u64::MAX);
+            }
+            let _packets =
+                far_ring.then(|| crate::game::lan::world_spawn_sync_tests::host_for(game));
+            // Nobody is left in a vanilla level.
+            game.player = None;
+            if let Some(host) = game.lan.as_mut() {
+                host.hub.guests = Default::default();
+            }
+            // Opened from the save, so its generator reads it.
+            game.enter_level(super::Dim::Nether).unwrap();
+            if far_ring {
+                let (registry, biomes) = (game.pack.assets.registry, game.res.biomes().clone());
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.far = Some(horizon_client::lan::far::Far::new(24, registry, biomes));
+                hub.far_level(&game.save);
+            } else {
+                game.publish_terrain_for_test();
+            }
+            game.enter_level(hold).unwrap();
+            write_file(&game.world_root.join(horizon_client::save::NATIVE_LEVEL));
+            let region = game
+                .world_root
+                .join("dimensions/minecraft/the_nether/region/r.0.0.mca");
+            write_file(&region);
+            assert_eq!(game.check_level_reset(Some(name), 99, true), Ok(()));
+            game.apply_runtime_levels();
+            assert!(!region.exists(), "{name}: the terrain is removed");
+            assert_eq!(seen.resets.lock().unwrap().len(), 1, "{name}");
+        });
+    }
 }

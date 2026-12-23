@@ -7,6 +7,7 @@ use horizon_client::{
     hud::HudBatch,
     lang,
     options_ui::{Event, Page},
+    screen_narrator::InputType,
     window::{FrameContext, InactivityFpsLimit, framerate_limit},
 };
 use serde_json::{Value, json};
@@ -373,6 +374,8 @@ impl Game<'_> {
             .renderer
             .as_ref()
             .map_or(Default::default(), |r| r.output());
+        self.ui.options.nav_focus = self.pad_focus_rect();
+        self.ui.options.mouse_input = self.narration.input_type() == InputType::Mouse;
         self.ui
             .options
             .draw_background(&self.settings, output, batch, &self.gui.atlas);
@@ -730,17 +733,6 @@ impl Game<'_> {
                     self.confirm_trusted_link(ACCESSIBILITY_HELP_LINK, Screen::Options)
                 }
                 Event::Narrator => self.narrator_status_changed(),
-                Event::OpenStudioReplay(path) => {
-                    let path = path.to_string_lossy().to_string();
-                    if let Err(e) = self.open_studio_replay(&path) {
-                        log::warn!("Horizon Studio: could not open {path}: {e}");
-                    }
-                }
-                Event::OpenStudioFolder => {
-                    let dir = std::path::PathBuf::from("recordings");
-                    let _ = std::fs::create_dir_all(&dir);
-                    super::packs::open_folder(&dir);
-                }
             }
         }
         Ok(())

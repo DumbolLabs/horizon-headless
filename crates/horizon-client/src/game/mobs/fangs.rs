@@ -203,8 +203,10 @@ impl Game<'_> {
             if !ticking(f.pos[0].floor() as i32, f.pos[2].floor() as i32) {
                 return true;
             }
-            // Entity.baseTick: a burning fang's loaded Fire counts down.
+            // Entity.baseTick: the loaded PortalCooldown and a burning fang's
+            // loaded Fire count down.
             if let Some(raw) = self.persist.raw.get_mut(&f.id) {
+                horizon_client::entity_nbt::count_down_portal_cooldown(raw);
                 horizon_client::entity_nbt::count_down_fire(raw);
             }
             // `EvokerFangs.tick` -> `Entity.baseTick` -> `updateFluidInteraction`:
@@ -373,10 +375,12 @@ impl Game<'_> {
         }
     }
     /// `EvokerFangsRenderer`: the jaws snapping up and closing.
+    /// The mods' render hooks are asked about each with `entities` (a frame's draw, not a count).
     pub(super) fn fangs_geometry(
         &self,
         camera: glam::DVec3,
         alpha: f64,
+        entities: bool,
     ) -> impl FnMut(&Fangs, &mut Vec<horizon_client_render::render_geometry::Vertex>) + '_ {
         let sprite = self
             .gui
@@ -401,6 +405,22 @@ impl Game<'_> {
                 1.0 - (i as f32 - partial) / 20.0
             };
             if bite == 0.0 {
+                return;
+            }
+            if entities
+                && !self.mod_entity_pre(camera, out, || {
+                    let at = glam::DVec3::from_array(f.pos);
+                    super::native_thing_draw::Thing::new(
+                        f.id,
+                        "minecraft:evoker_fangs",
+                        partial,
+                        at,
+                        at,
+                    )
+                    .turned(None, [f.yaw, 0.0])
+                    .in_run()
+                })
+            {
                 return;
             }
             poses.reset(model);
@@ -441,7 +461,7 @@ impl Game<'_> {
     }
 }
 /// `EntityTypeTags.ILLAGER` members, the types of `ILLAGER_FRIENDS`.
-fn is_illager(s: Species) -> bool {
+pub(super) fn is_illager(s: Species) -> bool {
     matches!(
         s,
         Species::Evoker | Species::Illusioner | Species::Pillager | Species::Vindicator
@@ -449,13 +469,13 @@ fn is_illager(s: Species) -> bool {
 }
 /// One side of an ally check: whether it is an illager and its team.
 #[derive(Clone, Copy)]
-struct Party<'a> {
-    illager: bool,
-    team: Option<&'a horizon_client::scoreboard::Team>,
+pub(super) struct Party<'a> {
+    pub(super) illager: bool,
+    pub(super) team: Option<&'a horizon_client::scoreboard::Team>,
 }
 /// `AbstractIllager.considersEntityAsAlly(other)`: the base rule (the teams
 /// are allied), or an illager friend while both have no team.
-fn illager_considers(me: Party, other: Party) -> bool {
+pub(super) fn illager_considers(me: Party, other: Party) -> bool {
     horizon_client::scoreboard::teams_allied(me.team, other.team)
         || other.illager && me.team.is_none() && other.team.is_none()
 }

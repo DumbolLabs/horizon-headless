@@ -69,10 +69,7 @@ pub(super) fn agent(url: &str) -> ureq::Agent {
             .redirects(if crate::proxy::loopback(url) { 0 } else { 5 })
             .timeout_connect(std::time::Duration::from_secs(15))
             .timeout_read(std::time::Duration::from_secs(60));
-        match proxy {
-            Some(proxy) => builder.proxy(proxy).build(),
-            None => builder.build(),
-        }
+        horizon_port_pack::net::configure_builder(builder, proxy).build()
     })
 }
 
@@ -224,6 +221,17 @@ fn part_file(folder: &Path, name: &str) -> std::io::Result<tempfile::NamedTempFi
     builder.tempfile_in(folder)
 }
 
+/// Whether `why`, a [`fetch`]'s error, says no server answered for the file (or one had a problem
+/// of its own), so another try can go differently: a missing or refused file is an answer.
+pub(super) fn unanswered(why: &str) -> bool {
+    let status = (why.rsplit_once(" answered "))
+        .and_then(|(_, code)| code.trim_end_matches('.').parse::<u16>().ok());
+    ["No connection:", "Download interrupted:", "Got "]
+        .iter()
+        .any(|start| why.starts_with(start))
+        || status.is_some_and(|code| matches!(code, 408 | 429 | 500..))
+}
+
 /// Downloads `file` into `folder`, checked as [`save`] does.
 pub fn fetch(file: &FileRef, folder: &Path, progress: &dyn Fn(f32)) -> Result<PathBuf, String> {
     fetch_from(file, folder, &|_| false, progress)
@@ -289,5 +297,20 @@ mod tests {
         };
         let error = fetch_from(&file, Path::new("unused"), &|_| true, &|_| {}).unwrap_err();
         assert!(error.contains("HTTPS"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_or_wrong_file_is_an_answer_and_an_outage_is_not() {
+        let url = "https://cdn.example/mod.hmod";
+        for (why, open) in [
+            (format!("{url} answered 503."), true),
+            (format!("{url} answered 429."), true),
+            (format!("{url} answered 404."), false),
+            (format!("{url} answered 451."), false),
+            ("No connection: timed out".into(), true),
+            ("The SHA-256 checksum doesn't match".into(), false),
+        ] {
+            assert_eq!(unanswered(&why), open, "{why}");
+        }
     }
 }

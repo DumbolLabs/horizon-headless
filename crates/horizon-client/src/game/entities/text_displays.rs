@@ -56,6 +56,26 @@ pub(super) struct RemoteTextDisplay {
     pub(super) vehicle: Option<u32>,
     /// `Entity.DATA_CUSTOM_NAME` synced by the server.
     pub(super) custom_name: Option<horizon_client::text::Text>,
+    /// When the level took it in, among the displays: `ClientLevel.entitiesForRendering`
+    /// keeps entities in the order they were added (`EntityLookup`'s linked map), and that is
+    /// the order they draw in.
+    spawned: u64,
+}
+
+/// The order displays were added in (`RemoteTextDisplay::spawned`).
+static SPAWNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `displays` that pass `keep` in the order the level took them in, as vanilla draws its
+/// entities. A server's GUI made of displays draws a translucent card over the panel spawned
+/// before it; in the map's own order, which changes as displays come and go, the card could
+/// draw first and hide the panel behind it from the depth test.
+fn in_spawn_order(
+    displays: &mut std::collections::HashMap<i32, RemoteTextDisplay>,
+    keep: impl Fn(&RemoteTextDisplay) -> bool,
+) -> Vec<(&i32, &mut RemoteTextDisplay)> {
+    let mut order: Vec<_> = displays.iter_mut().filter(|(_, d)| keep(d)).collect();
+    order.sort_unstable_by_key(|(_, d)| d.spawned);
+    order
 }
 
 /// `Display.RENDER_STATE_IDS` and `TextDisplay.TEXT_RENDER_STATE_IDS`: the
@@ -92,6 +112,7 @@ impl RemoteTextDisplay {
             lines: None,
             vehicle: None,
             custom_name: None,
+            spawned: SPAWNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
     /// `Camera.alignWithEntity`'s view of a display, a server cutscene's
@@ -247,12 +268,9 @@ impl Game<'_> {
     }
     /// The active camera's yaw and pitch as `DisplayRenderer` reads them
     /// (`Camera.yRot` / `Camera.xRot`), covering a spectated entity's view,
-    /// third-person front mirroring, a bed's view, a mod's camera pose, and
-    /// Studio freecam rather than the local player's own look.
+    /// third-person front mirroring, a bed's view and a mod's camera pose
+    /// rather than the local player's own look.
     fn display_camera_angles(&self) -> [f32; 2] {
-        if self.studio.flying() {
-            return [self.studio.freecam.yaw, self.studio.freecam.pitch];
-        }
         let (yaw, pitch) = self
             .posed_rotation
             .unwrap_or((self.view.y_rot, self.view.x_rot));
@@ -329,7 +347,7 @@ impl Game<'_> {
                 "minecraft:item_display"
             };
             self.mark_entity(out.len(), kind);
-            for (id, display) in displays.iter_mut().filter(|(_, d)| d.shows == shows) {
+            for (id, display) in in_spawn_order(&mut displays, |d| d.shows == shows) {
                 display.last_progress = display.progress(partial as f32);
                 let d = display.shown.blend(&display.from, display.last_progress);
                 let position = display.previous.lerp(display.position, partial);
@@ -348,6 +366,28 @@ impl Game<'_> {
                     continue;
                 }
                 let light = Self::display_light(&self.world, &d, position);
+                // The outline color comes from the latest metadata, outside the interpolated pose.
+                let outline = || {
+                    seen.camera
+                        .then(|| self.display_outline(*id as u32, kind, display.data.glow_color))
+                        .flatten()
+                };
+                if !self.mod_entity_pre(camera, out, || {
+                    super::native_thing_draw::Thing::new(
+                        *id as u32,
+                        kind,
+                        partial as f32,
+                        display.previous,
+                        display.position,
+                    )
+                    .turned(Some(display.old_rotation), display.rotation)
+                    .aged(display.age as f32)
+                    .lit(light)
+                    .seen(seen.camera)
+                    .outlined(outline())
+                }) {
+                    continue;
+                }
                 let start = out.len();
                 if let Some(state) = display.block {
                     // BlockModelResolver.update: model seed 42.
@@ -395,14 +435,12 @@ impl Game<'_> {
                     self.submit_item_world(&state, pose, light, out);
                     self.lit_item(item_start..out.len(), self.posed_vertices());
                 }
-                // The outline color comes from the latest metadata, outside the interpolated pose.
-                if seen.camera
-                    && start != out.len()
-                    && let Some(rgb) =
-                        self.display_outline(*id as u32, kind, display.data.glow_color)
+                if start != out.len()
+                    && let Some(rgb) = outline()
                 {
                     self.mark_outline(&out[start..], rgb);
                 }
+                self.mod_entity_post(camera, out);
             }
         }
         self.mark_entity(out.len(), "");
@@ -422,7 +460,7 @@ impl Game<'_> {
         let scale = self.view_scale();
         let background = self.settings.text_background(0.25);
         let mut displays = std::mem::take(&mut self.text_displays);
-        for display in displays.values_mut().filter(|d| d.shows == Shows::Text) {
+        for (id, display) in in_spawn_order(&mut displays, |d| d.shows == Shows::Text) {
             display.last_progress = display.progress(partial as f32);
             let d = display.shown.blend(&display.from, display.last_progress);
             let position = display.previous.lerp(display.position, partial);
@@ -455,19 +493,41 @@ impl Game<'_> {
             if !matrix.is_finite() {
                 continue;
             }
-            if text_display::no_culling(display.data.width, display.data.height) {
+            if cached.batch.vertices.is_empty() {
+                continue;
+            }
+            // Vanilla never frustum-tests a display without a culling box. Testing the glyphs'
+            // transformed bounds is Horizon's shortcut, true only while they draw where they
+            // are: a pack's `core/text` may move them anywhere (GameUI puts its menus at
+            // y = -200000 and its vertex shader pins them to the screen).
+            if text_display::no_culling(display.data.width, display.data.height)
+                && !self.gui.atlas.text_shaders.has_world()
+            {
                 let (lo, hi) = cached.transformed_bounds(matrix);
-                if cached.batch.vertices.is_empty()
-                    || self
-                        .view_frustum
-                        .as_ref()
-                        .is_some_and(|v| !v.intersects(lo, hi))
+                if self
+                    .view_frustum
+                    .as_ref()
+                    .is_some_and(|v| !v.intersects(lo, hi))
                 {
                     continue;
                 }
             }
             let batch = &cached.batch;
             let light = Self::display_light(&self.world, &d, position);
+            if !self.mod_entity_pre(camera, normal, || {
+                super::native_thing_draw::Thing::new(
+                    *id as u32,
+                    "minecraft:text_display",
+                    partial as f32,
+                    display.previous,
+                    display.position,
+                )
+                .turned(Some(display.old_rotation), display.rotation)
+                .aged(display.age as f32)
+                .lit(light)
+            }) {
+                continue;
+            }
             // Font.DisplayMode: SEE_THROUGH over everything, else POLYGON_OFFSET.
             let through = d.flags & 2 != 0;
             let (out, layer) = if through {
@@ -484,6 +544,7 @@ impl Game<'_> {
                 }
             }
             self.text_display_vertices += batch.vertices.len() / 6 * 4;
+            self.mod_entity_post(camera, normal);
         }
         self.text_displays = displays;
     }
@@ -514,6 +575,38 @@ pub(super) fn has_special_model(block: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Displays draw in the order the level took them in, whatever order the map keeps.
+    #[test]
+    fn displays_draw_in_the_order_they_were_added() {
+        use super::{RemoteTextDisplay, Shows, in_spawn_order};
+        let ids = [56664, 56665, 56644, 56645, 56674, 7, 90000, 3];
+        let mut displays = std::collections::HashMap::new();
+        for id in ids {
+            let shows = if id % 2 == 0 {
+                Shows::Text
+            } else {
+                Shows::Item
+            };
+            displays.insert(id, RemoteTextDisplay::new(shows, [0.0; 3], 0.0));
+        }
+        let all: Vec<i32> = in_spawn_order(&mut displays, |_| true)
+            .into_iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(all, ids);
+        let text: Vec<i32> = in_spawn_order(&mut displays, |d| d.shows == Shows::Text)
+            .into_iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(text, [56664, 56644, 56674, 90000]);
+        // An entity added again under its id is the newest.
+        displays.insert(56644, RemoteTextDisplay::new(Shows::Text, [0.0; 3], 0.0));
+        let last = in_spawn_order(&mut displays, |_| true)
+            .last()
+            .map(|(id, _)| **id);
+        assert_eq!(last, Some(56644));
+    }
+
     use super::*;
     #[test]
     fn culled_display_keeps_quads_across_frame_rollover() {
@@ -715,10 +808,8 @@ mod tests {
             let spawn = SpawnInfo {
                 dimension_type: 0,
                 dimension: "minecraft:overworld".into(),
-                seed: 0,
                 game_type: 3,
                 previous_game_type: None,
-                debug: false,
                 flat: true,
                 last_death: None,
                 portal_cooldown: 0,
@@ -760,6 +851,7 @@ mod tests {
                 path: PositionPath::Linear([0.0, 64.0, 0.0]),
                 yaw: 90.0,
                 pitch: -15.0,
+                head_yaw: 90.0,
                 on_ground: false,
             }))
             .unwrap();
@@ -847,16 +939,6 @@ mod tests {
             assert!(
                 (posed.z + 4.0).abs() < 0.25 && posed.x.abs() < 0.5,
                 "display should sit 4 blocks along -Z for posed yaw 180, got {posed:?}"
-            );
-
-            // Studio freecam takes precedence over player and posed angles.
-            game.studio.freecam.active = true;
-            game.studio.freecam.yaw = -90.0;
-            game.studio.freecam.pitch = 0.0;
-            let freecam = centroid(game);
-            assert!(
-                (freecam.x - 4.0).abs() < 0.25 && freecam.z.abs() < 0.5,
-                "display should sit 4 blocks along +X for freecam yaw -90, got {freecam:?}"
             );
         });
     }

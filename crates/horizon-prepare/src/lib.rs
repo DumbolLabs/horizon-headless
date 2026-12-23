@@ -60,7 +60,7 @@ pub const SCHEMA: i64 = 7;
 /// the preparer and fails when the output is not the one output-versions.txt gives this number
 /// (`python3 tools/prepare_output.py check`). The launcher reads this line from the version
 /// folder's sources: keep it on one line, as it is.
-pub const OUTPUT_VERSION: u32 = 5;
+pub const OUTPUT_VERSION: u32 = 6;
 
 /// Digest of this crate's sources (build.rs): the launcher prepares a version in-process when
 /// that version ships these same sources, and runs the version's own binary otherwise.
@@ -85,9 +85,9 @@ pub fn sources_sha256(crate_dir: &Path) -> Option<String> {
         files.push((format!("src/{name}"), data));
     }
     let mut hash = sha2::Sha256::new();
-    for (name, data) in files {
+    for (name, mut data) in files {
         // Line endings as checked out: a Windows checkout's CRLF is the same source.
-        let data: Vec<u8> = data.into_iter().filter(|b| *b != b'\r').collect();
+        data.retain(|b| *b != b'\r');
         hash.update(format!("{name}\0{}\0", data.len()));
         hash.update(&data);
     }
@@ -520,7 +520,6 @@ impl Run<'_> {
 
     /// `java -Xmx<heap> -cp <classes>:<classpath> dev.horizonlab.parity.<main> <args>`, or the
     /// same task on exporter JVM `worker`.
-    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         side: usize,
@@ -564,7 +563,6 @@ impl Run<'_> {
 
     /// Runs each exporter from the verified shared bundle, with output in
     /// the log at `log`: the shape of every exporter step.
-    #[allow(clippy::too_many_arguments)]
     fn export(
         &self,
         side: usize,
@@ -580,7 +578,6 @@ impl Run<'_> {
     }
 
     /// `export`, on exporter JVM `worker`.
-    #[allow(clippy::too_many_arguments)]
     fn export_on(
         &self,
         side: usize,
@@ -1212,17 +1209,6 @@ fn steps(
             (run.log)(&format!("Ran the data generator{}", took(started)));
         }
 
-        // The registry and command reports, which the game reads next to these
-        // files when it serves players (a dedicated server, a LAN world): kept
-        // here too, so this folder works when it is copied or mounted alone.
-        let reports = run.local.join("datagen").join("out").join("reports");
-        for name in ["registries.json", "commands.json"] {
-            let (from, to) = (reports.join(name), root.join(name));
-            if from.is_file() && (!to.exists() || !run.same("server_sha256")) {
-                copy(&from, &to)?;
-            }
-        }
-
         // The creative inventory (creative-inventory.json): every tab built by vanilla's
         // CreativeModeTabs over the vanilla data pack's registries, with the search
         // tab's tooltip lines and tags.
@@ -1429,11 +1415,20 @@ fn extract_member(client: &mut Jar, name: &str, target: &Path) -> Result<(), Str
 }
 
 fn datagen_reports_missing(root: &Path) -> bool {
-    ["items.json", "registries.json", "commands.json"]
-        .iter()
-        .any(|name| !root.join(name).is_file())
+    [
+        "items.json",
+        "registries.json",
+        "commands.json",
+        "biome-parameters/overworld.json",
+        "biome-parameters/nether.json",
+    ]
+    .iter()
+    .any(|name| !reusable_export(&root.join(name)))
 }
 
+/// The registry and command reports are kept beside the other files, where the game reads them when
+/// it serves players (a dedicated server, a LAN world), so this folder works when it is copied or
+/// mounted alone.
 fn install_datagen_reports(root: &Path, reports: &Path) -> Result<(), String> {
     for name in ["registries.json", "commands.json"] {
         copy(&reports.join(name), &root.join(name))?;
@@ -1806,11 +1801,13 @@ mod tests {
             "{\"components\":{\"minecraft:max_stack_size\":64}}",
         )
         .unwrap();
-        write_text(
-            &reports.join("biome_parameters/minecraft/overworld.json"),
-            "{}",
-        )
-        .unwrap();
+        for table in ["overworld.json", "nether.json"] {
+            write_text(
+                &reports.join("biome_parameters/minecraft").join(table),
+                "{}",
+            )
+            .unwrap();
+        }
         install_datagen_reports(&root, &reports).unwrap();
         assert!(!datagen_reports_missing(&root));
         for name in ["registries.json", "commands.json"] {
@@ -1824,10 +1821,23 @@ mod tests {
             .get("minecraft:stone")
             .is_some());
         assert!(root.join("biome-parameters/overworld.json").is_file());
-        for name in ["registries.json", "commands.json", "items.json"] {
+        // An extra file that can't be read is no reason to run the generator again.
+        write(&root.join("biome-parameters/backup.json"), b"").unwrap();
+        for name in [
+            "registries.json",
+            "commands.json",
+            "items.json",
+            "biome-parameters/overworld.json",
+            "biome-parameters/nether.json",
+        ] {
             fs::remove_file(root.join(name)).unwrap();
             assert!(datagen_reports_missing(&root), "{name}");
             install_datagen_reports(&root, &reports).unwrap();
+            // A power cut can leave a file at its full length, all zero bytes.
+            write(&root.join(name), &[0; 64]).unwrap();
+            assert!(datagen_reports_missing(&root), "{name}");
+            install_datagen_reports(&root, &reports).unwrap();
+            assert!(!datagen_reports_missing(&root), "{name}");
         }
         fs::remove_dir_all(dir).unwrap();
     }

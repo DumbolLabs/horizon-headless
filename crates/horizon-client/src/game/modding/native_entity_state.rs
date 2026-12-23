@@ -619,6 +619,22 @@ impl Game<'_> {
             })
     }
 
+    /// Sets whether a declared general entity is pickable by the player crosshair (`Entity.isPickable`).
+    pub(super) fn entity_set_pickable(&mut self, entity: EntityRef, pickable: bool) -> bool {
+        let Some(Target::General(id)) = self.native_entity_target(entity) else {
+            return false;
+        };
+        self.resident_entities
+            .general
+            .rows
+            .iter_mut()
+            .find(|row| row.id == id)
+            .is_some_and(|row| {
+                row.pickable_override = Some(pickable);
+                true
+            })
+    }
+
     /// Sets the entity's no-gravity flag (`Entity.setNoGravity`).
     pub(super) fn entity_set_no_gravity(&mut self, entity: EntityRef, no_gravity: bool) -> bool {
         let Some(target) = self.native_entity_target(entity) else {
@@ -857,7 +873,6 @@ impl Game<'_> {
         }
     }
 }
-
 
 fn world_push_reaction_to_api(
     reaction: horizon_world::level::data::PushReaction,
@@ -1232,18 +1247,7 @@ mod tests {
             let stand = game.entity(43).unwrap();
             assert_eq!(stand.fire_ticks(game), Some(23));
 
-            game.spawn_item(
-                ItemStack {
-                    stack_id: horizon_core::provenance::StackId::NONE,
-                    item: "minecraft:stone".into(),
-                    count: 1,
-                    damage: 0,
-                    extra: None,
-                },
-                [0.0; 3],
-                [0.0; 3],
-                0,
-            );
+            game.spawn_item(ItemStack::new("minecraft:stone", 1), [0.0; 3], [0.0; 3], 0);
             game.dropped[0].fire_ticks = 19;
             let item = game.entity(game.dropped[0].id).unwrap();
             assert_eq!(item.fire_ticks(game), Some(19));
@@ -1352,18 +1356,7 @@ mod tests {
             let mob = game.entity(42).unwrap();
             assert_eq!(mob.tick_count(game), Some(2401));
 
-            game.spawn_item(
-                ItemStack {
-                    stack_id: horizon_core::provenance::StackId::NONE,
-                    item: "minecraft:stone".into(),
-                    count: 1,
-                    damage: 0,
-                    extra: None,
-                },
-                [0.0; 3],
-                [0.0; 3],
-                0,
-            );
+            game.spawn_item(ItemStack::new("minecraft:stone", 1), [0.0; 3], [0.0; 3], 0);
             game.dropped[0].ticks = 77;
             game.dropped[0].age = 5000;
             let item = game.entity(game.dropped[0].id).unwrap();
@@ -1390,6 +1383,7 @@ mod tests {
                 air: 300,
                 no_gravity: true,
                 following: None,
+                first_tick: false,
                 size_answer: None,
             });
             let orb = game.entity(43).unwrap();
@@ -1455,18 +1449,7 @@ mod tests {
             assert_eq!(mob.portal_cooldown(game), Some(299));
 
             // The other kinds the level carries through portals.
-            game.spawn_item(
-                ItemStack {
-                    stack_id: horizon_core::provenance::StackId::NONE,
-                    item: "minecraft:stone".into(),
-                    count: 1,
-                    damage: 0,
-                    extra: None,
-                },
-                [0.0; 3],
-                [0.0; 3],
-                0,
-            );
+            game.spawn_item(ItemStack::new("minecraft:stone", 1), [0.0; 3], [0.0; 3], 0);
             let item = game.dropped[0].id;
             game.orbs.push(ExperienceOrb {
                 attachment_lifetime: Default::default(),
@@ -1489,6 +1472,7 @@ mod tests {
                 health: 5,
                 air: 300,
                 following: None,
+                first_tick: false,
                 size_answer: None,
             });
             game.boats
@@ -1563,7 +1547,7 @@ mod tests {
                 drop_item: false,
                 fall_distance: 0.0,
                 stuck: Vec3::ZERO,
-                damage: horizon_client::falling_block::Damage::falling("minecraft:sand"),
+                damage: horizon_client::falling_block::Damage::falling(false, false),
                 saved: None,
                 size_answer: None,
             });
@@ -1744,7 +1728,7 @@ mod tests {
                 drop_item: false,
                 fall_distance: 0.0,
                 stuck: Vec3::ZERO,
-                damage: horizon_client::falling_block::Damage::falling("minecraft:sand"),
+                damage: horizon_client::falling_block::Damage::falling(false, false),
                 saved: None,
                 size_answer: None,
             });
@@ -1801,18 +1785,7 @@ mod tests {
         use horizon_client::items::ItemStack;
 
         with_game(|game| {
-            game.spawn_item(
-                ItemStack {
-                    stack_id: horizon_core::provenance::StackId::NONE,
-                    item: "minecraft:stone".into(),
-                    count: 1,
-                    damage: 0,
-                    extra: None,
-                },
-                [0.0; 3],
-                [0.0; 3],
-                0,
-            );
+            game.spawn_item(ItemStack::new("minecraft:stone", 1), [0.0; 3], [0.0; 3], 0);
             let item = game.entity(game.dropped[0].id).unwrap();
             assert!(item.set_portal_cooldown(game, 40));
             assert_eq!(item.portal_cooldown(game), Some(40));
@@ -1882,6 +1855,24 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn guest_no_gravity_write_updates_server_state() {
+        use super::super::native_guest_turn_tests::with_guests;
+
+        with_guests(|game| {
+            let guest = game.entity(12).unwrap();
+            game.as_guest(12, |game| {
+                assert_eq!(guest.no_gravity(game), Some(false));
+                assert!(guest.set_no_gravity(game, true));
+                assert_eq!(guest.no_gravity(game), Some(true));
+            })
+            .unwrap();
+            let stored = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+            assert!(stored.motion.as_ref().unwrap().no_gravity);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn dropped_item_no_gravity_reads_writes_and_stops_falling() {
         use horizon_client::items::ItemStack;
         use mod_api::WorldEpoch;
@@ -1889,13 +1880,7 @@ mod tests {
         with_player(|game, _player| {
             let start_y = 10.0;
             game.spawn_item(
-                ItemStack {
-                    stack_id: horizon_core::provenance::StackId::NONE,
-                    item: "minecraft:stone".into(),
-                    count: 1,
-                    damage: 0,
-                    extra: None,
-                },
+                ItemStack::new("minecraft:stone", 1),
                 [0.5, start_y, 0.5],
                 [0.0; 3],
                 40,
@@ -2426,15 +2411,18 @@ mod tests {
                 );
                 assert_eq!(cloud.is_hanging(game), Some(false));
 
-                assert!(game.spawn_entity_from_nbt(
-                    horizon_client::entity_nbt::ominous_item_spawner_to_nbt(
-                        &horizon_client::items::ItemStack::new("minecraft:air", 1),
-                        Vec3::new(7.0, 64.0, 1.0),
-                        0,
-                        [7, 6, 5, 4],
-                        None,
+                assert!(
+                    game.spawn_entity_from_nbt(
+                        horizon_client::entity_nbt::ominous_item_spawner_to_nbt(
+                            &horizon_client::items::ItemStack::new("minecraft:air", 1),
+                            Vec3::new(7.0, 64.0, 1.0),
+                            0,
+                            [7, 6, 5, 4],
+                            None,
+                        )
                     )
-                ).is_some());
+                    .is_some()
+                );
                 let spawner = game.entity(game.ominous_spawners[0].id).unwrap();
                 assert_eq!(
                     spawner.piston_push_reaction(game),
@@ -2526,12 +2514,13 @@ mod detonate_tests {
     fn entity_detonate_explodes_primed_tnt_and_refuses_a_zombie() {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
+            let id = game.take_entity_id();
             game.tnts.push(super::super::tnt::PrimedTnt {
                 ticks: 0,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),
-                id: 0,
+                id,
                 position: Vec3::ZERO,
                 previous: Vec3::ZERO,
                 velocity: Vec3::ZERO,
@@ -2543,6 +2532,7 @@ mod detonate_tests {
                 fall_distance: 0.0,
                 owner: None,
                 guest: None,
+                primer: None,
                 no_gravity: false,
                 power: 4.0,
                 used_portal: false,
@@ -2579,12 +2569,13 @@ mod fuse_tests {
     fn entity_set_fuse_writes_primed_tnt_and_refuses_a_negative_count() {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
+            let id = game.take_entity_id();
             game.tnts.push(super::super::tnt::PrimedTnt {
                 ticks: 0,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),
-                id: 0,
+                id,
                 position: Vec3::ZERO,
                 previous: Vec3::ZERO,
                 velocity: Vec3::ZERO,
@@ -2596,6 +2587,7 @@ mod fuse_tests {
                 fall_distance: 0.0,
                 owner: None,
                 guest: None,
+                primer: None,
                 no_gravity: false,
                 power: 4.0,
                 used_portal: false,

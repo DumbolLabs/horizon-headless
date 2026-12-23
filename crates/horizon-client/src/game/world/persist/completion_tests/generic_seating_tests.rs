@@ -6,6 +6,8 @@ use horizon_core::geometry::Vec3;
 #[ignore = "daily"]
 fn generic_vehicle_mob_seats_follow_movement_and_detach() {
     with_game(|g| {
+        // Peaceful keeps the hostile riders out of a summoned tree.
+        g.ui.difficulty = 2;
         for (case, kind, height, extra) in [
             (0, "item", 0.25, r#",Item:{id:"minecraft:stone",count:1}"#),
             (1, "item_display", 0.0, ""),
@@ -76,6 +78,8 @@ fn generic_vehicle_mob_seats_follow_movement_and_detach() {
 #[ignore = "daily"]
 fn generic_root_moves_specialized_vehicle_before_its_mob() {
     with_game(|g| {
+        // Peaceful keeps the hostile riders out of a summoned tree.
+        g.ui.difficulty = 2;
         assert!(g.run_command(r#"summon minecraft:item 4.5 200 4.5 {UUID:[I;161,26,3,1100],NoGravity:1b,Item:{id:"minecraft:stone",count:1},Passengers:[{id:"minecraft:minecart",UUID:[I;161,26,3,1101],NoGravity:1b,Passengers:[{id:"minecraft:skeleton",UUID:[I;161,26,3,1102],NoAI:1b,NoGravity:1b}]}]}"#));
         let root = id(g, 1100).unwrap();
         let cart = id(g, 1101).unwrap();

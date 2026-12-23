@@ -1,12 +1,12 @@
 //! NETWORK callbacks have no World borrow. Their replies and main work publish on success.
 use super::{
     Body, Endpoint, Incoming, MainQueue, Prepared, Side,
+    connection::Waiting,
     main_queue::{FailedMain, PreparedMain},
 };
 use mod_api::{
-    HandlerThread, IPayloadContext, PayloadAccepted, PayloadBytes, PayloadContextError,
-    PayloadDirection, PayloadId, PayloadProtocol, PayloadSendError, PayloadWork, PayloadWorkStatus,
-    PlayerRef, Text,
+    IPayloadContext, PayloadAccepted, PayloadBytes, PayloadContextError, PayloadDirection,
+    PayloadId, PayloadProtocol, PayloadSendError, PayloadWork, PayloadWorkStatus, PlayerRef, Text,
 };
 use std::sync::Arc;
 
@@ -52,7 +52,16 @@ pub(super) fn dispatch_pending_at(endpoint: &Endpoint, main: &MainQueue, now: st
     if !connection.payloads_pending() {
         return;
     }
-    while let Some(incoming) = connection.next_payload() {
+    while let Some(next) = connection.next_waiting() {
+        let incoming = match next {
+            Waiting::Payload(incoming) => incoming,
+            Waiting::Packet(packet) => {
+                if packet.publish().is_err() {
+                    break; // The server closed.
+                }
+                continue;
+            }
+        };
         if let Some(incoming) = execute(incoming, endpoint, main, now) {
             connection.defer_payload(incoming);
             break;
@@ -79,12 +88,23 @@ fn execute(
         }
         return None;
     }
-    if matches!(incoming.body, Body::Work(_)) || incoming.receiver.thread == HandlerThread::Main {
+    if incoming.runs_on_main() {
         let epoch = incoming.epoch.clone();
+        // The client's ordered main stream keeps later inputs behind this handler.
+        // Only there can the connection's receiving turn leave the event and release
+        // the reader when publication finishes; server play and configuration keep
+        // the turn until the handler completes to protect the shared state behind
+        // their queues.
+        let turn = if main.releases_main_turn() {
+            incoming.turn.take()
+        } else {
+            None
+        };
         let prepared = match main.prepare(incoming) {
             Ok(prepared) => prepared,
             Err(error) => {
                 endpoint.disconnect(failure(&format!("payload main refused: {error:?}")));
+                drop(turn);
                 return None;
             }
         };
@@ -92,6 +112,8 @@ fn execute(
         let mut prepared = Some(prepared);
         let result = epoch.with_active(|| prepared.take().unwrap().publish());
         drop(prepared);
+        // Published (or refused and invalidated): release the connection turn now.
+        drop(turn);
         if let Some(Err(error)) = result {
             let reason = error.reason();
             drop(error);

@@ -3,6 +3,77 @@
 //! `LoaderMsg`), the world's rest loader and a pending world entry, the ordinary launch
 //! (`run_loading`) and the smoke run's report (`write_report`).
 use super::*;
+use std::path::Path;
+
+/// Region games have no inventory screen. Keep the server catalog available to
+/// mod queries without parsing and retaining a copy in every idle region.
+pub(super) struct GameCreative(std::sync::LazyLock<Creative, Box<dyn FnOnce() -> Creative + Send>>);
+
+impl From<Creative> for GameCreative {
+    fn from(value: Creative) -> Self {
+        Self(std::sync::LazyLock::new(Box::new(move || value)))
+    }
+}
+
+impl std::ops::Deref for GameCreative {
+    type Target = Creative;
+
+    fn deref(&self) -> &Creative {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for GameCreative {
+    fn deref_mut(&mut self) -> &mut Creative {
+        std::sync::LazyLock::force_mut(&mut self.0)
+    }
+}
+
+pub(super) enum CatalogLoad {
+    Client,
+    /// One more player of this process, over these packs: the stacks are one copy for the players
+    /// that share them.
+    Player(horizon_assets::resource_source::ResourceSource),
+    Server,
+    DeferredServer,
+}
+
+impl CatalogLoad {
+    fn load(self, root: &Path) -> std::result::Result<GameCreative, String> {
+        fn server(root: &Path) -> Creative {
+            Creative::load(root).unwrap_or_else(|error| {
+                log::warn!("Horizon: creative catalog unavailable: {error}");
+                Creative::unavailable()
+            })
+        }
+
+        fn client(root: &Path) -> std::result::Result<Creative, String> {
+            let mut creative = Creative::load(root).map_err(|error| error.to_string())?;
+            creative.set_pack_modifiers(
+                horizon_client::pack_hooks::formats().creative_tab_modifiers(root),
+            );
+            Ok(creative)
+        }
+
+        match self {
+            Self::Client => Ok(client(root)?.into()),
+            Self::Player(source) => {
+                type Key = (PathBuf, horizon_assets::resource_source::ResourceSource);
+                static CATALOGS: horizon_client_core::shared::SharedTables<Key, Creative> =
+                    horizon_client_core::shared::SharedTables::new();
+                let catalog = CATALOGS.get(&(root.to_owned(), source), || client(root))?;
+                Ok(Creative::sharing(catalog).into())
+            }
+            Self::Server => Ok(server(root).into()),
+            Self::DeferredServer => {
+                let root = root.to_owned();
+                Ok(GameCreative(std::sync::LazyLock::new(Box::new(
+                    move || server(&root),
+                ))))
+            }
+        }
+    }
+}
 
 /// CPU-only startup data, owned by one loader generation. No file reads or
 /// model baking are needed when the event loop installs this bundle.
@@ -23,7 +94,7 @@ pub(super) struct GameCpuResources {
     pub(super) bee_stinger_model: Option<horizon_client::mobs::Part>,
     pub(super) trident_model: Option<horizon_client::mobs::Part>,
     pub(super) entity_models: EntityModels,
-    pub(super) creative_screen: Creative,
+    pub(super) creative_screen: GameCreative,
 }
 
 /// Baked layers of entities that may first show up deep into a session. They come from the
@@ -73,36 +144,8 @@ impl GameCpuResources {
     pub(super) fn load_for_player(
         resources: &horizon_assets::resource_source::ResourceRoot,
     ) -> Result<Self> {
-        type Key = (
-            std::path::PathBuf,
-            horizon_assets::resource_source::ResourceSource,
-        );
-        static CATALOGS: horizon_client_core::shared::SharedTables<Key, Creative> =
-            horizon_client_core::shared::SharedTables::new();
-        let root = resources.prepared();
-        let key = (root.to_owned(), resources.source().clone());
-        let catalog = CATALOGS.get(&key, || Self::load_creative(root, false))?;
-        Self::load_parts(resources, None, move || Ok(Creative::sharing(catalog)))
-    }
-
-    /// The creative catalog of `root`, with its packs' tab modifiers.
-    fn load_creative(
-        root: &std::path::Path,
-        server: bool,
-    ) -> std::result::Result<Creative, String> {
-        let mut creative = match Creative::load(root) {
-            Ok(creative) => creative,
-            Err(error) if server => {
-                log::warn!("Horizon: creative catalog unavailable: {error}");
-                Creative::unavailable()
-            }
-            Err(error) => return Err(error.to_string()),
-        };
-        if !server {
-            let modifiers = horizon_client::polytone_creative_tabs::TabModifier::read_all(root);
-            creative.set_pack_modifiers(modifiers);
-        }
-        Ok(creative)
+        let source = resources.source().clone();
+        Self::load_for_game(resources, None, CatalogLoad::Player(source))
     }
 
     pub(super) fn load_for_side(
@@ -110,16 +153,21 @@ impl GameCpuResources {
         document: Option<&horizon_client::mobs::EntityModelDocument>,
         server: bool,
     ) -> Result<Self> {
-        let root = resources.prepared();
-        Self::load_parts(resources, document, move || {
-            Self::load_creative(root, server)
-        })
+        Self::load_for_game(
+            resources,
+            document,
+            if server {
+                CatalogLoad::Server
+            } else {
+                CatalogLoad::Client
+            },
+        )
     }
 
-    fn load_parts(
+    pub(super) fn load_for_game(
         resources: &horizon_assets::resource_source::ResourceRoot,
         document: Option<&horizon_client::mobs::EntityModelDocument>,
-        load_creative: impl FnOnce() -> std::result::Result<Creative, String> + Send,
+        catalog: CatalogLoad,
     ) -> Result<Self> {
         let root = resources.prepared();
         let owned_document;
@@ -161,7 +209,8 @@ impl GameCpuResources {
             let cart_models = named_scope(scope, "game_cpu.carts", move || {
                 minecarts::CartModels::load(document)
             });
-            let creative_screen = named_scope(scope, "game_cpu.creative", load_creative);
+            let creative_screen =
+                named_scope(scope, "game_cpu.creative", move || catalog.load(root));
             (
                 painting_variants
                     .join()
@@ -238,7 +287,11 @@ pub(super) struct Loaded {
 /// What the background loader publishes: the menu bundle as soon as it is
 /// ready, then the core bundle with a handle to the rest worker.
 pub(super) enum LoaderMsg {
-    Ui(UiResources, PathBuf, horizon_assets::resource_source::ResourceSource),
+    Ui(
+        UiResources,
+        PathBuf,
+        horizon_assets::resource_source::ResourceSource,
+    ),
     Done(std::result::Result<Loaded, String>),
 }
 

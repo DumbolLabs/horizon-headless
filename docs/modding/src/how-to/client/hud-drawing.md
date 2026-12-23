@@ -163,6 +163,31 @@ vanilla's corner arguments: `top` stays on the `y0` edge and `bottom` on the `y1
 - **Cost.** One quad on the GUI batch, as `fill`; nothing is drawn or kept when a mod doesn't call it.
 - **Wire layout.** `GuiDraw` gained the `FillGradient` variant: rebuild wasm mods against the new SDK.
 
+## Frosted panels
+
+`DrawContext::blur_region(rect, corner_radius, strength)` blurs what the frame drew before the call inside a
+rounded rectangle, the world included, and leaves the rest of the screen sharp. It works in HUD overlays and in
+screens. Draw the panel's tint and text after it:
+
+```rust
+let card = [8.0, 8.0, 120.0, 48.0];
+event.batch.blur_region(card, 6.0, Some(8.0));
+event.batch.fill(card, 0x4000_0000);
+```
+
+- **Strength.** The blur's reach in framebuffer pixels, up to 64, as `menuBackgroundBlurriness` counts it.
+  `None` takes the player's setting, so nothing blurs with their menu blur off; a number is used as given.
+  The call returns `true` when the request is accepted; rendering can still be skipped if resources are unavailable.
+- **Limit.** A frame blurs four regions at most, over all mods and including ones off the screen. Further calls
+  draw nothing and return `false`, with one log line per mod. Draw a more opaque tint when the call returns `false`.
+- **Order.** Each call blurs what is under it at that point, so a later panel frosts an earlier one where they
+  overlap. A tint drawn with square corners over rounded ones shows past them: keep the radius small, or draw
+  the tint in the same shape.
+- **Pose and clip.** As `fill`: it follows the current translation and the hook call's clip (`push_clip`).
+  It is not an op of a `gui_paint` buffer.
+- **Cost.** A copy and six passes over the rectangle and three strengths around it, per panel, each frame.
+  Layered HDR also composites and copies the full frame for each panel. Frame generation stays off while a request is queued, as under the menu blur.
+
 ## Player faces
 
 In a `gui_paint` buffer, `GuiDraw::PlayerFace { uuid, x, y, size, hat, flip, color }` draws a player's skin face
@@ -205,7 +230,8 @@ In a `gui_paint` buffer the same call is `GuiDraw::Triangles(Vec<[GuiVertex; 3]>
 Implement `ModHooks::loading_overlay_style` to change the branded startup,
 resource-pack reload, or settings preview. `LoadingOverlayStyleEvent` carries the
 phase, normalized progress, and the mutable style for that frame. The hook is
-not called for the unbranded bootstrap or world-joining screens.
+not called for the unbranded bootstrap or world-joining screens; use
+`level_loading_style` for world-joining screens.
 
 ```rust,ignore
 fn loading_overlay_style(&self, event: &mut LoadingOverlayStyleEvent<'_>) {
@@ -232,6 +258,63 @@ show the same overlay with synthetic progress. It returns `false` when a preview
 cannot start, for example when a real reload is underway. Its lifetime is
 bounded; Escape or the controller's Back action dismisses it and returns to the
 underlying settings screen. A preview does not reload resources or save settings.
+
+## World loading screen (native client)
+
+Implement `ModHooks::level_loading_style` to change the vanilla loading screen
+shown while a world opens, a dimension transition runs, or a respawn loads.
+`LevelLoadingStyleEvent` carries the `reason`, the normalized `progress` when one
+is shown, and the mutable `LevelLoadingStyle` for that frame. The default is
+`LevelLoadingStyle::new()`: the reason's stock background (panorama, portal
+overlay or dark end fill), a black progress-bar track and a green fill. Colors
+are straight-alpha ARGB; `background = Some(color)` covers the stock background
+before the map, text and bar paint. A custom screen from
+`dimension_transition_screen_draw` draws itself and does not call this hook; the
+saving-world progress screen is not styled here either. Client only, not Wasm.
+
+Read `host.dark_mojang_studios_background()` for `Options.darkMojangStudiosBackground`
+at render time:
+
+```rust,ignore
+fn level_loading_style(
+    &self,
+    host: &dyn ClientHost,
+    event: &mut LevelLoadingStyleEvent<'_>,
+) {
+    if host.dark_mojang_studios_background() {
+        event.style.background = Some(0xFF10_1420);
+        event.style.bar_background = 0xFF1A_2234;
+        event.style.bar_fill = 0xFF85_D7FF;
+    }
+}
+```
+
+## Showing something only with a HUD layer
+
+To draw a badge on the hotbar that goes away whenever the hotbar does, register a `HudElement` with
+the hotbar as its `parent`:
+
+```rust,ignore
+fn register_hud_elements(
+    &self,
+    _: &RegistrationContext,
+    event: &mut RegisterHudElementsEvent<'_>,
+) {
+    event.elements.push(HudElement::new(
+        "mymod:badge",
+        GuiLayerPlacement::Below("minecraft:hotbar".into()),
+        "minecraft:hotbar",
+    ));
+}
+```
+
+Draw it in `gui_layer_draw`, like a layer from `register_gui_layers`. It shows exactly when its
+parent draws something: not when another mod cancels the parent, and not when the parent has nothing
+to draw, such as `minecraft:vehicle_health` off a mount. The parent may be a vanilla layer, a
+`GuiLayer` or another element, and the element may be placed below or above it.
+
+The `gui_layer` hooks fire for the element every frame, even if it turns out not to show, because
+the parent may draw after it. What they drew is then taken back.
 
 ## Drawing over the crosshair
 
@@ -317,3 +400,15 @@ fn gui_layer_draw(&self, host: &dyn ClientHost, event: &mut GuiLayerDrawEvent<'_
   frame late.
 - **Cost.** The HUD keeps one box per layer, measured as it draws; the call is a lookup. Native
   and wasm mods make the same call.
+
+## Showing a title
+
+`set_title`, `set_subtitle`, `set_title_times` and `clear_titles` on the client
+host mirror `Hud.setTitle`, `setSubtitle`, `setTimes` and `clearTitles`, next to
+`show_action_bar`. A mod title shares the one slot with the server: a server
+title packet replaces a mod's title and vice versa, and nothing is sent to the
+server. The subtitle shows only under a title, and setting it does not restart
+the timer. Fade times default to 10, 70 and 20 ticks; a negative value in
+`set_title_times` keeps the current time for that part, and
+`set_title_times(10, 70, 20)` restores the defaults. Read what is showing with
+`client_titles()`.

@@ -98,6 +98,7 @@ impl Game<'_> {
         // replacement, so this copy wins over any join listener's values.
         self.transfer_conversion_identity(old.id, id);
         self.copy_conversion_attachments(old.id, id, "minecraft:zombie_villager");
+        self.portals.entities.remove(&old.id);
         for rider in self.mobs.iter_mut() {
             if rider.extra.mount == Some(old.id) {
                 rider.extra.mount = Some(id);
@@ -184,6 +185,7 @@ impl Game<'_> {
         // pre-join copy loses to them.
         self.transfer_conversion_identity(old.id, vid);
         self.copy_conversion_attachments(old.id, vid, "minecraft:villager");
+        self.portals.entities.remove(&old.id);
         for rider in self.mobs.iter_mut() {
             if rider.extra.mount == Some(old.id) {
                 rider.extra.mount = Some(vid);
@@ -384,15 +386,39 @@ pub(super) fn convert_to_villager(
 ) -> Vec<ItemStack> {
     carry_over(from, to, false);
     let mut drops_out = Vec::new();
-    // `EquipmentSlot.VALUES` order: main hand, off hand, feet, legs, chest, head.
-    for (slot, name) in drops::SLOTS.iter().take(6).enumerate() {
-        let Some(stack) = finalize::item_stack(from, slot) else {
+    // `dropPreservedEquipment` over `EquipmentSlot.VALUES` order: main hand,
+    // off hand, feet, legs, chest, head, body, saddle — nothing stays worn.
+    for (slot, name) in drops::SLOTS.iter().enumerate() {
+        // `finalize::item_stack` has no body stack (the body item and its
+        // components live in the extra), so read that slot's stack directly;
+        // a saddle's kept stack likewise, falling back to the synthesized one.
+        let stack = if slot == horizon_items::equipment::BODY {
+            from.extra.body_stack().cloned()
+        } else if slot == horizon_items::equipment::SADDLE {
+            from.extra
+                .slot_stack(slot)
+                .cloned()
+                .or_else(|| finalize::item_stack(from, slot))
+        } else {
+            finalize::item_stack(from, slot)
+        };
+        let Some(stack) = stack else {
             continue;
         };
         drops::clear_slot(to, name);
         if enchantments.prevents_armor_change(&stack) {
-            // `getIndex() + 300`: hands 0..1, then feet, legs, chest, head 0..3.
-            let index = if slot < 2 { slot } else { slot - 2 };
+            // `villager.getSlot(getIndex() + 300)`: `EquipmentSlot.getIndex`
+            // is type-relative — hands 0..1, humanoid armor feet..head
+            // 0..3, and body and saddle both 0.
+            let index = match slot {
+                0 => 0,
+                1 => 1,
+                2 => 0,
+                3 => 1,
+                4 => 2,
+                5 => 3,
+                _ => 0,
+            };
             let inventory = &mut villager::ext_mut(to).inventory;
             if index < inventory.len() {
                 inventory[index] = stack;
@@ -447,12 +473,20 @@ mod tests {
         assert_eq!(zombie.extra.body_damage(), 7);
         assert_eq!(zombie.extra.body_stack(), source.extra.body_stack());
         assert_eq!(type_id(&zombie), "test:meadow");
+        zombie.set_saddle(Some(horizon_client::items::ItemStack::new(
+            "minecraft:saddle",
+            1,
+        )));
         let mut cured = mob(3, "minecraft:villager");
-        convert_to_villager(&zombie, &mut cured, true, &Enchantments::default());
-        assert_eq!(cured.extra.body_id(), Some("minecraft:wolf_armor"));
-        assert_eq!(cured.extra.body_damage(), 7);
-        assert_eq!(cured.extra.body_stack(), source.extra.body_stack());
+        let drops = convert_to_villager(&zombie, &mut cured, true, &Enchantments::default());
+        // `dropPreservedEquipment` runs over every slot: the body armour is
+        // not preserved on a zombie villager, so it vanishes unworn.
+        assert_eq!(cured.extra.body_id(), None);
+        assert_eq!(cured.extra.body_stack(), None);
         assert_eq!(type_id(&cured), "test:meadow");
+        // A saddle's drop chance is preserved, so it drops instead of staying.
+        assert_eq!(drops.len(), 1, "{drops:?}");
+        assert_eq!(drops[0].item.as_ref(), "minecraft:saddle");
     }
 
     /// `ConversionType.convertCommon` copies the absorption through the new
@@ -500,11 +534,14 @@ mod tests {
         // grants (4 per level), over the amount clamped above.
         let mut thirsty = mob(5, "minecraft:villager", None);
         thirsty.absorption = 2.0;
-        thirsty.extra.effects.push(horizon_client::mobs::StoredEffect::new(
-            "minecraft:absorption",
-            600,
-            0,
-        ));
+        thirsty
+            .extra
+            .effects
+            .push(horizon_client::mobs::StoredEffect::new(
+                "minecraft:absorption",
+                600,
+                0,
+            ));
         let mut plain_zombie = mob(6, "minecraft:zombie_villager", None);
         convert_to_zombie_villager(&thirsty, &mut plain_zombie);
         assert_eq!(
@@ -521,11 +558,14 @@ mod tests {
         );
         let mut raised_zombie = mob(7, "minecraft:zombie_villager", Some(3.0));
         raised_zombie.absorption = 1.0;
-        raised_zombie.extra.effects.push(horizon_client::mobs::StoredEffect::new(
-            "minecraft:absorption",
-            600,
-            1,
-        ));
+        raised_zombie
+            .extra
+            .effects
+            .push(horizon_client::mobs::StoredEffect::new(
+                "minecraft:absorption",
+                600,
+                1,
+            ));
         let mut raised_villager = mob(8, "minecraft:villager", Some(3.0));
         convert_to_villager(
             &raised_zombie,
@@ -597,6 +637,7 @@ mod tests {
                 armor_toughness: 0.0,
                 knockback_resistance: 0.0,
                 jump_strength: 0.42,
+                spawn_reinforcements: 0.0,
                 attributes: Arc::default(),
                 item_stack_limits: Arc::default(),
                 attribute_bounds: Default::default(),
@@ -607,6 +648,8 @@ mod tests {
                 water_slowdown: 0.8,
                 air_speed: 0.02,
                 baby_scale: 0.5,
+                always_baby: false,
+                experience_multiplier: 1.0,
                 head_rot_speed: 10.0,
                 max_head_x_rot: 40.0,
                 max_head_y_rot: 75.0,
@@ -686,6 +729,24 @@ mod tests {
         let kept = &villager::ext(&bare).unwrap().inventory;
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].item.as_ref(), "minecraft:iron_boots");
+
+        // Cursed body and saddle stacks also land at inventory[0]:
+        // `EquipmentSlot.getIndex` is type-relative (BODY and SADDLE are
+        // both 0), taken in VALUES order, so the saddle replaces the
+        // body stack there instead of taking a slot of its own.
+        let mut gear2 = mob(20, Species::ZombieVillager, "minecraft:zombie_villager");
+        let mut body = ItemStack::new("minecraft:wolf_armor", 1);
+        body.set_crafting_enchantments(vec![("minecraft:binding_curse".into(), 1)]);
+        gear2.extra.set_body_stack(Some(body));
+        let mut saddle = ItemStack::new("minecraft:saddle", 1);
+        saddle.set_crafting_enchantments(vec![("minecraft:binding_curse".into(), 1)]);
+        gear2.set_saddle(Some(saddle));
+        let mut bare2 = mob(21, Species::Villager, "minecraft:villager");
+        let drops2 = convert_to_villager(&gear2, &mut bare2, true, &enchantments);
+        assert!(drops2.is_empty(), "{drops2:?}");
+        let kept2 = &villager::ext(&bare2).unwrap().inventory;
+        assert_eq!(kept2.len(), 1, "{kept2:?}");
+        assert_eq!(kept2[0].item.as_ref(), "minecraft:saddle");
 
         // Curing an unfinalized zombie villager keeps the curing biome's
         // finalized villager type; a finalized source keeps its own type.

@@ -10,6 +10,8 @@ impl ForceloadHost for Game<'_> {
         self.streaming.commanded().iter().copied().collect()
     }
     fn is_commanded(&self, key: (i32, i32)) -> bool {
+        // Forced columns are stored ones: on an aliased level an alias names its stored column.
+        let key = self.world.chunks.canonical(key);
         self.streaming.commanded().contains(&key)
     }
     fn command_failure(&mut self, message: Text) {
@@ -22,6 +24,8 @@ impl ForceloadHost for Game<'_> {
         self.streaming.clear_forced();
     }
     fn set_forced_loaded(&mut self, x: i32, z: i32, forced: bool) -> bool {
+        // Kept by the world's stored column, whether or not streaming has its alias yet.
+        let (x, z) = self.world.chunks.canonical((x, z));
         self.streaming
             .set_forced_loaded(&mut self.world, x, z, forced)
     }

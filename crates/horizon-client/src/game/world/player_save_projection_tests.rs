@@ -85,7 +85,10 @@ fn actual_player_save_tracks_mutable_body_and_keeps_guest_context() {
             initial.get("warden_spawn_tracker").is_some(),
             "the owner's getter stores its tracker"
         );
-        assert!(game.sculk.tracker_loaded, "the owner's getter loaded its tracker");
+        assert!(
+            game.sculk.tracker_loaded,
+            "the owner's getter loaded its tracker"
+        );
         let tracker = (game.sculk.tracker, game.sculk.tracker_loaded);
         assert_eq!(
             initial.get("UUID"),
@@ -141,6 +144,24 @@ fn actual_player_save_tracks_mutable_body_and_keeps_guest_context() {
         assert!(ok && said.ends_with(": 0b"), "landed /data get: {said}");
         assert!(game.run_command("execute if entity @s[nbt={FallFlying:0b}]"));
         assert!(!game.run_command("execute if entity @s[nbt={FallFlying:1b}]"));
+        // Entity.saveWithoutId writes NoGravity only while set, so a mod-set
+        // no-gravity flag reads 1b in `/data get` and `nbt=` selectors, and
+        // vanishes again once the flag clears (rdbtCVS on #22266).
+        game.player.as_mut().unwrap().no_gravity = true;
+        assert_eq!(
+            game.player_nbt().unwrap().get("NoGravity"),
+            Some(&Tag::Byte(1))
+        );
+        let (ok, said) = say(game, "data get entity @s NoGravity");
+        assert!(ok && said.ends_with(": 1b"), "floating /data get: {said}");
+        assert!(game.run_command("execute if entity @s[nbt={NoGravity:1b}]"));
+        assert!(!game.run_command("execute if entity @s[nbt={NoGravity:0b}]"));
+        game.player.as_mut().unwrap().no_gravity = false;
+        assert_eq!(game.player_nbt().unwrap().get("NoGravity"), None);
+        let (ok, said) = say(game, "data get entity @s NoGravity");
+        assert!(!ok && !said.contains("1b"), "landed /data get: {said}");
+        assert!(!game.run_command("execute if entity @s[nbt={NoGravity:0b}]"));
+        assert!(!game.run_command("execute if entity @s[nbt={NoGravity:1b}]"));
         assert_eq!(live.get("h157_marker"), Some(&Tag::String("owner".into())));
         {
             let body = game.player.as_mut().unwrap();
@@ -310,9 +331,15 @@ fn player_on_ground_is_saved_live() {
         game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 200.0, 8.5)).unwrap());
         game.level.on_ground = false;
         game.player.as_mut().unwrap().ground.on_ground = true;
-        assert_eq!(game.player_nbt().unwrap().get("OnGround"), Some(&Tag::Byte(1)));
+        assert_eq!(
+            game.player_nbt().unwrap().get("OnGround"),
+            Some(&Tag::Byte(1))
+        );
         assert_eq!(game.level.player_tag().get("OnGround"), Some(&Tag::Byte(1)));
         game.player.as_mut().unwrap().ground.on_ground = false;
-        assert_eq!(game.player_nbt().unwrap().get("OnGround"), Some(&Tag::Byte(0)));
+        assert_eq!(
+            game.player_nbt().unwrap().get("OnGround"),
+            Some(&Tag::Byte(0))
+        );
     });
 }

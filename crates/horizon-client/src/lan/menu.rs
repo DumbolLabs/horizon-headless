@@ -70,9 +70,11 @@ pub struct Menu {
     pub sent: Vec<Option<ItemStack>>,
     /// An unfinished drag: (mode, slots).
     pub drag: Option<(u8, Vec<usize>)>,
-    /// The data slots the client was last sent (ContainerSetData), a furnace's
-    /// progress; None until sent, so any first value goes out.
-    pub sent_data: Vec<Option<i16>>,
+    /// The data slots the client was last sent (ContainerSetData, and
+    /// `horizon:menu_data` for a mod's whole values), a furnace's progress;
+    /// None until sent, so any first value goes out. Never shortened while
+    /// the menu is open: the client keeps what it was sent.
+    pub sent_data: Vec<Option<i32>>,
     /// Container slots the menu does not have: a mod's screen hides them, so
     /// no click or quick move reaches them (`Slot` positions are the screen's).
     pub hidden: Vec<usize>,
@@ -100,6 +102,8 @@ pub struct Menu {
 pub struct ModCraft {
     pub grid: Vec<Option<ItemStack>>,
     pub result: Option<ItemStack>,
+    /// The output before listeners, for revalidation after a menu rebuild.
+    pub recipe_result: Option<ItemStack>,
     pub recipe: Option<String>,
 }
 
@@ -664,7 +668,7 @@ impl View<'_> {
         }
         !(self.shulker
             && self.container.as_ref().is_some_and(|c| i < c.len())
-            && !crate::menu::fits_inside_container_items(self.loop_context, stack))
+            && !crate::menu::fits_inside_container_items(self.loop_context, rules.items(), stack))
     }
     fn slot_rules(&self, i: usize, stack: &ItemStack, rules: &dyn Rules) -> (bool, u32) {
         let own = self.vanilla_may_place(i, stack, rules);
@@ -1329,7 +1333,7 @@ fn dispatch_hosted_stacked_on_other(
 
 /// `BundleItem.overrideStackedOnOther`: the carried bundle on a slot.
 fn carried_bundle_click(view: &mut View, i: usize, right: bool, rules: &dyn Rules) -> bool {
-    use crate::menu::container_items::{can_be_in_bundle, fits_inside_container_items};
+    use crate::menu::container_items::can_be_in_bundle;
     let items = rules.items();
     let context = view.loop_context;
     let other = view.get(i);
@@ -1341,7 +1345,7 @@ fn carried_bundle_click(view: &mut View, i: usize, right: bool, rules: &dyn Rule
             // tryTransfer: as much as fits, through `safeTake`.
             Some(other) => {
                 let mut moved = 0;
-                if can_be_in_bundle(context, &other) {
+                if can_be_in_bundle(context, items, &other) {
                     let amount = other.count.min(contents.room_for(items, &other));
                     let mut slot = HostedSlotView {
                         view,
@@ -1375,8 +1379,9 @@ fn carried_bundle_click(view: &mut View, i: usize, right: bool, rules: &dyn Rule
                         stack.count -= amount;
                     }
                     if stack.count > 0 {
-                        let fits = fits_inside_container_items(context, &stack);
-                        contents.try_insert(items, &mut stack, fits);
+                        // It was inside: it goes back whatever the answer is
+                        // now, or it would be lost.
+                        contents.try_insert(items, &mut stack, true);
                     } else {
                         // All of it went in: playRemoveOneSound.
                         view.sounds.push(REMOVE_ONE);
@@ -1408,7 +1413,7 @@ fn clicked_bundle_click(view: &mut View, i: usize, right: bool, rules: &dyn Rule
     match (view.guest.carried.take(), right) {
         (Some(mut carried), false) => {
             let moved = if allowed {
-                let fits = fits_inside_container_items(context, &carried);
+                let fits = fits_inside_container_items(context, items, &carried);
                 contents.try_insert(items, &mut carried, fits)
             } else {
                 0
@@ -1693,6 +1698,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::lan::{Joined, PlayerSender};
     use horizon_core::nbt::Tag;
+    use horizon_world::native_load_context::LoopSide;
 
     /// The test enchantments: Curse of Binding, and a data pack's `test:clinging` with its
     /// `prevent_armor_change` effect.
@@ -1739,6 +1745,23 @@ pub(crate) mod tests {
         )
     }
 
+    fn test_view<'a>(
+        guest: &'a mut Guest,
+        container: Option<&'a mut [Option<ItemStack>]>,
+        loop_context: &'a LoopContext,
+    ) -> View<'a> {
+        View {
+            guest,
+            container,
+            shulker: false,
+            container_limits: Vec::new(),
+            hidden: &[],
+            sounds: Vec::new(),
+            slot_snapshot: Default::default(),
+            loop_context,
+        }
+    }
+
     /// Bare item rules with no prepared vanilla catalog.
     fn bare_rules() -> ItemRules {
         ItemRules(Items::for_tests(Default::default()))
@@ -1775,16 +1798,8 @@ pub(crate) mod tests {
         let context = test_hooks::answering("max_stack_size", "16");
         let rules = ItemRules(Items::for_tests(Default::default()));
         let mut chest = [None];
-        let mut view = View {
-            guest: &mut guest(),
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &context,
-        };
+        let mut guest = guest();
+        let mut view = test_view(&mut guest, Some(&mut chest), &context);
         for (slot, expected) in [(0, 16), (1, 32)] {
             let mut hosted = HostedSlotView {
                 view: &mut view,
@@ -1833,16 +1848,8 @@ pub(crate) mod tests {
                 local.click(&env, 0, 0, Input::Pickup).unwrap();
 
                 let mut chest = [bundle.clone()];
-                let mut view = View {
-                    guest: &mut guest(),
-                    container: Some(&mut chest),
-                    shulker: false,
-                    container_limits: Vec::new(),
-                    hidden: &[],
-                    sounds: Vec::new(),
-                    slot_snapshot: Default::default(),
-                    loop_context: env.loop_context,
-                };
+                let mut guest = guest();
+                let mut view = test_view(&mut guest, Some(&mut chest), env.loop_context);
                 view.guest.carried = stone.clone();
                 click(&mut view, &mut None, 0, 0, input::PICKUP, &rules);
                 if cancel {
@@ -1865,18 +1872,8 @@ pub(crate) mod tests {
         let rules = bare_rules();
         let mut guest = guest();
         let mut chest = vec![Some(ItemStack::new("minecraft:stone", 60))];
-        let mut view = View {
-            guest: &mut guest,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
+        let context = crate::test_resources::loop_context(LoopSide::Server);
+        let mut view = test_view(&mut guest, Some(&mut chest), &context);
         let mut slot = HostedSlotView {
             view: &mut view,
             slot: 0,
@@ -1898,18 +1895,8 @@ pub(crate) mod tests {
         let mut g = guest();
         let mut chest = vec![Some(ItemStack::new("minecraft:stone", 10))];
         g.carried = Some(ItemStack::new("minecraft:bundle", 1));
-        let mut view = View {
-            guest: &mut g,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
+        let context = crate::test_resources::loop_context(LoopSide::Server);
+        let mut view = test_view(&mut g, Some(&mut chest), &context);
         let mut drag = None;
         let (drops, changed) = click(&mut view, &mut drag, 0, 2, input::PICKUP, &rules);
         assert!(drops.is_empty() && changed.is_empty());
@@ -1943,18 +1930,8 @@ pub(crate) mod tests {
         chest[0] = Some(ItemStack::new("minecraft:stone", 5));
         chest[1] = Some(ItemStack::new("minecraft:stone", 5));
         let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
+        let context = crate::test_resources::loop_context(LoopSide::Server);
+        let mut view = test_view(&mut g, Some(&mut chest), &context);
         // `doClick` only starts the collect when the carried stack is not
         // empty and the clicked slot has no item or may not be taken
         // (`!carried.isEmpty() && (!slot.hasItem() || !slot.mayPickup(player))`),
@@ -2003,18 +1980,8 @@ pub(crate) mod tests {
         let mut g = guest();
         let mut chest = vec![Some(stone(Some(4), 2)), Some(stone(None, 1))];
         let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
+        let context = crate::test_resources::loop_context(LoopSide::Server);
+        let mut view = test_view(&mut g, Some(&mut chest), &context);
         // The slot takes four, two are there: two of the five in hand go in.
         view.guest.carried = Some(stone(Some(4), 5));
         click(&mut view, &mut drag, 0, 0, input::PICKUP, &rules);
@@ -2041,18 +2008,8 @@ pub(crate) mod tests {
             Some(ItemStack::new("minecraft:bundle", 1)),
         ];
         let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
+        let context = crate::test_resources::loop_context(LoopSide::Server);
+        let mut view = test_view(&mut g, Some(&mut chest), &context);
         view.guest.carried = Some(ItemStack::new("minecraft:bundle", 1));
         // Left click with the bundle: the stone goes in.
         click(&mut view, &mut drag, 0, 0, input::PICKUP, &rules);
@@ -2117,16 +2074,11 @@ pub(crate) mod tests {
         bundle.data_mut().bundle_contents = vec![ItemStack::new("minecraft:apple", 16)];
         let mut chest = vec![Some(ItemStack::new("minecraft:bundle", 1)), Some(bundle)];
         let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: crate::test_resources::server_loop_context(),
-        };
+        let mut view = test_view(
+            &mut g,
+            Some(&mut chest),
+            crate::test_resources::server_loop_context(),
+        );
         // Left click with stone in hand over the refused bundle: nothing goes in.
         view.guest.carried = Some(ItemStack::new("minecraft:stone", 5));
         let (_, changed) = click(&mut view, &mut drag, 1, 0, input::PICKUP, &rules);
@@ -2146,22 +2098,128 @@ pub(crate) mod tests {
         assert_eq!(contents(&view.get(0)), [("minecraft:stone".into(), 5)]);
     }
 
+    /// A stack that came out of a bundle and that its slot does not take goes
+    /// back in, even when a mod's part now says it may not be inside one.
+    #[test]
+    fn a_bundle_keeps_what_its_slot_refuses_and_may_no_longer_hold() {
+        use crate::native_client_hooks::test_hooks::{answering, install};
+        install();
+        let context = answering("can_fit_inside_container_items", "minecraft:diamond=false");
+        let mut items = Items::for_tests(Default::default());
+        Arc::make_mut(&mut items.items).insert(
+            "minecraft:bundle".into(),
+            crate::items::ItemInfo {
+                bundle: true,
+                max_stack: 1,
+                components: vec!["minecraft:bundle_contents".into()],
+                ..Default::default()
+            },
+        );
+        Arc::make_mut(&mut items.items).insert(
+            "minecraft:diamond".into(),
+            crate::items::ItemInfo {
+                max_stack: 64,
+                components: vec!["minecraft:max_stack_size".into()],
+                ..Default::default()
+            },
+        );
+        let rules = ItemRules(items);
+        let mut g = guest();
+        let mut chest = vec![None];
+        let mut drag = None;
+        let mut view = test_view(&mut g, Some(&mut chest), &context);
+        // A shulker box's slot asks the same question the bundle does.
+        view.shulker = true;
+        let mut bundle = ItemStack::new("minecraft:bundle", 1);
+        bundle.data_mut().bundle_contents = vec![ItemStack::new("minecraft:diamond", 5)];
+        view.guest.carried = Some(bundle);
+        click(&mut view, &mut drag, 0, 1, input::PICKUP, &rules);
+        assert_eq!(view.get(0), None);
+        assert_eq!(
+            contents(&view.guest.carried),
+            [("minecraft:diamond".into(), 5)]
+        );
+    }
+
+    /// A mod's item that places a shulker box block under another id goes into
+    /// no shulker box by any guest click, nor into a bundle.
+    #[test]
+    fn a_mods_shulker_box_item_of_another_id_never_nests() {
+        let mut items = Items::for_tests(Default::default());
+        for (id, bundle, component) in [
+            ("test:pocket", false, "minecraft:max_stack_size"),
+            ("minecraft:bundle", true, "minecraft:bundle_contents"),
+        ] {
+            Arc::make_mut(&mut items.items).insert(
+                id.into(),
+                crate::items::ItemInfo {
+                    bundle,
+                    max_stack: if bundle { 1 } else { 64 },
+                    places_shulker_box: !bundle,
+                    components: vec![component.into()],
+                    ..Default::default()
+                },
+            );
+        }
+        let rules = ItemRules(items);
+        let mut g = guest();
+        let mut chest = vec![None; 27];
+        let mut drag = None;
+        let context = crate::test_resources::server_loop_context();
+        let mut view = test_view(&mut g, Some(&mut chest), context);
+        view.shulker = true;
+        let pocket = || Some(ItemStack::new("test:pocket", 3));
+        let empty = |view: &View| (0..27).all(|i| view.get(i).is_none());
+        // A click with it in hand.
+        view.guest.carried = pocket();
+        click(&mut view, &mut drag, 0, 0, input::PICKUP, &rules);
+        assert!(empty(&view), "a click");
+        // A drag over two slots.
+        for (slot, button) in [(-999, 0), (0, 1), (1, 1), (-999, 2)] {
+            click(
+                &mut view,
+                &mut drag,
+                slot,
+                button,
+                input::QUICK_CRAFT,
+                &rules,
+            );
+        }
+        assert!(empty(&view), "a drag");
+        assert_eq!(view.guest.carried, pocket());
+        // A shift-click from the inventory.
+        view.guest.carried = None;
+        view.set(27, pocket());
+        click(&mut view, &mut drag, 27, 0, input::QUICK_MOVE, &rules);
+        assert!(empty(&view), "a shift-click");
+        // A hotbar swap (the first hotbar slot is menu slot 54).
+        view.set(54, pocket());
+        click(&mut view, &mut drag, 0, 0, input::SWAP, &rules);
+        assert!(empty(&view), "a hotbar swap");
+        assert_eq!(view.get(54), pocket());
+        // A bundle takes it neither from a slot nor from the hand.
+        view.guest.carried = Some(ItemStack::new("minecraft:bundle", 1));
+        click(&mut view, &mut drag, 54, 0, input::PICKUP, &rules);
+        assert_eq!(view.get(54), pocket());
+        assert_eq!(contents(&view.guest.carried), []);
+        view.set(27, view.guest.carried.clone());
+        view.guest.carried = pocket();
+        click(&mut view, &mut drag, 27, 0, input::PICKUP, &rules);
+        assert_eq!(view.guest.carried, pocket());
+        assert_eq!(contents(&view.get(27)), []);
+    }
+
     #[test]
     #[ignore = "daily"]
     fn carried_bundle_uses_safe_take_for_refused_and_allowed_slots() {
         let ItemRules(items) = prepared_rules();
         let mut guest = guest();
         let mut chest = vec![Some(ItemStack::new("minecraft:stone", 8))];
-        let mut view = View {
-            guest: &mut guest,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: crate::test_resources::server_loop_context(),
-        };
+        let mut view = test_view(
+            &mut guest,
+            Some(&mut chest),
+            crate::test_resources::server_loop_context(),
+        );
         let mut bundle = ItemStack::new("minecraft:bundle", 1);
         bundle.data_mut().bundle_contents = vec![ItemStack::new("minecraft:stone", 60)];
         view.guest.carried = Some(bundle);
@@ -2253,6 +2311,7 @@ pub(crate) mod tests {
             m.craft = Some(ModCraft {
                 grid: Vec::new(),
                 result: planks.clone(),
+                recipe_result: planks.clone(),
                 recipe: None,
             });
         }
@@ -2261,16 +2320,11 @@ pub(crate) mod tests {
         assert_eq!((&read[0], read[1].is_some()), (&planks, true));
         {
             use mod_api::MenuContainer::{Grid, Main, Player, Result};
-            let mut view = View {
-                guest: &mut g,
-                container: Some(&mut read),
-                shulker: false,
-                container_limits: Vec::new(),
-                hidden: &[],
-                sounds: Vec::new(),
-                slot_snapshot: Default::default(),
-                loop_context: crate::test_resources::server_loop_context(),
-            };
+            let mut view = test_view(
+                &mut g,
+                Some(&mut read),
+                crate::test_resources::server_loop_context(),
+            );
             let (index, context) = view.slot_context(2);
             assert_eq!((index, context.container), (1, Grid));
             assert_eq!(
@@ -2449,18 +2503,8 @@ pub(crate) mod tests {
         let rules = bare_rules();
         g.inventory[0] = Some(ItemStack::new("minecraft:dirt", 1));
         let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: Some(&mut read),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
+        let context = crate::test_resources::loop_context(LoopSide::Server);
+        let mut view = test_view(&mut g, Some(&mut read), &context);
         click(&mut view, &mut drag, 5 + 27, 0, input::QUICK_MOVE, &rules);
         assert_eq!(view.get(0).map(|s| s.item), Some("minecraft:dirt".into()));
         assert!(view.guest.inventory[0].is_none());
@@ -2488,17 +2532,10 @@ pub(crate) mod tests {
         g.inventory[0] = Some(ItemStack::new("minecraft:dirt", 1));
         let hidden = [0, 2];
         let mut drag = None;
+        let context = crate::test_resources::loop_context(LoopSide::Server);
         let mut view = View {
-            guest: &mut g,
-            container: Some(&mut container),
-            shulker: false,
-            container_limits: Vec::new(),
             hidden: &hidden,
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
+            ..test_view(&mut g, Some(&mut container), &context)
         };
         // The hotbar's first slot (menu slot 3 + 27) lands in the one slot shown.
         click(&mut view, &mut drag, 3 + 27, 0, input::QUICK_MOVE, &rules);
@@ -2514,16 +2551,11 @@ pub(crate) mod tests {
         let rules = bare_rules();
         let mut guest = guest();
         let mut chest = vec![None; 2];
-        let mut view = View {
-            guest: &mut guest,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: crate::test_resources::server_loop_context(),
-        };
+        let mut view = test_view(
+            &mut guest,
+            Some(&mut chest),
+            crate::test_resources::server_loop_context(),
+        );
         view.guest.carried = Some(ItemStack::new("minecraft:stone", 8));
         let mut drag = Some((0, vec![0, 1]));
         quick_craft(&mut view, &mut drag, -999, 2, &rules);
@@ -2540,16 +2572,11 @@ pub(crate) mod tests {
         let rules = bare_rules();
         let mut guest = guest();
         let mut chest = vec![None; 2];
-        let mut view = View {
-            guest: &mut guest,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: crate::test_resources::server_loop_context(),
-        };
+        let mut view = test_view(
+            &mut guest,
+            Some(&mut chest),
+            crate::test_resources::server_loop_context(),
+        );
         view.guest.carried = Some(ItemStack::new("minecraft:stone", 8));
         let mut drag = Some((0, vec![0, 1]));
         quick_craft(&mut view, &mut drag, -999, 3, &rules);
@@ -2577,16 +2604,11 @@ pub(crate) mod tests {
                 if existing > 0 {
                     chest[0] = Some(ItemStack::new(id, existing));
                 }
-                let mut view = View {
-                    guest: &mut guest,
-                    container: Some(&mut chest),
-                    shulker: false,
-                    container_limits: Vec::new(),
-                    hidden: &[],
-                    sounds: Vec::new(),
-                    slot_snapshot: Default::default(),
-                    loop_context: crate::test_resources::server_loop_context(),
-                };
+                let mut view = test_view(
+                    &mut guest,
+                    Some(&mut chest),
+                    crate::test_resources::server_loop_context(),
+                );
                 menu.load_slot(0, view.get(0));
                 menu.load_slot(1, None);
                 menu.carried = Some(ItemStack::new(id, carried));
@@ -2630,18 +2652,8 @@ pub(crate) mod tests {
         let mut g = guest();
         let mut chest = vec![None; 3];
         let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
+        let context = crate::test_resources::loop_context(LoopSide::Server);
+        let mut view = test_view(&mut g, Some(&mut chest), &context);
         view.guest.carried = Some(ItemStack::new("minecraft:stone", 64));
         // Start, two slots, end, for the two types a survival guest may not
         // use: 3 is no type, 2 is a clone drag.
@@ -2752,16 +2764,11 @@ pub(crate) mod tests {
         guest.selected = 1;
         guest.inventory[0] = Some(ItemStack::new("minecraft:stone", 80));
         let mut chest = vec![Some(dirt)];
-        let mut view = View {
-            guest: &mut guest,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: crate::test_resources::server_loop_context(),
-        };
+        let mut view = test_view(
+            &mut guest,
+            Some(&mut chest),
+            crate::test_resources::server_loop_context(),
+        );
         let (drops, _) = click(&mut view, &mut None, 0, 0, input::SWAP, &rules);
         assert!(drops.is_empty());
         assert_eq!(view.get(0).unwrap().count, 64);
@@ -2794,18 +2801,8 @@ pub(crate) mod tests {
             Some(ItemStack::new("minecraft:apple", 3)),
         ];
         let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
+        let context = crate::test_resources::loop_context(LoopSide::Server);
+        let mut view = test_view(&mut g, Some(&mut chest), &context);
         // Key 1 over the refused slot moves neither stack.
         click(&mut view, &mut drag, 0, 0, input::SWAP, &rules);
         assert_eq!(view.get(0).map(|s| s.count), Some(5));
@@ -2851,18 +2848,8 @@ pub(crate) mod tests {
         g.offhand = Some(ItemStack::new("minecraft:shield", 1));
         let mut chest = vec![Some(ItemStack::new("minecraft:diamond", 1)), None];
         let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
+        let context = crate::test_resources::loop_context(LoopSide::Server);
+        let mut view = test_view(&mut g, Some(&mut chest), &context);
         click(&mut view, &mut drag, 0, 40, input::SWAP, &rules);
         assert_eq!(
             view.get(0).as_ref().map(|s| &*s.item),
@@ -2901,17 +2888,10 @@ pub(crate) mod tests {
             let mut g = guest();
             let mut container = vec![None; 27];
             let mut drag = None;
+            let context = crate::test_resources::loop_context(LoopSide::Server);
             let mut view = View {
-                guest: &mut g,
-                container: Some(&mut container),
                 shulker,
-                container_limits: Vec::new(),
-                hidden: &[],
-                sounds: Vec::new(),
-                slot_snapshot: Default::default(),
-                loop_context: &crate::test_resources::loop_context(
-                    horizon_world::native_load_context::LoopSide::Server,
-                ),
+                ..test_view(&mut g, Some(&mut container), &context)
             };
             // Carried onto an empty slot, shift-clicked from the hotbar
             // (menu slot 27 + 27) and swapped in with the number key 1.
@@ -2952,18 +2932,8 @@ pub(crate) mod tests {
         let rules = ItemRules(Items::for_tests(Default::default()));
         let mut g = guest();
         let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: None,
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
+        let context = crate::test_resources::loop_context(LoopSide::Server);
+        let mut view = test_view(&mut g, None, &context);
         // Menu slot 9 is the first main-inventory slot, 45 the off hand.
         view.guest.inventory[9] = Some(worn("minecraft:shield", "offhand"));
         click(&mut view, &mut drag, 9, 0, input::QUICK_MOVE, &rules);
@@ -3036,18 +3006,8 @@ pub(crate) mod tests {
             Some(ItemStack::new("minecraft:dirt", 2)),
         ];
         let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
+        let context = crate::test_resources::loop_context(LoopSide::Server);
+        let mut view = test_view(&mut g, Some(&mut chest), &context);
         // The refused slot takes no click and gives nothing to the cursor.
         click(&mut view, &mut drag, 0, 0, input::PICKUP, &rules);
         assert_eq!(view.get(0).map(|s| s.count), Some(5));
@@ -3082,18 +3042,8 @@ pub(crate) mod tests {
         let mut g = guest();
         let mut chest = vec![Some(ItemStack::new("minecraft:stone", 5)), None];
         let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
+        let context = crate::test_resources::loop_context(LoopSide::Server);
+        let mut view = test_view(&mut g, Some(&mut chest), &context);
         // One stone short of a full stack, over a slot that holds stone.
         view.guest.carried = Some(ItemStack::new("minecraft:stone", 63));
         click(&mut view, &mut drag, 0, 1, input::PICKUP_ALL, &rules);
@@ -3124,18 +3074,8 @@ pub(crate) mod tests {
         let mut g = guest();
         let mut chest = vec![Some(ItemStack::new("minecraft:stone", 5))];
         let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
+        let context = crate::test_resources::loop_context(LoopSide::Server);
+        let mut view = test_view(&mut g, Some(&mut chest), &context);
         let (drops, _) = click(&mut view, &mut drag, 0, 0, input::THROW, &rules);
         assert!(drops.is_empty());
         assert_eq!(view.get(0).map(|s| s.count), Some(5));
@@ -3169,18 +3109,8 @@ pub(crate) mod tests {
                 g.armor[1] = Some(cursed);
                 g.game_mode = game_mode;
                 let mut drag = None;
-                let mut view = View {
-                    guest: &mut g,
-                    container: None,
-                    shulker: false,
-                    container_limits: Vec::new(),
-                    hidden: &[],
-                    sounds: Vec::new(),
-                    slot_snapshot: Default::default(),
-                    loop_context: &crate::test_resources::loop_context(
-                        horizon_world::native_load_context::LoopSide::Server,
-                    ),
-                };
+                let context = crate::test_resources::loop_context(LoopSide::Server);
+                let mut view = test_view(&mut g, None, &context);
                 // Menu slot 6 is the chest slot.
                 click(&mut view, &mut drag, 6, 0, mode, &rules);
                 assert_eq!(view.get(6).is_some(), !taken, "{enchantment}");
@@ -3207,18 +3137,8 @@ pub(crate) mod tests {
                 g.armor[1] = Some(cursed);
                 g.game_mode = game_mode;
                 let mut drag = None;
-                let mut view = View {
-                    guest: &mut g,
-                    container: None,
-                    shulker: false,
-                    container_limits: Vec::new(),
-                    hidden: &[],
-                    sounds: Vec::new(),
-                    slot_snapshot: Default::default(),
-                    loop_context: &crate::test_resources::loop_context(
-                        horizon_world::native_load_context::LoopSide::Server,
-                    ),
-                };
+                let context = crate::test_resources::loop_context(LoopSide::Server);
+                let mut view = test_view(&mut g, None, &context);
                 // Menu slot 6 is the chest slot. A drop click throws the
                 // stack out; number key 1 puts it in the first hotbar slot
                 // (menu slot 36).
@@ -3243,16 +3163,7 @@ pub(crate) mod tests {
         let mut clicked = Vec::new();
         for slot in 5..=8_usize {
             let mut g = guest();
-            let mut view = View {
-                guest: &mut g,
-                container: None,
-                shulker: false,
-                container_limits: Vec::new(),
-                hidden: &[],
-                sounds: Vec::new(),
-                slot_snapshot: Default::default(),
-                loop_context: &context,
-            };
+            let mut view = test_view(&mut g, None, &context);
             view.guest.carried = Some(stack.clone());
             click(&mut view, &mut None, slot as i32, 0, input::PICKUP, rules);
             if view.get(slot).as_ref() == Some(stack) {
@@ -3260,16 +3171,7 @@ pub(crate) mod tests {
             }
         }
         let mut g = guest();
-        let mut view = View {
-            guest: &mut g,
-            container: None,
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &context,
-        };
+        let mut view = test_view(&mut g, None, &context);
         view.set(36, Some(stack.clone()));
         click(&mut view, &mut None, 36, 0, input::QUICK_MOVE, rules);
         let mut held: Vec<usize> = (0..46).filter(|s| view.get(*s).is_some()).collect();
@@ -3324,18 +3226,8 @@ pub(crate) mod tests {
         let rules = ItemRules(Items::for_tests(Default::default()));
         let mut g = guest();
         let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: None,
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
+        let context = crate::test_resources::loop_context(LoopSide::Server);
+        let mut view = test_view(&mut g, None, &context);
         // Menu slot 45 is the off hand; 5 to 8 are the armour slots, head first.
         view.guest.offhand = Some(worn("minecraft:iron_helmet", "head"));
         click(&mut view, &mut drag, 45, 0, input::QUICK_MOVE, &rules);
@@ -3376,14 +3268,8 @@ pub(crate) mod tests {
             horizon_world::native_load_context::LoopSide::Server,
         );
         let mut view = View {
-            guest: &mut g,
-            container: Some(&mut chest),
-            shulker: false,
             container_limits: vec![Some(10); 3],
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &context,
+            ..test_view(&mut g, Some(&mut chest), &context)
         };
         view.guest.carried = Some(ItemStack::new("minecraft:stick", 20));
         let mut drag = None;
@@ -3416,18 +3302,8 @@ pub(crate) mod tests {
         let mut g = guest();
         let mut chest = vec![Some(ItemStack::new("minecraft:snowball", 40))];
         let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: Some(&mut chest),
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
+        let context = crate::test_resources::loop_context(LoopSide::Server);
+        let mut view = test_view(&mut g, Some(&mut chest), &context);
         // A container's quick move fills the inventory from its end: 16
         // snowballs in the last hotbar slot (menu slot 36), 16 in the one
         // before it, 8 in the third, and nothing left in the chest.
@@ -3468,18 +3344,8 @@ pub(crate) mod tests {
         let rules = ItemRules(Items::for_tests(Default::default()));
         let mut g = guest();
         let mut drag = None;
-        let mut view = View {
-            guest: &mut g,
-            container: None,
-            shulker: false,
-            container_limits: Vec::new(),
-            hidden: &[],
-            sounds: Vec::new(),
-            slot_snapshot: Default::default(),
-            loop_context: &crate::test_resources::loop_context(
-                horizon_world::native_load_context::LoopSide::Server,
-            ),
-        };
+        let context = crate::test_resources::loop_context(LoopSide::Server);
+        let mut view = test_view(&mut g, None, &context);
         // Menu slot 9 stands for inventory index 9, 36 for the hotbar's first.
         view.guest.inventory[9] = Some(ItemStack::new("minecraft:diamond", 3));
         click(&mut view, &mut drag, 9, 2, input::PICKUP, &rules);

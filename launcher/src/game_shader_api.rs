@@ -3,10 +3,12 @@
 //! installed are separate builds, and instances can play different games, so a registry shader
 //! pack is offered, checked and marked by the lines of the game it is for, never by the line
 //! this launcher was built with (#17527).
+use crate::browser::horizon::wasm::Target;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,10 +30,23 @@ const RETRY: Duration = Duration::from_secs(60);
 /// The most a game's answer may hold; the Nightly's is under 100 bytes. Past it, no answer.
 const MAX_REPLY: usize = 64 * 1024;
 
-/// The game folder an operation is on and the lines of that folder's game. No folder: every
+/// The folder, its shader lines and its lazy Wasm compatibility snapshot. No folder: every
 /// folder's operations go by these lines (a test's game). The last one is an installed game that
 /// didn't say its lines, the launcher's own line standing in ([`said`]).
-type Current = (Option<PathBuf>, Vec<String>, Option<Game>);
+type Current = (Option<PathBuf>, Vec<String>, Rc<Target>, Option<Game>);
+
+/// Only workers may open SDK records or read cached calls.
+pub(crate) fn wasm_target() -> Option<Rc<Target>> {
+    if DRAWS.with(std::cell::Cell::get) {
+        return None;
+    }
+    OPERATION.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .map(|(_, _, target, _)| target.clone())
+    })
+}
 
 thread_local! {
     /// What the operation running on this thread is for ([`for_home`]).
@@ -70,8 +85,26 @@ pub fn for_home(home: &Path) -> Operation {
     if same {
         return Operation { outer: None };
     }
-    let (lines, unsaid) = of_game(version_of(home), true);
-    begin((Some(home.to_owned()), lines, unsaid))
+    let version = version_of(home);
+    let (lines, unsaid) = of_game(version.clone(), true);
+    begin((
+        Some(home.to_owned()),
+        lines,
+        Rc::new(Target::new(version)),
+        unsaid,
+    ))
+}
+
+/// [`for_home`], going by installed build `tag` instead of the one the folder's instance plays:
+/// what its mods will meet once it moves there.
+pub(crate) fn for_build(home: &Path, tag: &str) -> Operation {
+    let (lines, unsaid) = of_game(Some(tag.to_owned()), true);
+    begin((
+        Some(home.to_owned()),
+        lines,
+        Rc::new(Target::new(Some(tag.to_owned()))),
+        unsaid,
+    ))
 }
 
 fn begin(operation: Current) -> Operation {
@@ -84,7 +117,7 @@ fn begin(operation: Current) -> Operation {
 /// doesn't say, the line this launcher's own build serves; a shader pack is not installed by
 /// that line for a game that is installed ([`said`]).
 pub fn served() -> Vec<String> {
-    if let Some((_, lines, _)) = OPERATION.with(|current| current.borrow().clone()) {
+    if let Some((_, lines, ..)) = OPERATION.with(|current| current.borrow().clone()) {
         return lines;
     }
     of_game(
@@ -443,8 +476,13 @@ pub mod tests {
 
     /// Runs `run` as an operation on a game that serves the shader API lines `lines`.
     pub fn with_game<T>(lines: &[&str], run: impl FnOnce() -> T) -> T {
+        with_target(lines, Rc::default(), run)
+    }
+
+    /// [`with_game`] for the installed version `target`.
+    pub(crate) fn with_target<T>(lines: &[&str], target: Rc<Target>, run: impl FnOnce() -> T) -> T {
         let lines = lines.iter().map(|line| (*line).to_owned()).collect();
-        let _game = begin((None, lines, None));
+        let _game = begin((None, lines, target, None));
         run()
     }
 
@@ -569,7 +607,7 @@ pub mod tests {
 
         {
             let lines = vec![horizon_shader_api::API.to_owned()];
-            let _quiet = begin((Some("folder".into()), lines, Some(key)));
+            let _quiet = begin((Some("folder".into()), lines, Rc::default(), Some(key)));
             assert!(said().is_err());
         }
         assert!(with_game(&["0.1"], said).is_ok());

@@ -428,15 +428,22 @@ pub const SLOT_SIDEBAR: &str = "sidebar";
 pub const SLOT_BELOW_NAME: &str = "below_name";
 /// Every `DisplaySlot` name, in id order.
 pub fn display_slots() -> Vec<String> {
-    let mut v: Vec<String> = ["list", "sidebar", "below_name"]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-    v.extend(team_colors().map(|c| format!("sidebar.team.{c}")));
-    v
+    display_slot_names().to_vec()
+}
+/// [`display_slots`], built once: for what runs every tick.
+pub fn display_slot_names() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut v: Vec<String> = ["list", "sidebar", "below_name"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        v.extend(team_colors().map(|c| format!("sidebar.team.{c}")));
+        v
+    })
 }
 pub fn display_slot_valid(name: &str) -> bool {
-    display_slots().iter().any(|s| s == name)
+    display_slot_names().iter().any(|s| s == name)
 }
 
 // ---- teams ---------------------------------------------------------------
@@ -1101,6 +1108,17 @@ impl Scoreboard {
             })
             .collect()
     }
+    /// Borrowed [`Self::list_scores`]: the HUD sidebar filters and keeps a
+    /// handful of rows every frame, so it must not clone every holder's
+    /// display and number format on a board with thousands of entries.
+    pub fn scores_for<'a>(
+        &'a self,
+        objective: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a Score)> + 'a {
+        self.holder_order.iter().filter_map(move |owner| {
+            Some((owner.as_str(), self.scores.get(owner)?.get(objective)?))
+        })
+    }
     /// A holder's scores as (objective, value) in objective order.
     pub fn holder_scores(&self, holder: &str) -> Vec<(&Objective, i32)> {
         let Some(s) = self.scores.get(holder) else {
@@ -1195,10 +1213,8 @@ impl Scoreboard {
         }
         self.remove_from_team(player);
         self.team_of.insert(player.to_owned(), team.to_owned());
-        match self.team_mut(team) {
-            Some(t) => t.players.insert(player),
-            None => false,
-        }
+        self.team_mut(team)
+            .is_some_and(|t| t.players.insert(player))
     }
     pub fn remove_from_team(&mut self, player: &str) -> bool {
         let Some(team) = self.team_of.remove(player) else {
@@ -1485,6 +1501,20 @@ pub use horizon_assets::component_codec::{canonical_component, canonical_style};
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_slot_names_are_vanillas_in_id_order() {
+        // DisplaySlot: list, sidebar, below_name, then sidebar.team.<color> in ChatFormatting order.
+        let slots = super::display_slots();
+        assert_eq!(slots.len(), 19);
+        assert_eq!(
+            &slots[..4],
+            ["list", "sidebar", "below_name", "sidebar.team.black"]
+        );
+        assert_eq!(slots[18], "sidebar.team.white");
+        assert_eq!(super::display_slot_names(), slots.as_slice());
+        assert!(super::display_slot_valid("sidebar.team.red"));
+        assert!(!super::display_slot_valid("sidebar.team.none"));
+    }
     use super::*;
     /// #14279: `PlayerTeam`'s `displayNameStyle` puts the team's name on hover
     /// and as insertion; `getFormattedDisplayName` brackets the name in it.

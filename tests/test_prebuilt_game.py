@@ -1114,20 +1114,22 @@ class PublicationGateTests(unittest.TestCase):
         with patch.object(prebuilt_game, "head", return_value=COMMIT), \
                 patch.object(prebuilt_game, "run") as git, \
                 patch.object(train, "passed_on", return_value=True) as passed, \
+                patch.object(train.parity_gate(), "passed", return_value=True) as harnesses, \
                 patch.object(train, "open_blockers", return_value=[]), \
                 sdk_environment(RELEASES_PAUSED=""):
             prebuilt_game.authorize(COMMIT)
-            self.assertEqual([call.args for call in passed.call_args_list],
-                             [("checks", COMMIT), ("parity-main", COMMIT)])
+            self.assertEqual([call.args for call in passed.call_args_list], [("checks", COMMIT)])
+            harnesses.assert_called_once_with(COMMIT)
             self.assertEqual(git.call_args.args[0],
                              ["git", "merge-base", "--is-ancestor", COMMIT, "refs/remotes/origin/main"])
             for sha in ("main", "c" * 7, "d" * 40):
                 with self.subTest(sha=sha), self.assertRaisesRegex(SystemExit, "full lowercase"):
                     prebuilt_game.authorize(sha)
-            for denied in ("checks", "parity-main"):
-                with patch.object(train, "passed_on", side_effect=lambda workflow, _: workflow != denied), \
-                        self.assertRaisesRegex(SystemExit, denied):
-                    prebuilt_game.authorize(COMMIT)
+            with patch.object(train, "passed_on", return_value=False), self.assertRaisesRegex(SystemExit, "checks"):
+                prebuilt_game.authorize(COMMIT)
+            with patch.object(train.parity_gate(), "passed", return_value=False), \
+                    self.assertRaisesRegex(SystemExit, "vanilla harnesses"):
+                prebuilt_game.authorize(COMMIT)
             with sdk_environment(RELEASES_PAUSED="1"), \
                     self.assertRaisesRegex(SystemExit, "PAUSED"):
                 prebuilt_game.authorize(COMMIT)

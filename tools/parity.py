@@ -61,6 +61,7 @@ from collections import Counter
 import hashlib
 import json
 import locale
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -890,29 +891,89 @@ def fast_test_selection(selection):
 
 
 # parity-main's probe prebuild ends the run past this, after its turn on the Mac (tools/compile_lock.py): a prebuild
-# that builds everything takes over 2 hours even alone, and this leaves 120 of the job's 360 min.
+# that builds everything takes over 2 hours even alone, and this leaves 240 of the job's 480 min.
 PREBUILD_LIMIT = {"main": 240 * 60}
+
+
+# What nearly every harness builds, as recorded artifacts and test selections: on 2026-12-23 all but 8 of the 244
+# recorded on parity-main's runner. Prebuilt in a long run for its harnesses with no record (recorded_builds).
+COMMON_ARTIFACTS = [
+    ["example", "world_probe", "fast", ["-p", "horizon-world"], True],
+    ["example", "client_probe", "dev", ["-p", "horizon-client-lib"], True],
+    ["example", "client_probe", "fast", ["-p", "horizon-client-lib"], True],
+    *(["bin", program, "fast", [part for package in fast_bins.PACKAGES for part in ("-p", package)], False]
+      for program in ("horizon-client", "horizon-ctl")),
+]
+COMMON_TESTS = [["-p", "horizon-client", "--lib"], ["-p", "horizon-client-lib", "--lib"]]
+COMMON_FROM = 20  # harnesses in the run: a shorter one doesn't pay for builds it may not need
+
+
+def recorded_builds(selected, records):
+    """What to prebuild for the selected harnesses: (artifacts, {harness: its artifacts}, test selections).
+
+    Those are the probes they built last time, here or (for those that never ran here) in another worktree. A harness
+    with no record builds its own: building every probe for it would be ~275 binaries. In a long run the common
+    builds are added for such harnesses. Otherwise they compile the client and the game inside their own time limits
+    while the others wait at Cargo's lock: 27 harnesses of nine hosted full runs timed out that way (2026-12-22 and
+    23), all in shards whose saved state had been evicted or was another shard's."""
+    artifacts, built_by, tests, unrecorded = [], {}, [], []
+    for name in selected:
+        record = records.get(name) or {}
+        # Else it never ran here, was killed before its trace was written, or failed before its first build.
+        traced = bool(record.get("dependencies")) and "artifacts" in record and bool(
+            record["artifacts"] or record.get("tests") or record.get("status", "pass") == "pass")
+        if not traced or "tests" not in record:
+            # A record from before `tests` was recorded takes another worktree's test selections meanwhile.
+            template = SHARED / "dependencies" / f"{name}.json"
+            shared = json.loads(template.read_text(encoding="utf-8")) if template.exists() else {}
+            record = {**shared, **record} if traced else shared
+        if not record.get("dependencies"):  # no list in the shared folder either
+            unrecorded.append(name)
+        built_by[name] = recorded_artifacts(record)
+        artifacts += [artifact for artifact in built_by[name] if artifact not in artifacts]
+        tests += [selection for selection in record.get("tests", []) if selection not in tests]
+    if unrecorded and len(built_by) >= COMMON_FROM:
+        print(f"No recorded builds for {len(unrecorded)} of {len(built_by)} harnesses: the common ones are prebuilt "
+              "for them.", flush=True)
+        artifacts += [artifact for artifact in COMMON_ARTIFACTS if artifact not in artifacts]
+        tests += [selection for selection in COMMON_TESTS if selection not in tests]
+    return artifacts, built_by, tests
+
+
+def prebuild_lanes(commands):
+    """The prebuild's Cargo runs as [(number, command)] lists that may run side by side, one per profile folder. Cargo
+    locks each profile folder of a target folder by itself, so runs in different ones never wait for each other. Runs
+    in the same one keep their order (prebuild_commands relies on it)."""
+    lanes = {}
+    for number, command in enumerate(commands, 1):
+        profile = command[command.index("--profile") + 1] if "--profile" in command[:-1] else "dev"
+        lanes.setdefault("debug" if profile in ("dev", "test") else profile, []).append((number, command))
+    return list(lanes.values())
 
 
 def prebuild(artifacts, jobs, tests=()):
     """Build the recorded probes and test selections (prebuild_commands) before the harnesses start, so they don't
-    serialise on Cargo's lock or compile within their own time limits.
+    serialise on Cargo's lock or compile within their own time limits. The profile folders' runs go side by side
+    (prebuild_lanes) and share `jobs`.
 
-    On the self-hosted Mac the Cargo runs wait for a turn on the machine (tools/compile_lock.py), as the job's
+    On the self-hosted Mac the Cargo runs go one after another and wait for a turn on the machine (tools/compile_lock.py), as the job's
     HORIZON_COMPILE_LOCK_ROLE says: `main` for parity-main, else `pr`. A `pr` job gives the turn back between its runs
     while a priority job waits."""
     environment = run_environment()
-    environment["CARGO_BUILD_JOBS"] = str(jobs)
-    errors = ""
     packages = target_packages()
     commands = prebuild_commands(artifacts, packages, tests)
+    lanes = [list(enumerate(commands, 1))] if compile_lock.active(os.environ, sys.platform) \
+        else prebuild_lanes(commands) or [[]]
+    environment["CARGO_BUILD_JOBS"] = str(max(1, math.ceil(jobs / len(lanes))))
     role = os.environ.get("HORIZON_COMPILE_LOCK_ROLE") or "pr"
     timings = PrebuildTimings(environment) if os.environ.get(PREBUILD_TIMINGS) == "1" else None
     try:
         with compile_lock.Turn(role) as turn:
             limit = PREBUILD_LIMIT.get(role)
             deadline = time.monotonic() + limit if limit else None
-            expired = threading.Event()
+            expired, stopping = threading.Event(), threading.Event()
+            # One lane's bookkeeping at a time; `running` holds the lanes' Cargo runs, for the main thread to stop.
+            lock, running, errors, failures = threading.RLock(), set(), {}, []
             load, stats = machine_load(), sccache_stats(environment)
 
             def build(command):
@@ -923,9 +984,15 @@ def prebuild(artifacts, jobs, tests=()):
                 # tests can pin it.
                 # Cargo leads a process group of its own, so the limit or a cancelled job ends rustc and build
                 # scripts with it, and none of them keeps the stderr pipe (and this loop) open.
-                with subprocess.Popen(command, cwd=ROOT, env=environment, stdout=subprocess.DEVNULL,
-                                      stderr=subprocess.PIPE, text=True, encoding=locale.getpreferredencoding(False),
-                                      errors="replace", start_new_session=os.name != "nt") as process:
+                with lock:
+                    if stopping.is_set():
+                        raise SystemExit(1)
+                    process = subprocess.Popen(command, cwd=ROOT, env=environment, stdout=subprocess.DEVNULL,
+                                               stderr=subprocess.PIPE, text=True,
+                                               encoding=locale.getpreferredencoding(False), errors="replace",
+                                               start_new_session=os.name != "nt")
+                    running.add(process)
+                with process:
                     # The line loop blocks while Cargo is quiet, so a timer ends a run past the limit.
                     def stop(process=process):
                         expired.set()
@@ -945,6 +1012,8 @@ def prebuild(artifacts, jobs, tests=()):
                             watchdog.cancel()
                             watchdog.join()
                         process.wait()
+                        with lock:
+                            running.discard(process)
                     except BaseException:
                         # A cancelled job's next signal must not cut this short: it only shortens the grace.
                         with compile_lock.Hurry():
@@ -957,40 +1026,74 @@ def prebuild(artifacts, jobs, tests=()):
 
             if timings:
                 timings.stats = stats
-            failed = False  # a call's last attempt exited nonzero, with or without output
-            for number, command in enumerate(commands, 1):
-                if number > 1:
-                    # A pull request's job lets a waiting parity-main or Mac build go first, outside the call's time.
-                    turn.yield_if_ahead()
-                if timings:
-                    timings.before_call()
-                started = time.monotonic()
-                # --timings is added here only: the run's line and the harnesses' records keep the command as
-                # selected.
-                returncode, lines = build(timings.command(command) if timings else command)
-                output, retried = lines, False
-                if returncode and timings and timings.on and not expired.is_set() \
-                        and not (deadline and time.monotonic() >= deadline):
-                    retried = True
-                    # Cargo fails a run whose timing report it could not write even when everything compiled: any
-                    # failure is run once more without the report, and that attempt is the call's result (a real
-                    # build error fails again, quickly).
-                    print(f"  cargo {number}/{len(commands)}: failed with --timings; run again without it, no "
-                          "timing report for it", flush=True)
-                    returncode, output = build(command)
-                    lines = lines + output
-                if returncode:
-                    failed = True
-                    errors += "".join(line for _, line in output)
-                summary = report(lambda: f"cargo {number}/{len(commands)}: "
-                                         f"{describe_cargo_build(command, lines, started, time.monotonic())}")
-                if expired.is_set():
-                    print(f"::error::The probe prebuild passed its {limit // 60:.0f} min limit at cargo {number}/"
-                          f"{len(commands)} and was stopped there.", flush=True)
-                    sys.exit(1)
-                if timings:
-                    # A rerun's call keeps no report: one the failed attempt wrote isn't the call's.
-                    timings.after_call(number, len(commands), summary, keep=not retried)
+
+            def run_lane(lane):
+                """A lane's Cargo runs in their order. A failed one doesn't stop the next; the limit stops them all."""
+                for index, (number, command) in enumerate(lane):
+                    if index:
+                        # A pull request's job lets a waiting parity-main or Mac build go first, outside the call's
+                        # time.
+                        turn.yield_if_ahead()
+                    started, dated = time.monotonic(), time.time()
+                    # --timings is added here only: the run's line and the harnesses' records keep the command as
+                    # selected.
+                    returncode, lines = build(timings.command(command) if timings else command)
+                    output, retried = lines, False
+                    if returncode and timings and timings.on and not (expired.is_set() or stopping.is_set()) \
+                            and not (deadline and time.monotonic() >= deadline):
+                        retried = True
+                        # Cargo fails a run whose timing report it could not write even when everything compiled: any
+                        # failure is run once more without the report, and that attempt is the call's result (a real
+                        # build error fails again, quickly).
+                        print(f"  cargo {number}/{len(commands)}: failed with --timings; run again without it, no "
+                              "timing report for it", flush=True)
+                        returncode, output = build(command)
+                        lines = lines + output
+                    ended = time.monotonic()
+                    with lock:
+                        if returncode:
+                            errors[number] = "".join(line for _, line in output)
+                        summary = report(lambda: f"cargo {number}/{len(commands)}: "
+                                                 f"{describe_cargo_build(command, lines, started, ended)}")
+                        if expired.is_set():
+                            if not stopping.is_set():
+                                stopping.set()  # the other lanes were stopped too: one line says so
+                                print(f"::error::The probe prebuild passed its {limit // 60:.0f} min limit at cargo "
+                                      f"{number}/{len(commands)} and was stopped there.", flush=True)
+                            sys.exit(1)
+                        if timings:
+                            # A rerun's call keeps no report: one the failed attempt wrote isn't the call's.
+                            timings.after_call(number, len(commands), summary, lines, dated, keep=not retried)
+
+            def run_beside(lane):
+                try:
+                    # Cargo names its timing report after the millisecond it starts in.
+                    if not stopping.wait(1):
+                        run_lane(lane)
+                except BaseException as failure:  # raised again in the main thread
+                    failures.append(failure)
+
+            # The first lane runs here, so a signal's exception reaches the runs it stops; it then stops the others.
+            threads = [threading.Thread(target=run_beside, args=(lane,), daemon=True) for lane in lanes[1:]]
+            try:
+                for thread in threads:
+                    thread.start()
+                run_lane(lanes[0])
+                for thread in threads:
+                    thread.join()
+            except BaseException:
+                with compile_lock.Hurry():
+                    with lock:
+                        stopping.set()
+                        others = list(running)
+                    for process in others:
+                        compile_lock.stop_group(process)
+                    for thread in threads:
+                        if thread.ident:
+                            thread.join()
+                raise
+            if failures:
+                raise failures[0]
             report(lambda: describe_machine(os.cpu_count(), load, machine_load()))
             report(lambda: describe_sccache(stats, sccache_stats(environment)))
         if timings:
@@ -1001,7 +1104,8 @@ def prebuild(artifacts, jobs, tests=()):
         # After the turn is released (and the limit's error line): only file work on the collection folder.
         if timings:
             timings.finish()
-    return not errors and not failed, errors
+    # A run that failed without a word has an entry too.
+    return not errors, "".join(text for _, text in sorted(errors.items()))
 
 
 def report(line):
@@ -1117,6 +1221,8 @@ def describe_sccache(before, after):
 # (--timings) and the run's compiler-cache counts, which the job uploads, to tell which crates take its minutes.
 PREBUILD_TIMINGS = "HORIZON_PARITY_PREBUILD_TIMINGS"
 PREBUILD_TIMINGS_CAP = 20 << 20
+# What Cargo says once it has written a run's own report, only ever a file name of its own form.
+TIMING_REPORT = re.compile(r"Timing report saved to .*?(cargo-timing-[\w-]+\.html)\s*$")
 
 
 def remove_collection(path):
@@ -1180,7 +1286,7 @@ class PrebuildTimings:
     line, paths or environment (cargo 1.100).
 
     Collecting never fails or stops the prebuild: what fails prints one line and is left out. During the compile turn
-    it only clears and copies bounded files and reads sccache (within its timeout); finish() does the rest after."""
+    it only copies bounded files and reads sccache (within its timeout); finish() does the rest after."""
 
     def __init__(self, environment):
         run = os.environ.get("PARITY_RUN_ID")
@@ -1189,7 +1295,6 @@ class PrebuildTimings:
         # Cargo writes them to <target>/cargo-timings, the probe profiles' shared target folder; it outlives runs.
         self.reports = Path(environment["CARGO_TARGET_DIR"]) / "cargo-timings"
         self.environment, self.stats, self.on, self.calls = environment, None, False, []
-        self.previous, self.started = None, 0
         for folder in STATE_DIR.glob("prebuild-timings*"):
             if folder not in (self.published, self.folder):
                 try:
@@ -1210,6 +1315,8 @@ class PrebuildTimings:
         except Exception as error:
             self.fail("no working folder, no timings published", error)
             self.discard()
+            return
+        self.clear_reports()
 
     def fail(self, what, error):
         print(f"  prebuild timings: {what} ({type(error).__name__}: {error}); the prebuild goes on", flush=True)
@@ -1217,20 +1324,8 @@ class PrebuildTimings:
     def command(self, command):
         return [*command, "--timings"] if self.on else command
 
-    @staticmethod
-    def identity(info):
-        return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
-
-    def report_identity(self):
-        try:
-            return self.identity(os.lstat(self.reports / "cargo-timing.html"))
-        except OSError:
-            return None
-
-    def before_call(self):
-        """Clears the reports Cargo left and notes the time, so only the next run's own report is taken."""
-        if not self.on:
-            return
+    def clear_reports(self):
+        """Removes the reports earlier runs left: disk only, a call's report is the one its Cargo named."""
         try:
             if stat.S_ISDIR(os.lstat(self.reports).st_mode):  # never into a link
                 with os.scandir(self.reports) as entries:
@@ -1242,13 +1337,16 @@ class PrebuildTimings:
             pass
         except Exception as error:
             self.fail("could not clear the old reports", error)
-        self.previous, self.started = self.report_identity(), time.time()
 
-    def keep_report(self, number):
-        """Copies the report this run wrote, a regular file of at most PREBUILD_TIMINGS_CAP, as cargo-NN.html."""
+    def keep_report(self, number, lines, started):
+        """Copies the report this run's stderr `lines` name, a regular file of at most PREBUILD_TIMINGS_CAP written
+        since `started`, as cargo-NN.html. Cargo's cargo-timing.html is whichever run ended last, so not used."""
+        named = [match.group(1) for _, line in lines if (match := TIMING_REPORT.search(ANSI_ESCAPE.sub("", line)))]
+        if not named:
+            raise ValueError("cargo named none")
         if not stat.S_ISDIR(os.lstat(self.reports).st_mode):
             raise ValueError(f"{self.reports} is not a folder")
-        source = self.reports / "cargo-timing.html"
+        source = self.reports / named[-1]
         found = os.lstat(source)
         if not stat.S_ISREG(found.st_mode):
             raise ValueError("not a regular file")
@@ -1261,7 +1359,7 @@ class PrebuildTimings:
             if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (found.st_dev, found.st_ino):
                 raise ValueError("replaced while it was opened")
             # Whole seconds: file systems with coarse times.
-            if self.identity(info) == self.previous or info.st_mtime < int(self.started):
+            if info.st_mtime < int(started):
                 raise ValueError("not written by this run")
             if info.st_size > PREBUILD_TIMINGS_CAP:
                 raise ValueError(f"over {PREBUILD_TIMINGS_CAP >> 20} MB")
@@ -1278,7 +1376,7 @@ class PrebuildTimings:
             part.unlink(missing_ok=True)
             raise
 
-    def after_call(self, number, total, line, keep=True):
+    def after_call(self, number, total, line, lines, started, keep=True):
         """Keeps run `number`'s report (with `keep`) and prints its compiler-cache line; both lines go to
         prebuild-calls.txt."""
         if not self.on:
@@ -1287,7 +1385,7 @@ class PrebuildTimings:
             self.calls.append(line)
         try:
             if keep:
-                self.keep_report(number)
+                self.keep_report(number, lines, started)
         except Exception as error:
             self.fail(f"no report kept for cargo {number}/{total}", error)
         # An unreadable server is not read again: each read can take its 10 s limit.
@@ -2604,21 +2702,7 @@ def main():
             finished_run([])
         return 0
 
-    # The probes the selected harnesses built last time, here or (for those that never ran here) in another
-    # worktree. A harness with no record builds its own: building every probe for it would be ~275 binaries.
-    artifacts, built_by, tests = [], {}, []
-    for name in selected:
-        record = records.get(name) or {}
-        if "artifacts" not in record or "tests" not in record:
-            # A record from before `tests` was recorded takes another worktree's test selections meanwhile.
-            template = SHARED / "dependencies" / f"{name}.json"
-            shared = json.loads(template.read_text(encoding="utf-8")) if template.exists() else {}
-            record = {**shared, **record} if "artifacts" in record else shared
-        built_by[name] = recorded_artifacts(record)
-        for artifact in built_by[name]:
-            if artifact not in artifacts:
-                artifacts.append(artifact)
-        tests += [selection for selection in record.get("tests", []) if selection not in tests]
+    artifacts, built_by, tests = recorded_builds(selected, records)
     config = host_config()
     hosts = [host for host in (config.get("default", []) if args.hosts is None else args.hosts.split(","))
              if host and host != HOST]

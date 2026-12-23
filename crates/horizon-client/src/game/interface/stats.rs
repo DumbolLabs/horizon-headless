@@ -724,6 +724,11 @@ mod tests {
                 (0, 0),
                 std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
             );
+            let body = horizon_client::motion::PlayerMotion::new(
+                game.motion,
+                horizon_core::geometry::Vec3::ZERO,
+            );
+            game.player = Some(body.unwrap());
             let scaffolding = game
                 .pack
                 .assets

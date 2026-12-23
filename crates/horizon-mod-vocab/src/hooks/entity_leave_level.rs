@@ -19,7 +19,12 @@ pub trait Hooks {
     /// criteria); a canceled hit on the ender dragon still counts as landed (`EnderDragon.hurt`
     /// returns true whatever `reallyHurt` did). It fires on every damage route, for players,
     /// mobs and the ender dragon. The level is the hit's: its blocks, random and own
-    /// attachments; the hurt entity is in the middle of its hit.
+    /// attachments; the hurt entity is in the middle of its hit. `level.hit_entity()` reads
+    /// the hurt entity's state in the same tick — its id, position, health and maximum
+    /// health, absorption and whether it is alive — so a listener can decide the hit from
+    /// the victim's own state (for example, scale it by its health fraction) without
+    /// queueing the hit to a later tick. Only this hook's level answers it, for this call;
+    /// every other hook's, the other damage hooks' included, reads `None`.
     #[hook(
         side = "server",
         contract = "cancel",
@@ -44,9 +49,18 @@ pub trait Hooks {
     /// a level closing with nobody in it included. Not for the entities still
     /// loaded when the server stops, as in vanilla. `entity` is its ID and
     /// `kind` its type (`minecraft:item`); it is no longer in the level's lists.
-    /// It only hears. It tells every kind `entity_join_level` does
-    /// (`kind` is the type), each once, when the game next notices it gone
-    /// (the tick or action that removed
+    /// `reason` is why it left, vanilla's `Entity.RemovalReason` (`LeaveReason`):
+    /// `Killed` or `Discarded` for a removal that ends it, `UnloadedToChunk`
+    /// when its chunk unloaded and it was saved, `UnloadedWithPlayer` for one
+    /// that went with a leaving player, and `ChangedDimension` for one that
+    /// moved to another level. `should_destroy()` tells the two removal
+    /// reasons; `should_save()` is true only for `UnloadedToChunk`. `stack` is
+    /// the item stack an item entity was carrying (`ItemEntity.getItem`) when
+    /// `kind` is `minecraft:item` and it was not empty, with its item id,
+    /// count and components; it is `None` for every other kind, and for an item
+    /// entity that left with no stack. It only hears. It tells every kind
+    /// `entity_join_level` does (`kind` is the type), each once, when the game
+    /// next notices it gone (the tick or action that removed
     /// it). Inside a transaction (`Host::transaction`) opened in the entity's
     /// own level an entity's removal takes effect, and this hook fires, at that
     /// transaction's root commit, not at the removal call (an entity in another
@@ -58,7 +72,7 @@ pub trait Hooks {
         side = "server",
         contract = "listen",
         neoforge = "EntityLeaveLevelEvent",
-        version = 2
+        version = 3
     )]
     fn entity_leave_level();
 }

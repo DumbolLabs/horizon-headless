@@ -348,12 +348,16 @@ fn try_pool() -> Option<&'static rayon::ThreadPool> {
                 .thread_name(|i| format!("tick-helper-{i}"))
                 .start_handler(|_| {
                     horizon_threads::behind_server();
+                    horizon_threads::release_if_asked();
                 })
                 .build()
                 .inspect_err(|e| log::warn!("Horizon: the tick's helper threads didn't start: {e}"))
                 .ok()
         })
         .as_ref();
+    if pool.is_some() && made {
+        horizon_threads::register_release_helper(release_helpers);
+    }
     // A change `follow_frames` made while the pool was being made found no pool to tell.
     if let Some(pool) = pool.filter(|_| made)
         && *RAISE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -367,6 +371,18 @@ fn try_pool() -> Option<&'static rayon::ThreadPool> {
 /// always did; a frame keeps to the render thread instead ([`frame_pool`]).
 fn pool() -> &'static rayon::ThreadPool {
     try_pool().expect("the tick's helper threads start")
+}
+
+/// Broadcasts [`horizon_threads::release_if_asked`] to every parked `tick-helper-*` worker
+/// when [`horizon_threads::release_everywhere`] runs from outside the pool (#19332).
+fn release_helpers() {
+    if let Some(Some(pool)) = POOL.get()
+        && pool.current_thread_index().is_none()
+    {
+        pool.spawn_broadcast(|_| {
+            horizon_threads::release_if_asked();
+        });
+    }
 }
 
 /// How many tick phases have parts in the pool now, queued or running. A frame shares the
@@ -607,6 +623,15 @@ pub fn worker_lanes() -> usize {
     }
 }
 
+/// [`worker_lanes`] for work outside the tick, which must not stop the game when the helpers can't
+/// start: 1 then, so [`par_map_on`] stays on the calling thread.
+pub fn helper_lanes() -> usize {
+    match worker_lanes() {
+        lanes if lanes > 1 && try_pool().is_some() => lanes,
+        _ => 1,
+    }
+}
+
 /// [`par_chunks_mut`] on `lanes` threads of the persistent `tick-helper` pool.
 pub fn par_chunks_mut_on<T: Send>(
     items: &mut [T],
@@ -622,13 +647,16 @@ pub fn par_chunks_mut_on<T: Send>(
         }
         return;
     }
-    // A thread takes a chunk whole; the lock is only held while a chunk is taken, never while
-    // it runs: the chunk is popped in a statement of its own, so the guard is gone before `f`
-    // (a guard in a `while let` scrutinee would live through the loop body).
-    let pending = Mutex::new(items.chunks_mut(chunk).collect::<Vec<_>>());
+    // Every thread, this one too, takes the next chunk as it finishes one, so costly chunks that
+    // sit together don't pile up on one thread. The lock is only held while a chunk is taken: the
+    // chunk is taken in a statement of its own, so the guard is gone before `f`.
+    let pending = Mutex::new(items.chunks_mut(chunk));
     let work = || {
         loop {
-            let next = pending.lock().unwrap_or_else(PoisonError::into_inner).pop();
+            let next = pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .next();
             let Some(slice) = next else { break };
             f(slice);
         }
@@ -1028,5 +1056,28 @@ mod tests {
         let limit =
             horizon_threads::sizing::for_pool(horizon_threads::sizing::Pool::TickHelper) + 1;
         assert!(seen.lock().unwrap().len() <= limit);
+    }
+
+    #[test]
+    fn release_helpers_answers_asks_on_all_workers_without_deadlock() {
+        use std::time::{Duration, Instant};
+        let pool = pool();
+        let expected = pool.current_num_threads();
+        // Calling from inside a worker thread is a guarded no-op and never deadlocks.
+        pool.install(release_helpers);
+
+        horizon_threads::release_everywhere();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (total, answered) = horizon_threads::release_answered_count("tick-helper-");
+            if total == expected && answered == expected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "tick-helper-* workers did not all answer release_everywhere: {answered}/{total} (expected {expected})"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }

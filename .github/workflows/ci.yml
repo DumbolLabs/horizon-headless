@@ -6,7 +6,7 @@ name: checks
 # pull requests skip it. Disposable hosted runners keep forks away from the Mac mini's release and parity data.
 # parity: the vanilla harnesses a pull request's changes can affect, on the Mac mini's runner, which holds the
 # maintainer's own Minecraft files (Horizon never downloads the game); .github/workflows/parity.yml. Only for a pull
-# request that changes a harness, oracle, probe or the runner: the rest are checked on main by parity-main. Automatic
+# request that changes a harness, oracle, probe or the runner: the rest are checked on main by hosted parity and parity-main. Automatic
 # parity queues only with SELF_HOSTED_PARITY=true (no horizon-game runner is registered now, so an automatic job
 # would wait a day for nobody, #21695); a run-parity or frame-identity label still runs it on purpose. A fork's pull
 # request runs it only when a maintainer adds the run-parity label (.github/workflows/run-parity.yml), so labels
@@ -45,7 +45,9 @@ concurrency:
   # A new push to a pull request replaces its running checks. On main, the running check finishes and only the
   # newest push waits behind it: GitHub cancels a waiting run when a newer one joins the group. A burst of merges
   # queued ~100 main runs on 2026-11-09; the release follows the newest finished main run (docs/release-flow.md).
-  group: checks-${{ github.event.pull_request.number || (github.event_name == 'push' && 'main') || github.sha }}
+  # A main push's run started again has a group of its own, so no later merge ends it: tools/parity_gate.py --catch-up
+  # does that for a commit whose waiting run was cancelled and which hosted parity runs in full.
+  group: checks-${{ github.event.pull_request.number || (github.event_name == 'push' && (github.run_attempt == 1 && 'main' || format('main-rerun-{0}', github.sha))) || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   # Test runs never reach the telemetry server: no live-count ping, no uploads (docs/telemetry.md).
@@ -213,6 +215,11 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
         run: python3 tools/check_addresses.py ${BASE:+--base "$BASE"}
+      # tools/check_health.py: a pull request adds no #[allow], no skipped test that isn't daily and no paint-only button.
+      # Only its own change counts, never main's old ones; a file growing past 1,500 lines is just a warning.
+      - name: No new silenced lints or skipped tests
+        if: github.event_name == 'pull_request'
+        run: python3 tools/check_health.py --base HEAD^1
       # docs/port-ledger.md#the-verdict-map: every verdict-map row's Rust file exists and declares the named fn;
       # known-stale rows in tools/port_map/known-stale.txt only shrink.
       - name: Verdict-map rows point at defining Rust files
@@ -244,6 +251,17 @@ jobs:
       - name: Test offline research tooling
         if: steps.queued.outputs.tested != 'true'
         run: python tools/ci/unittest_parallel.py
+      - name: Record scheduler probe machine passport
+        if: steps.queued.outputs.tested != 'true'
+        continue-on-error: true
+        run: python tools/thread_probe.py inventory > thread-probe-passport.json
+      - name: Upload scheduler probe machine passport
+        if: steps.queued.outputs.tested != 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: thread-probe-passport
+          path: thread-probe-passport.json
       - name: Load probe
         if: always()
         continue-on-error: true
@@ -307,6 +325,8 @@ jobs:
   # lint-broken pull request now spends a native runner and fails both). Main and manual runs have no rust answer
   # from verify-scope and still lint. Native SDKs avoid cross-build setup; no tests or release builds here.
   # verify-lint skips the merge queue, so this job does too; queued pull requests were already linted.
+  # Windows runs on Blacksmith's 8 vCPU Windows Server 2025 (in beta there): the same lint on the same restored cache
+  # took 118 s against 243 s on GitHub's windows-latest (one run each, 2026-12-23), and it skips GitHub's Windows queue.
   native-clippy:
     name: native clippy (${{ matrix.os }})
     needs: verify-scope
@@ -319,8 +339,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            runner: windows-latest
+          - os: windows-2025
+            runner: blacksmith-8vcpu-windows-2025
           - os: macos-15
             runner: blacksmith-6vcpu-macos-15
     defaults:
@@ -489,6 +509,10 @@ jobs:
           commit: ${{ env.SAVE_BUILD_DISK }}
       - name: Build in it, rebuilding only what changed
         if: startsWith(runner.name, 'blacksmith-')
+        # No incremental compilation here (tools/ci/build_folder.sh), and testbox.yml's Cargo config must say the same:
+        # the setting is part of each workspace crate's build hash.
+        env:
+          BUILD_INCREMENTAL: "0"
         run: tools/ci/build_folder.sh ~/horizon-target
       # The mold linker, Blacksmith's runners only (installed above): linking the test binaries was a large part of this
       # job. Rust uses its own lld on x86_64 Linux by default; -linker-features=-lld turns that off so mold's
@@ -518,17 +542,18 @@ jobs:
             cargo +stable test --locked --workspace --lib --bins --tests --no-run $TIMINGS
             exit 0
           fi
-          cargo +stable test --locked --workspace --lib --bins --tests --no-run $TIMINGS
+          # Keep Cargo diagnostics on stderr without printing all artifact records to the CI log.
+          cargo +stable test --locked --workspace --lib --bins --tests --no-run $TIMINGS --message-format=json-render-diagnostics > "$RUNNER_TEMP/cargo-messages.json"
           # The build is done and Cargo holds no lock while tests run, so the three test phases share the 16 cores
           # (the build leaves them ~70% idle, and one binary at a time left them idle again: horizon-world's unit
           # tests alone ran 48 s with the other binaries waiting). The unit and integration binaries run 4 at a time
-          # (tools/ci/run_test_binaries.py, which lists them with the same arguments, nothing compiles); the content-root
+          # (tools/ci/run_test_binaries.py, fed the build's own message-format output above, so Cargo runs once); the content-root
           # tests (#[ignore]d: minutes each on a laptop; they need the prepared vanilla data, so without it they pass at
           # once) and the doc tests run beside them. The target selection stays identical to the build's, to avoid
           # recompiling the workspace with a different dependency graph.
           logs="$RUNNER_TEMP/test-phases"
           mkdir -p "$logs"
-          python3 tools/ci/run_test_binaries.py --jobs 4 -- cargo +stable test --locked --workspace --lib --bins --tests \
+          python3 tools/ci/run_test_binaries.py --jobs 4 --from-messages "$RUNNER_TEMP/cargo-messages.json" -- cargo +stable test --locked --workspace --lib --bins --tests \
             > "$logs/unit.log" 2>&1 &
           unit=$!
           cargo +stable test --locked --workspace --lib --bins --tests mod_content::tests:: -- --ignored \
@@ -618,12 +643,14 @@ jobs:
       # On main's pushes and in the merge queue, where the build folder's disk is saved (SAVE_BUILD_DISK), the job only
       # builds what the check builds: the same cargo package, example, profile and features, in this folder, so a pull
       # request's run finds the generator's crates and dependencies built. A pull request does the comparison.
-      # On Blacksmith those runs also run the generator and keep this commit's snapshot on the disk
-      # (mod-points-snapshots, by commit), and a pull request whose HEAD^1 is stored compares with it instead of
-      # building the base: the base side took 135-281 s in every pull request (#18840). Pull requests mount the disk
-      # but never save it (Blacksmith refuses), so none can leave a snapshot for another; our checks runners keep what
-      # a job leaves in the build folder, so there nothing is stored or read. Likewise the compiled layouts the surface
-      # report compares (wire-layouts, by commit), which also leaves the API crates built for a pull request's head.
+      # On Blacksmith those runs also run the generator and keep this commit's snapshot (mod-points-snapshots, by
+      # commit) and its compiled layouts (wire-layouts, by commit; the surface report compares them), and upload both as
+      # the artifact mod-api-base-<commit>. A pull request takes HEAD^1's from the disk or from that artifact and
+      # compares with them instead of building the base (the base side took 135-281 s in every pull request, #18840).
+      # The disk alone missed in most runs: runs that save it side by side replace each other's entries (#27156). Pull
+      # requests mount the disk but never save it (Blacksmith refuses), and take an artifact only from a main or merge
+      # queue run of that very commit (tools/ci/mod_api_baseline.py), so none can leave a result for another; our checks
+      # runners keep what a job leaves in the build folder, so there nothing is stored or read.
       - name: Warm the build folder with the generator, and keep this commit's mod API snapshot
         if: github.event_name != 'pull_request'
         env:
@@ -631,20 +658,41 @@ jobs:
         run: |
           if [ "$STORE" = true ]; then
             python3 tools/check_mod_api_unchanged.py --store-snapshot "$CARGO_TARGET_DIR/mod-points-snapshots"
-            # Only main's pushes store compiled layouts, not the merge queue: a baseline is main's own code.
-            if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
-              python3 tools/ci/surface_report.py --store-layouts "$CARGO_TARGET_DIR/wire-layouts"
-            else
-              cargo build --locked -p horizon-mod-api --example wire_layouts
-            fi
           else
             cargo build --locked -p horizon-mod-api-gen --example hook_snapshot
-            cargo build --locked -p horizon-mod-api --example wire_layouts
           fi
+          cargo build --locked -p horizon-mod-api --example wire_layouts
+      # The builds above must pass; keeping, uploading and fetching their results need not: a failure only costs pull
+      # requests the time of building the base, and must not hold up the merge queue.
+      - name: Keep this commit's compiled layouts, and stage both results
+        id: stage
+        if: github.event_name != 'pull_request' && env.SAVE_BUILD_DISK == 'true' && startsWith(runner.name, 'blacksmith-')
+        continue-on-error: true
+        run: |
+          python3 tools/ci/surface_report.py --store-layouts "$CARGO_TARGET_DIR/wire-layouts"
+          python3 tools/ci/mod_api_baseline.py stage "$CARGO_TARGET_DIR" "$GITHUB_SHA" "$RUNNER_TEMP/mod-api-base"
+      - name: Upload this commit's mod API results for pull requests
+        if: steps.stage.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mod-api-base-${{ github.sha }}
+          path: ${{ runner.temp }}/mod-api-base
+          retention-days: 7
+          if-no-files-found: ignore
+          overwrite: true
+      - name: Fetch the base's stored mod API results
+        if: github.event_name == 'pull_request' && startsWith(runner.name, 'blacksmith-')
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/ci/mod_api_baseline.py fetch "$CARGO_TARGET_DIR" --commit HEAD^1
       - name: The generated mod API stays as it was
         if: github.event_name == 'pull_request'
         env:
           HOSTED: ${{ startsWith(runner.name, 'blacksmith-') }}
+          GH_TOKEN: ${{ github.token }} # Reads which SDKs are published.
         run: |
           if [ "$HOSTED" = true ]; then
             python3 tools/check_mod_api_unchanged.py --base HEAD^1 --allow-added --snapshots "$CARGO_TARGET_DIR/mod-points-snapshots"
@@ -656,13 +704,14 @@ jobs:
       # fails, and so does a change that makes the game refuse wasm mods built before it: a changed wire layout of a
       # type that crosses, or an argument added to a hook (the check above compares the generated text, which
       # shows neither). horizon-stage is built from the package and profile the check built hook_snapshot from. The
-      # compiled layouts of HEAD^1 come from the store main's pushes fill, or are built by checking it out here, with its
-      # own wire_layouts example, and then this commit again. A base without the example is compared by source alone,
+      # compiled layouts of HEAD^1 come from the store main's pushes and the merge queue fill, or are built by checking
+      # it out here, with its own wire_layouts example, and then this commit again. A base without the example is compared by source alone,
       # with a warning.
       - name: The mod API keeps what mods built before it use
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         env:
           EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }} # Reads which SDKs are published.
         run: |
           cargo build --locked --quiet -p horizon-stage --bin horizon-stage
           HORIZON_STAGE_TOOL="${CARGO_TARGET_DIR:-$PWD/target}/debug/horizon-stage" \
@@ -682,7 +731,7 @@ jobs:
     name: verify (Windows Wasm cache, ${{ matrix.leg }})
     needs: verify-scope
     if: (github.event_name == 'pull_request' || github.event_name == 'push') && needs.verify-scope.outputs.windows_wasm_cache != 'false'
-    runs-on: windows-latest
+    runs-on: blacksmith-8vcpu-windows-2025
     timeout-minutes: 30
     permissions:
       contents: read
@@ -718,8 +767,46 @@ jobs:
         env:
           CARGO_PROFILE_TEST_OPT_LEVEL: "2"
         run: cargo test --locked --target x86_64-pc-windows-msvc -p horizon-chunk-store --features test-support
+  # Linux ARM64 (aarch64-unknown-linux-gnu) is a cross-check: GitHub has no ARM64 Linux runner, and `cargo check`
+  # needs no linker, only the target's std and a C cross compiler for the crates whose build scripts compile C
+  # (mimalloc, through horizon-threads). It runs on a Blacksmith runner, like the other parts, and
+  # checks the engine crates that hold the SIMD dispatcher, the simulation foundations, the threads and world code.
+  # The merge queue skips it, as it skips verify-lint: every queued pull request was checked on its head. A release
+  # for Linux ARM64 still needs the default-features client, audio/controllers, and the ARM64 archives (#1709).
+  verify-linux-arm64:
+    name: verify (Linux ARM64 check)
+    needs: verify-scope
+    if: github.event_name != 'merge_group' && needs.verify-scope.outputs.rust != 'false'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: aarch64-unknown-linux-gnu
+      # The C build scripts (mimalloc's) need a compiler for the target and its libc headers: gcc-aarch64-linux-gnu
+      # alone leaves libc6-dev-arm64-cross out, and then the host's /usr/include headers are used and fail.
+      - name: Install the C cross compiler and the target's libc headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Check the engine for Linux ARM64
+        run: >-
+          cargo check --locked --target aarch64-unknown-linux-gnu
+          -p horizon-simd -p horizon-core -p horizon-threads -p horizon-world -p horizon-chunk-store
+      - name: Load probe
+        if: always()
+        continue-on-error: true
+        run: timeout -k 5 10 tools/ci/load_probe.sh || echo "The load probe did not run"
   verify:
-    needs: [verify-scope, verify-tree, verify-lint, verify-server, verify-launcher, verify-test, verify-mod-api, verify-windows-wasm-cache, native-clippy]
+    needs: [verify-scope, verify-tree, verify-lint, verify-server, verify-launcher, verify-test, verify-mod-api, verify-windows-wasm-cache, verify-linux-arm64, native-clippy]
     if: always()
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
@@ -740,6 +827,7 @@ jobs:
           TEST: ${{ needs.verify-test.result }}
           MODAPI: ${{ needs.verify-mod-api.result }}
           WINDOWS_WASM_CACHE: ${{ needs.verify-windows-wasm-cache.result }}
+          ARM64: ${{ needs.verify-linux-arm64.result }}
           EVENT: ${{ github.event_name }}
           RUST_ANSWER: ${{ needs.verify-scope.outputs.rust }}
           LAUNCHER_ANSWER: ${{ needs.verify-scope.outputs.launcher }}
@@ -747,10 +835,10 @@ jobs:
           WINDOWS_WASM_CACHE_ANSWER: ${{ needs.verify-scope.outputs.windows_wasm_cache }}
         # A skipped part passes only where its own `if` left it out: verify-scope's answer for it exactly `false`
         # (compared with case, as `if` doesn't), or, for the parts the merge queue leaves out (lint, server build,
-        # launcher), the merge queue. The Windows cache part is only for pull requests. Anywhere else the part was
-        # never decided for (verify-scope failed, or the run was cancelled first), which fails.
+        # launcher, Linux ARM64), the merge queue. The Windows cache part is only for pull requests. Anywhere else
+        # the part was never decided for (verify-scope failed, or the run was cancelled first), which fails.
         run: |
-          echo "which parts run: $SCOPE, tree and Python tests: $TREE, format and lint: $LINT, native clippy: $NATIVE, server build: $SERVER, launcher: $LAUNCHER, Rust tests: $TEST, mod API: $MODAPI, Windows Wasm cache and chunk store: $WINDOWS_WASM_CACHE"
+          echo "which parts run: $SCOPE, tree and Python tests: $TREE, format and lint: $LINT, native clippy: $NATIVE, server build: $SERVER, launcher: $LAUNCHER, Rust tests: $TEST, mod API: $MODAPI, Windows Wasm cache and chunk store: $WINDOWS_WASM_CACHE, Linux ARM64 check: $ARM64"
           [ "$SCOPE" = success ] || exit 1
           [ "$TREE" = success ] || [ "$TREE" = skipped ] || exit 1
           left_out() { [ "$EVENT" = merge_group ] || [ "$1" = false ]; }
@@ -763,6 +851,7 @@ jobs:
           [ "$WINDOWS_WASM_CACHE" = success ] ||
             { [ "$WINDOWS_WASM_CACHE" = skipped ] &&
               { [ "$EVENT" != pull_request ] || [ "$WINDOWS_WASM_CACHE_ANSWER" = false ]; }; } || exit 1
+          [ "$ARM64" = success ] || { [ "$ARM64" = skipped ] && left_out "$RUST_ANSWER"; } || exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'merge_group' && vars.MERGE_APP_BOT_ID != ''
         with:
@@ -895,7 +984,8 @@ jobs:
     name: Windows x64 game and launcher tests
     if: github.event_name == 'workflow_dispatch' && inputs.windows
     runs-on: windows-latest
-    timeout-minutes: 90
+    # No Rust cache: 85 to over 90 minutes on 2026-12-23, most of it the game's build.
+    timeout-minutes: 150
     # Reads the checkout only: not the workflow's actions: read, which the push run's `queued` steps need.
     permissions:
       contents: read
@@ -957,8 +1047,8 @@ jobs:
           export HORIZON_LAUNCHER_TRASH="$scratch/trash" HORIZON_LAUNCHER_CLIPBOARD="$scratch/clipboard"
           export HORIZON_LAUNCHER_DESKTOP="$scratch/desktop"
           cargo +stable test --release --locked
-  # Most pull requests leave the harnesses to parity-main, which runs them on main a batch of merges at a time
-  # (.github/workflows/parity-main.yml; releases wait for it). A pull request still runs them itself when it changes
+  # Most pull requests leave the harnesses to main, where hosted parity runs them (releases wait for it) and
+  # parity-main does once a night (docs/release-flow.md#parity-on-main). A pull request still runs them itself when it changes
   # a harness, an oracle, a probe or the runner, or carries the run-parity label (run-parity.yml, when it is added).
   parity-scope:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -1000,7 +1090,7 @@ jobs:
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "explicit=false" >> "$GITHUB_OUTPUT"
-            echo "No harness, oracle, probe or runner change: parity-main checks this on main"
+            echo "No harness, oracle, probe or runner change: hosted parity checks this on main"
           fi
   parity:
     needs: parity-scope

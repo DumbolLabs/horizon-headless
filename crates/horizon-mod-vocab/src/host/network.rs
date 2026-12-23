@@ -30,6 +30,26 @@ pub trait NetworkServerHost {
         player: PlayerRef,
         packet: ClientboundPlayPacket,
     ) -> Result<(), SendPacketError>;
+    /// Side: server.
+    /// Sends `packets` to that player's client in order, validating the whole list before
+    /// anything is sent: if any packet is refused, none is sent. Only presentation packets
+    /// are allowed: entities, sounds, particles, text and titles, Tab-list, teams,
+    /// objectives and scores, boss bars, time, maps, waypoints, and block updates/events.
+    /// Disconnect, keep-alive, respawn, start-configuration, bundle-delimiter and
+    /// custom-payload packets, and any other unlisted packet, are refused as
+    /// `Packet { error: UnknownPacket }`. When `bundle` is true, a list of two or more
+    /// packets is wrapped in bundle delimiters (empty and single lists need none), and a
+    /// list over 4096 packets is refused as `BundleTooLong` before per-packet validation.
+    /// There is no same-frame delivery promise; how the client handles the delimiters is the
+    /// client's. Nothing on the server changes. `NotConnected` for a stale, offline or fake
+    /// player and on a client.
+    #[access(WorldOnly)]
+    fn player_send_packets(
+        &mut self,
+        player: PlayerRef,
+        packets: Vec<ClientboundPlayPacket>,
+        bundle: bool,
+    ) -> Result<(), SendPacketsError>;
 }
 /// The client host's methods of the `network` area, implemented by the game and reached through [`crate::ClientHost`].
 #[horizon_mod_api_macros::host_area]
@@ -68,6 +88,13 @@ pub trait NetworkClientHost {
     /// removal do not erase earlier receipts from logs or control events.
     #[access(WorldOnly)]
     fn chat_remove_tagged(&mut self, tag: &str) -> usize;
+    /// Side: client.
+    /// Clears this client's chat HUD (vanilla's `ChatComponent.clearMessages`),
+    /// every mod's lines included. `clear_sent` also clears the list of sent
+    /// messages the up arrow walks; commands stay in it. Nothing is sent to
+    /// the server, and `client_chat_clear` is not asked.
+    #[access(WorldOnly)]
+    fn clear_chat(&mut self, clear_sent: bool);
     /// Side: client.
     /// A mod's chat line or command (`/` first), sent as `send_chat` sends
     /// it (ClientPacketListener.sendChat / sendCommand), to any server: no
@@ -117,4 +144,16 @@ pub trait NetworkClientHost {
     #[access(WorldOnly)]
     /// Refuses text deeper than 512 component nodes before applying any changes.
     fn disconnect(&mut self, reason: Option<Text>) -> Result<(), DisconnectError>;
+    /// Side: client.
+    /// Opens a UDP datagram socket bound to an ephemeral local port, for a voice-chat style
+    /// transport beside the game connection. Needs the calling mod's own `[native] udp_socket`
+    /// declaration; another mod's declaration does not count. The returned handle sends
+    /// datagrams of at most `MAX_UDP_DATAGRAM` bytes to a `host:port` destination and polls
+    /// waiting datagrams with their source addresses without blocking, at most
+    /// `MAX_UDP_POLL` per call. At most `MAX_UDP_SOCKETS_PER_MOD` sockets per mod. Sockets
+    /// close when the mod unloads, when the client disconnects, and when the last handle is
+    /// dropped. Refused with `UdpRefusal` without the declaration, at the socket limit, when
+    /// the bind fails, or outside a calling mod.
+    #[access(ClientSetup)]
+    fn open_udp_socket(&self) -> Result<std::sync::Arc<dyn UdpDatagramSocket>, UdpRefusal>;
 }

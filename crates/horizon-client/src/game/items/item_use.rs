@@ -57,6 +57,36 @@ pub(super) fn interact_vibrations(stack: &ItemStack, default: Option<bool>) -> b
     )
 }
 
+// The translated ItemStack.shrink(1) is unconditional on the logical server,
+// including for instabuild. A hook may have replaced the stack in the meantime.
+fn finish_shrink(held: &mut Option<ItemStack>, used: &ItemStack, local: bool) -> Option<ItemStack> {
+    if !local || held.as_ref() != Some(used) {
+        return None;
+    }
+    let stack = held.as_mut()?;
+    if stack.count > 1 {
+        stack.count -= 1;
+        None
+    } else {
+        // Preserve the actual stack's provenance for the destruction ledger.
+        held.take()
+    }
+}
+
+#[test]
+fn timed_shrink_only_changes_the_original_server_stack() {
+    let used = ItemStack::new("test:token", 2);
+    let mut held = Some(used.clone());
+    assert!(finish_shrink(&mut held, &used, false).is_none());
+    assert_eq!(held.as_ref().unwrap().count, 2);
+    assert!(finish_shrink(&mut held, &used, true).is_none());
+    assert!(finish_shrink(&mut held, &used, true).is_none());
+    let last = held.clone().unwrap();
+    assert_eq!(last.count, 1);
+    assert!(finish_shrink(&mut held, &last, true) == Some(last));
+    assert!(held.is_none());
+}
+
 impl Game<'_> {
     /// Resolve an item's animation once for the caller's rendering decision.
     pub(super) fn item_use_animation(&self, stack: &ItemStack) -> UseAnimation {
@@ -103,7 +133,10 @@ impl Game<'_> {
             }
         });
         if guard.is_some() {
-            self.native_use_animation(stack, &mut animation);
+            if !self.is_logical_server() {
+                self.native_use_animation(stack, &mut animation);
+            }
+            self.native_use_animation_v2(stack, &mut animation);
         }
         // A spear pose needs the effective stack's kinetic data, even when a
         // scoped use_animation override requested it.
@@ -135,6 +168,14 @@ impl Game<'_> {
             ticks_set,
             item: Some(stack.clone()),
         };
+        // `LivingEntity.startUsingItem`: a stack carrying a kinetic weapon
+        // starts with a new `recentKineticEnemies`, whatever item it patches
+        // onto (the spear caller is only its usual carrier).
+        let info = self.items().get(&stack.item);
+        if stack.carries_component(info, "minecraft:kinetic_weapon") {
+            let actor = self.lan_acting;
+            self.stabbed.retain(|(who, _), _| *who != actor);
+        }
         // `LivingEntity.startUsingItem`: `causeUseVibration(ITEM_INTERACT_START)`
         // when the use effects of the stack ask for interaction vibrations.
         self.use_vibration(&stack, "minecraft:item_interact_start");
@@ -170,7 +211,8 @@ impl Game<'_> {
                 {
                     72_000
                 } else {
-                    0
+                    info.and_then(|i| i.shrink_after_ticks)
+                        .map_or(0, |n| i32::from(n.get()))
                 }
             }
         };
@@ -236,6 +278,17 @@ impl Game<'_> {
             self.finish_consuming(info, &consumable, stack);
         } else if &*stack.item == "minecraft:spyglass" {
             self.stop_spyglass();
+        } else if info.shrink_after_ticks.is_some() && slot == self.held_slot() {
+            let local = self.remote.is_none();
+            if let Some(gone) = finish_shrink(self.held_mut(), stack, local)
+                && self.provenance_player_destruction_on()
+            {
+                self.provenance_record_gone(
+                    self.provenance_hand_slot(),
+                    gone,
+                    horizon_core::provenance::Destroy::Used,
+                );
+            }
         }
         self.use_item_finished(stack);
         // `LivingEntity.completeUsingItem` ends with `stopUsingItem`.
@@ -802,13 +855,13 @@ mod tests {
     fn a_stacks_use_animation_carries_the_mods_answer_on_both_sides() {
         use mod_api::{
             Hooks, Host, Identifier, ItemPart, ItemStack, ModEntry, Mods, Registrar,
-            UseAnimationEvent,
+            UseAnimationV2Event,
         };
 
         struct StickDrink;
         #[mod_api::horizon_part]
         impl ItemPart for StickDrink {
-            fn use_animation(&self, _: &dyn Host, event: &mut UseAnimationEvent<'_>) {
+            fn use_animation_v2(&self, _: &dyn Host, event: &mut UseAnimationV2Event<'_>) {
                 *event.animation = UseAnimation::Drink;
             }
         }
@@ -843,10 +896,65 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn an_older_use_animation_part_answers_on_the_client_before_the_newer_hook() {
+        use mod_api::{
+            ClientHost, Hooks, Host, Identifier, ItemPart, ItemStack, ModEntry, Mods, Registrar,
+            UseAnimationEvent, UseAnimationV2Event,
+        };
+
+        struct Older;
+        #[mod_api::horizon_part]
+        impl ItemPart for Older {
+            fn use_animation(&self, _: &dyn ClientHost, event: &mut UseAnimationEvent<'_>) {
+                *event.animation = UseAnimation::Drink;
+            }
+        }
+        struct Newer;
+        #[mod_api::horizon_part]
+        impl ItemPart for Newer {
+            fn use_animation_v2(&self, _: &dyn Host, event: &mut UseAnimationV2Event<'_>) {
+                assert_eq!(*event.animation, UseAnimation::Drink);
+                *event.animation = UseAnimation::Bow;
+            }
+        }
+        struct Mod;
+        #[mod_api::__subscriptions]
+        impl Hooks for Mod {
+            fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+                let stick = r.item_key("minecraft:stick");
+                r.item_part(stick, Older);
+                let bone = r.item_key("minecraft:bone");
+                r.item_part(bone, Newer);
+                r.item_part(bone, Older);
+            }
+        }
+
+        let mods: Mods = vec![ModEntry::new("test_older_anim", Box::new(Mod))].into();
+        crate::game::api_values::install_parts(&mods).unwrap();
+        mod_platform::testing::with_mods(mods, || {
+            super::super::native_entity_refs::tests::with_client_game(|game| {
+                let host: &dyn Host = game;
+                let stack =
+                    |id| ItemStack::of(host.item_key(&Identifier::parse(id).unwrap()).unwrap());
+                assert_eq!(
+                    stack("minecraft:stick").use_animation(host),
+                    UseAnimation::Drink
+                );
+                assert_eq!(
+                    stack("minecraft:bone").use_animation(host),
+                    UseAnimation::Bow
+                );
+            });
+        });
+        crate::game::api_values::install_parts(&[]).unwrap();
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn a_use_animation_read_inside_the_part_is_not_asked_again() {
         use mod_api::{
             Hooks, Host, Identifier, ItemPart, ItemStack, ModEntry, Mods, Registrar,
-            UseAnimationEvent,
+            UseAnimationV2Event,
         };
         use std::sync::{
             Arc,
@@ -867,7 +975,7 @@ mod tests {
                 assert_eq!(event.stack.use_animation(host), UseAnimation::None);
             }
 
-            fn use_animation(&self, host: &dyn Host, event: &mut UseAnimationEvent<'_>) {
+            fn use_animation_v2(&self, host: &dyn Host, event: &mut UseAnimationV2Event<'_>) {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 *self.inner.lock().unwrap() = Some(event.stack.use_animation(host));
                 *event.animation = UseAnimation::Drink;
@@ -920,7 +1028,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn item_animation_dispatches_vanilla_parts_and_refuses_invalid_spears() {
-        use mod_api::{Hooks, Host, ItemPart, ModEntry, Mods, Registrar, UseAnimationEvent};
+        use mod_api::{Hooks, Host, ItemPart, ModEntry, Mods, Registrar, UseAnimationV2Event};
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -930,7 +1038,7 @@ mod tests {
         struct Part(Arc<AtomicUsize>);
         #[mod_api::horizon_part]
         impl ItemPart for Part {
-            fn use_animation(&self, _: &dyn Host, event: &mut UseAnimationEvent<'_>) {
+            fn use_animation_v2(&self, _: &dyn Host, event: &mut UseAnimationV2Event<'_>) {
                 self.0.fetch_add(1, Ordering::Relaxed);
                 let expected = match mod_api::__private::item_key_id(event.stack.item()).unwrap() {
                     "minecraft:bow" => UseAnimation::Bow,
@@ -1496,37 +1604,13 @@ pub(super) mod interact_vibration_tests {
         held: &str,
         f: impl FnOnce(&mut Game<'_>),
     ) -> Option<Vec<String>> {
-        use crate::game::{Audio, Options, Progress, Settings, load_resources};
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES")?);
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.player = Some(
             horizon_client::motion::PlayerMotion::new(
                 game.motion,
@@ -1957,8 +2041,8 @@ pub(super) mod interact_vibration_tests {
     #[ignore = "daily"]
     fn a_content_mods_bow_draws_and_shoots() {
         let Some(_) = with_game("minecraft:bow", |game| {
-            let dir = std::env::temp_dir()
-                .join(format!("horizon-content-bow-{}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("horizon-content-bow-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("datapacks/bows/data/ruby/tags/item")).unwrap();
             std::fs::write(
@@ -1997,9 +2081,7 @@ pub(super) mod interact_vibration_tests {
             assert_eq!(game.item_use_animation(&bow), UseAnimation::Bow);
             assert_eq!(game.use_duration(&bow), 72_000);
             assert!(
-                super::super::remote::item_has_use(
-                    game.items().get("ruby:electric_bow").unwrap()
-                ),
+                super::super::remote::item_has_use(game.items().get("ruby:electric_bow").unwrap()),
                 "remote use accepts content bows"
             );
             *game.held_mut() = Some(bow.clone());
@@ -2015,10 +2097,7 @@ pub(super) mod interact_vibration_tests {
                 "the mod's bow shoots"
             );
             assert_eq!(game.stats.get("used", "ruby:electric_bow"), used_before + 1);
-            assert_eq!(
-                game.stats.get("used", "minecraft:bow"),
-                vanilla_before
-            );
+            assert_eq!(game.stats.get("used", "minecraft:bow"), vanilla_before);
             std::fs::remove_dir_all(&dir).unwrap();
         }) else {
             panic!("prepared resources failed to load")

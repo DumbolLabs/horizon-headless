@@ -12,6 +12,14 @@ impl Launcher {
             self.game_packs.stale();
             changed = true;
         }
+        // A worker found the native mods' files changed: what is drawn from them is read again.
+        horizon_launcher::native_status::refresh();
+        let answers = horizon_launcher::native_status::answers();
+        if answers != self.native_answers {
+            self.native_answers = answers;
+            changed = true;
+        }
+        self.read_after_late_keychain();
         self.perf.tick();
         match self.bench.as_mut().map(|b| b.tick(&self.perf)) {
             Some(perf::Step::Go(page)) => {
@@ -89,6 +97,8 @@ impl Launcher {
                     }
                     self.auth_busy.remove(&uuid);
                     self.auth_progress.remove(&uuid);
+                    // A recheck Play asked for behind this job runs now that it has ended.
+                    self.retry_pending_recheck();
                     if self.accounts.find(&uuid).is_some() {
                         if status.state == account::session::State::Ready {
                             self.owner = Some(true);
@@ -108,6 +118,7 @@ impl Launcher {
                     }
                     self.auth_busy.remove(&uuid);
                     self.auth_progress.remove(&uuid);
+                    self.retry_pending_recheck();
                     match result {
                         Ok(owns) => {
                             self.accounts = Accounts::load();
@@ -119,22 +130,25 @@ impl Launcher {
                 }
                 Msg::Playing(playing) => self.playing = playing,
                 Msg::OfficialPlayers(players) => self.official_players = players,
-                Msg::JavaGame(id, home, cmd) => {
+                // The start's thread set up the run folder and started the game (#17333): the
+                // window only takes it.
+                Msg::JavaGame(id, home, game) => {
                     self.starting_client = None;
                     self.starting_instance = None;
-                    let stop = self.pre_launch_stop.take();
-                    let cmd = horizon_launcher::launch::unless_stopped(cmd, stop.as_deref());
-                    let spawned = cmd.and_then(|(cmd, vars)| {
-                        self.client_vars = vars;
-                        backend::spawn(Job::Client, cmd, self.tx.clone())
-                    });
-                    match spawned {
-                        Ok(r) => {
-                            self.client = Some(r);
+                    let stopped = self.take_pre_launch_stop();
+                    match game {
+                        Ok((launched, vars)) => {
+                            self.client_vars = vars;
+                            self.client = Some(launched.running);
                             self.client_home = Some(home);
                             self.client_run = Some((id, Instant::now()));
                             self.client_error = account::take_unsaved();
-                            self.step_aside(cx);
+                            if stopped {
+                                // Stop was pressed as the game was being created.
+                                self.stop_client();
+                            } else {
+                                self.step_aside(cx);
+                            }
                         }
                         Err(e) => {
                             if e == account::NoOwner::default().to_string() {
@@ -147,7 +161,6 @@ impl Launcher {
                         }
                     }
                 }
-                Msg::Session(session) => self.handle_game_session(session),
                 Msg::PlayStep(step) => {
                     if let Some(line) = self.play_step.said(self.starting_client.is_some(), step) {
                         console_page::keep_line(
@@ -158,23 +171,51 @@ impl Launcher {
                     }
                 }
                 Msg::JarConsent { jars, reply } => jar_launch::consent(window, jars, reply, cx),
-                Msg::JarClient { run, prepared } => {
+                Msg::PlayTime(name, took) => self.perf.record(
+                    &format!("launcher.play.{name}_ms"),
+                    took.as_secs_f64() * 1000.0,
+                ),
+                Msg::JarClient {
+                    run,
+                    started,
+                    found,
+                } => {
+                    self.perf
+                        .record_since("launcher.play.handoff_ms", found.sent);
                     self.starting_client = None;
                     self.starting_instance = None;
-                    let stop = self.pre_launch_stop.take();
-                    match horizon_launcher::launch::unless_stopped(*prepared, stop.as_deref()) {
-                        Ok(cmd) => {
-                            self.client_home = cmd.get_current_dir().map(|d| d.to_path_buf());
-                            match backend::spawn(Job::Client, cmd, self.tx.clone()) {
-                                Ok(r) => {
-                                    self.client = Some(r);
-                                    self.client_run = run.map(|id| (id, Instant::now()));
-                                    self.step_aside(cx);
-                                }
-                                Err(e) => {
-                                    self.client_error = Some(e);
-                                    account::discard_unread_sessions();
-                                }
+                    self.starting_pack = None;
+                    self.joining = None;
+                    self.quick_play = None;
+                    let PlayFound {
+                        owner,
+                        notice,
+                        vars,
+                        recheck,
+                        registry_after_exit,
+                        ..
+                    } = *found;
+                    self.registry_after_exit |= registry_after_exit;
+                    if let Some(owner) = owner {
+                        self.owner = Some(owner);
+                        self.owner_screen_open |= !owner;
+                        self.accounts = Accounts::load();
+                    }
+                    self.client_error = notice;
+                    self.client_vars = vars;
+                    let stopped = self.take_pre_launch_stop();
+                    // The start's thread set up the run folder and started the game (#17333).
+                    match *started {
+                        Ok(launched) => {
+                            self.client_home = launched.home;
+                            self.client = Some(launched.running);
+                            self.play_spawned = Some(launched.spawned);
+                            self.client_run = run.map(|id| (id, Instant::now()));
+                            if stopped {
+                                // Stop was pressed as the game was being created.
+                                self.stop_client();
+                            } else {
+                                self.step_aside(cx);
                             }
                         }
                         // A start that does not happen leaves no session file behind.
@@ -183,6 +224,17 @@ impl Launcher {
                             account::discard_unread_sessions();
                         }
                     }
+                    // No game started: the registry update it stopped runs now.
+                    if self.client.is_none() && std::mem::take(&mut self.registry_after_exit) {
+                        self.mods_auto_update();
+                    }
+                    // The account that played on its saved ownership answer is asked again now,
+                    // the game running: a no blocks the next Play, never this one. No game
+                    // started, nothing to ask yet (the next Play still has the saved answer).
+                    if let Some(uuid) = recheck.filter(|_| self.client.is_some()) {
+                        self.recheck_ownership(uuid);
+                    }
+                    self.load_auth_statuses(false);
                 }
                 Msg::Progress(tag, p) => {
                     self.bar = (self.bar.1, p);
@@ -285,6 +337,7 @@ impl Launcher {
                             self.record_install_error(tag, e);
                         }
                     }
+                    self.check_held();
                     self.start_next_install();
                     // After the selection and the queued install: a build waiting for this
                     // install sees both.
@@ -339,6 +392,10 @@ impl Launcher {
                     self.checking_updates = false;
                     self.update_error = None;
                     self.updates = *updates;
+                    // Back online: a check that couldn't be made is made now.
+                    if self.held.unknown() {
+                        self.check_held();
+                    }
                     if self.settings.auto_install() {
                         self.install_update();
                     }
@@ -350,6 +407,9 @@ impl Launcher {
                     self.checking_updates = false;
                     self.update_error = Some(e);
                 }
+                Msg::Held(waiting) => self.held_checked(waiting),
+                Msg::HeldStep(step) => self.held_step(step),
+                Msg::HeldUpdated(result) => self.held_updated(result),
                 Msg::NativeRegistryConsent(inventory, reply) => {
                     native_registry_consent::show(window, inventory, reply, cx)
                 }
@@ -378,8 +438,19 @@ impl Launcher {
                     };
                     self.refresh_installed();
                     self.reload_instances();
+                    let request = self.native_failed_request.clone();
+                    if result.is_ok() {
+                        // An update's mods changed with it.
+                        if self.native_along.take().is_some() {
+                            self.instance_mods_changed();
+                            self.mods.reload_pending = true;
+                        }
+                    } else {
+                        // Checked again: a refused update can have another plan now.
+                        *self.mods.native_update.borrow_mut() = None;
+                    }
                     // A build attempt ended: an open panel reads the log it left.
-                    self.native_log.stale = true;
+                    self.native_log_mark_stale();
                     // No permission: the question is the answer, not the refusal's words —
                     // but only for the build's own instance, still selected, and only for
                     // mods that can be read. Another instance selected meanwhile keeps the
@@ -390,7 +461,11 @@ impl Launcher {
                         instances::list()
                             .into_iter()
                             .find(|i| &i.id == id)
-                            .map(|i| i.home)
+                            .map(|i| {
+                                let base =
+                                    request.as_ref().and_then(|(_, base, _)| base.as_deref());
+                                self.native_home(&i, base)
+                            })
                     });
                     let still_selected = self.native_for.is_some()
                         && self
@@ -424,21 +499,14 @@ impl Launcher {
                                     })
                                     .collect();
                                 if !named.is_empty() {
-                                    self.native_consent_build = None;
+                                    self.native_consent_build = (self.native_along.is_some())
+                                        .then(|| request.map(|(_, base, back_up)| (base, back_up)))
+                                        .flatten();
                                     self.pending_consent =
-                                        Some(PendingConsent::Build(named, home.clone()));
+                                        Some(PendingConsent::build(named, home.clone()));
                                     no_consent = true;
-                                } else if !unreadable.is_empty() {
-                                    let error = trf(
-                                        "These native mods can't be read, so they can't be \
-                                         allowed: {mods}. Remove or reinstall them, then \
-                                         build again.",
-                                        &[("mods", &unreadable.join(", "))],
-                                    )
-                                    .to_string();
-                                    self.native_log_preflight(&error);
-                                    self.native_error = Some(error);
-                                    no_consent = true;
+                                } else if let Some(id) = self.native_for.clone() {
+                                    no_consent = self.refuse_unreadable(&id, home);
                                 }
                             }
                         }
@@ -516,6 +584,10 @@ impl Launcher {
                         if let Some(pressed) = self.play_pressed.take() {
                             self.perf
                                 .record_since("launcher.play_to_game_frame_ms", pressed);
+                        }
+                        if let Some(spawned) = self.play_spawned.take() {
+                            self.perf
+                                .record_since("launcher.play.spawn_to_frame_ms", spawned);
                         }
                     }
                     // The MCP server keeps its own server's log; the launcher's are the preparer's
@@ -608,18 +680,23 @@ impl Launcher {
                             let leases_refused = client
                                 .as_ref()
                                 .is_some_and(|client| client.leases_refused.load(Ordering::SeqCst));
-                            let native_crash = client
-                                .and_then(|client| {
-                                    client
-                                        .child
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .try_wait()
-                                        .ok()?
-                                })
-                                .is_some_and(backend::native_crash_exit);
+                            let status = client.and_then(|client| {
+                                client
+                                    .child
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .try_wait()
+                                    .ok()?
+                            });
+                            let native_crash = status.is_some_and(backend::native_crash_exit);
                             // Any session file the game didn't read (it crashed first).
                             account::discard_unread_sessions();
+                            self.play_spawned = None;
+                            // The registry update this start stopped, now that no game reads
+                            // the mods folders.
+                            if std::mem::take(&mut self.registry_after_exit) {
+                                self.mods_auto_update();
+                            }
                             self.come_back(cx);
                             // The game saved: last played, sizes and pictures changed.
                             self.worlds.stale();
@@ -681,15 +758,13 @@ impl Launcher {
                                     .and_then(|p| std::fs::read_to_string(p).ok())
                                     .and_then(|text| backend::crash_summary(&text))
                                     .or_else(|| {
-                                        let tail = self
-                                            .prepare_log
-                                            .iter()
-                                            .rev()
-                                            .find(|l| !l.trim().is_empty());
-                                        // A full sentence (a lease refusal) reads on into the line.
                                         error.as_ref().map(|e| {
-                                            let gap = if e.ends_with('.') { " " } else { ": " };
-                                            tail.map_or(e.clone(), |t| format!("{e}{gap}{t}"))
+                                            horizon_launcher::refusals::crash_text(
+                                                e,
+                                                leases_refused,
+                                                status.and_then(|status| status.code()),
+                                                self.prepare_log.iter().map(String::as_str),
+                                            )
                                         })
                                     })
                                     .unwrap_or_default();
@@ -743,6 +818,7 @@ impl Launcher {
         changed |= self.github_tick();
         changed |= self.native_log_read(cx);
         changed |= self.toast_tick();
+        changed |= self.mods_message_tick();
         changed |= self.console.tick_copy(Instant::now());
         if self.page == Page::Play && self.home_tab == home_tabs::HomeTab::Console {
             self.refresh_console(cx);
@@ -774,11 +850,12 @@ impl Launcher {
                 .checked
                 .is_some_and(|at| at.elapsed() > backend::CHECK_EVERY)
         {
-            self.check_updates();
+            self.check_updates(false);
             // The tiles switch to "Checking…": redraw without waiting for
             // the answer.
             changed = true;
         }
+        self.renew_ahead_of_play();
         // A Play that waited for its version, or for another start (a pre-launch command's
         // Stop among it) to finish, starts as soon as nothing else is starting.
         changed |= self.start_queued_play();

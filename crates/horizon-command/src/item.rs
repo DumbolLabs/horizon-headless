@@ -4,7 +4,7 @@
 use super::args::{
     ItemInput, Registries, is_id_char, parse_identifier, read_identifier, suggest_resources,
 };
-use super::codec::{either, is_number, not_map, snbt};
+use super::codec::{either, not_map, snbt};
 use super::packrat::{Grammar, Reason, State, Sugg, Term, Value, alt, ch, opt, seq};
 use super::{CmdResult, CommandError, Reader, SuggestionsBuilder};
 use horizon_core::nbt::{Compound, Tag};
@@ -300,7 +300,7 @@ fn decode_component_depth(id: &str, t: &Tag, reg: &Registries, depth: usize) -> 
                 {
                     Ok(())
                 } else {
-                    Err(format!("Unknown element name:{}", name.to_string_lossy()))
+                    Err(format!("Unknown element name: {}", name.to_string_lossy()))
                 }
             }
             _ => Err("Not a string".into()),
@@ -581,7 +581,7 @@ fn dye_color(t: &Tag) -> Result<&'static str, String> {
         .iter()
         .find(|(name, _)| value.0.iter().copied().eq(name.encode_utf16()))
         .map(|(name, _)| *name)
-        .ok_or_else(|| format!("Unknown element name:{}", value.to_string_lossy()))
+        .ok_or_else(|| format!("Unknown element name: {}", value.to_string_lossy()))
 }
 /// `ItemEnchantments.CODEC`: registry keys and boxed-number levels in 1..=255.
 /// `UnboundedMapCodec` reports failed entries; commands do not retain its partial map.
@@ -595,7 +595,7 @@ fn string_enum(t: &Tag, names: &[&str]) -> Result<(), String> {
     {
         Ok(())
     } else {
-        Err(format!("Unknown element name:{}", value.to_string_lossy()))
+        Err(format!("Unknown element name: {}", value.to_string_lossy()))
     }
 }
 fn use_cooldown(value: &Tag) -> Result<Tag, String> {
@@ -686,33 +686,37 @@ fn enchantment_map(t: &Tag, reg: &Registries) -> Result<(), String> {
     }
 }
 
-/// `MinMaxBounds.Ints.CODEC`: exact int or `{min?, max?}` with `min <= max`.
-fn int_bounds(t: &Tag) -> Result<(), String> {
+fn number_bounds<T: PartialOrd + std::fmt::Display>(
+    t: &Tag,
+    number: impl Fn(&Tag) -> Option<T>,
+) -> Result<(), String> {
     match t {
         Tag::Compound(c) => {
-            let min = match c.get(&"min".into()) {
-                Some(v) => Some(int_of(v).ok_or("Not a number")?),
-                None => None,
+            let endpoint = |key: &str| {
+                c.get(&key.into())
+                    .map(|v| number(v).ok_or("Not a number"))
+                    .transpose()
             };
-            let max = match c.get(&"max".into()) {
-                Some(v) => Some(int_of(v).ok_or("Not a number")?),
-                None => None,
-            };
-            if let (Some(min), Some(max)) = (min, max)
+            if let (Some(min), Some(max)) = (endpoint("min")?, endpoint("max")?)
                 && min > max
             {
                 return Err(format!("Bounds cannot be swapped: min {min} > max {max}"));
             }
             Ok(())
         }
-        _ if is_number(t) => Ok(()),
+        _ if number(t).is_some() => Ok(()),
         _ => Err(either(not_map(t), "Not a number".into())),
     }
 }
 
+/// `MinMaxBounds.Ints.CODEC`: exact int or `{min?, max?}` with `min <= max`.
+fn int_bounds(t: &Tag) -> Result<(), String> {
+    number_bounds(t, int_of)
+}
+
 /// `MinMaxBounds.Doubles.CODEC`: exact double or `{min?, max?}` with `min <= max`.
 fn double_bounds(t: &Tag) -> Result<(), String> {
-    let double_of = |v: &Tag| -> Option<f64> {
+    number_bounds(t, |v| {
         Some(match v {
             Tag::Byte(n) => f64::from(*n),
             Tag::Short(n) => f64::from(*n),
@@ -722,27 +726,7 @@ fn double_bounds(t: &Tag) -> Result<(), String> {
             Tag::Double(bits) => f64::from_bits(*bits),
             _ => return None,
         })
-    };
-    match t {
-        Tag::Compound(c) => {
-            let min = match c.get(&"min".into()) {
-                Some(v) => Some(double_of(v).ok_or("Not a number")?),
-                None => None,
-            };
-            let max = match c.get(&"max".into()) {
-                Some(v) => Some(double_of(v).ok_or("Not a number")?),
-                None => None,
-            };
-            if let (Some(min), Some(max)) = (min, max)
-                && min > max
-            {
-                return Err(format!("Bounds cannot be swapped: min {min} > max {max}"));
-            }
-            Ok(())
-        }
-        _ if double_of(t).is_some() => Ok(()),
-        _ => Err(either(not_map(t), "Not a number".into())),
-    }
+    })
 }
 
 fn bool_value(t: &Tag) -> Result<(), String> {
@@ -1786,10 +1770,6 @@ pub fn decode_predicate(id: &str, t: &Tag) -> Result<(), String> {
 
 /// DataComponentPredicate type codecs validated against the active registries.
 pub fn decode_predicate_with(id: &str, t: &Tag, reg: &Registries) -> Result<(), String> {
-    // A bare `component~` carries an empty typed predicate: no bound.
-    if matches!(t, Tag::End) {
-        return Ok(());
-    }
     decode_predicate_depth(id, t, reg, 0)
 }
 
@@ -2343,7 +2323,7 @@ fn predicate_grammar() -> Grammar<IV> {
         "test",
         alt(vec![
             seq(vec![comp, ch('='), Term::Cut, tag_a]),
-            seq(vec![pred, ch('~'), Term::Cut, opt(tag_b)]),
+            seq(vec![pred, ch('~'), Term::Cut, tag_b]),
             comp2,
         ]),
         |s| {
@@ -2505,10 +2485,14 @@ fn tooltip_display(value: &Tag, reg: &Registries) -> Result<Tag, String> {
             hidden.push(tag);
         }
     }
-    Ok(Tag::compound([
-        ("hide_tooltip", Tag::Byte(i8::from(display.hide_tooltip))),
-        ("hidden_components", Tag::List(hidden)),
-    ]))
+    // As the codec's `optionalFieldOf`, a default `split_lines` stays out.
+    let mut fields = Vec::new();
+    if !display.split_lines {
+        fields.push(("split_lines", Tag::Byte(0)));
+    }
+    fields.push(("hide_tooltip", Tag::Byte(i8::from(display.hide_tooltip))));
+    fields.push(("hidden_components", Tag::List(hidden)));
+    Ok(Tag::compound(fields))
 }
 
 /// `SeededContainerLoot.CODEC`: a resource key (not a registry lookup) and a long.

@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     io,
-    sync::RwLock,
 };
 
 /// A state: its name and property strings as `strings` indexes.
@@ -133,7 +132,7 @@ pub(crate) fn restore(snapshot: Snapshot) -> io::Result<(BlockRegistry, Vec<(boo
             .copied()
             .ok_or_else(|| invalid("cached registry string out of range"))
     };
-    let state_of = |wire: WireState| -> io::Result<BlockState> {
+    let mut state_of = |wire: WireState| -> io::Result<BlockState> {
         // No block has more than a handful of properties; a crafted cache
         // file could otherwise make restore build tens of millions of pairs.
         if wire.properties.len() > 32 {
@@ -146,12 +145,12 @@ pub(crate) fn restore(snapshot: Snapshot) -> io::Result<(BlockRegistry, Vec<(boo
             .collect::<io::Result<Vec<_>>>()?;
         Ok(BlockState {
             name: (*at(wire.name)?).clone(),
-            properties: BlockProperties::from_shared(properties),
+            properties: BlockProperties::from_shared_list(properties, &mut shared),
         })
     };
     let states = states
         .into_iter()
-        .map(state_of)
+        .map(&mut state_of)
         .collect::<io::Result<Vec<_>>>()?;
     // `from_states` puts every state in `ids` or `collided`: require that.
     let mut seen = vec![false; states.len()];
@@ -210,7 +209,7 @@ pub(crate) fn restore(snapshot: Snapshot) -> io::Result<(BlockRegistry, Vec<(boo
                 collided: collided_map,
                 defaults: default_map,
             }),
-            saved_states: RwLock::new(horizon_core::fast_hash::FxHashMap::default()),
+            saved_states: Default::default(),
         },
         flags,
     ))

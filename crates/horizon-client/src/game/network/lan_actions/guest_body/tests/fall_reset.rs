@@ -22,6 +22,8 @@ fn scene(resources: &mut Option<Arc<crate::game::Resources>>, with_advancements:
     g.set_allow_commands(true);
     if with_advancements {
         install_fall_advancements(&mut g);
+        // `/advancement` finds only what the registries list.
+        g.build_registries();
     }
     let stone = g.pack.assets.registry.default_state("minecraft:stone");
     let mut chunk = Chunk::empty(0, 0);

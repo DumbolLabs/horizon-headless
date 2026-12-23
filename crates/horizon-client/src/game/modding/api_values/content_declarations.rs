@@ -361,6 +361,7 @@ mod tests {
                 skip_same_block_faces: Some(true),
                 ..Default::default()
             };
+            draft.redstone_conductor = Some(false);
             draft.state_properties =
                 BTreeMap::from([("powered".into(), mod_api::BlockStateProperty::Boolean)]);
             draft.default_state = BTreeMap::from([("powered".into(), "false".into())]);
@@ -393,6 +394,7 @@ mod tests {
                 ignited_by_lava: Some(true),
                 replaceable: Some(true),
                 skip_same_block_faces: Some(true),
+                redstone_conductor: Some(false),
                 ..Default::default()
             }
         );

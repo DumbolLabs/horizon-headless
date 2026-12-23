@@ -7,7 +7,7 @@
 #![allow(clippy::disallowed_methods)]
 use crate::{Result, world::World};
 use horizon_core::{
-    geometry::{Aabb, Vec3, VoxelShape, border::BorderGeometry},
+    geometry::{Aabb, COLLISION_EPSILON, Vec3, VoxelShape, border::BorderGeometry},
     position::{BlockPos, ChunkPos},
 };
 use horizon_world::{
@@ -135,8 +135,14 @@ impl<W: BlockCollisionWorld> BlockCollisionWorld for EntityCollisions<'_, W> {
     ) -> std::result::Result<bool, Self::Error> {
         self.blocks.section_is_empty(chunk, section_y)
     }
+    fn scan_finds_nothing(&mut self, bounds: Aabb) -> bool {
+        self.blocks.scan_finds_nothing(bounds)
+    }
     fn missing_chunks_stay_missing(&self) -> bool {
         self.blocks.missing_chunks_stay_missing()
+    }
+    fn is_full_cube(&self, block: CollisionBlock) -> bool {
+        self.blocks.is_full_cube(block)
     }
     fn context_shape(
         &mut self,
@@ -264,6 +270,14 @@ impl<'w> SceneCollisions<'w, '_> {
         border: Option<(&BorderGeometry, [f64; 2])>,
         entities: &[Aabb],
     ) -> Result<Vec3> {
+        if entities.is_empty()
+            && border.is_none_or(|(border, [x, z])| {
+                !border.is_inside_close_to_border(x, z, bounds.expand_towards(movement))
+            })
+            && let Some(moved) = self.level_ground_move(bounds, movement)
+        {
+            return Ok(moved);
+        }
         let context = self.context(bounds);
         EntityCollisions {
             blocks: self,
@@ -495,6 +509,69 @@ impl SceneCollisions<'_, '_> {
         true
     }
 
+    /// The result of a move over level ground, told from the blocks alone: what a mob standing
+    /// or walking on full blocks gets, without collecting a shape. None where anything else
+    /// could matter, which leaves the move to [`resolve_world_movement`].
+    ///
+    /// The feet are on a whole height over at least one unit cube, the move falls less than a
+    /// block, no block of the sections around reaches out of its cell, and every cell it sweeps
+    /// from the feet up has no shape. Then the cube stops the fall at exactly zero, nothing is
+    /// in the way of x or z, and there is no step to take.
+    pub fn level_ground_move(&self, bounds: Aabb, movement: Vec3) -> Option<Vec3> {
+        let (min, max) = (bounds.min_position(), bounds.max_position());
+        // A component too small to collide is zeroed by a non-empty collider list only.
+        let kept = |v: f64| v == 0.0 || (v.abs() >= COLLISION_EPSILON && v.abs() < 8.0);
+        if !(movement.y <= -COLLISION_EPSILON && movement.y > -1.0)
+            || !kept(movement.x)
+            || !kept(movement.z)
+            || min.y.fract() != 0.0
+            || !(min.x.abs() < 3.0e7 && min.y.abs() < 3.0e7 && min.z.abs() < 3.0e7)
+            || !(max.x - min.x < 8.0 && max.y - min.y < 8.0 && max.z - min.z < 8.0)
+        {
+            return None;
+        }
+        // The cells a scan of the swept box reads inside its outer layer.
+        let swept = bounds.expand_towards(movement);
+        let (low, high) = (swept.min_position(), swept.max_position());
+        let lo = BlockPos::containing(Vec3::new(low.x - 1.0e-7, low.y - 1.0e-7, low.z - 1.0e-7));
+        let hi = BlockPos::containing(Vec3::new(high.x + 1.0e-7, high.y + 1.0e-7, high.z + 1.0e-7));
+        let floor = min.y as i32 - 1;
+        // `collide`'s own test of whether a unit cube is under the box along one axis.
+        let under = |min: f64, max: f64, cell: i32| {
+            min + COLLISION_EPSILON < f64::from(cell) + 1.0
+                && max - COLLISION_EPSILON >= f64::from(cell)
+        };
+        let mut supported = false;
+        for cz in ((lo.z - 1) >> 4)..=((hi.z + 1) >> 4) {
+            for cx in ((lo.x - 1) >> 4)..=((hi.x + 1) >> 4) {
+                let Some(chunk) = self.world.chunks.get(&(cx, cz)).map(|c| &**c) else {
+                    continue;
+                };
+                for sy in ((lo.y - 1) >> 4)..=((hi.y + 1) >> 4) {
+                    if self.section_reaches_out(chunk, sy) {
+                        return None;
+                    }
+                }
+                for z in lo.z.max(cz << 4)..=hi.z.min((cz << 4) + 15) {
+                    for x in lo.x.max(cx << 4)..=hi.x.min((cx << 4) + 15) {
+                        for y in floor + 1..=hi.y {
+                            if self.binding.may_collide(chunk.block(x, y, z)) {
+                                return None;
+                            }
+                        }
+                        supported = supported
+                            || under(min.x, max.x, x)
+                                && under(min.z, max.z, z)
+                                && self.binding.is_full_cube(chunk.block(x, floor, z));
+                    }
+                }
+            }
+        }
+        // A zero of either sign comes out positive.
+        let kept = |v: f64| if v == 0.0 { 0.0 } else { v };
+        supported.then(|| Vec3::new(kept(movement.x), 0.0, kept(movement.z)))
+    }
+
     /// Whether every block a section's palette holds has an empty collision shape (air, plants);
     /// false for a palette of the whole registry or a section outside the column.
     fn section_blocks_all_empty(&self, chunk: &crate::chunk::Chunk, section_y: i32) -> bool {
@@ -544,9 +621,15 @@ impl<'w> BlockCollisionWorld for SceneCollisions<'w, '_> {
     fn section_is_empty(&mut self, chunk: Self::Chunk, section_y: i32) -> io::Result<bool> {
         Ok(self.section_blocks_all_empty(chunk, section_y))
     }
+    fn scan_finds_nothing(&mut self, bounds: Aabb) -> bool {
+        self.cells_without_collision(bounds)
+    }
     /// The resident columns do not change while a scan runs, and looking one up changes nothing.
     fn missing_chunks_stay_missing(&self) -> bool {
         true
+    }
+    fn is_full_cube(&self, block: CollisionBlock) -> bool {
+        self.binding.is_full_cube(block.state)
     }
     fn is_suffocating(
         &mut self,
@@ -1044,6 +1127,7 @@ mod shulker_collision_tests {
 #[cfg(test)]
 mod section_tests {
     use super::*;
+    use horizon_world::block_collision_scan::BlockCollisionScan;
 
     impl SceneCollisions<'_, '_> {
         /// `cells_without_collision` as it was before it skipped sections: every cell of the box, one at a time.
@@ -1162,6 +1246,14 @@ mod section_tests {
         assert!(scene.cells_without_collision(torches));
         let over_floor = Aabb::new(Vec3::new(30.4, 5.2, 30.4), Vec3::new(30.6, 5.4, 30.6));
         assert!(scene.cells_without_collision(over_floor));
+        // A movement into the floor is still stopped: resolving scans those cells.
+        let mut falling = SceneCollisions {
+            world: &world,
+            binding: &binding,
+            subject: None,
+        };
+        let fall = Vec3::new(0.0, -3.0, 0.0);
+        assert!(falling.resolve(over_floor, fall, 0.0, false).unwrap().y > -3.0);
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = || {
             seed ^= seed << 13;
@@ -1195,6 +1287,16 @@ mod section_tests {
             };
             let moved = full.resolve(bb, d, 0.0, false).unwrap();
             if fast {
+                // Resolving takes the same shortcut: the scan itself says what is there.
+                let mut scan = BlockCollisionScan::new(
+                    &mut full,
+                    CollisionContext::empty(false),
+                    bb.expand_towards(d),
+                    false,
+                    1_000_000,
+                )
+                .unwrap();
+                assert!(scan.next().is_none(), "{bb:?} by {d:?}");
                 skipped += 1;
                 assert_eq!(
                     moved.components().map(f64::to_bits),

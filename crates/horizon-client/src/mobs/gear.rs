@@ -103,6 +103,11 @@ pub fn trimmed(m: &Mob, slot: usize) -> bool {
 /// Replace the enchantments of a slot; an empty list removes them. The slot's
 /// item is new, so its trim goes too (`set_trim` puts one back).
 pub fn set(m: &mut Mob, slot: usize, levels: Levels) {
+    // Clearing a slot of a mob with no gear side table at all (every
+    // `set_item` of a fresh spawn) leaves it without one, as it was.
+    if m.extra.gear.is_none() && levels.is_empty() {
+        return;
+    }
     let g = m.extra.gear.get_or_insert_with(Box::default);
     g.slots[slot] = levels;
     g.trims[slot] = None;
@@ -112,6 +117,9 @@ pub fn set(m: &mut Mob, slot: usize, levels: Levels) {
 }
 /// Set (None removes) the trim of a slot's item.
 pub fn set_trim(m: &mut Mob, slot: usize, trim: Option<Trim>) {
+    if m.extra.gear.is_none() && trim.is_none() {
+        return;
+    }
     let g = m.extra.gear.get_or_insert_with(Box::default);
     g.trims[slot] = trim;
     if g.is_empty() {
@@ -132,6 +140,7 @@ fn undead(s: Species) -> bool {
         Species::Zombie
             | Species::Husk
             | Species::Drowned
+            | Species::Frostbite
             | Species::ZombieVillager
             | Species::ZombifiedPiglin
             | Species::Skeleton
@@ -198,6 +207,25 @@ pub fn attack_damage(m: &Mob, items: Option<&crate::items::Items>) -> f32 {
 pub fn melee_bonus(m: &Mob, target: Option<Species>) -> f32 {
     gear(m).map_or(0.0, |g| damage_bonus(&g.slots[MAIN], target))
 }
+/// `MaceItem.canSmashAttack` for a mob: it holds a mace, has fallen more
+/// than one and a half blocks and is not fall flying. The damage bonus and
+/// the fall stop themselves run in the game, which reads the weapon's
+/// enchantments from the registry.
+pub fn can_smash_attack(m: &Mob) -> bool {
+    m.extra.main_hand_id() == Some("minecraft:mace")
+        && m.fall_distance > 1.5
+        && !m.extra.fall_flying
+}
+/// Whether the mob's main hand carries enchantments the tick cannot read
+/// (a `post_piercing_attack` effect's): the game runs those after the blow.
+/// Both stores count: the gear side table and the kept stack's own
+/// enchantments, which a whole stored stack can carry without the table.
+pub fn main_hand_enchanted(m: &Mob) -> bool {
+    gear(m).is_some_and(|g| !g.slots[MAIN].is_empty())
+        || m.extra
+            .slot_stack(horizon_items::equipment::MAINHAND)
+            .is_some_and(|s| !s.all_enchantments().is_empty())
+}
 /// Seconds of fire a melee hit sets (`Fire Aspect`: 4 per level).
 pub fn fire_aspect(m: &Mob) -> i32 {
     4 * level(m, MAIN, "minecraft:fire_aspect") as i32
@@ -217,15 +245,20 @@ pub struct ArrowBonus {
     pub pierce: u32,
 }
 pub fn arrow_bonus(m: &Mob) -> ArrowBonus {
-    let power = level(m, MAIN, "minecraft:power");
+    arrow_bonus_in(m, MAIN)
+}
+/// What the weapon in `slot` adds to its arrows: a crossbow fired from the
+/// off hand brings its own Piercing, not the main hand's.
+pub fn arrow_bonus_in(m: &Mob, slot: usize) -> ArrowBonus {
+    let power = level(m, slot, "minecraft:power");
     ArrowBonus {
         damage: if power > 0 {
             1.0 + 0.5 * (power as f32 - 1.0)
         } else {
             0.0
         },
-        punch: level(m, MAIN, "minecraft:punch"),
-        pierce: level(m, MAIN, "minecraft:piercing"),
+        punch: level(m, slot, "minecraft:punch"),
+        pierce: level(m, slot, "minecraft:piercing"),
     }
 }
 /// Enchantment protection points of the worn armour against a damage kind
@@ -299,6 +332,26 @@ mod tests {
         assert_eq!(protection_points(&g, DamageKind::Generic), 4.0);
         assert_eq!(protection_points(&g, DamageKind::GenericKill), 0.0);
         assert_eq!(protection_points(&g, DamageKind::OutOfWorld), 0.0);
+    }
+    #[test]
+    fn a_smash_needs_a_mace_and_a_fall_past_one_and_a_half_blocks() {
+        let mut m = Mob::new(
+            1,
+            crate::mobs::sensor_scan_tests::kind(),
+            horizon_core::geometry::Vec3::ZERO,
+            0.0,
+        );
+        m.extra.set_main_hand(Some(Arc::from("minecraft:mace")));
+        m.fall_distance = 1.5;
+        assert!(!can_smash_attack(&m), "exactly the threshold is no smash");
+        m.fall_distance = 1.51;
+        assert!(can_smash_attack(&m));
+        m.extra.fall_flying = true;
+        assert!(!can_smash_attack(&m), "fall flying never smashes");
+        m.extra.fall_flying = false;
+        m.extra
+            .set_main_hand(Some(Arc::from("minecraft:iron_sword")));
+        assert!(!can_smash_attack(&m), "only a mace smashes");
     }
     #[test]
     fn upgrading_keeps_the_higher_level() {

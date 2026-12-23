@@ -1,44 +1,81 @@
 use super::*;
 
 #[test]
+#[ignore = "daily"]
+fn vanished_staff_are_excluded_from_the_arena_ticket() {
+    use horizon_client::lan::guest::SPECTATOR;
+    use mod_api::{PermissionNode, PermissionValueType};
+
+    crate::game::native_guest_turn_tests::with_guests(|game| {
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        hub.guests.remove(1);
+        hub.update_guest(12, |g| g.loaded = true).unwrap();
+        let node = PermissionNode::new("staff-tools.vanish.see", PermissionValueType::Boolean);
+        hub.set_node_hidden(12, Some(node));
+        game.update_chunk_tickets();
+        assert!(!game.fight_has_players());
+        assert!(game.fight_players().is_empty());
+        assert!(!game.tickets.levels().entity_ticking(0, 0));
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .update_guest(12, |g| g.game_mode = SPECTATOR)
+            .unwrap();
+        game.update_chunk_tickets();
+        assert!(!game.fight_has_players());
+        assert!(!game.tickets.levels().entity_ticking(0, 0));
+        let other = PermissionNode::new("other.vanish.see", PermissionValueType::Boolean);
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .set_node_hidden(12, Some(other));
+        game.update_chunk_tickets();
+        assert!(game.fight_has_players());
+        assert!(game.tickets.levels().entity_ticking(0, 0));
+    });
+}
+
+#[test]
 fn strafe_fireball_uses_the_float_dot_at_the_edge_of_its_arc() {
     // At 9.5 degrees the biased angle rounds to 9.99999F, not 10.
     assert!(within_strafe_angle(0.0, 0.16734260908141957, -1.0));
     assert!(!within_strafe_angle(0.0, 0.1673427885018913, -1.0));
 }
 
-/// Vanilla 26.3's `EnderDragon.findClosestNode` builds 24 nodes by feeding a
+/// Vanilla's `EnderDragon.findClosestNode` builds 24 nodes by feeding a
 /// float angle to `Mth.cos`/`Mth.sin`, which index a 65,536-entry table of
 /// f32 sines rather than calling `cosf`. Each pair is the `x`/`z` vanilla
-/// floors out of that table; the comment on a line shows what
-/// `f32::cos`/`f32::sin` gives there instead, one block off along an axis.
+/// floors out of that table (computed on the 26.4 client jar, whose `Mth`
+/// rounds to the nearest table entry).
 #[test]
 fn dragon_path_nodes_match_the_vanilla_sine_table() {
     let expected = [
-        (60, 0),  // cosf: (60, -1)
-        (51, 30), // cosf: (51, 29)
+        (60, 0),
+        (51, 29),
         (29, 51),
         (0, 60),
-        (-31, 51), // cosf: (-30, 51)
-        (-52, 29), // cosf: (-52, 30)
+        (-30, 51),
+        (-52, 29),
         (-60, 0),
-        (-52, -31),
-        (-30, -52), // cosf: (-31, -52)
-        (0, -60),   // cosf: (-1, -60)
+        (-52, -30),
+        (-30, -52),
+        (0, -60),
         (29, -52),
         (51, -30),
-        (40, 0), // cosf: (40, -1)
+        (40, 0),
         (28, 28),
         (0, 40),
         (-29, 28),
         (-40, 0),
         (-29, -29),
-        (0, -40), // cosf: (-1, -40)
+        (0, -40),
         (28, -29),
-        (20, 0), // cosf: (20, -1)
+        (20, 0),
         (0, 20),
         (-20, 0),
-        (0, -20), // cosf: (-1, -20)
+        (0, -20),
     ];
     let got: Vec<(i32, i32)> = (0..24).map(dragon_node_column).collect();
     assert_eq!(got, expected);
@@ -46,7 +83,7 @@ fn dragon_path_nodes_match_the_vanilla_sine_table() {
 
 #[test]
 #[ignore = "daily"]
-fn a_spawn_egg_dragon_joins_once_and_a_canceled_spawn_fails() {
+fn spawn_egg_dragons_join_independently_and_canceled_spawn_fails() {
     use mod_api::{EntityJoinLevelEvent, Flow, Hooks, ModEntry, ServerHost};
     use std::sync::{
         Arc, Mutex,
@@ -108,8 +145,8 @@ fn a_spawn_egg_dragon_joins_once_and_a_canceled_spawn_fails() {
             assert_eq!(joins.lock().unwrap().len(), 1, "a join is told only once");
             let dispenser =
                 SpawnSite::Finalizing(horizon_client::mobs::spawn_rules::Reason::Dispenser);
-            assert!(game.spawn_dragon_spawned(at, dispenser).is_none());
-            assert_eq!(joins.lock().unwrap().len(), 1, "no second dragon joins");
+            assert!(game.spawn_dragon_spawned(at, dispenser).is_some());
+            assert_eq!(joins.lock().unwrap().len(), 2, "both dragons join");
 
             game.dragon.discard();
             cancel.store(true, Ordering::Relaxed);
@@ -117,7 +154,7 @@ fn a_spawn_egg_dragon_joins_once_and_a_canceled_spawn_fails() {
             assert!(game.spawn_dragon_spawned(at, dispenser).is_none());
             assert!(game.dragon.is_none(), "a refused dragon never stays loaded");
             game.native_joins_flush(false, 0);
-            assert_eq!(*joins.lock().unwrap(), vec![(id, false), (id + 9, false)]);
+            assert_eq!(*joins.lock().unwrap(), vec![(id, false), (id + 9, false), (id + 18, false)]);
         });
     });
 }
@@ -618,15 +655,14 @@ fn dragon(phase: Phase) -> Dragon {
 fn a_perched_dragons_damage_survives_the_chunk_save() {
     let mut d = dragon(Phase::Flaming { ticks: 0 });
     d.sitting_damage = 12.5;
-    let tag = d.to_nbt([1, 2, 3, 4], None);
+    let mut tag = d.to_nbt([1, 2, 3, 4], None);
     let back = Dragon::from_nbt(&tag, 0).unwrap();
     assert_eq!(back.sitting_damage, 12.5);
     // No key at all reads as no damage accumulated.
-    let mut bare = tag.clone();
-    if let horizon_core::nbt::Tag::Compound(fields) = &mut bare {
+    if let horizon_core::nbt::Tag::Compound(fields) = &mut tag {
         fields.remove(&"sitting_damage_received".into());
     }
-    assert_eq!(Dragon::from_nbt(&bare, 0).unwrap().sitting_damage, 0.0);
+    assert_eq!(Dragon::from_nbt(&tag, 0).unwrap().sitting_damage, 0.0);
 }
 fn flying() -> Phase {
     Phase::Holding {
@@ -1520,7 +1556,7 @@ fn the_tracked_dragon_lists_its_data_defaults() {
         let mut dragon = Dragon::new(Vec3::ZERO, 0.0, 0);
         dragon.id = 15;
         game.dragon.replace(dragon);
-        let state = game.lan_dragon_state().unwrap();
+        let state = game.lan_dragon_states(0).next().unwrap();
         assert_eq!(
             state.defaults,
             vec![
@@ -1716,7 +1752,7 @@ fn the_server_sends_a_dragons_silence_and_never_its_flaps_or_growls() {
             game.summon_with_nbt("minecraft:ender_dragon", [0.5, 100.0, 0.5], nbt)
                 .unwrap();
             game.assign_dragon_and_crystal_ids();
-            let state = game.lan_dragon_state().unwrap();
+            let state = game.lan_dragon_states(0).next().unwrap();
             assert_eq!(
                 state
                     .meta
@@ -1747,6 +1783,8 @@ fn the_server_sends_a_dragons_silence_and_never_its_flaps_or_growls() {
 #[ignore = "daily"]
 fn an_aborted_respawn_leaves_the_surviving_portal_crystals_beams_on() {
     super::super::native_entity_refs::tests::with_game(|game| {
+        // Only the End's level has a fight for its crystals to report to.
+        game.dim = super::super::Dim::End;
         game.crystals.clear();
         let portal = [
             Vec3::new(3.5, 65.0, 0.5),
@@ -1785,9 +1823,7 @@ fn a_crystal_destroyed_by_the_player_carries_them_into_its_blast() {
         game.creative = false;
         game.ui.difficulty = 2;
         game.build_registries();
-        game.player = Some(
-            PlayerMotion::new(game.motion, Vec3::new(10.5, 64.0, 8.5)).unwrap(),
-        );
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(10.5, 64.0, 8.5)).unwrap());
         game.crystals.clear();
         game.crystals
             .push(Crystal::new(9000, Vec3::new(8.5, 64.0, 8.5), false, 0));

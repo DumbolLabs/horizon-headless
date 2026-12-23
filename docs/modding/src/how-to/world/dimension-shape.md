@@ -76,6 +76,16 @@ no clock), `end` or `none`. It sets how the level's sky and light change over th
 world, whether monsters burn in daylight, and which clock `/time` reads there. `level.dimension_type(host)`
 gives the timelines and `default_clock` back. Use `level.clock_time(host)` for the dimension's default clock and `level.day_time(host)` for the Overworld clock.
 
+`r.dimension_fixed_time("pocket", 6000)`, called after `register_dimension`, holds the level at one
+time of day, in ticks (6000 noon, 7500 morning, 18000 midnight), as a 1.20.1 dimension type's
+`fixed_time` did. 26.3's dimension type keeps only `has_fixed_time`; a held time is a clock that
+stands still, so the level gets a clock of its own and that clock stands at the value: the level's
+sky, light, mobs, `/time` and `level.clock_time(host)` answer it, and `/time` there cannot move it,
+while the Overworld's clock runs on. It also sets `has_fixed_time`, which keeps the level from
+counting as bright or dark outside. Without the call the level follows its `day_cycle` clock; a bare
+`has_fixed_time` does the same and only turns those checks off. `level.fixed_time(host)` reads the
+held time of any level, or `None` when its clock runs.
+
 The level's biomes are the one `biome` everywhere unless `biome_source` says otherwise:
 `BiomeSourceKind::Checkerboard` alternates the `biomes` in cells `2^biome_scale` chunks wide,
 `MultiNoise` uses the Overworld's or the Nether's biomes (`biome_preset`) and `End` the End's islands.

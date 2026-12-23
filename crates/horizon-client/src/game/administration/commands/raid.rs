@@ -301,6 +301,8 @@ mod tests {
             let mut wrong = Vec::new();
             game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
             game.ui.registries.permission = 4;
+            // A world without its loot tables drops nothing.
+            game.load_server_loot();
             run_dev(game, "raid spawnleader");
             let captain = game
                 .mobs

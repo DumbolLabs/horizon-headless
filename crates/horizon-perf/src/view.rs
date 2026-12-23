@@ -176,7 +176,16 @@ pub struct Snapshot {
     pub values: Vec<(String, f64)>,
 }
 
+/// The row of a snapshot written without the single-player server thread's part.
+pub const SERVER_PART_MISSING: &str = "server_part_missing";
+
 impl Snapshot {
+    /// Whether `path` was measured in only one of the two because the other lacks the server's part: no change to report.
+    pub fn unmeasured(&self, other: &Self, path: &str) -> bool {
+        let absent = |s: &Self| s.get(SERVER_PART_MISSING).is_some() && s.get(path).is_none();
+        path == SERVER_PART_MISSING || absent(self) || absent(other)
+    }
+
     pub fn get(&self, path: &str) -> Option<f64> {
         self.values.iter().find(|(p, _)| p == path).map(|(_, v)| *v)
     }
@@ -304,6 +313,14 @@ impl<'a> View<'a> {
         };
         let wanted = requested.unwrap_or(Self::main_thread(side));
         if let Some((id, _)) = threads.iter().find(|(_, name)| name == wanted) {
+            return Ok(*id);
+        }
+        // The sampler calls it "tick", while the server's span recorder uses
+        // the operating-system thread name. A region stream makes it non-unique.
+        if requested.is_none()
+            && side == Side::Server
+            && let Some((id, _)) = threads.iter().find(|(_, name)| name == "Server thread")
+        {
             return Ok(*id);
         }
         match (requested, threads.as_slice()) {
@@ -467,14 +484,16 @@ impl<'a> View<'a> {
 
     /// Every kept tick or frame: the worst of each summary with whole trees, then the slow events.
     pub fn tick_units(&self, side: Side, unit: Unit) -> Vec<TickUnit> {
+        self.thread_units(side, unit, self.resolve_thread(side, None).ok())
+    }
+
+    /// Each thread has its own counter space. The slow ring belongs to the main thread only.
+    pub fn thread_units(&self, side: Side, unit: Unit, thread: Option<u32>) -> Vec<TickUnit> {
         let mut seen: HashMap<u64, ()> = HashMap::new();
         let mut units = Vec::new();
-        for summary in self
-            .capture
-            .spans
-            .iter()
-            .filter(|s| s.side() == side && s.unit() == unit)
-        {
+        for summary in self.capture.spans.iter().filter(|s| {
+            s.side() == side && s.unit() == unit && thread.is_none_or(|id| s.thread == id)
+        }) {
             for w in &summary.worst {
                 if seen.insert(w.counter, ()).is_none() {
                     units.push(TickUnit {
@@ -487,6 +506,9 @@ impl<'a> View<'a> {
                     });
                 }
             }
+        }
+        if thread.is_some() && thread != self.resolve_thread(side, None).ok() {
+            return units;
         }
         for e in self.capture.slow.iter().chain(&self.capture.slow_history) {
             if e.side() == side && e.unit() == unit && seen.insert(e.counter, ()).is_none() {

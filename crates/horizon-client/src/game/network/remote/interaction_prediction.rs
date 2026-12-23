@@ -38,6 +38,10 @@ impl Game<'_> {
             let is_painting = self.paintings.iter().any(|p| p.id as i32 == hit.id);
             let is_tnt = self.tnts.iter().any(|t| t.id as i32 == hit.id);
             let is_falling = self.falling.iter().any(|f| f.id as i32 == hit.id);
+            let is_general = self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.general_entities.shown(hit.id).is_some());
             let held = self.with_hand(hand, |g| g.held().cloned());
             let frame_passes = self
                 .item_frames
@@ -84,6 +88,7 @@ impl Game<'_> {
             let passes = is_painting
                 || is_tnt
                 || is_falling
+                || is_general
                 || frame_passes.unwrap_or(false)
                 || boat_passes
                 || cart_passes
@@ -205,8 +210,7 @@ impl Game<'_> {
         let d = [eye[0] - centre[0], eye[1] - centre[1], eye[2] - centre[2]];
         let axis = (0..3)
             .max_by(|&a, &b| {
-                d[a]
-                    .abs()
+                d[a].abs()
                     .partial_cmp(&d[b].abs())
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
@@ -641,8 +645,10 @@ impl Game<'_> {
                     if let Some(stack) = &held {
                         let pos = placed.0;
                         self.apply_predicted_item([pos.x, pos.y, pos.z], stack);
+                        self.with_hand(hand, |g| {
+                            g.consume_placed_item(&*stack.item == "minecraft:powder_snow_bucket");
+                        });
                     }
-                    self.with_hand(hand, Game::consume_held);
                 } else if let Some(r) = self.remote.as_mut() {
                     // BlockItem.place plays its sound only once the block is set: the
                     // server's resend of the target it refused is no placement.

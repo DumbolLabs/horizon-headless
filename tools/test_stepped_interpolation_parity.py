@@ -5,7 +5,8 @@ Vanilla's unmodified SteppedInterpolationHandler.InterpolationData (VanillaStepp
 drives it as the handler does) and horizon-world's SteppedInterpolation replay the same packets and
 client ticks: move packets with and without a position or rotation, straight or stepped paths,
 repeats of the one the entity is headed for, packets a tick apart that pile up and others after it
-stopped, for update intervals of 1 to 3 ticks, plus a punched pig's knockback as the server sends it
+stopped, for update intervals of 1 to 3 ticks and relative tick speeds of 1 to 3 (the normal
+rate and hotter ones, each case's speed on its `case` line), plus a punched pig's knockback as the server sends it
 (its first move at once, `needsSync`, then every update interval). The entity's position and rotation
 after every event, including the target after a rider steers a queued path, must match bit for bit.
 The world collision query and passenger seating are out of scope.
@@ -44,6 +45,9 @@ def cases(count, seed):
         'shift 0.125 0.0 0.25 12 4', 'tick',
         'shift 0.0 0.0 0.0 18 2', 'tick', 'tick', 'tick',
     ]
+    # 26.4: an interpolated step interval of 1 (the `I` kind) after a straight move.
+    lines += ['case 3 0 64 0 0 0', 'move L 3 64 0 R 30 0', 'tick',
+              'move I 1 5 64 0 2 R 45 0', 'tick', 'tick', 'tick']
     for interval in (1, 2, 3):
         # The knockback: a packet for the hit tick's move, then every interval (each phase).
         for phase in range(interval):
@@ -57,7 +61,11 @@ def cases(count, seed):
     for _ in range(count):
         p = [rng.uniform(-100, 100), rng.uniform(-64, 300), rng.uniform(-100, 100)]
         yaw, pitch = rotation(rng)
-        lines.append(f'case {rng.choice([1, 2, 3, 3, 3])} {p[0]!r} {p[1]!r} {p[2]!r} {yaw!r} {pitch!r}')
+        # The relative tick speed: 1 (the default, also exercised by the
+        # knockback cases above, which carry no speed) and hotter rates, as
+        # ClientLevel.getRelativeTickSpeed gives above 20 ticks a second.
+        speed = rng.choice([1.0, 1.0, 1.5, 2.0, 3.0])
+        lines.append(f'case {rng.choice([1, 2, 3, 3, 3])} {p[0]!r} {p[1]!r} {p[2]!r} {yaw!r} {pitch!r} {speed!r}')
         last = None
         for _ in range(rng.randrange(1, 40)):
             if rng.random() < 0.45:

@@ -2,8 +2,8 @@
 //! surfaces written here.
 use mod_surface::boundary::{Boundary, Call, SCHEMA as BOUNDARY_SCHEMA};
 use mod_surface::{
-    Behaviour, BehaviourContract, Function, FunctionContract, Method, MethodContract, Role, Side,
-    Surface, Trait, TraitContract,
+    Behaviour, BehaviourContract, Field, FieldContract, Function, FunctionContract, Method,
+    MethodContract, Role, Side, Surface, Trait, TraitContract, Type, TypeContract, TypeKind,
 };
 use std::path::Path;
 use std::process::Output;
@@ -86,10 +86,15 @@ fn hook_methods_boundary(signature: &str) -> Boundary {
             .map(|name| Call {
                 key: format!("Hooks::{name}"),
                 signature: format!("{name}-{signature}"),
+                narrower: vec![],
+                codecs: None,
                 export: false,
                 owned: vec![],
             })
             .collect(),
+        wrappers: Default::default(),
+        loads: None,
+        revision: None,
     }
 }
 
@@ -219,6 +224,18 @@ fn a_new_note_naming_an_unchanged_id_fails_and_an_old_or_edited_one_is_ignored()
         err.contains("change note stale.toml names fn:keep, which did not change"),
         "{err}"
     );
+    // Compared with the previous SDK, a change taken back since then leaves its note with nothing
+    // to name: said, and no failure. The gate still wants a note for a real break.
+    let since_sdk = ["--notes", "changes", "--base-notes", "base", "--since-sdk"];
+    let (code, _, err) = run(dir.path(), &since_sdk);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("change note stale.toml names fn:keep, which did not change"));
+    let (code, _, err) = run(dir.path(), &[&since_sdk[..], &["--gate"]].concat());
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("breaking change without a change note: fn:spawn"),
+        "{err}"
+    );
     // The same file in the base tree: an earlier change's note, neither checked nor attached.
     note(dir.path(), "base", "stale.toml", stale);
     let (code, out, err) = run(dir.path(), &["--notes", "changes", "--base-notes", "base"]);
@@ -237,6 +254,61 @@ fn a_new_note_naming_an_unchanged_id_fails_and_an_old_or_edited_one_is_ignored()
     let (code, _, err) = run(dir.path(), &["--notes", "changes"]);
     assert_eq!(code, 2);
     assert!(err.contains("--notes needs --base-notes"), "{err}");
+}
+
+/// A struct mods can write as a literal, with `fields`.
+fn literal(fields: &[&str]) -> Surface {
+    let field = |name: &&str| {
+        let contract = FieldContract {
+            ty: "u32".into(),
+            refs: vec![],
+        };
+        Field::new(format!("type:Screen.{name}"), "", contract)
+    };
+    let contract = TypeContract {
+        kind: TypeKind::Struct,
+        generics: String::new(),
+        wire: false,
+        wire_form: None,
+        constructible: true,
+        non_exhaustive: false,
+        target: None,
+        members: vec![],
+        refs: vec![],
+    };
+    let fields = fields.iter().map(field).collect();
+    let ty = Type::new("type:Screen", "", None, contract, fields, vec![]);
+    Surface::new(
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![ty],
+        vec![],
+        vec![],
+    )
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_field_added_to_a_published_literal_fails_the_gate_unless_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, fields) in [
+        ("sdk.json", &["width"][..]),
+        ("old.json", &["width"]),
+        ("new.json", &["width", "tip"]),
+    ] {
+        std::fs::write(dir.path().join(file), literal(fields).to_json()).unwrap();
+    }
+    let gate = ["--gate", "--historical", "sdk.json"];
+    let (code, _, err) = run(dir.path(), &gate);
+    assert_eq!(code, 1);
+    assert!(err.contains("type:Screen.tip is new"), "{err}");
+    assert!(err.contains("docs/design/mod-api/struct-kinds.md"), "{err}");
+    let allow = [&gate[..], &["--allow-shape", "type:Screen.tip"]].concat();
+    let (code, _, err) = run(dir.path(), &allow);
+    assert_eq!(code, 0, "{err}");
 }
 
 #[test]

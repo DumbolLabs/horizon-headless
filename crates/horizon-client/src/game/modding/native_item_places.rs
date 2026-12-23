@@ -159,7 +159,7 @@ impl Game<'_> {
     /// type tag `tag` (`minecraft:cannot_be_pushed_onto_boats`).
     pub(super) fn entity_type_in_tag(&self, entity_type: &str, tag: &str) -> bool {
         let tag = horizon_client::command::args::normalize(tag);
-        self.res.mob_data().entity_has(&tag, entity_type)
+        self.entity_type_is(&tag, entity_type)
     }
     /// `DefaultAttributes.getSupplier(type).getValue(attribute)`: the entity type's default
     /// value of `attribute`, clamped to the attribute's range, before any saved values or
@@ -285,7 +285,7 @@ impl Game<'_> {
                 return 0;
             }
             self.journal_entity(*entity);
-            let moved = self
+            return self
                 .edit_entity_slots(*entity, |slots, _| {
                     fill(&mut slots[*slot], &mut rest);
                     for (i, held) in slots.iter_mut().enumerate() {
@@ -296,7 +296,6 @@ impl Game<'_> {
                     stack.count - rest.count
                 })
                 .unwrap_or(0);
-            return moved;
         }
         if let ItemPlace::Equipment { entity, slot } = place {
             // One slot only: what doesn't fit stays out (the handler's
@@ -415,14 +414,13 @@ impl Game<'_> {
                 return 0;
             }
             self.journal_entity(*entity);
-            let moved = self
+            return self
                 .edit_entity_slots(*entity, |slots, _| {
                     let kept = slots[*slot].as_ref().map(|held| left(held, took));
                     slots[*slot] = kept.filter(|kept| kept.count > 0);
                     took
                 })
                 .unwrap_or(0);
-            return moved;
         }
         if let ItemPlace::Equipment { entity, slot } = place {
             let Some(held) = self.equipment_stack(*entity, *slot) else {
@@ -948,6 +946,86 @@ pub(super) mod tests {
             assert_eq!(moved(game, a, &slot(5), false), Ok(0));
             let lava = Some(ItemStack::new("minecraft:lava_bucket", 1));
             assert_eq!(inventory(game)[5], lava);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_glass_bottle_fills_and_empties_whole_through_its_place_and_splits_off_its_stack() {
+        use horizon_client::chunk::Chunk;
+        use mod_api::{BlockUpdateFlags, FLUIDS, ITEM_FLUIDS, move_resources};
+        with_game(|game| {
+            open_to_lan(game);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let level = game.level("minecraft:overworld").unwrap();
+            let cauldron = |game: &super::Game<'_>, n: u8| {
+                let registry = &game.pack.assets.registry;
+                if n == 0 {
+                    return registry.default_state("minecraft:cauldron").unwrap();
+                }
+                let state = horizon_world::chunk::BlockState {
+                    name: "minecraft:water_cauldron".to_owned(),
+                    properties: [("level".to_owned(), n.to_string())].into_iter().collect(),
+                };
+                registry.resolve(&state).unwrap()
+            };
+            let set = |game: &mut super::Game<'_>, pos, n| {
+                let state = cauldron(game, n);
+                let flags = BlockUpdateFlags::NEIGHBORS;
+                assert_eq!(game.level_set_block(level, pos, state, flags), Ok(true));
+            };
+            let a = [0, 64, 0];
+            set(game, a, 1);
+            let mut player = guest(1);
+            player.inventory[0] = Some(ItemStack::new("minecraft:glass_bottle", 3));
+            player.inventory[5] =
+                Some(ItemStack::new("minecraft:potion", 1).with_potion("minecraft:awkward"));
+            game.lan.as_mut().unwrap().hub.guests.push(player);
+            let slot = |slot| ItemPlace::PlayerSlot { player: 123, slot };
+            // Up to a bottle from the cauldron at `at` into the bottle in `slot`, or back.
+            let moved = |game: &mut super::Game<'_>, at, slot: &ItemPlace, into_bottle| {
+                let host: &mut dyn ServerHost = game;
+                let block = level.capability(host, &FLUIDS, at, None).unwrap();
+                let bottle = slot.capability(host, &ITEM_FLUIDS).unwrap();
+                let (from, to) = match into_bottle {
+                    true => (&block, &bottle),
+                    false => (&bottle, &block),
+                };
+                host.transaction(|host, tx| move_resources(host, from, to, |_| true, 333, tx))
+            };
+            let inventory =
+                |game: &super::Game<'_>| game.lan.as_ref().unwrap().hub.guests[0].inventory.clone();
+            let block =
+                |game: &super::Game<'_>, pos: [i32; 3]| game.world.block(pos[0], pos[1], pos[2]);
+            // A level 1 cauldron fills one of the three glass bottles, which splits off.
+            assert_eq!(moved(game, a, &slot(0), true), Ok(333));
+            assert_eq!(block(game, a), cauldron(game, 0));
+            let held = inventory(game);
+            assert_eq!(held[0], Some(ItemStack::new("minecraft:glass_bottle", 2)));
+            let water = ItemStack::new("minecraft:potion", 1).with_potion("minecraft:water");
+            let filled = held
+                .iter()
+                .position(|s| s.as_ref() == Some(&water))
+                .unwrap();
+            // The water bottle drains into the empty cauldron and is a glass bottle again.
+            let filled = slot(i32::try_from(filled).unwrap());
+            assert_eq!(moved(game, a, &filled, false), Ok(333));
+            assert_eq!(block(game, a), cauldron(game, 1));
+            assert_eq!(
+                filled.stack(game),
+                Some(
+                    ItemStack::new("minecraft:glass_bottle", 1)
+                        .try_into_api()
+                        .unwrap()
+                )
+            );
+            // A non-water potion holds no water and stays put.
+            let awkward = inventory(game)[5].clone();
+            assert_eq!(moved(game, a, &slot(5), false), Ok(0));
+            assert_eq!(block(game, a), cauldron(game, 1));
+            assert_eq!(inventory(game)[5], awkward);
         });
     }
 
@@ -2312,11 +2390,15 @@ pub(super) mod tests {
         impl Hooks for TrashCan {
             fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
                 let lodestone = r.block_key("minecraft:lodestone");
-                r.block_capability(&mod_api::ITEMS, &lodestone, |_, _, _, _, entity, offer| {
-                    if entity.is_none() {
-                        offer.offer(|_, _| Box::new(Voids));
-                    }
-                });
+                r.block_capability_offer(
+                    &mod_api::ITEMS,
+                    &lodestone,
+                    |_, _, _, _, entity, offer| {
+                        if entity.is_none() {
+                            offer.offer(|_, _| Box::new(Voids));
+                        }
+                    },
+                );
             }
         }
         let mods: Mods = vec![ModEntry::new("trash_can", Box::new(TrashCan))].into();

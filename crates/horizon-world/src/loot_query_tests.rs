@@ -8,10 +8,12 @@ fn data(tables: Vec<(&str, Value)>) -> LootData {
         modifiers: HashMap::new(),
         predicates: HashMap::new(),
         items: HashMap::new(),
+        default_modifiers: HashMap::new(),
         enchantments: vec![],
         support_answers: Default::default(),
         primary_answers: Default::default(),
         tags: HashMap::new(),
+        frozen_tag_registries: Default::default(),
         damage_types: Default::default(),
         smelting: vec![],
     }

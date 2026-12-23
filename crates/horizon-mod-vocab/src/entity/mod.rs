@@ -10,6 +10,7 @@ pub(crate) mod entity_disguise;
 pub(crate) mod entity_reach;
 pub(crate) mod entity_type_dimensions;
 pub(crate) mod entity_visibility;
+mod event_refs;
 pub(crate) mod mob_ai_pause;
 pub(crate) mod player_collision;
 pub(crate) mod player_connect;

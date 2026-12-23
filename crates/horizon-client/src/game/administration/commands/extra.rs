@@ -310,9 +310,12 @@ impl Game<'_> {
         // `ActiveMetricsRecorder.endTick`: the recording ends here, at
         // the tick's end — its ten seconds (`PROFILING_MAX_DURATION_SECONDS`)
         // run out, or `/perf stop` set the kill switch (`end()`).
-        if self.cmds.perf.as_ref().is_some_and(|rec| {
-            rec.kill || rec.started.elapsed() >= Duration::from_secs(10)
-        }) {
+        if self
+            .cmds
+            .perf
+            .as_ref()
+            .is_some_and(|rec| rec.kill || rec.started.elapsed() >= Duration::from_secs(10))
+        {
             self.finish_perf_recording();
         }
         self.tick_profile_fetches();
@@ -386,23 +389,26 @@ impl Game<'_> {
     /// joins tracked when transmitting; a changed range takes effect when the
     /// entity next ticks (`LivingEntity.onAttributeUpdated`), and
     /// `/waypoint modify` re-tracks its waypoint whatever its range.
-    fn waypoint_transmitters(&mut self) -> Vec<Target> {
-        if self.cmds.waypoints.is_none() {
-            let tracked = if self.transmit_range(Target::Player) > 0.0 {
+    fn refresh_waypoint_transmitters(&mut self) {
+        let mut tracked = self.cmds.waypoints.take().unwrap_or_else(|| {
+            if self.transmit_range(Target::Player) > 0.0 {
                 vec![self.waypoint_target(Target::Player)]
             } else {
                 Vec::new()
-            };
-            self.cmds.waypoints = Some(tracked);
-        }
-        let tracked = self.cmds.waypoints.clone().unwrap_or_default();
-        let alive: Vec<Target> = tracked
-            .into_iter()
-            .filter(|t| self.target_position(*t).is_some())
-            .collect();
-        self.cmds.waypoints = Some(alive.clone());
-        alive
-            .into_iter()
+            }
+        });
+        tracked.retain(|t| self.target_position(*t).is_some());
+        self.cmds.waypoints = Some(tracked);
+    }
+
+    fn waypoint_transmitters(&mut self) -> Vec<Target> {
+        self.refresh_waypoint_transmitters();
+        self.cmds
+            .waypoints
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .copied()
             .map(|t| match t {
                 Target::Guest(conn) if self.lan_acting == Some(conn) => Target::Player,
                 _ => t,
@@ -416,7 +422,7 @@ impl Game<'_> {
         if dirty.is_empty() {
             return;
         }
-        self.waypoint_transmitters();
+        self.refresh_waypoint_transmitters();
         for t in dirty {
             let on = self.transmit_range(t) > 0.0;
             if let Some(tracked) = self.cmds.waypoints.as_mut() {
@@ -563,7 +569,7 @@ impl Game<'_> {
             }
             self.cmds.waypoint_icons.insert(t, icon);
         }
-        self.waypoint_transmitters();
+        self.refresh_waypoint_transmitters();
         if let Some(tracked) = self.cmds.waypoints.as_mut() {
             tracked.retain(|x| *x != t);
             tracked.push(t);
@@ -796,10 +802,8 @@ impl Game<'_> {
         // reaches a guest. For a named target this is only a fallback: when
         // the selector already found a real player of that name, a fake
         // sharing the name is a different identity and is not kicked too.
-        let named_hit = selector
-            .as_ref()
-            .is_some_and(|s| s.player_name.is_some())
-            && !targets.is_empty();
+        let named_hit =
+            selector.as_ref().is_some_and(|s| s.player_name.is_some()) && !targets.is_empty();
         if let (Some(s), false) = (&selector, named_hit) {
             targets.extend(
                 self.lan
@@ -1274,10 +1278,7 @@ impl Game<'_> {
             &[
                 Text::literal(horizon_core::java_number::format_fixed(seconds, 2)),
                 num(ticks as i64),
-                Text::literal(horizon_core::java_number::format_fixed(
-                    ticks / seconds,
-                    2,
-                )),
+                Text::literal(horizon_core::java_number::format_fixed(ticks / seconds, 2)),
             ],
         ));
         match self.save_perf_report(seconds, ticks) {
@@ -1316,10 +1317,7 @@ impl Game<'_> {
             // `console_run_line` logs a console command's captured lines
             // the same way; at the tick's end no command owns the capture.
             for line in &lines {
-                crate::game::dedicated::log(
-                    "INFO",
-                    &format!("System chat: {}", line.plain()),
-                );
+                crate::game::dedicated::log("INFO", &format!("System chat: {}", line.plain()));
             }
             return;
         }
@@ -1363,11 +1361,7 @@ impl Game<'_> {
             .join("debug")
             .join("profiling");
         std::fs::create_dir_all(&dir).map_err(|_| PerfReportError::NameAllocation)?;
-        let base = format!(
-            "{}-{}-{VERSION_ID}",
-            filename_date_time(),
-            self.level.name
-        );
+        let base = format!("{}-{}-{VERSION_ID}", filename_date_time(), self.level.name);
         let name = crate::title::world_folder::available_file_name(&base, ".zip", |f| {
             dir.join(f).exists()
         })
@@ -1387,17 +1381,21 @@ impl Game<'_> {
             let options = zip::write::SimpleFileOptions::default();
             zip.start_file("system.txt", options)
                 .map_err(|e| e.to_string())?;
-            zip.write_all(system.as_bytes()).map_err(|e| e.to_string())?;
+            zip.write_all(system.as_bytes())
+                .map_err(|e| e.to_string())?;
             zip.start_file("metrics.json", options)
                 .map_err(|e| e.to_string())?;
-            zip.write_all(timing.as_bytes()).map_err(|e| e.to_string())?;
+            zip.write_all(timing.as_bytes())
+                .map_err(|e| e.to_string())?;
             Ok(())
         };
         let mut zip = zip::ZipWriter::new(
-            std::fs::File::create(dir.join(&name)).map_err(|e| PerfReportError::Write(e.to_string()))?,
+            std::fs::File::create(dir.join(&name))
+                .map_err(|e| PerfReportError::Write(e.to_string()))?,
         );
         write(&mut zip).map_err(PerfReportError::Write)?;
-        zip.finish().map_err(|e| PerfReportError::Write(e.to_string()))?;
+        zip.finish()
+            .map_err(|e| PerfReportError::Write(e.to_string()))?;
         Ok(name)
     }
 

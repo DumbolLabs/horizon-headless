@@ -3,6 +3,50 @@ use mod_api::{
     Identifier, PoiKey, ProfessionDefinition, ProfessionKey, ProfessionRegistrationError as E,
     TradeSetKey,
 };
+#[test]
+fn layered_poi_tags_filter_unemployed_jobs_and_bee_homes() {
+    use horizon_world::{chunk::BlockState, loot::PackOverlay, poi::PoiType};
+    let root = tempfile::tempdir().unwrap();
+    let mut files = Vec::new();
+    for (tag, remove, keep) in [
+        ("acquirable_job_site", "farmer", "cleric"),
+        ("bee_home", "bee_nest", "beehive"),
+    ] {
+        files.push((
+            format!("tags/minecraft:point_of_interest_type/{tag}"),
+            vec![
+                br#"{"values":["unknown"]}"#.to_vec(),
+                serde_json::json!({"replace":true,"values":[remove,format!("#test:{tag}")]})
+                    .to_string()
+                    .into_bytes(),
+                serde_json::json!({"values":[],"remove":[remove]})
+                    .to_string()
+                    .into_bytes(),
+            ],
+        ));
+        files.push((format!("tags/test:point_of_interest_type/{tag}"), vec![
+            serde_json::json!({"values":[{"id":keep,"required":false},{"id":"missing","required":false}]}).to_string().into_bytes(),
+        ]));
+    }
+    let mut table = ResolvedProfessions::vanilla();
+    table
+        .bind_poi_tags(root.path(), &PackOverlay::new(&files))
+        .unwrap();
+    assert!(!table.accepts(0, PoiType::Farmer.into(), false));
+    assert!(table.accepts(0, PoiType::Cleric.into(), false));
+    assert!(table.accepts(5, PoiType::Farmer.into(), false));
+    let home = |name: &str| {
+        table
+            .bee_home(&BlockState {
+                name: name.into(),
+                properties: Default::default(),
+            })
+            .unwrap()
+    };
+    assert!(!home("minecraft:bee_nest"));
+    assert!(home("minecraft:beehive"));
+}
+
 fn engineer() -> ProfessionDefinition {
     let id = |s| Identifier::parse(s).unwrap();
     ProfessionDefinition {
@@ -256,6 +300,40 @@ fn zombie_villager_missing_mod_save_and_restore_preserves_name_and_offers() {
         "minecraft:zombie_villager",
         true,
     );
+}
+
+/// `Villager.readAdditionalSaveData` restores each field with its own
+/// default, `RestocksToday` included: a save that carries only the
+/// restock count (no Offers, no Xp, no LastRestock key) keeps it, so the
+/// villager does not gain an extra restock that day.
+#[test]
+fn villager_restocks_today_survives_a_save_carrying_only_it() {
+    use crate::entity_nbt::{mob_from_nbt, mob_to_nbt};
+    use horizon_core::nbt::Tag;
+    let (mut mob, kinds) = saved_mob(crate::mobs::Species::Villager, "minecraft:villager");
+    {
+        let trade = mob.extra.trade.as_mut().unwrap();
+        trade.xp = 0;
+        trade.last_restock = 0;
+        trade.restocks_today = 2;
+        trade.unset = true;
+        trade.offers.clear();
+    }
+    let mut tag = mob_to_nbt(&mob, [7, 8, 9, 10], None, None, |_| None);
+    if let Tag::Compound(map) = &mut tag {
+        map.remove(&"LastRestock".into());
+        map.remove(&"Offers".into());
+    }
+    assert_eq!(tag.get("RestocksToday"), Some(&Tag::Int(2)));
+    assert_eq!(tag.get("LastRestock"), None);
+    let loaded = mob_from_nbt(&tag, &kinds, 74, None).unwrap();
+    let trade = loaded
+        .extra
+        .trade
+        .as_ref()
+        .expect("the restock count is kept");
+    assert_eq!(trade.restocks_today, 2);
+    assert!(trade.unset);
 }
 
 #[test]

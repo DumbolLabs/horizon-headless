@@ -7,7 +7,7 @@
 //! another level: a Respawn packet keeping all data, then a teleport to the
 //! exit once the destination has loaded around them.
 
-use super::end::GatewayJob;
+use super::end::{GatewayJob, end_arrival_transition};
 use super::nether_portal::{Exit, ExitSearch, PLAYER_DELAY, Plan};
 use super::persist::OffLevel;
 use super::respawn_anchor::RespawnConfig;
@@ -302,6 +302,14 @@ impl Game<'_> {
     /// them before the player arrives, so the player is held as a trip holds them (their body is left alone, their
     /// client's moves ignored) until the chunks are lit, then placed there again (#15727).
     pub(super) fn hold_for_chunks(&mut self, conn: u32, target: Vec3) {
+        if self
+            .lan
+            .as_ref()
+            .and_then(|h| h.hub.guest(conn))
+            .is_some_and(|g| g.is_virtual_operator())
+        {
+            return;
+        }
         // The arrival the player was waiting for elsewhere is abandoned.
         self.server_trips.retain(|t| !t.is(conn));
         let (cx, cz) = (
@@ -509,8 +517,9 @@ impl Game<'_> {
             // credits, with no portal or gateway block in its box, has nothing for `handle_server_portal`:
             // its block lookups find nothing, `PortalState::handle` of the idle state changes nothing, and the
             // sweep of a box that did not move is the box itself.
+            let won_game = host.hub.guest(conn).is_some_and(|g| g.won_game);
             let play = host.play.entry(conn).or_default();
-            let idle = play.portal.cooldown == 0 && play.portal.process.is_none() && !play.won_game;
+            let idle = play.portal.cooldown == 0 && play.portal.process.is_none() && !won_game;
             // A level with no portal, End portal or End gateway state in any palette has no block of them for any
             // guest to be in or to sweep: an idle guest has nothing to find in it. Asked again for each idle guest:
             // a write to the level in between (a mod's callback in an earlier guest's trip) moves the chunk map's
@@ -873,7 +882,7 @@ impl Game<'_> {
         let Some(host) = self.lan.as_ref() else {
             return;
         };
-        if host.play.get(&conn).is_some_and(|play| play.won_game) {
+        if host.hub.guest(conn).is_some_and(|g| g.won_game) {
             if host
                 .play
                 .get(&conn)
@@ -893,10 +902,10 @@ impl Game<'_> {
                 let Some(host) = self.lan.as_mut() else {
                     return;
                 };
+                let _ = (host.hub.guests).update_connection(conn, |g| g.won_game = false);
                 // The new `ServerPlayer` keeps no item cooldown (`restoreFrom` copies none).
                 if let Some(play) = host.play.get_mut(&conn) {
                     play.respawn_requested = false;
-                    play.won_game = false;
                     play.forget_item_cooldowns();
                 }
                 // PlayerList.respawn(keepAllPlayerData = true), CHANGED_DIMENSION:
@@ -941,8 +950,7 @@ impl Game<'_> {
                 let _ = host
                     .hub
                     .guests
-                    .update_connection(conn, |g| g.seen_credits = true);
-                host.play.entry(conn).or_default().won_game = true;
+                    .update_connection(conn, |g| (g.seen_credits, g.won_game) = (true, true));
                 // ClientboundGameEventPacket.WIN_GAME.
                 host.hub.send_to(
                     conn,
@@ -1055,13 +1063,18 @@ impl Game<'_> {
                 })
                 .map(|g| g.conn)
                 .collect();
-            // Entity.canTeleport: out of the End, every rider has seen the
-            // credits.
-            if plan.end
-                && self.dim == Dim::End
-                && riders
+            // Entity.canTeleport: out of the End into the Overworld, a
+            // direct ServerPlayer passenger who has not seen the credits
+            // blocks the whole vehicle (`getPassengers`, not the indirect
+            // riders who travel with it anyway).
+            if self.dim == Dim::End
+                && plan.dim == Dim::Overworld
+                && host
+                    .hub
+                    .guests
                     .iter()
-                    .any(|c| !host.hub.guest(*c).is_some_and(|g| g.seen_credits))
+                    .filter(|g| g.vehicle == Some(vehicle))
+                    .any(|g| !g.seen_credits)
             {
                 continue;
             }
@@ -1525,15 +1538,16 @@ impl Game<'_> {
 
     /// TeleportTransition.createDefault and missingRespawnBlock: the player
     /// waits at the world spawn for its chunks, then PlayerSpawnFinder puts
-    /// it on a free column within the respawn radius.
+    /// it on a free column within the respawn radius. The spawn's level is
+    /// `findRespawnDimension`'s, and its point the border-adjusted one.
     pub(super) fn world_spawn_trip(&mut self, conn: u32, missing: Option<RespawnConfig>) {
-        let Some([x, y, z]) = self.level.world_spawn else {
+        let Some([x, y, z]) = self.border_adjusted_world_spawn() else {
             return;
         };
         self.server_trips.retain(|t| !t.is(conn));
         self.server_trips.push(Trip {
             conn,
-            dim: Dim::Overworld,
+            dim: self.world_spawn_dimension(),
             source: self.dim,
             target: Vec3::new(f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5),
             end: false,
@@ -1555,14 +1569,19 @@ impl Game<'_> {
         });
     }
 
-    /// TeleportTransition.missingRespawnBlock: the world spawn, in the
-    /// Overworld.
+    /// TeleportTransition.missingRespawnBlock: the world spawn, in its own
+    /// level.
     fn respawn_at_world_spawn(&mut self, conn: u32, missing: RespawnConfig) {
-        // The shared spawn, with the End exit's one fallback (`fallback_spawn`): neither set
-        // lands at the same origin column a vehicle out of the End lands at, never a second
-        // default of its own.
-        let s = super::end::fallback_spawn(self.spawn, self.level.world_spawn);
-        let at = [s.x, s.y, s.z];
+        // The world spawn, moved inside the border when it lies outside; with none set, the
+        // shared spawn with the End exit's one fallback (`fallback_spawn`): it lands at the same
+        // origin column a vehicle out of the End lands at, never a second default of its own.
+        let at = match self.border_adjusted_world_spawn() {
+            Some([x, y, z]) => [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5],
+            None => {
+                let s = super::end::fallback_spawn(self.spawn, None);
+                [s.x, s.y, s.z]
+            }
+        };
         // A resident region handing the player off to another level (or another region of the
         // Overworld) loses the guest in `run_level_teleports` below; carry the world-spawn
         // search on the guest (`AfterArrival::WorldSpawnTrip`) so the game that ends up holding
@@ -1578,15 +1597,20 @@ impl Game<'_> {
         }
         self.level_teleports.push(LevelTeleport {
             conn,
-            dim: Dim::Overworld,
+            dim: self.world_spawn_dimension(),
             from: None,
             at,
-            rotation: None,
+            rotation: Some(self.level.world_spawn_angle),
             vehicle: None,
             hurt: None,
         });
         self.run_level_teleports();
-        if !in_region || self.lan.as_ref().is_some_and(|h| h.hub.guest(conn).is_some()) {
+        if !in_region
+            || self
+                .lan
+                .as_ref()
+                .is_some_and(|h| h.hub.guest(conn).is_some())
+        {
             if in_region
                 && let Some(host) = self.lan.as_mut()
                 && let Some(i) = host.hub.guests.iter().position(|g| g.conn == conn)
@@ -1797,9 +1821,17 @@ impl Game<'_> {
                 self.server_trips.remove(k);
                 continue;
             };
+            // The world spawn is the border-adjusted one of the level in place
+            // (`Level.getWorldBorderAdjustedRespawnData`).
+            let target = if trip.world_spawn {
+                let [x, y, z] = self.world_spawn_position();
+                Vec3::new(x, y, z)
+            } else {
+                trip.target
+            };
             let (cx, cz) = (
-                (trip.target.x.floor() as i32) >> 4,
-                (trip.target.z.floor() as i32) >> 4,
+                (target.x.floor() as i32) >> 4,
+                (target.z.floor() as i32) >> 4,
             );
             if trip.holds_movement() {
                 self.lan.as_mut().unwrap().hub.guests.update(i, |g| {
@@ -1852,8 +1884,15 @@ impl Game<'_> {
                         (at, yaw)
                     }
                     _ => {
+                        // TeleportTransition.missingRespawnBlock: the respawn
+                        // data's angles, which ServerPlayer.teleport sets whole;
+                        // the world-spawn trip below keeps them.
+                        let [spawn_yaw, spawn_pitch] = self.level.world_spawn_angle;
                         if let Some(host) = self.lan.as_mut() {
                             host.hub.missing_respawn_block(trip.conn);
+                            host.hub
+                                .guests
+                                .update(i, |g| (g.yaw, g.pitch) = (spawn_yaw, spawn_pitch));
                         }
                         if self
                             .lan
@@ -1877,9 +1916,13 @@ impl Game<'_> {
                     }
                 }
             } else if trip.world_spawn {
-                // PlayerSpawnFinder.findSpawn around the world spawn.
-                let suggestion =
-                    [trip.target.x, trip.target.y, trip.target.z].map(|v| v.floor() as i32);
+                // PlayerSpawnFinder.findSpawn around the world spawn, whose
+                // respawn data's angle is where the player faces.
+                let suggestion = [target.x, target.y, target.z].map(|v| v.floor() as i32);
+                let spawn_angle = self.level.world_spawn_angle;
+                if let Some(host) = self.lan.as_mut() {
+                    host.hub.guests.update(i, |g| g.pitch = spawn_angle[1]);
+                }
                 match self.search_spawn(suggestion, &mut trip.finder) {
                     // The respawn already put the player on this column:
                     // vanilla teleports once, so no second move.
@@ -1914,9 +1957,9 @@ impl Game<'_> {
                         }
                         continue;
                     }
-                    Ok(at) => (at, yaw),
+                    Ok(at) => (at, spawn_angle[0]),
                     Err(chunk) => {
-                        self.spawn_wait.push(chunk);
+                        self.spawn_wait.push((trip.dim, chunk));
                         self.server_trips.insert(k, trip);
                         k += 1;
                         continue;
@@ -1947,17 +1990,33 @@ impl Game<'_> {
             } else if trip.end {
                 let own_point = !self.rides_out_of_the_end(trip.conn, trip.vehicle);
                 let guest_arrival = self.as_guest(trip.conn, |g| {
-                    g.end_arrival(trip.target, &mut trip.finder, own_point)
+                    end_arrival_transition(g, trip.target, &mut trip.finder, own_point)
                 });
                 let arrival = match guest_arrival {
                     Some(arrival) => arrival,
-                    None => self.end_arrival(trip.target, &mut trip.finder, own_point),
+                    None => end_arrival_transition(self, trip.target, &mut trip.finder, own_point),
                 };
                 match arrival {
-                    Ok(Some((at, turned))) => {
+                    Ok(Some(arrival)) => {
+                        if arrival.missing_respawn_block
+                            && let Some(host) = self.lan.as_mut()
+                        {
+                            // TeleportTransition.missingRespawnBlock, sent by
+                            // ServerPlayer.teleport before the move: the
+                            // client says "You have no home bed or charged
+                            // anchor".
+                            host.hub.missing_respawn_block(trip.conn);
+                        }
+                        // ServerPlayer.teleport sets the transition's whole
+                        // rotation: a bed's or anchor's level pitch.
+                        if let Some(pitch) = arrival.pitch
+                            && let Some(host) = self.lan.as_mut()
+                        {
+                            host.hub.guests.update(i, |g| g.pitch = pitch);
+                        }
                         // EndPortalBlock.getPortalDestination: PLACE_PORTAL_TICKET.
-                        self.place_portal_ticket(Self::chunk_of(at));
-                        (at, turned.unwrap_or(yaw))
+                        self.place_portal_ticket(Self::chunk_of(arrival.at));
+                        (arrival.at, arrival.yaw.unwrap_or(yaw))
                     }
                     Ok(None) => {
                         self.server_trips.insert(k, trip);
@@ -2223,6 +2282,39 @@ impl Game<'_> {
                 );
                 continue;
             };
+            // Hidden virtual operators stay pinned to the server hub and never enter server_trips or
+            // region handoffs; update their position/dimension locally instead.
+            if host.hub.guests[i].is_virtual_operator() {
+                let old_dim = Dim::from_name(host.hub.guests[i].dimension);
+                let dim_changed = old_dim != t.dim;
+                host.hub.guests.update(i, |g| {
+                    g.position = t.at;
+                    g.last_reported.0 = t.at;
+                    if let Some([yaw, pitch]) = t.rotation {
+                        g.yaw = yaw;
+                        g.pitch = pitch;
+                    }
+                    if let Some(motion) = g.motion.as_deref_mut() {
+                        motion.position = Vec3::new(t.at[0], t.at[1], t.at[2]);
+                    }
+                    g.dimension = t.dim.id().into();
+                });
+                if dim_changed {
+                    host.hub.close_container(t.conn);
+                    let prev = self.dim;
+                    if prev != t.dim
+                        && let Err(e) = self.enter_level(t.dim)
+                    {
+                        log::error!("could not open {}: {e}", t.dim.id());
+                        continue;
+                    }
+                    self.tell_mods_changed_dimension(t.conn, Some(old_dim), t.dim);
+                    if prev != t.dim {
+                        let _ = self.enter_level(prev);
+                    }
+                }
+                continue;
+            }
             // A region's game holds one level: its player goes where the teleport puts them by the same hand-off
             // as a command's teleport (`teleport_player_task`), to the region that owns the place or the server
             // thread, with no region brought home.
@@ -2796,6 +2888,135 @@ mod tests {
         });
     }
 
+    /// One `Entity.canTeleport` vehicle case through a real End portal: a
+    /// pig carrying a cow, the guest rider on the pig (`direct`) or on the
+    /// cow, out of the End to the shared spawn's level (`spawn_dimension`,
+    /// the Overworld when unset). Returns whether a trip started, and its
+    /// dimension.
+    fn end_portal_vehicle_case(
+        direct: bool,
+        seen: bool,
+        spawn_dimension: Option<&str>,
+    ) -> (bool, Option<Dim>) {
+        let mut outcome = None;
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            super::super::native_player_death::tests::add_guest(game);
+            game.enter_level(Dim::End).unwrap();
+            if let Some(spawn_dimension) = spawn_dimension {
+                game.level.world_spawn_dimension = Some(spawn_dimension.to_owned());
+            }
+            let tag = horizon_core::nbt::parse_snbt(
+                r#"{
+                    id:"minecraft:pig",UUID:[I;731,0,0,1],Pos:[1.0d,80.0d,2.0d],NoAI:1b,
+                    Passengers:[{id:"minecraft:cow",UUID:[I;731,0,0,1],Pos:[1.0d,81.0d,2.0d],NoAI:1b}]
+                }"#,
+            )
+            .unwrap()
+            .0;
+            let root = game.load_mob(tag, None).unwrap();
+            let held = game.mob_passenger_ids(root)[0];
+            let mount = if direct { root } else { held };
+            game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+                guest.vehicle = Some(mount);
+                guest.seen_credits = seen;
+            });
+            super::super::native_entity_refs::tests::prepare_entity_ticking_neighborhood(
+                game,
+                horizon_core::position::ChunkPos::new(0, 0),
+            );
+            assert!(
+                game.set_state_named([1, 80, 2], "minecraft:end_portal", &[])
+                    .unwrap()
+            );
+            game.tickets.add_portal((0, 0));
+            game.update_chunk_tickets();
+            assert!(game.entity_ticking_area()(1, 2));
+            // Supply the block's real inside notification, then exercise
+            // the entity portal processor and the carrier path.
+            let delay = horizon_client::nether_portal::ENTITY_DELAY;
+            game.portals
+                .entities
+                .entry(root)
+                .or_default()
+                .set_inside(BlockPos::new(1, 80, 2), delay);
+            game.handle_entity_portals();
+            assert!(game.mob_object(root).is_some());
+            game.carry_riders_through_portals();
+            outcome = Some((
+                !game.server_trips.is_empty(),
+                game.server_trips.first().map(|trip| trip.dim),
+            ));
+        });
+        outcome.unwrap()
+    }
+
+    /// `Entity.canTeleport` for a vehicle through an End portal: out of the
+    /// End into the Overworld, only a direct player passenger who has not
+    /// seen the credits holds the vehicle; a rider on a passenger mob
+    /// travels with it, a direct rider who has seen them does too, and so
+    /// does a direct unseen rider when the exit is not the Overworld.
+    #[test]
+    #[ignore = "daily"]
+    fn an_end_portal_vehicle_credits_gate_only_blocks_direct_unseen_riders() {
+        // (rides the vehicle directly, has seen the credits, the shared
+        // spawn's dimension, travels, and the trip's dimension)
+        for (direct, seen, spawn_dimension, travels, dim) in [
+            (true, false, None, false, None),
+            (true, true, None, true, Some(Dim::Overworld)),
+            (false, false, None, true, Some(Dim::Overworld)),
+            (
+                true,
+                false,
+                Some("minecraft:the_nether"),
+                true,
+                Some(Dim::Nether),
+            ),
+        ] {
+            assert_eq!(
+                end_portal_vehicle_case(direct, seen, spawn_dimension),
+                (travels, dim),
+                "direct={direct} seen={seen} spawn={spawn_dimension:?}"
+            );
+        }
+    }
+
+    /// The same cases against the pinned vanilla `Entity.canTeleport`
+    /// (`tools/test_can_teleport_parity.py`): Horizon travels exactly where
+    /// vanilla's `canTeleport` returns true.
+    #[test]
+    #[ignore = "needs explicit HORIZON_TEST_RESOURCES and HORIZON_CAN_TELEPORT_REFERENCE"]
+    fn end_portal_vehicle_credits_gate_matches_vanilla_can_teleport() {
+        let reference: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(std::env::var_os("HORIZON_CAN_TELEPORT_REFERENCE").unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let mut report = serde_json::Map::new();
+        for (name, direct, seen, spawn_dimension) in [
+            ("direct_unseen_overworld", true, false, None),
+            ("direct_seen_overworld", true, true, None),
+            ("indirect_unseen_overworld", false, false, None),
+            (
+                "direct_unseen_nether",
+                true,
+                false,
+                Some("minecraft:the_nether"),
+            ),
+        ] {
+            let (travels, _) = end_portal_vehicle_case(direct, seen, spawn_dimension);
+            assert_eq!(travels, reference[name].as_bool().unwrap(), "{name}");
+            report.insert(name.to_owned(), travels.into());
+        }
+        if let Some(path) = std::env::var_os("HORIZON_CAN_TELEPORT_REPORT") {
+            std::fs::write(
+                path,
+                serde_json::to_vec_pretty(&serde_json::Value::Object(report)).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
     /// A minecart a player rides through a portal rolls on at the motion it
     /// crossed with, clamped to 0.4 along x and z (`PositionMoveRotation.of`
     /// takes `OldMinecartBehavior.getKnownMovement`), not at rest. Vanilla
@@ -3031,7 +3252,7 @@ mod transfer_lifetime_tests {
 
 #[cfg(test)]
 pub(super) mod credits_respawn_tests {
-    use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
+    use crate::game::Game;
     use horizon_client::lan::{
         Joined, NetConfig, PlayerSender,
         guest::{Guest, SPECTATOR},
@@ -3048,35 +3269,12 @@ pub(super) mod credits_respawn_tests {
     #[ignore = "daily"]
     fn the_credits_respawn_waits_for_the_client_to_load() {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         let scratch = std::env::temp_dir().join(format!(
             "horizon-credits-respawn-{}-{}",
             std::process::id(),
@@ -3145,13 +3343,13 @@ pub(super) mod credits_respawn_tests {
             ]),
         )]));
         guest.placed = true;
+        guest.won_game = true;
         guest.loaded = true;
         guest.loading = false;
         guest.load_timeout = 0;
         let mut host = game.lan.take().unwrap();
         host.hub.guests.push(guest);
         let play = host.play.entry(2).or_default();
-        play.won_game = true;
         play.respawn_requested = true;
         play.cooldowns.add("minecraft:ender_pearl".into(), 20);
         assert!(host.hub.guests[0].client_loaded());
@@ -3159,7 +3357,7 @@ pub(super) mod credits_respawn_tests {
         game.lan = Some(host);
         game.handle_server_portal(2);
         let host = game.lan.take().unwrap();
-        assert!(!host.play[&2].won_game, "the credits are over");
+        assert!(!host.hub.guests[0].won_game, "the credits are over");
         assert!(
             host.play[&2].cooldowns.is_empty(),
             "PlayerList.respawn's new player keeps no item cooldown"
@@ -3268,8 +3466,9 @@ pub(super) mod credits_respawn_tests {
         use horizon_client::chunk::Chunk;
         let mut resources = None;
         let (mut game, scratch) = server_with_a_nether_anchor(&mut resources);
-        let play = game.lan.as_mut().unwrap().play.entry(2).or_default();
-        play.won_game = true;
+        let host = game.lan.as_mut().unwrap();
+        host.hub.update_guest(2, |g| g.won_game = true).unwrap();
+        let play = host.play.entry(2).or_default();
         play.respawn_requested = true;
 
         game.handle_server_portal(2);
@@ -3367,6 +3566,10 @@ pub(super) use spectators::{Along, CameraTravel};
 mod spectator_tests;
 
 #[cfg(test)]
+#[path = "server_travel/end_exit_tests.rs"]
+mod end_exit_tests;
+
+#[cfg(test)]
 #[path = "server_travel/hold_tests.rs"]
 mod hold_tests;
 
@@ -3384,6 +3587,10 @@ pub(super) mod pearl_owner;
 #[cfg(test)]
 #[path = "server_travel/pearl_owner_tests.rs"]
 mod pearl_owner_tests;
+
+#[cfg(test)]
+#[path = "server_travel/respawn_data_tests.rs"]
+mod respawn_data_tests;
 
 #[cfg(test)]
 #[path = "server_travel/pose_tests.rs"]

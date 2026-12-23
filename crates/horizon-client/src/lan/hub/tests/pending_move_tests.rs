@@ -156,6 +156,56 @@ fn recheck_displaced_report_refusal_keeps_last_reported_at_guest_position() {
 }
 
 #[test]
+fn recheck_displaced_report_refusal_restores_horizontal_collision_flag() {
+    use super::ground_claim_tests::air_only;
+    use horizon_core::geometry::{Aabb, Vec3};
+    use horizon_world::{
+        block_collision::BlockCollisionRegistry, collision::CachedCollisionRegistry,
+        registry::BlockStateId,
+    };
+    use std::sync::Arc;
+
+    let (registry, table) = air_only();
+    let cached = CachedCollisionRegistry::from_nbt(&table, &registry).unwrap();
+    let collision = BlockCollisionRegistry::new(Arc::new(cached)).unwrap();
+    let world = World::new(BlockStateId(0), 0);
+    let border = crate::worldborder::WorldBorder::default();
+
+    for (initial_ground, initial_horizontal, packet_flags) in
+        [(true, true, 0u8), (false, false, 3u8)]
+    {
+        let packet = S::MovePlayerPos(play::MovePlayerPos {
+            x: 0.5,
+            y: 64.0,
+            z: 0.0,
+            flags: packet_flags,
+        });
+        let mut hub = standing(true, vec![packet]);
+        hub.guests.update(0, |g| {
+            g.on_ground = initial_ground;
+            g.rests_on_ground = initial_ground;
+            g.horizontal_collision = initial_horizontal;
+        });
+        let conn = hub.guests[0].conn;
+        assert_eq!(moves(&drain(&mut hub)), [conn]);
+
+        hub.guests.update(0, |g| {
+            g.record_player_displacement(1, 10, g.position, [2.0, 64.0, 0.0], initial_ground);
+        });
+        hub.entity_colliders.push(Aabb::new(
+            Vec3::new(2.3, 64.0, -1.0),
+            Vec3::new(3.3, 66.0, 1.0),
+        ));
+        hub.recheck_displaced_report(conn, &world, &collision, border.geometry());
+        hub.resolve_move(conn, true);
+
+        let g = &hub.guests[0];
+        assert_eq!(g.on_ground, initial_ground);
+        assert_eq!(g.horizontal_collision, initial_horizontal);
+    }
+}
+
+#[test]
 fn loading_blocks_movement_and_attacks_until_the_load_timeout_expires() {
     for (timeout, accepted) in [(2, false), (0, true)] {
         let mut hub = standing(false, vec![S::Attack(play::Attack { id: 7 }), walking(1.0)]);
@@ -324,6 +374,45 @@ fn respawn_clears_stale_landing_and_tp_held() {
     });
     assert!(!hub.guests[0].landing);
     assert!(!hub.guests[0].tp_held);
+}
+
+#[test]
+fn respawn_clears_stale_collision_flags() {
+    let mut hub = standing(false, vec![]);
+    hub.guests.update(0, |g| {
+        g.horizontal_collision = true;
+        g.vertical_collision = true;
+        g.vertical_collision_below = true;
+    });
+    with_input_context(|ctx| {
+        hub.respawn_with(0, [0.5, 64.0, 0.5], None, ctx, false);
+    });
+    assert!(!hub.guests[0].horizontal_collision);
+    assert!(!hub.guests[0].vertical_collision);
+    assert!(!hub.guests[0].vertical_collision_below);
+
+    // Credits return skips `prepare_respawn` inside `respawn_with`, so it must clear them too.
+    hub.guests.update(0, |g| {
+        g.horizontal_collision = true;
+        g.vertical_collision = true;
+        g.vertical_collision_below = true;
+    });
+    hub.begin_credits_respawn(0, [0.5, 64.0, 0.5]);
+    assert!(!hub.guests[0].horizontal_collision);
+    assert!(!hub.guests[0].vertical_collision);
+    assert!(!hub.guests[0].vertical_collision_below);
+
+    hub.guests.update(0, |g| {
+        g.horizontal_collision = true;
+        g.vertical_collision = true;
+        g.vertical_collision_below = true;
+    });
+    with_input_context(|ctx| {
+        hub.respawn_with(0, [0.5, 64.0, 0.5], None, ctx, false);
+    });
+    assert!(!hub.guests[0].horizontal_collision);
+    assert!(!hub.guests[0].vertical_collision);
+    assert!(!hub.guests[0].vertical_collision_below);
 }
 
 #[test]
@@ -496,13 +585,13 @@ fn a_vetoed_report_is_counted_before_the_hook_and_adds_no_violation() {
         "the record holds what the client sent, vetoed or not"
     );
     assert_eq!(g.anticheat.timer.ms, -50.0, "one tick end of the timer");
+    let now = hub.anticheat.as_deref().unwrap().now_ms(hub.ticks);
     for check in horizon_anticheat::Check::ALL {
-        assert_eq!(g.anticheat.vl(&config, *check, hub.ticks), 0.0, "{check:?}");
+        assert_eq!(g.anticheat.vl_at(&config, *check, now), 0.0, "{check:?}");
     }
 }
 
 /// The `player_move_packet` events of `events`: `(conn, to, to_rotation, flags)`.
-#[allow(clippy::type_complexity)]
 fn packets(events: &[HostEvent]) -> Vec<(u32, [f64; 3], [f32; 2], (bool, bool, bool))> {
     events
         .iter()
@@ -697,4 +786,115 @@ fn waiting_packets_from_before_a_level_change_are_dropped() {
     hub.ticks += 1;
     assert!(packets(&drain(&mut hub)).is_empty());
     assert!(hub.guests[0].move_packet_queue.is_empty());
+}
+
+/// Whether the game is told of `PlayerAction` `action` sent while landing, by a teleport's hold or another trip.
+fn landing_action_heard(action: i32, tp_held: bool) -> (bool, Option<bool>) {
+    let mut hub = standing(
+        false,
+        vec![S::PlayerAction(play::PlayerAction {
+            action,
+            pos: [0; 3],
+            direction: 0,
+            sequence: 0,
+        })],
+    );
+    hub.guests.update(0, |g| {
+        g.loaded = true;
+        g.load_timeout = 0;
+        g.landing = true;
+        g.tp_held = tp_held;
+        g.heard_use = Some(true);
+    });
+    let heard = drain(&mut hub).iter().any(|event| {
+        matches!(event, HostEvent::Packet(_, packet)
+            if matches!(&**packet, S::PlayerAction(p) if p.action == action))
+    });
+    (heard, hub.guests[0].heard_use)
+}
+
+#[test]
+fn landing_hears_the_client_let_go_of_an_item() {
+    for action in [6, 7] {
+        for tp_held in [false, true] {
+            assert_eq!(landing_action_heard(action, tp_held), (true, None));
+        }
+    }
+}
+
+#[test]
+fn a_teleports_hold_hears_drops_and_hand_swaps_and_a_portal_trip_does_not() {
+    for action in [4, 5, 8] {
+        assert!(landing_action_heard(action, true).0, "action {action}");
+        assert!(!landing_action_heard(action, false).0, "action {action}");
+    }
+}
+
+#[test]
+fn what_came_with_a_player_is_done_before_their_new_input_is_read() {
+    let slot = |slot| S::SetCarriedItem(play::SetCarriedItem { slot });
+    let mut hub = standing(false, vec![slot(2), slot(3)]);
+    let conn = hub.guests[0].conn;
+    let slots = |events: &[HostEvent]| {
+        let packets = events
+            .iter()
+            .filter(|event| matches!(event, HostEvent::Packet(..)));
+        packets.count()
+    };
+    hub.guests.update(0, |g| {
+        g.unhandled = vec![HostEvent::Packet(conn, Box::new(slot(1)))];
+        g.use_on_waits.push_back(true);
+    });
+    assert_eq!(slots(&drain(&mut hub)), 0);
+    assert_eq!(hub.guests[0].use_on_waits, [true], "read with what came");
+    assert_eq!(
+        hub.guests[0].inbox.len(),
+        2,
+        "still queued, with its credit"
+    );
+    hub.guests.update(0, |g| g.unhandled.clear());
+    assert_eq!(slots(&drain(&mut hub)), 2);
+}
+
+#[test]
+fn landing_tells_the_client_a_use_it_ignored_is_not_on() {
+    let (mut hub, rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| {
+        g.loaded = true;
+        g.load_timeout = 0;
+        g.landing = true;
+        g.inbox
+            .push_back(InboxItem::uncredited(S::UseItem(play::UseItem {
+                hand: 1,
+                sequence: 3,
+                yaw: 0.0,
+                pitch: 0.0,
+            })));
+    });
+    while rx.try_recv().is_ok() {}
+    drain(&mut hub);
+    let id = hub.guests[0].entity_id;
+    let told = rx.try_iter().any(|out| {
+        let crate::lan::Out::Packet(body) = out else {
+            return false;
+        };
+        let mut r = horizon_protocol::buf::Reader::new(&body);
+        let packet = r.varint().unwrap();
+        matches!(C::decode(packet, r.rest()), Ok(C::SetEntityData(p))
+            if p.id == id && p.values.contains(&(8, serializer::BYTE, Value::Byte(0))))
+    });
+    assert!(
+        told,
+        "LivingEntity.DATA_LIVING_ENTITY_FLAGS without the use bit"
+    );
+}
+
+#[test]
+fn a_respawned_player_holds_no_key() {
+    let mut hub = standing(false, vec![]);
+    hub.guests.update(0, |g| g.input = 1);
+    with_input_context(|ctx| {
+        hub.respawn_with(0, [0.5, 64.0, 0.5], None, ctx, false);
+    });
+    assert_eq!(hub.guests[0].input, 0);
 }

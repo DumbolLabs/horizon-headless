@@ -2,7 +2,7 @@
 //! itself, for checking the effects in the real renderer before the pages take them
 //! (`HORIZON_LAUNCHER_PAGE=specimen`; not a page players reach). Hover everything: the point of
 //! this page is what happens under the pointer.
-use crate::glass_ui::{self as ui};
+use crate::glass_ui::{self as ui, CutStraight as _};
 use crate::theme::Theme;
 use gpui::{div, prelude::*, px, FontWeight};
 use horizon_theme::glass::{ink, radius, Glass};
@@ -102,20 +102,10 @@ fn tabular_demo() -> gpui::Div {
                     .items_center()
                     .w(px(210.))
                     .h(px(40.))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(accent.opacity(0.5))
+                    .cut_straight()
                     .rounded(px(radius::LARGE))
                     .bg(accent.opacity(0.35))
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .h_full()
-                            .w(gpui::relative(fraction.clamp(0., 1.)))
-                            .bg(accent),
-                    )
+                    .child(ui::filled(radius::LARGE, fraction, accent))
                     .child(play_label),
             )
             .child(detail_label)
@@ -125,8 +115,6 @@ fn tabular_demo() -> gpui::Div {
         .flex_col()
         .rounded(px(14.))
         .bg(ui::white(0.035))
-        .border_1()
-        .border_color(ui::white(ui::edge::REST + 0.03))
         .p(px(16.))
         .gap(px(10.))
         .child(ui::text(14., FontWeight::SEMIBOLD, 1.).child("Tabular figures (OpenType tnum)"))

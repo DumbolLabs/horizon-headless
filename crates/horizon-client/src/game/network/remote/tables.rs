@@ -36,10 +36,10 @@ impl Game<'_> {
             .get(&key, || self.server_items(registries).ok_or(()))
             .ok()
     }
-    /// The game's items with the server's block, item and entity type tags,
-    /// by name: what a remote client's gameplay reads (`world_items!`), the
-    /// redirectable tag included. The window's own server thread plays with
-    /// the world's tables instead.
+    /// The game's items with the server's block, item, entity type and block
+    /// entity type tags, by name: what a remote client's gameplay reads
+    /// (`world_items!`), the redirectable tag included. The window's own server
+    /// thread plays with the world's tables instead.
     pub(in crate::game) fn server_items(&self, registries: &Dynamic) -> Option<Items> {
         let r = self.remote.as_ref().filter(|_| self.integrated.is_none())?;
         let names = |registry: &str| -> Option<HashMap<String, Vec<String>>> {
@@ -53,18 +53,18 @@ impl Game<'_> {
                     // comes from the dynamic registry, or the tag loses it
                     // and every positional list built from the tag shifts
                     // (#21924).
-                    let members = members.iter().filter_map(|&id| {
-                        ids.name(id)
-                            .or_else(|| registries.name(registry, id))
-                    });
+                    let members = members
+                        .iter()
+                        .filter_map(|&id| ids.name(id).or_else(|| registries.name(registry, id)));
                     (name.clone(), members.map(str::to_owned).collect())
                 });
             Some(tags.collect())
         };
-        let (blocks, items, entities) = (
+        let (blocks, items, entities, block_entities) = (
             names("minecraft:block"),
             names("minecraft:item"),
             names("minecraft:entity_type"),
+            names("minecraft:block_entity_type"),
         );
         let instruments: Vec<(&str, horizon_client::items::Instrument)> = registries
             .registries
@@ -79,12 +79,41 @@ impl Game<'_> {
                 ))
             })
             .collect();
-        if blocks.is_none() && items.is_none() && entities.is_none() && instruments.is_empty() {
+        let instrument_tags: Option<HashMap<String, Vec<String>>> = registries
+            .registries
+            .get("minecraft:instrument")
+            .and_then(|entries| {
+                let tags = registries.tags.get("minecraft:instrument")?;
+                Some(
+                    tags.iter()
+                        .map(|(name, members)| {
+                            let members = members
+                                .iter()
+                                .filter_map(|&id| entries.get(id as usize).map(|(n, _)| n.clone()))
+                                .collect();
+                            (name.clone(), members)
+                        })
+                        .collect(),
+                )
+            });
+        if blocks.is_none()
+            && items.is_none()
+            && entities.is_none()
+            && block_entities.is_none()
+            && instruments.is_empty()
+            && instrument_tags.is_none()
+        {
             return None;
         }
-        let mut table = self.res.items().with_tags(blocks, items, entities);
+        let mut table = self
+            .res
+            .items()
+            .with_tags(blocks, items, entities, block_entities);
         for (name, instrument) in instruments {
             table.instruments.insert(name.to_owned(), instrument);
+        }
+        if let Some(tags) = instrument_tags {
+            table.instrument_tag_order = tags;
         }
         Some(table)
     }
@@ -277,6 +306,12 @@ mod tests {
         assert!(game.is_redirectable_type("minecraft:arrow"));
         assert!(game.is_redirectable_type("minecraft:fireball"));
         assert!(!game.is_redirectable_type("minecraft:wind_charge"));
+        assert!(game.entity_type_is("minecraft:redirectable_projectile", "minecraft:arrow"));
+        assert!(!game.entity_type_is("minecraft:redirectable_projectile", "minecraft:wind_charge"));
+        assert!(game.entity_type_in_tag("minecraft:arrow", "minecraft:redirectable_projectile"));
+        assert!(
+            !game.entity_type_in_tag("minecraft:wind_charge", "minecraft:redirectable_projectile")
+        );
         let registry = game.pack.assets.registry;
         let stone = registry.default_state("minecraft:stone").unwrap();
         let oak_fence = registry.default_state("minecraft:oak_fence").unwrap();
@@ -294,10 +329,9 @@ mod tests {
         let mut game = client(&mut resources);
         let builtin = game.remote.as_ref().unwrap().builtin.clone();
         let base = builtin.get("minecraft:item").unwrap().names.len() as i32;
-        let mut entries: Vec<(String, Option<horizon_core::nbt::Tag>)> =
-            (0..base as usize)
-                .map(|_| ("minecraft:air".to_string(), None))
-                .collect();
+        let mut entries: Vec<(String, Option<horizon_core::nbt::Tag>)> = (0..base as usize)
+            .map(|_| ("minecraft:air".to_string(), None))
+            .collect();
         entries.push(("custom:thing".to_string(), None));
         let mut registries = std::collections::HashMap::new();
         registries.insert("minecraft:item".to_string(), entries);

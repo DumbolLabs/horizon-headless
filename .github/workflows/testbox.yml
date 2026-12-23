@@ -73,6 +73,10 @@ jobs:
       # files, which otherwise all look edited and the session rebuilds every workspace crate (454 s on 2026-12-10).
       - name: Build in it, rebuilding only what changed
         run: |
+          # Main's dates, before build_folder.sh replaces them with this ref's: the `cargo` wrapper below restores them
+          # once more over the tree the CLI syncs, which dates every file that differs from this ref now.
+          cp ~/horizon-target/source-mtimes-v1.json ~/.testbox-main-mtimes.json 2>/dev/null || true
+          cp tools/ci/source_mtimes.py ~/.testbox-source-mtimes.py
           tools/ci/build_folder.sh ~/horizon-target
           git update-index -q --refresh
       # Commands arrive over SSH: they see neither GITHUB_ENV (later steps only) nor ~/.bashrc (interactive shells
@@ -80,10 +84,9 @@ jobs:
       # both set; it sets neither target-dir nor these [env] keys, and its build.rustflags is replaced (not joined) by
       # target.<triple>.rustflags, so -Zthreads=8 is repeated (ci.yml's mold flags) and its RUSTC_BOOTSTRAP still
       # applies. [env] reaches only processes Cargo starts: a binary run directly gets neither variable.
-      # incremental = true: the jobs that save the build folder build with it (tools/ci/build_folder.sh sets
-      # CARGO_INCREMENTAL=1 for their later steps; over SSH that variable never arrives), and the setting is part
-      # of each workspace crate's build hash, so with it off a session rebuilt every workspace crate beside
-      # main's. CARGO_INCREMENTAL=0 on a command still turns it off for an edit loop.
+      # incremental = false, as verify-test builds (ci.yml's BUILD_INCREMENTAL): the setting is part of each workspace
+      # crate's build hash, so with the other one a session rebuilds every workspace crate beside main's.
+      # CARGO_INCREMENTAL=1 on a command turns it on for a long edit loop, after one such rebuild.
       - name: Point Cargo at the build folder and mold
         run: |
           for f in "$HOME/.cargo/config.toml" "$HOME/.cargo/config"; do
@@ -96,14 +99,18 @@ jobs:
           cat <<'EOF' > "$HOME/.cargo/config.toml"
           [build]
           target-dir = "/home/runner/horizon-target"
-          incremental = true
+          incremental = false
 
           [target.x86_64-unknown-linux-gnu]
           rustflags = ["-C", "linker-features=-lld", "-C", "link-arg=-fuse-ld=mold", "-Zthreads=8"]
 
           [env]
+          # The home config's -Zthreads also reaches Cargo runs outside the checkout (the Python tests' scratch crates).
+          RUSTC_BOOTSTRAP = "1"
           HORIZON_NO_AUDIO = "1"
           HORIZON_TELEMETRY_URL = "off"
+          # As ci.yml's test job: no GPU, so GPU tests skip instead of failing on whatever GL adapter the box offers.
+          WGPU_BACKEND = "dx12"
           EOF
       # The CLI copies the session's changed and untracked files with their laptop dates (rsync -a). A file edited
       # before main last built its crate would then look older than main's build, and Cargo would keep main's build of
@@ -118,9 +125,25 @@ jobs:
           if top=$(git rev-parse --show-toplevel 2>/dev/null); then
             (cd "$top" && { git diff -z --name-only HEAD --; git ls-files -z -o --exclude-standard; } \
               | find -files0-from - -maxdepth 0 ! -newer "$HOME/.testbox-start" -exec touch -- {} + 2>/dev/null) || true
+            # Once, before the session's first build: files and folders whose content is what main's disk built get
+            # main's date back, every other one (uncommitted edits too) is dated now. Never after a build: a file
+            # changed back since would look older than what that build made of it.
+            if [ "$top" = "@WORKSPACE@" ]; then
+              (
+                flock 9
+                if [ -f "$HOME/.testbox-main-mtimes.json" ]; then
+                  if [ -z "$(find "$HOME/horizon-target" -name incremental -prune -o -name invoked.timestamp -newer "$HOME/.testbox-start" -print -quit)" ]; then
+                    cd "$top" && python3 "$HOME/.testbox-source-mtimes.py" --worktree "$HOME/.testbox-main-mtimes.json" >&2
+                    git update-index -q --refresh || true
+                  fi
+                  rm -f "$HOME/.testbox-main-mtimes.json"
+                fi
+              ) 9>"$HOME/.testbox-mtimes.lock" || true
+            fi
           fi
           exec "$HOME/.cargo/bin/cargo" "$@"
           EOF
+          sed -i "s|@WORKSPACE@|$GITHUB_WORKSPACE|" "$HOME/.local/bin/cargo"
           chmod +x "$HOME/.local/bin/cargo"
       - name: Run Testbox
         uses: useblacksmith/run-testbox@9b976c32aa3bcbffb348889673585a5deee1b2f3 # v2

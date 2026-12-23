@@ -17,7 +17,7 @@ use std::process::Command;
 /// The one toolchain every wasm mod and the game's std member are built with: the pin CI and the
 /// launcher's native-mod toolchain use too (`tools/ci/rust-version`).
 pub const TOOLCHAIN: &str = include_str!("../../../tools/ci/rust-version").trim_ascii();
-const TARGET: &str = "wasm32-unknown-unknown";
+pub(crate) const TARGET: &str = "wasm32-unknown-unknown";
 /// Set when cargo runs this tool as the linker: `std` or `member`.
 pub const LINK_ENV: &str = "HORIZON_MOD_LINK";
 const LLD_ENV: &str = "HORIZON_MOD_LLD";
@@ -29,9 +29,11 @@ const FLAGS: &str = "-Crelocation-model=pic -Zshare-generics=n -Zdefault-visibil
 /// Guest boundary exports, kept even though they originate in an rlib dependency.
 const GUEST_EXPORTS: &[&str] = &["horizon_layout", "horizon_in", "horizon_hook"];
 
-/// The pinned toolchain's version line, its sysroot's linker, installing it first if needed.
+/// The pinned toolchain's version line, its compiler and its sysroot's linker, installing it
+/// first if needed.
 struct Toolchain {
     version: String,
+    rustc: PathBuf,
     lld: PathBuf,
 }
 
@@ -76,6 +78,38 @@ pub(crate) fn output(mut command: Command) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// The pinned toolchain's folder.
+fn sysroot() -> Result<PathBuf, String> {
+    let mut c = pinned("rustc");
+    c.args(["--print", "sysroot"]);
+    Ok(PathBuf::from(output(c)?.trim()))
+}
+
+/// Whether the toolchain at `sysroot` has std's source and the wasm target.
+fn has_components(sysroot: &Path) -> bool {
+    let rustlib = sysroot.join("lib/rustlib");
+    rustlib.join("src/rust/library/Cargo.lock").is_file() && rustlib.join(TARGET).is_dir()
+}
+
+/// Adds the wasm target to the Rust that `cargo check` in `root` uses, when rustup manages it and
+/// it lacks the target. A failure is left to `cargo check`, which names what is missing.
+pub(crate) fn add_target(root: &Path) {
+    let has_target = output({
+        let mut c = Command::new("rustc");
+        c.args(["--print", "target-libdir", "--target", TARGET])
+            .current_dir(root);
+        c
+    })
+    .is_ok_and(|dir| Path::new(dir.trim()).is_dir());
+    if !has_target && rustup_found() {
+        println!("Adding the {TARGET} target to your Rust…");
+        let _ = Command::new("rustup")
+            .args(["target", "add", TARGET])
+            .current_dir(root)
+            .status();
+    }
+}
+
 fn toolchain() -> Result<Toolchain, String> {
     let version = || {
         output({
@@ -85,8 +119,11 @@ fn toolchain() -> Result<Toolchain, String> {
         })
     };
     let info = match version() {
-        Ok(info) => info,
-        Err(_) if rustup_found() => {
+        // rustup installs a missing toolchain by itself when something names it (a native build),
+        // without what a wasm build needs: the install below then adds it.
+        Ok(info) if !rustup_found() || has_components(&sysroot()?) => info,
+        Err(e) if !rustup_found() => return Err(e),
+        _ => {
             println!("Installing Rust {TOOLCHAIN} with rust-src for {TARGET}…");
             let status = Command::new("rustup")
                 .args([
@@ -107,7 +144,6 @@ fn toolchain() -> Result<Toolchain, String> {
             }
             version()?
         }
-        Err(e) => return Err(e),
     };
     let field = |name: &str| {
         info.lines()
@@ -122,14 +158,11 @@ fn toolchain() -> Result<Toolchain, String> {
         ));
     }
     let host = field("host:")?;
-    let sysroot = output({
-        let mut c = pinned("rustc");
-        c.args(["--print", "sysroot"]);
-        c
-    })?;
+    let sysroot = sysroot()?;
     Ok(Toolchain {
         version: format!("{} {}", field("release:")?, field("commit-hash:")?),
-        lld: Path::new(sysroot.trim()).join(format!("lib/rustlib/{host}/bin/rust-lld")),
+        rustc: sysroot.join(format!("bin/rustc{}", std::env::consts::EXE_SUFFIX)),
+        lld: sysroot.join(format!("lib/rustlib/{host}/bin/rust-lld")),
     })
 }
 
@@ -164,6 +197,10 @@ fn cargo_command(
             &format!("profile.{PROFILE}.build-override.codegen-units=1"),
         ])
         .current_dir(root)
+        // The pinned cargo runs `rustc` from PATH, and `rustup run` doesn't put the
+        // toolchain first: another rustc there (Homebrew's) built std with its own
+        // version, so its symbols matched no shipped std. Name the pinned one.
+        .env("RUSTC", &toolchain.rustc)
         .env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "0")
         .env("RUSTC_WRAPPER", &exe)
@@ -590,5 +627,47 @@ mod refusal_tests {
         let manifest = "id = 'addon'\nname = 'Addon'\nversion = '1.0.0'\napi = '0.2'\ncapabilities = ['registries']\n[[inject]]\nid = 'before'\nat = 'game::tick'\nkind = 'head'\nwith = 'before'\n".parse().unwrap();
         let error = super::validate(&manifest).unwrap_err();
         assert!(error.contains("[[inject]] was removed"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod toolchain_tests {
+    use super::*;
+    /// rustup's own install of a named toolchain has neither std's source nor the wasm target.
+    #[test]
+    fn a_toolchain_without_std_source_or_the_wasm_target_is_not_ready() {
+        let sysroot = tempfile::tempdir().unwrap();
+        let library = sysroot.path().join("lib/rustlib/src/rust/library");
+        std::fs::create_dir_all(&library).unwrap();
+        assert!(!has_components(sysroot.path()));
+        std::fs::write(library.join("Cargo.lock"), "").unwrap();
+        assert!(!has_components(sysroot.path()));
+        std::fs::create_dir_all(sysroot.path().join("lib/rustlib").join(TARGET)).unwrap();
+        assert!(has_components(sysroot.path()));
+    }
+
+    /// Cargo runs whatever `rustc` comes first on PATH unless told, and a std built by another
+    /// compiler names its symbols differently from the shipped one.
+    #[test]
+    #[ignore = "daily"]
+    fn cargo_compiles_with_the_pinned_rustc_not_the_one_on_path() {
+        let toolchain = Toolchain {
+            version: String::new(),
+            rustc: PathBuf::from("/pinned/bin/rustc"),
+            lld: PathBuf::from("/pinned/rust-lld"),
+        };
+        let command = cargo_command(
+            "build",
+            "member",
+            Path::new("."),
+            Path::new("t"),
+            &toolchain,
+        )
+        .unwrap();
+        let rustc = command
+            .get_envs()
+            .find(|(name, _)| *name == "RUSTC")
+            .and_then(|(_, value)| value);
+        assert_eq!(rustc, Some(toolchain.rustc.as_os_str()));
     }
 }

@@ -134,6 +134,22 @@ static ART: &[Art] = art![
     Nintendo DPadDown "nx_down",
     Nintendo DPadLeft "nx_left",
     Nintendo DPadRight "nx_right",
+    Steam South "st_a",
+    Steam East "st_b",
+    Steam West "st_x",
+    Steam North "st_y",
+    Steam LeftBumper "st_l1",
+    Steam RightBumper "st_r1",
+    Steam LeftTrigger "st_l2",
+    Steam RightTrigger "st_r2",
+    Steam Select "st_view",
+    Steam Start "st_menu",
+    Steam LeftStick "st_l3",
+    Steam RightStick "st_r3",
+    Steam DPadUp "st_up",
+    Steam DPadDown "st_down",
+    Steam DPadLeft "st_left",
+    Steam DPadRight "st_right",
 ];
 
 /// Which glyph shows an action, and where its picture comes from: the provider the engine's
@@ -372,6 +388,10 @@ fn printed(button: Button, style: GlyphStyle) -> &'static str {
         GlyphStyle::Nintendo => [
             "B", "A", "Y", "X", "L", "R", "ZL", "ZR", "−", "+", "LS", "RS", "↑", "↓", "←", "→",
         ][i],
+        GlyphStyle::Steam => [
+            "A", "B", "X", "Y", "L1", "R1", "L2", "R2", "View", "Menu", "L3", "R3", "↑", "↓", "←",
+            "→",
+        ][i],
         GlyphStyle::Xbox | GlyphStyle::Auto => [
             "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "View", "Menu", "LS", "RS", "↑", "↓", "←",
             "→",
@@ -406,7 +426,7 @@ fn colour(button: Button, style: GlyphStyle) -> [u8; 3] {
             [92, 205, 170],
         ][face],
         GlyphStyle::Nintendo => [255, 255, 255],
-        GlyphStyle::Xbox | GlyphStyle::Auto => [
+        GlyphStyle::Xbox | GlyphStyle::Auto | GlyphStyle::Steam => [
             [110, 200, 90],
             [235, 90, 80],
             [80, 150, 240],
@@ -590,6 +610,30 @@ mod tests {
         assert!(!names.values().any(|base| base == animated));
         assert!(!names.values().any(|base| base == cursor));
     }
+
+    #[test]
+    fn the_cursor_is_a_crosshair_centred_on_its_point() {
+        let (_, w, h, px) = super::images()
+            .find(|i| i.0 == crate::pad_cursor::SPRITE)
+            .expect("the cursor is packed");
+        assert_eq!(
+            (w as f32, h as f32),
+            (
+                crate::pad_cursor::DRAWN * 2.0,
+                crate::pad_cursor::DRAWN * 2.0
+            )
+        );
+        let alpha = |x: u32, y: u32| px[((y * w + x) * 4 + 3) as usize];
+        let middle = (w / 2 - 1)..=(w / 2);
+        assert!(
+            middle
+                .clone()
+                .any(|x| middle.clone().any(|y| alpha(x, y) > 0)),
+            "the clicked point sits on the crosshair"
+        );
+        assert_eq!(alpha(0, 0), 0, "corners are clear: a plus, not a square");
+        assert_eq!(crate::pad_cursor::origin((100.0, 50.0)), (92.0, 42.0));
+    }
     use super::*;
 
     fn atlas() -> HudAtlas {
@@ -688,6 +732,7 @@ mod tests {
             (GlyphStyle::Xbox, "xb_"),
             (GlyphStyle::PlayStation, "psx_"),
             (GlyphStyle::Nintendo, "nx_"),
+            (GlyphStyle::Steam, "st_"),
         ] {
             for button in Button::ALL {
                 let name = file(button, style).unwrap_or_else(|| panic!("{button:?}"));

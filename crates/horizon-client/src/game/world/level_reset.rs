@@ -9,6 +9,7 @@
 use super::{Dim, Game};
 use mod_api::LevelResetError;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The levels every world has, which a reset regenerates.
 const VANILLA: [Dim; 3] = [Dim::Overworld, Dim::Nether, Dim::End];
@@ -19,11 +20,13 @@ const TERRAIN_FOLDERS: [&str; 3] = ["region", "entities", "poi"];
 /// Files of a level's `data/` that belong to its terrain: the raids, the chunk tickets of its forced chunks and of
 /// the mods', the dragon fight (the End's) and the mods' attachments. Its world border is the world's setting, not
 /// the terrain's, and stays.
-const TERRAIN_DATA: [&str; 5] = [
+const TERRAIN_DATA: [&str; 6] = [
     "data/minecraft/raids.dat",
     "data/minecraft/chunk_tickets.dat",
     "data/minecraft/ender_dragon_fight.dat",
     "data/horizon/attachments.dat",
+    // Before the file it backs up, which it stands in for when that one is missing.
+    "data/horizon/mod_chunk_tickets.dat_old",
     "data/horizon/mod_chunk_tickets.dat",
 ];
 
@@ -57,7 +60,7 @@ impl Game<'_> {
         let owner = owner
             .filter(|_| permitted)
             .ok_or(LevelResetError::NotPermitted)?;
-        if horizon_client::save::is_native_world(&self.world_root) {
+        if horizon_world::world_storage::require_no_conversion_journal(&self.world_root).is_err() {
             return Err(LevelResetError::Unavailable);
         }
         if VANILLA.iter().any(|dim| self.level_has_players(*dim)) {
@@ -70,9 +73,15 @@ impl Game<'_> {
     }
 
     /// Apply a queued reset. A reset that cannot be applied is logged, and the mod can ask again: the levels it
-    /// had dropped open again from whichever seed is in force.
+    /// had dropped open again from the seed in force, the one before unless the terrain was already being removed.
     pub(in crate::game) fn apply_level_reset(&mut self, owner: &'static str, seed: i64) {
+        let before = self.level.seed;
         if let Err(why) = self.reset_vanilla_levels(owner, seed) {
+            if self.level.seed == before
+                && let Err(why) = horizon_client::save::write_world_seed(&self.world_root, before)
+            {
+                log::error!("the world's seed could not be put back to {before}: {why}");
+            }
             log::warn!("mod {owner}: reset_vanilla was not completed: {why}");
         }
     }
@@ -97,12 +106,86 @@ impl Game<'_> {
         check_terrain(&self.world_root)?;
         // The seed is written first: when it cannot be, nothing has been dropped and nothing has changed.
         horizon_client::save::write_world_seed(&self.world_root, seed)?;
+        // Land any resident regions of the three vanilla levels before swapping to `hold` and
+        // discarding them, so their workers return home and stop holding vanilla `SaveDir` handles.
+        self.land_regions_for_dims(&VANILLA);
         if VANILLA.contains(&self.dim) {
             self.enter_level(hold)?;
         }
+        // With those of a reset refused before: their level is no longer there to be dropped again.
+        self.levels.closing.retain(|(_, save)| save.strong_count() > 0);
+        let mut discarded = 0;
         for dim in VANILLA {
             if self.levels.parked.contains_key(&dim) {
-                self.discard_parked_level(dim)?;
+                let save = self.discard_parked_level(dim)?;
+                self.levels.closing.push((dim, save));
+                discarded += 1;
+            }
+            self.levels.cancel_requested_save(dim);
+        }
+        // Release pooled region spares and off-thread reaper teardowns holding any discarded vanilla `SaveDir`.
+        self.release_region_stores_for_dims(&VANILLA);
+        // Release any server far-terrain seats, queued jobs, worker samplers, or cached saves
+        // still holding a vanilla level's `SaveDir` / native store handles before deleting files.
+        self.settle_far_terrain();
+        let ids = VANILLA.map(Dim::id);
+        if let Some(host) = self.lan.as_mut() {
+            if let Some(far) = host.far.as_ref() {
+                far.drop_levels(&ids);
+            }
+            // The far ring of `max_view_distance`, which reads the saves itself.
+            if let Some(ring) = host.hub.far.as_mut() {
+                ring.release();
+            }
+        }
+        // The generators the window was given read their level's save too.
+        if let Some(serving) = self.serving.as_ref() {
+            serving.forget_terrain(&ids);
+        }
+        if self.lod.is_some() || self.lod_request.is_some() {
+            self.clear_lod();
+        }
+        let native_world = horizon_client::save::is_native_world(&self.world_root);
+        // On an integrated server, the window's own `Game` can still hold a shared `SaveDir`
+        // inside its `Lod` / pending `LodRequest` until the window thread drops it.
+        let need_client_evict = self
+            .levels
+            .closing
+            .iter()
+            .any(|(_, save)| save.strong_count() > 0)
+            || (native_world && discarded < VANILLA.len());
+        let mut client_evicted = true;
+        if need_client_evict && let Some(serving) = self.serving.as_ref() {
+            client_evicted = serving.evict_client_lod(Duration::from_secs(2));
+        }
+        if native_world {
+            // A far chunk being read or a generator's search in the background ends by itself.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while self
+                .levels
+                .closing
+                .iter()
+                .any(|(_, save)| save.strong_count() > 0)
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let held: Vec<&'static str> = self
+                .levels
+                .closing
+                .iter()
+                .filter(|(_, save)| save.strong_count() > 0)
+                .map(|(dim, _)| dim.id())
+                .collect();
+            if !held.is_empty() {
+                return Err(format!(
+                    "native storage handles are still in use for {}",
+                    held.join(", ")
+                )
+                .into());
+            }
+            if !client_evicted {
+                return Err("integrated client did not release far-terrain handles in time".into());
             }
         }
         // A level that opens while the files go opens from the new seed.
@@ -151,10 +234,16 @@ impl Game<'_> {
     }
 
     /// Drop the parked level `dim` without saving it: the mods hear its chunks and the level unload, as
-    /// `close_parked_level` tells them, but what it held is not written, because its files are about to go.
-    fn discard_parked_level(&mut self, dim: Dim) -> horizon_client::Result<()> {
+    /// `close_parked_level` tells them, but what it held is not written, because its files are about to go. What
+    /// was queued before is written first: a far read may hold the save open, and its writer with it. Returns
+    /// [`SaveDir::closed`](horizon_client::save::SaveDir::closed) of its save.
+    fn discard_parked_level(
+        &mut self,
+        dim: Dim,
+    ) -> horizon_client::Result<std::sync::Weak<()>> {
         let back = self.dim;
         self.enter_level(dim)?;
+        let save = std::sync::Arc::clone(&self.save);
         // Discarded without a save and reopened from a new seed: its failed
         // entity reads go with the level.
         self.save.clear_failed_entity_reads();
@@ -168,7 +257,10 @@ impl Game<'_> {
         self.enter_level(back)?;
         self.levels.parked.remove(&dim);
         self.native_level_closed(dim);
-        Ok(())
+        if let Err(why) = save.flush() {
+            log::warn!("the discarded {} had writes that failed: {why}", dim.id());
+        }
+        Ok(save.closed())
     }
 }
 
@@ -178,6 +270,21 @@ struct Target {
     base: PathBuf,
     whole_folder: bool,
     directory: bool,
+    native_store: bool,
+}
+
+/// Verify that a `chunks.horizon` target belongs to this dimension's own native store rather than
+/// containing nested subdirectories (e.g. another dimension or non-store tree) or being a non-directory.
+fn check_native_store(path: &Path) -> std::io::Result<()> {
+    match horizon_world::world_storage::is_own_native_store(path, true) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(std::io::Error::other(format!(
+            "refusing to remove {}: not this dimension's own native store",
+            path.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Every path a reset removes for the vanilla level `id`: its region, entity and POI folders, the data files that
@@ -188,26 +295,35 @@ fn terrain_targets(root: &Path, id: &str) -> std::io::Result<Vec<Target>> {
     if folder == dimensions || !folder.starts_with(&dimensions) {
         return Err(std::io::Error::other("not a level folder"));
     }
-    let inside = |path: PathBuf, directory: bool| Target {
+    let inside = |path: PathBuf, directory: bool, native_store: bool| Target {
         path,
         base: dimensions.clone(),
         whole_folder: true,
         directory,
+        native_store,
     };
     let mut targets: Vec<Target> = TERRAIN_FOLDERS
         .iter()
-        .map(|sub| inside(folder.join(sub), true))
+        .map(|sub| inside(folder.join(sub), true, false))
         .collect();
+    if horizon_client::save::is_native_world(root) {
+        targets.push(inside(
+            folder.join(horizon_world::world_storage::NATIVE_STORE),
+            true,
+            true,
+        ));
+    }
     targets.extend(
         TERRAIN_DATA
             .iter()
-            .map(|file| inside(folder.join(file), false)),
+            .map(|file| inside(folder.join(file), false, false)),
     );
     targets.push(Target {
         path: super::world_loading::structure_references_file(root, id),
         base: root.join("data"),
         whole_folder: false,
         directory: false,
+        native_store: false,
     });
     Ok(targets)
 }
@@ -215,8 +331,11 @@ fn terrain_targets(root: &Path, id: &str) -> std::io::Result<Vec<Target>> {
 /// The refusals that can be known before anything changes: a link on the way to any path the reset would remove, in
 /// any of the three levels. A reset that passes this can still fail on the disk, but never on a link.
 fn check_terrain(root: &Path) -> std::io::Result<()> {
-    horizon_world::world_storage::require_anvil(root, "reset vanilla terrain")?;
+    horizon_world::world_storage::require_no_conversion_journal(root)?;
     for dim in VANILLA {
+        let folder = horizon_client::save::dimension_dir(root, dim.id());
+        horizon_world::world_storage::require_no_dimension_conversion(&folder)?;
+        horizon_world::world_storage::require_no_prune_transaction(&folder)?;
         for target in terrain_targets(root, dim.id())? {
             let checked = super::runtime_levels::ensure_no_links(
                 &target.path,
@@ -224,6 +343,9 @@ fn check_terrain(root: &Path) -> std::io::Result<()> {
                 target.whole_folder,
             );
             super::runtime_levels::ignore_missing(checked)?;
+            if target.native_store {
+                check_native_store(&target.path)?;
+            }
         }
     }
     Ok(())
@@ -236,6 +358,9 @@ fn erase_terrain(root: &Path, id: &str) -> std::io::Result<()> {
         let checked =
             super::runtime_levels::ensure_no_links(&target.path, &target.base, target.whole_folder);
         super::runtime_levels::ignore_missing(checked)?;
+        if target.native_store {
+            check_native_store(&target.path)?;
+        }
         super::runtime_levels::ignore_missing(if target.directory {
             std::fs::remove_dir_all(&target.path)
         } else {
@@ -267,6 +392,8 @@ mod tests {
             "poi/r.0.0.mca",
             "data/minecraft/raids.dat",
             "data/minecraft/chunk_tickets.dat",
+            "data/horizon/mod_chunk_tickets.dat",
+            "data/horizon/mod_chunk_tickets.dat_old",
             "data/minecraft/world_border.dat",
         ] {
             write(&overworld.join(file));
@@ -279,6 +406,8 @@ mod tests {
             "poi/r.0.0.mca",
             "data/minecraft/raids.dat",
             "data/minecraft/chunk_tickets.dat",
+            "data/horizon/mod_chunk_tickets.dat",
+            "data/horizon/mod_chunk_tickets.dat_old",
         ] {
             assert!(!overworld.join(file).exists(), "{file} should be gone");
             assert!(nether.join(file).exists(), "the nether's {file} stays");
@@ -310,6 +439,115 @@ mod tests {
             root.join("dimensions/minecraft/the_nether/region/r.0.0.mca")
                 .exists()
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn native_world_reset_removes_chunks_horizon_and_respects_journal_and_anvil_worlds() {
+        use horizon_world::world_storage::{CONVERT_JOURNAL, NATIVE_LEVEL, NATIVE_STORE};
+        let root = std::env::temp_dir().join(format!("level-reset-native-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let overworld = root.join("dimensions/minecraft/overworld");
+        let nether = root.join("dimensions/minecraft/the_nether");
+        let store_file = format!("{NATIVE_STORE}/r.0.0.sr");
+
+        // On an Anvil world, a stray `chunks.horizon` folder is not touched.
+        write(&root.join("level.dat"));
+        write(&overworld.join("region/r.0.0.mca"));
+        write(&overworld.join(&store_file));
+        super::check_terrain(&root).unwrap();
+        erase_terrain(&root, "minecraft:overworld").unwrap();
+        assert!(!overworld.join("region").exists());
+        assert!(overworld.join(&store_file).exists());
+
+        // On a native world, `chunks.horizon` and terrain data are erased while borders,
+        // world metadata, and other dimensions stay intact.
+        write(&root.join(NATIVE_LEVEL));
+        for file in [
+            store_file.as_str(),
+            "data/minecraft/raids.dat",
+            "data/minecraft/chunk_tickets.dat",
+            "data/minecraft/world_border.dat",
+        ] {
+            write(&overworld.join(file));
+            write(&nether.join(file));
+        }
+        // An unfinished conversion journal refuses the reset up front.
+        write(&root.join(CONVERT_JOURNAL));
+        assert!(super::check_terrain(&root).is_err());
+        fs::remove_file(root.join(CONVERT_JOURNAL)).unwrap();
+
+        super::check_terrain(&root).unwrap();
+        erase_terrain(&root, "minecraft:overworld").unwrap();
+        assert!(!overworld.join(NATIVE_STORE).exists());
+        assert!(!overworld.join("data/minecraft/raids.dat").exists());
+        assert!(overworld.join("data/minecraft/world_border.dat").exists());
+        assert!(root.join(NATIVE_LEVEL).exists());
+        assert!(nether.join(&store_file).exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_world_reset_refuses_symlinked_native_store_before_erasing() {
+        use horizon_world::world_storage::{NATIVE_LEVEL, NATIVE_STORE};
+        let root =
+            std::env::temp_dir().join(format!("level-reset-native-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        write(&root.join(NATIVE_LEVEL));
+        let outside = root.join("outside");
+        write(&outside.join("r.0.0.sr"));
+        let overworld = root.join("dimensions/minecraft/overworld");
+        fs::create_dir_all(&overworld).unwrap();
+        std::os::unix::fs::symlink(&outside, overworld.join(NATIVE_STORE)).unwrap();
+        write(&root.join(format!(
+            "dimensions/minecraft/the_nether/{NATIVE_STORE}/r.0.0.sr"
+        )));
+        assert!(super::check_terrain(&root).is_err());
+        assert!(erase_terrain(&root, "minecraft:overworld").is_err());
+        assert!(outside.join("r.0.0.sr").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn native_world_reset_refuses_non_store_and_in_progress_markers() {
+        use horizon_world::world_storage::{
+            DIMENSION_CONVERT_JOURNALS, NATIVE_LEVEL, NATIVE_STORE, PRUNE_STAGING,
+        };
+        let root =
+            std::env::temp_dir().join(format!("level-reset-native-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        write(&root.join(NATIVE_LEVEL));
+        let overworld = root.join("dimensions/minecraft/overworld");
+        let nether = root.join("dimensions/minecraft/the_nether");
+        let nether_store = nether.join(NATIVE_STORE).join("r.0.0.sr");
+        write(&nether_store);
+
+        // A `chunks.horizon` containing a subdirectory (such as another dimension) must be refused.
+        let nested = overworld.join(NATIVE_STORE).join("region/r.0.0.mca");
+        write(&nested);
+        assert!(super::check_terrain(&root).is_err());
+        assert!(erase_terrain(&root, "minecraft:overworld").is_err());
+        assert!(nested.exists());
+        assert!(nether_store.exists());
+        fs::remove_dir_all(overworld.join(NATIVE_STORE)).unwrap();
+
+        // A regular file named `chunks.horizon` is also refused.
+        write(&overworld.join(NATIVE_STORE));
+        assert!(super::check_terrain(&root).is_err());
+        assert!(erase_terrain(&root, "minecraft:overworld").is_err());
+        fs::remove_file(overworld.join(NATIVE_STORE)).unwrap();
+
+        // Dimension-level conversion journals and prune staging markers refuse the reset up front.
+        write(&overworld.join(DIMENSION_CONVERT_JOURNALS[0]));
+        assert!(super::check_terrain(&root).is_err());
+        fs::remove_file(overworld.join(DIMENSION_CONVERT_JOURNALS[0])).unwrap();
+
+        write(&overworld.join(PRUNE_STAGING));
+        assert!(super::check_terrain(&root).is_err());
+        fs::remove_file(overworld.join(PRUNE_STAGING)).unwrap();
+
+        super::check_terrain(&root).unwrap();
         fs::remove_dir_all(&root).unwrap();
     }
 }

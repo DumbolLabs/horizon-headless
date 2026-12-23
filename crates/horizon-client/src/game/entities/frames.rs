@@ -138,6 +138,8 @@ struct PreparedFrameQuad {
     corners: [glam::DVec3; 4],
     uv: [[f32; 2]; 4],
     normal: [i8; 4],
+    /// True when the quad sits flush on the backing block face pointing into it.
+    back_face: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +172,7 @@ impl PreparedFrameCache {
         sprites: &std::collections::HashMap<String, horizon_client::hud::Rect>,
     ) -> &[PreparedFrameQuad] {
         self.variants[variant][facing].get_or_insert_with(|| {
-            prepare_frame_quads(model, frame_facing_rotations()[facing], sprites)
+            prepare_frame_quads(model, facing, frame_facing_rotations()[facing], sprites)
         })
     }
 }
@@ -208,11 +210,24 @@ fn frame_item_rotations() -> &'static [glam::DMat4; 8] {
     })
 }
 
+fn frame_facing_step(facing: usize) -> glam::DVec3 {
+    match facing {
+        0 => glam::DVec3::NEG_Y,
+        1 => glam::DVec3::Y,
+        2 => glam::DVec3::NEG_Z,
+        3 => glam::DVec3::Z,
+        4 => glam::DVec3::NEG_X,
+        _ => glam::DVec3::X,
+    }
+}
+
 fn prepare_frame_quads(
     model: &FrameModel,
+    facing: usize,
     rot: glam::DMat4,
     sprites: &std::collections::HashMap<String, horizon_client::hud::Rect>,
 ) -> Vec<PreparedFrameQuad> {
+    let step = frame_facing_step(facing);
     let mut out = Vec::with_capacity(model.len());
     for (corners, uv, sprite) in model {
         let Some(r) = sprites.get(sprite) else {
@@ -234,11 +249,16 @@ fn prepare_frame_quads(
             (n.z.clamp(-1.0, 1.0) * 127.0) as i8,
             -127,
         ];
+        let within_backing = rotated.iter().all(|p| {
+            p.x.abs() <= 0.5 + 1.0e-5 && p.y.abs() <= 0.5 + 1.0e-5 && p.z.abs() <= 0.5 + 1.0e-5
+        });
+        let back_face = within_backing && n.dot(-step) > 0.99 && rotated[0].dot(step) <= -0.49;
         let mapped_uv = uv.map(|[u, v]| [r.u0 + u * (r.u1 - r.u0), r.v0 + v * (r.v1 - r.v0)]);
         out.push(PreparedFrameQuad {
             corners: rotated,
             uv: mapped_uv,
             normal,
+            back_face,
         });
     }
     out
@@ -422,8 +442,9 @@ impl Game<'_> {
         let (eye, dir) = self.aim()?;
         let reach: f64 = self.entity_interaction_range();
         let mut best: Option<(usize, f64)> = None;
+        let in_chain = self.camera_chain();
         for (i, f) in self.item_frames.iter().enumerate() {
-            let mut canceled = self.same_camera_vehicle_chain(f.id);
+            let mut canceled = in_chain(f.id);
             if !canceled {
                 self.native_client_targeting(
                     if f.glow {
@@ -595,36 +616,40 @@ impl Game<'_> {
     /// gives way to a creative player's shot (`canHurtWhenFixed`), and then
     /// breaks whole (`BlockAttachedEntity.hurtServer`). `creative`: that player
     /// has infinite materials. False when the frame refused the hit.
-    #[allow(dead_code)] // The mod point's original signature; callers with a source use the `_from` form.
-    pub(super) fn projectile_hurts_frame(
-        &mut self,
-        id: u32,
-        by_player: bool,
-        creative: bool,
-    ) -> bool {
-        let source = by_player.then_some(super::commands::Target::Player);
-        self.projectile_hurts_frame_from(id, source, creative)
-    }
-    /// `ItemFrame.hurtServer` from a projectile, with the damage source's entity:
-    /// `source` is that entity and `creative` says it has infinite materials.
     pub(super) fn projectile_hurts_frame_from(
         &mut self,
         id: u32,
         source: Option<super::commands::Target>,
         creative: bool,
+        damage_type: &str,
     ) -> bool {
+        use super::commands::Target;
         let Some(i) = self.item_frames.iter().position(|f| f.id == id) else {
             return false;
         };
-        if self.item_frames[i].fixed {
-            if !creative {
-                return false;
-            }
-            // `ItemFrame.dropItem` does nothing for a fixed frame: the item goes
-            // with the frame, so leave it in place for the break below.
-            return self.hit_frame_from(i, true, source, creative);
+        // `BlockAttachedEntity.hurtServer`: `isInvulnerableToBase` refuses the hit.
+        if self.saved_refuses_damage(id, damage_type, creative) {
+            return false;
         }
-        let with_frame = self.item_frames[i].item.is_none();
+        let fixed = self.item_frames[i].fixed;
+        if fixed && !creative {
+            return false;
+        }
+        // `BlockAttachedEntity.hurtServer`: without `mobGriefing` a mob's hit
+        // is refused when the frame itself would break, not when only its
+        // item comes out (`ItemFrame.dropItem` before the super call).
+        let mob_refused = !self
+            .ui
+            .rules
+            .bool_at(horizon_client::gamerules::vanilla::MOB_GRIEFING)
+            && matches!(source, Some(Target::Mob(_)));
+        if mob_refused && (fixed || self.item_frames[i].item.is_none()) {
+            return false;
+        }
+        // A fixed frame keeps its item until the frame breaks whole
+        // (`ItemFrame.dropItem` does nothing for it); a filled non-fixed
+        // frame only gives its item up.
+        let with_frame = fixed || self.item_frames[i].item.is_none();
         self.hit_frame_from(i, with_frame, source, creative)
     }
     /// `ItemFrame.hurtServer`'s non-fixed part: a filled frame gives its item
@@ -831,9 +856,12 @@ impl Game<'_> {
         }
         // DamageSource.isCreativePlayer: a creative player's blast can hurt
         // a fixed frame; another player's, a mob's or an ownerless one cannot.
-        let creative = self
-            .blast_attacker()
-            .is_some_and(|(id, _)| self.creative_damage_source_id(id as i32));
+        // The causing entity is the kill credit (`DamageSource.getEntity`),
+        // whose crystal fallback names the player who broke the crystal
+        // (`EndCrystal.hurtServer` builds its blast from that player):
+        // `blast_attacker` names no one there, and the hanging path already
+        // credits the crystal player.
+        let creative = self.creative_source_of(self.explosion_kill_credit());
         let mut i = 0;
         while i < self.item_frames.len() {
             let c = center(&self.item_frames[i]);
@@ -845,13 +873,17 @@ impl Game<'_> {
                 i += 1;
                 continue;
             }
+            // No `isInvulnerableToBase` refusal here: vanilla's blast kills
+            // blocklike entities without going through `hurtServer`, so a
+            // saved-`Invulnerable` frame breaks to an ownerless blast too
+            // (the frame-projectile parity harness's blast lanes).
             let gone = if self.item_frames[i].fixed {
                 if !creative {
                     i += 1;
                     continue;
                 }
                 // A fixed frame breaks whole and drops neither itself nor its
-                // item, as on the projectile path (`projectile_hurts_frame`).
+                // item, as on the projectile path (`projectile_hurts_frame_from`).
                 let before = self.item_frames.len();
                 self.hit_frame(i, true, true, true);
                 self.item_frames.len() < before
@@ -937,6 +969,16 @@ impl Game<'_> {
                 .removals
                 .contains(&super::commands::Target::Frame(id))
             {
+                continue;
+            }
+            // `Entity.checkBelowWorld`: discarded silently every tick, before
+            // the 100-tick survival check below (no drop, no sound).
+            if at[1] < self.world.below_world_y() {
+                let f = self.item_frames.remove(i);
+                self.world.modified.insert((f.pos[0] >> 4, f.pos[2] >> 4));
+                if f.item.is_some() {
+                    self.frame_output_changed(f.pos);
+                }
                 continue;
             }
             self.item_frames[i].check_interval = self.item_frames[i].check_interval.wrapping_add(1);
@@ -1041,14 +1083,6 @@ impl Game<'_> {
             if culling.hides_entity() {
                 return;
             }
-            let entity_start = out.len();
-            self.mark_motion(entity_start, Self::MOTION_OBJECT | u64::from(f.id));
-            let facing_idx = usize::from(f.facing.min(5));
-            let origin = glam::DVec3::new(
-                f64::from(f.pos[0]) + 0.5,
-                f64::from(f.pos[1]) + 0.5,
-                f64::from(f.pos[2]) + 0.5,
-            ) - camera;
             let light = self.world.light(f.pos[0], f.pos[1], f.pos[2]);
             // ItemFrameRenderer.getBlockLightLevel: a glow frame's model is at least 5 bright.
             let frame_light = if f.glow {
@@ -1058,6 +1092,32 @@ impl Game<'_> {
             };
             let frame_packed =
                 (u32::from(frame_light >> 4) * 16) | ((u32::from(frame_light & 15) * 16) << 8);
+            self.mark_motion(out.len(), Self::MOTION_OBJECT | u64::from(f.id));
+            if !self.mod_entity_pre(camera, out, || {
+                let at = center(f).into();
+                super::native_thing_draw::Thing::new(
+                    f.id,
+                    f.kind(),
+                    self.frame_partial_ticks().0,
+                    at,
+                    at,
+                )
+                .turned(
+                    None,
+                    [visual_rotation_y_degrees(f), -90.0 * f.step()[1] as f32],
+                )
+                .lit(frame_packed)
+                .culled(culling)
+            }) {
+                return;
+            }
+            let entity_start = out.len();
+            let facing_idx = usize::from(f.facing.min(5));
+            let origin = glam::DVec3::new(
+                f64::from(f.pos[0]) + 0.5,
+                f64::from(f.pos[1]) + 0.5,
+                f64::from(f.pos[2]) + 0.5,
+            ) - camera;
             if let Some(resolved) = super::native_entity_renderers::item_frame_renderer(f.glow) {
                 let c = center(f);
                 let partial = self.frame_partial_ticks().0;
@@ -1082,9 +1142,14 @@ impl Game<'_> {
                         &mut entity,
                     );
                 }
+                // A frame never moves or turns between ticks: its pose is its centre at
+                // every partial tick.
+                let rotation = [visual_rotation_y_degrees(f), pitch];
+                let transform = mod_api::EntityTransform::new(c, c, rotation, Some(rotation));
                 if self.mod_entity_renderer_geometry(
                     &resolved,
                     &entity,
+                    transform,
                     glam::DVec3::from(c) - camera,
                     f.pos,
                     frame_packed,
@@ -1109,9 +1174,20 @@ impl Game<'_> {
                 } else {
                     0
                 };
+                let s = f.step();
+                let backing_opaque = horizon_client_gameplay::occlusion_culling::opaque(
+                    self.res.facts().get(self.world.block(
+                        f.pos[0] - s[0],
+                        f.pos[1] - s[1],
+                        f.pos[2] - s[2],
+                    )),
+                );
                 let quads = frame_cache.quads(variant, facing_idx, model, sprites);
                 out.reserve(quads.len() * 4);
                 for q in quads {
+                    if backing_opaque && q.back_face {
+                        continue;
+                    }
                     for (corner, uv) in q.corners.into_iter().zip(q.uv) {
                         out.push(Vertex {
                             normal: q.normal,
@@ -1331,286 +1407,12 @@ impl Game<'_> {
 }
 
 #[cfg(test)]
-mod source_tests {
-    #[test]
-    fn frame_model_reads_resolved_resources_without_files() {
-        use horizon_assets::resource_source::{Resource, ResourceSource};
-        let source = ResourceSource::indexed(std::collections::BTreeMap::from([
-            ("assets/minecraft/models/block/item_frame.json".into(), Resource::bytes(br##"{"textures":{"x":"example:block/frame"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"north":{"texture":"#x"}}}]}"##.to_vec())),
-        ]));
-        let model = super::bake_frame(&source, "item_frame");
-        assert_eq!(model.len(), 1);
-        assert_eq!(model[0].2, "example:block/frame");
-    }
-
-    #[test]
-    fn prepared_frame_quads_match_uncached_transform_across_all_facings() {
-        use horizon_client::hud::Rect;
-        use horizon_client::mesher::Vertex;
-        let model: super::FrameModel = vec![
-            (
-                [
-                    [0.125, 0.125, 0.9375],
-                    [0.875, 0.125, 0.9375],
-                    [0.875, 0.875, 0.9375],
-                    [0.125, 0.875, 0.9375],
-                ],
-                [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
-                "block/oak_planks".into(),
-            ),
-            (
-                [
-                    [0.0, 0.0, 1.0],
-                    [1.0, 0.0, 1.0],
-                    [1.0, 1.0, 1.0],
-                    [0.0, 1.0, 1.0],
-                ],
-                [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
-                "block/missing_in_atlas".into(),
-            ),
-        ];
-        let mut sprites = std::collections::HashMap::new();
-        sprites.insert(
-            "block/oak_planks".into(),
-            Rect {
-                u0: 0.125,
-                v0: 0.25,
-                u1: 0.375,
-                v1: 0.5,
-                w: 16,
-                h: 16,
-            },
-        );
-        let camera = glam::DVec3::new(128.25, 63.5, -256.75);
-        let pos = [140i32, 68, -240];
-        let origin = glam::DVec3::new(
-            f64::from(pos[0]) + 0.5,
-            f64::from(pos[1]) + 0.5,
-            f64::from(pos[2]) + 0.5,
-        ) - camera;
-        let steps = [
-            [0, -1, 0],
-            [0, 1, 0],
-            [0, 0, -1],
-            [0, 0, 1],
-            [-1, 0, 0],
-            [1, 0, 0],
-        ];
-        for facing in 0u8..6 {
-            let s = steps[usize::from(facing)];
-            let (x_rot, y_rot) = if s[1] == 0 {
-                let to_y = match facing {
-                    3 => 0.0,
-                    4 => 90.0,
-                    2 => 180.0,
-                    _ => 270.0,
-                };
-                (0.0f64, 180.0f64 - to_y)
-            } else {
-                (-90.0 * f64::from(s[1]), 180.0)
-            };
-            let pose = glam::DMat4::from_translation(origin)
-                * glam::DMat4::from_rotation_x(x_rot.to_radians())
-                * glam::DMat4::from_rotation_y(y_rot.to_radians());
-            let mut expected = Vec::new();
-            for (corners, uv, sprite) in &model {
-                let Some(r) = sprites.get(sprite) else {
-                    continue;
-                };
-                let at = corners.map(|c| {
-                    pose.transform_point3(glam::DVec3::new(
-                        f64::from(c[0]) - 0.5,
-                        f64::from(c[1]) - 0.5,
-                        f64::from(c[2]) - 0.5,
-                    ))
-                });
-                let n = (at[1] - at[0]).cross(at[2] - at[0]).normalize_or_zero();
-                let normal = [0, 1, 2].map(|k| (n[k].clamp(-1.0, 1.0) * 127.0) as i8);
-                let mapped_uv =
-                    uv.map(|[u, v]| [r.u0 + u * (r.u1 - r.u0), r.v0 + v * (r.v1 - r.v0)]);
-                for (p, uv) in at.into_iter().zip(mapped_uv) {
-                    expected.push(Vertex {
-                        normal: [normal[0], normal[1], normal[2], -127],
-                        pos: p.as_vec3().to_array(),
-                        uv,
-                        layer: 0,
-                        color: 0xFFFF_FFFF,
-                        light: 0x00F0_00F0,
-                        glint_uv: [0.0, 0.0],
-                    });
-                }
-            }
-
-            let prepared = super::prepare_frame_quads(
-                &model,
-                super::frame_facing_rotations()[usize::from(facing)],
-                &sprites,
-            );
-            let mut actual = Vec::new();
-            for q in &prepared {
-                for (corner, uv) in q.corners.into_iter().zip(q.uv) {
-                    actual.push(Vertex {
-                        normal: q.normal,
-                        pos: (origin + corner).as_vec3().to_array(),
-                        uv,
-                        layer: 0,
-                        color: 0xFFFF_FFFF,
-                        light: 0x00F0_00F0,
-                        glint_uv: [0.0, 0.0],
-                    });
-                }
-            }
-            assert_eq!(actual.len(), expected.len(), "facing {facing}");
-            for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
-                assert_eq!(a.pos, e.pos, "facing {facing} vert {i} pos");
-                assert_eq!(a.uv, e.uv, "facing {facing} vert {i} uv");
-                assert_eq!(a.normal, e.normal, "facing {facing} vert {i} normal");
-                assert_eq!(a.layer, e.layer, "facing {facing} vert {i} layer");
-                assert_eq!(a.color, e.color, "facing {facing} vert {i} color");
-                assert_eq!(a.light, e.light, "facing {facing} vert {i} light");
-            }
-        }
-    }
-
-    #[test]
-    fn prepared_frame_cache_invalidates_on_pack_reload_generation() {
-        use horizon_client::hud::Rect;
-        let model: super::FrameModel = vec![(
-            [
-                [0.0, 0.0, 1.0],
-                [1.0, 0.0, 1.0],
-                [1.0, 1.0, 1.0],
-                [0.0, 1.0, 1.0],
-            ],
-            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
-            "block/frame".into(),
-        )];
-        let mut sprites_v1 = std::collections::HashMap::new();
-        sprites_v1.insert(
-            "block/frame".into(),
-            Rect {
-                u0: 0.0,
-                v0: 0.0,
-                u1: 0.5,
-                v1: 0.5,
-                w: 16,
-                h: 16,
-            },
-        );
-        let key_v1 = super::PreparedFrameCacheKey {
-            pack_generation: 1,
-            sprites_ptr: std::ptr::from_ref(&sprites_v1) as usize,
-            sprites_len: sprites_v1.len(),
-            models: [(model.as_ptr() as usize, model.len()); 4],
-        };
-        let mut cache = super::PreparedFrameCache::new(key_v1);
-        assert_eq!(cache.quads(0, 3, &model, &sprites_v1)[0].uv[2], [0.5, 0.5]);
-
-        let mut sprites_v2 = std::collections::HashMap::new();
-        sprites_v2.insert(
-            "block/frame".into(),
-            Rect {
-                u0: 0.5,
-                v0: 0.5,
-                u1: 1.0,
-                v1: 1.0,
-                w: 16,
-                h: 16,
-            },
-        );
-        let key_v2 = super::PreparedFrameCacheKey {
-            pack_generation: 2,
-            sprites_ptr: std::ptr::from_ref(&sprites_v2) as usize,
-            sprites_len: sprites_v2.len(),
-            models: [(model.as_ptr() as usize, model.len()); 4],
-        };
-        assert_ne!(cache.key, key_v2);
-        let mut reloaded = super::PreparedFrameCache::new(key_v2);
-        assert_eq!(
-            reloaded.quads(0, 3, &model, &sprites_v2)[0].uv[2],
-            [1.0, 1.0]
-        );
-    }
-}
+#[path = "frames/source_tests.rs"]
+mod source_tests;
 
 #[cfg(test)]
-mod map_limit_tests {
-    use super::super::maps::{Decoration, Key, MapData};
-    use super::*;
-
-    fn frame(id: u32) -> ItemFrame {
-        ItemFrame {
-            attachment_lifetime: Default::default(),
-            join: Default::default(),
-            id,
-            pos: [0, 64, id as i32],
-            facing: 3,
-            glow: false,
-            item: None,
-            rotation: 0,
-            drop_chance: 1.0,
-            fixed: false,
-            invisible: false,
-            check_interval: 0,
-            custom_name: None,
-            random: horizon_core::random::EntityRandom::own(
-                horizon_core::random::LegacyRandom::new(0),
-            ),
-            size_answer: None,
-        }
-    }
-    /// A map whose `count` frame markers all count toward the limit.
-    fn map_tracking(count: i32) -> MapData {
-        let mut map = MapData::fresh(0.0, 0.0, 0, "minecraft:overworld");
-        map.decorations = (0..count)
-            .map(|i| Decoration {
-                sprite: "map/decorations/frame",
-                x: 0,
-                y: 0,
-                rot: 0,
-                name: None,
-                key: Key::Frame(1000 + i),
-            })
-            .collect();
-        map
-    }
-    fn filled_map(id: i32) -> ItemStack {
-        let mut stack = ItemStack::new("minecraft:filled_map", 1);
-        stack.data_mut().map_id = Some(id);
-        stack
-    }
-    fn at(id: u32) -> Option<InteractTarget> {
-        Some(InteractTarget {
-            id: id as i32,
-            location: [0.0; 3],
-        })
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_map_tracking_more_than_256_markers_stays_in_the_hand() {
-        super::super::native_entity_refs::tests::with_game(|game| {
-            game.item_frames.extend([frame(1), frame(2)]);
-            game.maps.data.insert(7, map_tracking(257));
-            game.maps.data.insert(8, map_tracking(256));
-
-            // ItemFrame.interact: FAIL, the frame stays empty and the map is kept.
-            *game.held_mut() = Some(filled_map(7));
-            assert!(
-                game.interact_frame(at(1)),
-                "the refusal ends the interaction"
-            );
-            assert!(game.item_frames[0].item.is_none());
-            assert_eq!(game.held().and_then(|s| s.data()?.map_id), Some(7));
-
-            // At the limit (not over it) the map goes in.
-            *game.held_mut() = Some(filled_map(8));
-            assert!(game.interact_frame(at(2)));
-            let framed = game.item_frames[1].item.as_ref();
-            assert_eq!(framed.and_then(|s| s.data()?.map_id), Some(8));
-        });
-    }
-}
+#[path = "frames/map_limit_tests.rs"]
+mod map_limit_tests;
 
 #[cfg(test)]
 mod game_event_tests {
@@ -1785,6 +1587,109 @@ mod game_event_tests {
                 "{case}: a fixed frame drops nothing"
             );
         }
+    }
+
+    /// Vanilla's blast kills blocklike entities without `hurtServer`'s
+    /// `isInvulnerableToBase` refusal: an ownerless blast breaks a
+    /// saved-`Invulnerable` frame (item included) and drops both.
+    #[test]
+    #[ignore = "daily"]
+    fn an_invulnerable_frame_breaks_to_a_blast() {
+        use horizon_core::nbt::Tag;
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.item_frames.clear();
+        game.item_frames.extend([frame(
+            1,
+            [0, 64, 1],
+            Some(ItemStack::new("minecraft:stick", 1)),
+        )]);
+        game.persist
+            .raw
+            .insert(1, Tag::compound([("Invulnerable", Tag::Byte(1))]));
+        game.combat = Default::default();
+        game.explosion_breaks_frames(
+            [0.5, 64.5, 1.0],
+            2.0,
+            super::super::explosion::BlockInteraction::Keep,
+        );
+        assert!(
+            game.item_frames.is_empty(),
+            "the blast breaks it despite the flag"
+        );
+        assert_eq!(game.dropped.len(), 2, "frame and item drop");
+    }
+
+    /// `EndCrystal.hurtServer`: a crystal's blast carries the player who
+    /// broke the crystal as its causing entity (`DamageSource.getEntity`),
+    /// so a crystal-credited creative player's blast passes the fixed-frame
+    /// gate (`ItemFrame.canHurtWhenFixed`) for frames too; a survival
+    /// player's crystal blast does not. `blast_attacker` names no one for a
+    /// crystal blast, so the credit must come from the kill credit.
+    #[test]
+    #[ignore = "daily"]
+    fn a_crystal_credited_creative_blast_breaks_a_fixed_frame() {
+        use horizon_core::nbt::Tag;
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.item_frames.clear();
+        let mut f = frame(1, [0, 64, 1], Some(ItemStack::new("minecraft:stick", 1)));
+        f.fixed = true;
+        game.item_frames.extend([f]);
+        game.persist
+            .raw
+            .insert(1, Tag::compound([("Invulnerable", Tag::Byte(1))]));
+        game.combat = Default::default();
+        // No blast owner, no attacker: only the crystal credit names a player.
+        game.set_blast_by_player(true);
+        game.creative = false;
+        game.explosion_breaks_frames(
+            [0.5, 64.5, 1.0],
+            2.0,
+            super::super::explosion::BlockInteraction::Keep,
+        );
+        assert_eq!(
+            game.item_frames.len(),
+            1,
+            "a survival crystal credit leaves it"
+        );
+        assert!(game.dropped.is_empty(), "and drops nothing");
+
+        game.creative = true;
+        game.explosion_breaks_frames(
+            [0.5, 64.5, 1.0],
+            2.0,
+            super::super::explosion::BlockInteraction::Keep,
+        );
+        assert!(
+            game.item_frames.is_empty(),
+            "a creative crystal blast breaks it"
+        );
+        assert!(game.dropped.is_empty(), "a fixed frame drops nothing");
+    }
+
+    /// `Entity.checkBelowWorld`: a frame more than 64 blocks under the level
+    /// floor is discarded silently on the next tick, without waiting for the
+    /// 100-tick check, without dropping and without a game event.
+    #[test]
+    #[ignore = "daily"]
+    fn a_frame_below_the_world_is_discarded_without_a_drop() {
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.item_frames.clear();
+        game.item_frames.extend([frame(
+            1,
+            [0, -200, 1],
+            Some(ItemStack::new("minecraft:stick", 1)),
+        )]);
+        reset();
+        game.tick_item_frames();
+        assert!(
+            game.item_frames.is_empty(),
+            "below the line it is gone at once"
+        );
+        assert!(game.dropped.is_empty(), "and no drop");
+        assert_eq!(posted(), [], "no game event");
     }
 }
 

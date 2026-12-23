@@ -1,0 +1,3 @@
+ids = ["handle:LivingDeathEvent::entity_ref"]
+why = "Events that carry a player's UUID or an entity's id also give the handle: event.player_ref(host) and event.entity_ref(host), None once they are gone. For the hooks registry mods use most: use_item, use_on, menu_clicked, menu_closed, player_logged_in, on_destroyed_by_player, anvil_update, player_command, item_crafted, living_death, entity_interact, attack_entity, entity_tick_pre, entity_tick_post, entity_join_level and others."
+migrate = "Additive: the id fields stay. Replace host.player(event.player) and host.entity(event.entity) as you like."

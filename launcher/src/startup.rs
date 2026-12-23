@@ -114,7 +114,9 @@ fn run_launcher() {
     }
     // What the launcher downloads goes through the player's proxy, if they set one: the parts
     // that build their own agents (`horizon-port-pack`) are told before anything starts.
-    horizon_launcher::proxy::announce(horizon_launcher::backend::Settings::load().proxy);
+    let settings = horizon_launcher::backend::Settings::load();
+    horizon_launcher::proxy::announce(settings.proxy.clone(), settings.custom_cert_path.clone());
+
     // The setup wizard and `horizon-launcher.exe uninstall` (what Control Panel runs) are windows,
     // not CLI commands: asked of the CLI parser first, `uninstall` was refused as an unknown
     // subcommand, with the error going to the console that Control Panel's start doesn't have.
@@ -130,6 +132,7 @@ fn run_launcher() {
         // opt in separately so reading the log never appends to it.
         horizon_launcher::launcher_log::start();
         horizon_launcher::launcher_log::info("Opening the launcher window");
+        horizon_launcher::held_update::finish_started();
     }
     // Steam's Game Mode: a scale for its screen, not the one gamescope's made-up monitor size
     // gives. After the CLI/compiler-wrapper exits above, so those non-GUI invocations never

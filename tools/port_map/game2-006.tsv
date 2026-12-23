@@ -91,8 +91,8 @@ WindCharge.deflect	port	crates/horizon-client/src/game/interface/wind.rs::revers
 WindCharge.shouldRenderAtSqrDistance	skip:ui		distance culling for the wind charge model; Horizon culls with its own range check
 ThrownEgg.handleEntityEvent	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::item_burst	event 3: eight crumbs of the egg's own stack (`getItem`: a blue or brown egg breaks into its own crumbs), scattered by the client random
 ThrownEgg.onHitEntity	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::projectile_hit	egg hit on a mob: zero damage, then the egg break and chick roll run on any landing
-ThrownEnderpearl.deregisterFromCurrentOwner	skip:other		chunk-ticket bookkeeping for a player's pearls; Horizon has no chunk tickets for flying pearls
-ThrownEnderpearl.registerToCurrentOwner	skip:other		chunk-ticket bookkeeping for a player's pearls; Horizon has no chunk tickets for flying pearls
+ThrownEnderpearl.deregisterFromCurrentOwner	skip:other		Horizon has no owner-bound ticket registration object; its expiry-based ticket table is refreshed by `Game::tick_projectiles_now`
+ThrownEnderpearl.registerToCurrentOwner	skip:other		Horizon has no owner-bound ticket registration object; `Game::tick_projectiles_now` refreshes tickets by saved owner UUID
 ThrownEnderpearl.getOwner	skip:other		owner is kept as a Who value and resolved by the caller
 ThrownEnderpearl.findOwnerIncludingDeadPlayer	skip:other		owner lookup by UUID across dead players; Horizon keeps the owner id directly
 ThrownEnderpearl.onHitEntity	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::projectile_hit	a mob hit takes zero damage; the pearl still lands

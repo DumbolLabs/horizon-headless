@@ -1,9 +1,26 @@
 use super::*;
+use crate::test_lock::poison_lock;
 use std::sync::atomic::AtomicUsize;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::TcpListener,
 };
+const TEST_PEM: &str = r#"-----BEGIN CERTIFICATE-----
+MIICbjCCAfOgAwIBAgIQYvYybOXE42hcG2LdnC6dlTAKBggqhkjOPQQDAzB4MQsw
+CQYDVQQGEwJFUzERMA8GA1UECgwIRk5NVC1SQ00xDjAMBgNVBAsMBUNlcmVzMRgw
+FgYDVQRhDA9WQVRFUy1RMjgyNjAwNEoxLDAqBgNVBAMMI0FDIFJBSVogRk5NVC1S
+Q00gU0VSVklET1JFUyBTRUdVUk9TMB4XDTE4MTIyMDA5MzczM1oXDTQzMTIyMDA5
+MzczM1oweDELMAkGA1UEBhMCRVMxETAPBgNVBAoMCEZOTVQtUkNNMQ4wDAYDVQQL
+DAVDZXJlczEYMBYGA1UEYQwPVkFURVMtUTI4MjYwMDRKMSwwKgYDVQQDDCNBQyBS
+QUlaIEZOTVQtUkNNIFNFUlZJRE9SRVMgU0VHVVJPUzB2MBAGByqGSM49AgEGBSuB
+BAAiA2IABPa6V1PIyqvfNkpSIeSX0oNnnvBlUdBeh8dHsVnyV0ebAAKTRBdp20LH
+sbI6GA60XYyzZl2hNPk2LEnb80b8s0RpRBNm/dfF/a82Tc4DTQdxz69qBdKiQ1oK
+Um8BA06Oi6NCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYD
+VR0OBBYEFAG5L++/EYZg8k/QQW6rcx/n0m5JMAoGCCqGSM49BAMDA2kAMGYCMQCu
+SuMrQMN0EfKVrRYj3k4MGuZdpSRea0R7/DjiT8ucRRcRTBQnJlU5dUoDzBOQn5IC
+MQD6SmxgiHPz7riYYqnOK8LZiqZwMR2vsJRM60/G49HzYqc8/5MuB1xJAWdpEgJy
+v+c=
+-----END CERTIFICATE-----"#;
 type Request = (String, Option<(u64, u64)>);
 #[derive(Default)]
 struct State {
@@ -234,6 +251,83 @@ async fn segmented_transfers_validate_and_fallback_without_corrupt_output() {
     assert!(requests
         .iter()
         .any(|(p, r)| p == "/file" && r.is_some_and(|(a, _)| a > 0)));
+}
+#[tokio::test]
+async fn a_file_system_that_cannot_preallocate_gets_an_ordinary_download() {
+    use std::io::ErrorKind::{InvalidInput, Unsupported};
+    let body = data(128 << 10);
+    let server = Server::new(body.clone(), Duration::ZERO).await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Downloader::new(config()).unwrap();
+    for (name, kind) in [("unsupported", Unsupported), ("invalid", InvalidInput)] {
+        *engine.metrics.counters.set_len_error.lock().unwrap() = Some(kind);
+        let artifact = server.artifact(&dir.path().join(name), "/file", &body);
+        engine
+            .download(&artifact, &AtomicBool::new(false))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&artifact.path).await.unwrap(), body);
+    }
+}
+#[tokio::test]
+async fn a_full_disk_says_what_is_still_needed_and_keeps_the_part_for_a_resume() {
+    let body = data(3 << 20);
+    let server = Server::new(body.clone(), Duration::ZERO).await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Downloader::new(Config {
+        threshold: 16 << 20,
+        read_timeout: Duration::from_secs(10),
+        ..config()
+    })
+    .unwrap();
+    let artifact = server.artifact(&dir.path().join("file"), "/file", &body);
+    *engine.metrics.counters.disk_room.lock().unwrap() = Some(2 << 20);
+    let error = engine
+        .download(&artifact, &AtomicBool::new(false))
+        .await
+        .unwrap_err();
+    let said = format!(
+        "Not enough disk space in {}: 1 MB more is needed.",
+        dir.path().display()
+    );
+    assert!(error.contains(&said), "{error}");
+    let partial = PartialPaths::for_artifact(dir.path(), &artifact);
+    assert_eq!(fs::read(&partial.data).await.unwrap(), body[..2 << 20]);
+
+    *engine.metrics.counters.disk_room.lock().unwrap() = None;
+    engine
+        .download(&artifact, &AtomicBool::new(false))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&artifact.path).await.unwrap(), body);
+    assert_eq!(
+        server.state.requests.lock().unwrap().last().unwrap().1,
+        Some((2 << 20, (3 << 20) - 1))
+    );
+}
+#[tokio::test]
+async fn one_stream_resumes_its_part_where_the_file_system_cannot_preallocate() {
+    let body = data(128 << 10);
+    let server = Server::new(body.clone(), Duration::ZERO).await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Downloader::new(config()).unwrap();
+    let artifact = server.artifact(&dir.path().join("file"), "/file", &body);
+    *engine.metrics.counters.set_len_error.lock().unwrap() = Some(std::io::ErrorKind::Unsupported);
+    *engine.metrics.counters.disk_room.lock().unwrap() = Some(64 << 10);
+    engine
+        .download(&artifact, &AtomicBool::new(false))
+        .await
+        .unwrap_err();
+    *engine.metrics.counters.disk_room.lock().unwrap() = None;
+    engine
+        .download(&artifact, &AtomicBool::new(false))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&artifact.path).await.unwrap(), body);
+    assert_eq!(
+        server.state.requests.lock().unwrap().last().unwrap().1,
+        Some((64 << 10, (128 << 10) - 1))
+    );
 }
 #[tokio::test]
 #[ignore = "daily"]
@@ -542,7 +636,13 @@ async fn benchmark_download_pipeline() {
     for file in artifacts {
         assert_eq!(fs::read(file.path).await.unwrap(), body);
     }
-    println!("DOWNLOAD_BENCH mode={mode} files=2000 bytes={} seconds={elapsed:.4} mib_s={:.4} accepted_connections={} peak_requests={}",2000*body.len(),(2000*body.len()) as f64/(1<<20) as f64/elapsed,server.state.accepted.load(Relaxed),server.state.peak.load(Relaxed));
+    println!(
+        "DOWNLOAD_BENCH mode={mode} files=2000 bytes={} seconds={elapsed:.4} mib_s={:.4} accepted_connections={} peak_requests={}",
+        2000 * body.len(),
+        (2000 * body.len()) as f64 / (1 << 20) as f64 / elapsed,
+        server.state.accepted.load(Relaxed),
+        server.state.peak.load(Relaxed)
+    );
 }
 #[tokio::test]
 #[ignore = "daily"]
@@ -874,20 +974,6 @@ async fn changing_proxy_routes_never_reuses_a_previous_hosts_keepalive_pool() {
         .is_err());
 }
 
-/// Poisons `lock` with a scoped thread that panics holding it, as a panicking launcher thread would.
-fn poison_lock<T: Send>(lock: &std::sync::Mutex<T>) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        std::thread::scope(|scope| {
-            let thread = scope.spawn(|| {
-                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                panic!("deliberately poisoned lock");
-            });
-            let _ = thread.join();
-        });
-    }));
-    assert!(lock.lock().is_err(), "the lock is poisoned");
-}
-
 #[test]
 fn a_poisoned_client_cache_recovers_for_the_next_request() {
     let engine = Downloader::new(config()).unwrap();
@@ -1156,6 +1242,8 @@ fn sweep_partials_removes_stale_and_mismatched_without_touching_recent_valid() {
     let (corrupt_part, corrupt_meta) = write_pair(&"5".repeat(32), b"abc", Some("{not json"));
     let unrelated = dir.path().join("keep.txt");
     std::fs::write(&unrelated, b"user").unwrap();
+    let staged = recent_meta.with_extension("meta.next");
+    std::fs::write(&staged, b"cut short").unwrap();
 
     // Sweep at current time: keeps recent valid partial and unrelated file, drops orphans/mismatches.
     sweep_partials_at(dir.path(), SystemTime::now(), STALE_PARTIAL_AGE);
@@ -1164,6 +1252,7 @@ fn sweep_partials_removes_stale_and_mismatched_without_touching_recent_valid() {
     assert!(!orphan_meta.exists());
     assert!(!oversized_part.exists() && !oversized_meta.exists());
     assert!(!corrupt_part.exists() && !corrupt_meta.exists());
+    assert!(!staged.exists());
     assert!(unrelated.exists());
 
     // Sweep after max_age has elapsed: removes the now-stale partial, keeps unrelated file.
@@ -1193,4 +1282,57 @@ fn valid_sync_stops_hashing_once_the_stop_flag_is_signalled() {
     stop.store(true, Relaxed);
     let error = valid_sync(&sha1, Some(body.len() as u64), &path, 8, &stop).unwrap_err();
     assert_eq!(error.message, CANCELLED);
+}
+#[test]
+fn cached_client_rebuilds_when_certificate_contents_change() {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::proxy::announce(None, None);
+        }
+    }
+    let _lock = crate::proxy::TLS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Always restore the global TLS setting, even if the test panics.
+    let _restore = Restore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cert_path = dir.path().join("cert.pem");
+    std::fs::write(&cert_path, TEST_PEM).unwrap();
+
+    // Set the cert (no proxy) so `client_for_proxy` takes the non-fast path and
+    // caches a cert-bearing client under a key that includes the cert's metadata.
+    crate::proxy::announce(None, Some(cert_path.to_str().unwrap().to_owned()));
+
+    let engine = Downloader::new(config()).unwrap();
+
+    // First call: builds and caches a client.
+    let _first = engine.client_for_proxy(None).unwrap();
+    let key1 = engine
+        .clients
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .proxy
+        .as_ref()
+        .map(|(k, _)| k.clone());
+    assert!(key1.is_some(), "a cert-bearing client should be cached");
+
+    // Rewrite the same path with a new mtime (same contents, same size).
+    std::thread::sleep(Duration::from_millis(30));
+    std::fs::write(&cert_path, TEST_PEM).unwrap();
+
+    // Second call: the cache key must change, so the client is rebuilt.
+    let _second = engine.client_for_proxy(None).unwrap();
+    let key2 = engine
+        .clients
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .proxy
+        .as_ref()
+        .map(|(k, _)| k.clone());
+    assert_ne!(
+        key1, key2,
+        "changing the certificate file's mtime must invalidate the cached reqwest client"
+    );
 }

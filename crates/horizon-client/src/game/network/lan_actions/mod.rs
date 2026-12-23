@@ -45,5 +45,5 @@ thread_local! {
     /// The guest turns this thread entered (`enter_guest_at`), for a test that counts a loop's swaps.
     pub(in crate::game) static LOCAL_SWAPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
-pub(super) use interaction::Gone;
+pub(super) use interaction::{Gone, PlayerObservation};
 pub(in crate::game) use pickups::ArrowColumns;

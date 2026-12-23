@@ -50,11 +50,7 @@ fn offline_inventory_lock(world_root: &Path, uuid: u128) -> Arc<Mutex<()>> {
     lock
 }
 
-fn with_offline_inventory_locks<R>(
-    world_root: &Path,
-    uuids: &[u128],
-    f: impl FnOnce() -> R,
-) -> R {
+fn with_offline_inventory_locks<R>(world_root: &Path, uuids: &[u128], f: impl FnOnce() -> R) -> R {
     let mut sorted = uuids.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
@@ -422,8 +418,7 @@ impl Game<'_> {
                 Ok(Side::Live(i))
             };
         }
-        if host.hub.far_player(uuid).is_some()
-            || self.away_server_players().any(|p| p.uuid == uuid)
+        if host.hub.far_player(uuid).is_some() || self.away_server_players().any(|p| p.uuid == uuid)
         {
             return Err(Error::Elsewhere);
         }
@@ -1286,7 +1281,6 @@ mod tests {
                 large_string,
                 stack("minecraft:stone", 100),
                 firework,
-                predicate,
             ] {
                 let expected_live = {
                     let hub = &mut game.lan.as_mut().unwrap().hub;
@@ -1308,6 +1302,30 @@ mod tests {
                 assert_eq!(fs::read(&file).unwrap(), primary_before);
                 assert_eq!(fs::read(&backup).unwrap(), backup_before);
             }
+            // A lone surrogate is kept by the file, so that stack moves whole.
+            game.lan.as_mut().unwrap().hub.update_guest(12, |g| {
+                g.inventory[0] = Some(predicate.clone());
+            });
+            game.move_inventory_stack(
+                (12, NativeInventoryKind::Player, 0),
+                (42, NativeInventoryKind::Ender),
+                |stack| Ok(stack == &predicate),
+            )
+            .unwrap();
+            assert!(game.lan.as_ref().unwrap().hub.guests[0].inventory[0].is_none());
+            let saved = read_level(dir.path(), 42).unwrap().level;
+            // `NbtPredicate.CODEC` (`TagParser.LENIENT_CODEC`) writes its compound as a string.
+            predicate.data_mut().set_other(
+                "minecraft:can_break",
+                Some(Tag::compound([(
+                    "predicates",
+                    Tag::compound([(
+                        "minecraft:custom_data",
+                        Tag::String("{mark:\"\\uD800\"}".into()),
+                    )]),
+                )])),
+            );
+            assert_eq!(saved.ender_items[0], Some(predicate));
         });
     }
 

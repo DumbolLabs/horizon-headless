@@ -17,6 +17,22 @@ pub trait ClientInputClientHost {
     #[access(ClientSetup)]
     fn cursor(&self) -> [f32; 2];
     /// Side: client.
+    /// `GLFW.glfwSetCursorPos` from a screen (Create's `ValueSettingsScreen.setCursor`): moves the
+    /// pointer to `at`, in GUI pixels as `cursor` reads them, while a screen is open and the
+    /// pointer is free. `cursor` reads `at` at once. The move itself comes after the running
+    /// hook, before the next input or frame, as the cursor-position callback vanilla's
+    /// `MouseHandler` then gets: until then the screens' `screen.mouse` is where the pointer was,
+    /// then the next screen mouse events (a drag, if a button is held) and
+    /// `screen_render_post`'s `screen.mouse` are at `at`. The window's pointer goes to `at` times
+    /// the GUI scale in window pixels, while the window has the focus (as GLFW's), and not in an
+    /// agent's run (`--offscreen`, a window no one has clicked), which moves the game's pointer
+    /// only. False, with nothing moved, when no screen is open, while a mod screen grabs the
+    /// pointer (`mod_screen_grab_pointer`), for a splitscreen player without the mouse, and for a
+    /// coordinate that is not finite. Going back to the world before the move is made (it grabs
+    /// the pointer) cancels it; a screen that replaced the screen gets it, as vanilla's free
+    /// pointer stays where it is from screen to screen.
+    #[access(ClientSetup)]
+    fn set_pointer(&self, at: [f32; 2]) -> bool;
     /// Whether the mouse pointer is grabbed (`MouseHandler.mouseGrabbed`):
     /// held and hidden in the window, turning the player in the world or read
     /// by a grabbing mod screen, as opposed to free over a screen or after
@@ -56,6 +72,28 @@ pub trait ClientInputClientHost {
     /// unregistered id.
     #[access(ClientSetup)]
     fn consume_click(&mut self, mod_id: &str, id: &str) -> bool;
+    /// Side: client.
+    /// Whether a screen's key event is mod `mod_id`'s registered mapping `id` (`KeyMapping.matches`,
+    /// NeoForge's `isActiveAndMatches`): pass the `key` and `modifiers` of the event, such as
+    /// `screen_key_pressed_post`'s. True when the mapping is bound to `key`, its conflict context is
+    /// active (`Gui` while a screen is open, `InGame` while none is, `Universal` always) and the
+    /// modifiers it is bound with are held; a `Gui` mapping bound with none wants no shift, control
+    /// or alt held. This is how a `Gui` mapping is read: `consume_click` and `is_down` answer only
+    /// with no screen open. False for an unbound mapping and an unregistered id.
+    #[access(ClientSetup)]
+    fn key_mapping_matches(&self, mod_id: &str, id: &str, key: &str, modifiers: u32) -> bool;
+    /// Side: client.
+    /// `key_mapping_matches` for a mouse event (`KeyMapping.matchesMouse`): pass the `button`
+    /// (GLFW's index: 0 left, 1 right, 2 middle) and `modifiers` of the event, such as
+    /// `screen_mouse_button_pressed_pre`'s.
+    #[access(ClientSetup)]
+    fn key_mapping_matches_mouse(
+        &self,
+        mod_id: &str,
+        id: &str,
+        button: i32,
+        modifiers: u32,
+    ) -> bool;
     /// Side: client.
     /// Playing, with nothing over the world: keys and zoom apply.
     #[access(ClientSetup)]

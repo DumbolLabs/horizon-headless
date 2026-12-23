@@ -78,7 +78,7 @@ pub fn icon(action: RadialAction) -> Icon {
         RadialAction::Screenshot => Icon::Item("minecraft:painting"),
         RadialAction::ToggleGui => Icon::Item("minecraft:glass"),
         RadialAction::SmoothCamera => Icon::Item("minecraft:feather"),
-        RadialAction::SocialInteractions => Icon::Sprite("toast/social_interactions"),
+        RadialAction::SocialInteractions => Icon::Sprite("pause_menu/other_players"),
         RadialAction::Emote => Icon::PlayerFace,
         RadialAction::HotbarPrevious => Icon::Sprite("spectator/scroll_left"),
         RadialAction::HotbarNext => Icon::Sprite("spectator/scroll_right"),
@@ -790,7 +790,6 @@ fn draw_ring(
 
 /// The eight tiles: an action on vanilla's switcher slot with its icon, dimmed and slashed when
 /// it can't run, a chip for a toggle's state; an empty slot as a pip.
-#[allow(clippy::too_many_arguments)]
 fn draw_tiles(
     batch: &mut HudBatch,
     atlas: &HudAtlas,

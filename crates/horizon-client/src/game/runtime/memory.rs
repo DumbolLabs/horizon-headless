@@ -13,6 +13,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, sync_channel};
 
 const MB: f64 = 1048576.0;
 /// Entity types and players listed apart; the rest only count in the totals.
@@ -66,6 +67,9 @@ struct Columns {
     blocks_mb: f64,
     biomes_mb: f64,
     light_mb: f64,
+    /// `light_mb` as `DataLayer`s, the form before rows.
+    light_as_layers_mb: f64,
+    packed_block_sections: usize,
     heightmaps_mb: f64,
     section_records_mb: f64,
     column_records_mb: f64,
@@ -85,6 +89,8 @@ impl Columns {
             blocks_mb: mb(c.block_bytes),
             biomes_mb: mb(c.biome_bytes),
             light_mb: mb(c.light_bytes),
+            light_as_layers_mb: mb(c.light_layer_bytes),
+            packed_block_sections: c.packed_block_sections,
             heightmaps_mb: mb(c.heightmap_bytes),
             section_records_mb: mb(c.section_record_bytes),
             column_records_mb: mb(c.column_bytes),
@@ -195,6 +201,29 @@ struct Players {
     tracked_entities: Vec<(String, usize)>,
     #[serde(skip)]
     bytes: usize,
+    /// Each name's entity id, which a capture writes in its place.
+    #[serde(skip)]
+    ids: Vec<(String, i32)>,
+}
+
+impl Players {
+    /// Replaces every name with `p<entity id>`, the same while the player stays: captures hold no
+    /// player names in their memory rows.
+    fn anonymise(&mut self) {
+        let ids = std::mem::take(&mut self.ids);
+        let relabel = |name: &mut String| {
+            let id = ids.iter().find(|(n, _)| n == name).map_or(0, |(_, id)| *id);
+            *name = format!("p{id}");
+        };
+        self.send_queue.iter_mut().for_each(|r| relabel(&mut r.0));
+        for rows in [
+            &mut self.chunks_waiting,
+            &mut self.chunks_sent,
+            &mut self.tracked_entities,
+        ] {
+            rows.iter_mut().for_each(|r| relabel(&mut r.0));
+        }
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -250,11 +279,41 @@ struct Allocator {
 }
 
 #[derive(Serialize)]
+struct PressureReport {
+    /// `normal`, `tight` or `critical`.
+    level: &'static str,
+    /// The share of their size the retention caches keep.
+    scale: f64,
+    available_mb: Option<u64>,
+    total_mb: u64,
+    readings: u64,
+}
+
+impl PressureReport {
+    fn now() -> Self {
+        let status = horizon_threads::memory_budget::status();
+        Self {
+            level: match status.pressure {
+                horizon_threads::memory_budget::Pressure::Normal => "normal",
+                horizon_threads::memory_budget::Pressure::Tight => "tight",
+                horizon_threads::memory_budget::Pressure::Critical => "critical",
+            },
+            scale: status.pressure.scale(),
+            available_mb: status.available_mb,
+            total_mb: status.total_mb,
+            readings: status.readings,
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct FarTiles {
     active: usize,
     cached: usize,
     kept: usize,
     kept_mb: f64,
+    /// Entries in each of the far terrain's collections (`Lod::collections`).
+    collections: Vec<(&'static str, usize)>,
 }
 
 #[derive(Serialize)]
@@ -275,7 +334,7 @@ struct Renderer {
 }
 
 /// A serving game's own parts: the columns it holds, its generation, entities, players, chunk send caches and queues.
-struct ServerSide {
+pub(in crate::game) struct ServerSide {
     columns: Columns,
     addresses: FxHashSet<usize>,
     generation: Generation,
@@ -285,6 +344,7 @@ struct ServerSide {
     light_queue: Queue,
     generation_queue: Queue,
     queue_bytes: usize,
+    sweep: horizon_client::terrain_tiers::TierStats,
 }
 
 impl ServerSide {
@@ -322,7 +382,12 @@ pub(super) struct MemoryReport {
     light_queue: Option<Queue>,
     generation_queue: Option<Queue>,
     far_tiles: Option<FarTiles>,
+    /// How much memory is left and what the caches do about it (`horizon_threads::memory_budget`).
+    pressure: PressureReport,
     renderer: Option<Renderer>,
+    /// The warm tier of block words (horizon-core `paletted/warm.rs`) and the sweep that fills it
+    /// (`terrain_tiers`).
+    terrain_storage: Value,
     /// A build with the `alloc-census` feature: the live heap by the
     /// startup step, span or pool job that allocated it, else its thread.
     heap_by_tag_mb: Option<Vec<(String, f64)>>,
@@ -441,10 +506,19 @@ fn heaps() -> Heaps {
 }
 
 /// `horizon-ctl memory`'s report as a capture's rows: `a.b` paths, `key[name]` for named
-/// lists and `blocks[index]` for GPU blocks in the report's order.
+/// lists and `blocks[index]` for GPU blocks in the report's order. A list's `redacted` rows are one, their sum.
 pub(super) fn flatten_report(report: &Value) -> Vec<(String, f64)> {
     let mut rows = Vec::new();
     flatten(String::new(), report, &mut rows);
+    let mut hidden = BTreeMap::new();
+    rows.retain(|(path, n)| {
+        let redacted = path.ends_with("[redacted]");
+        if redacted {
+            *hidden.entry(path.clone()).or_insert(0.0) += n;
+        }
+        !redacted
+    });
+    rows.extend(hidden);
     rows
 }
 
@@ -465,6 +539,7 @@ fn flatten(path: String, value: &Value, rows: &mut Vec<(String, f64)>) {
             for (index, item) in items.iter().enumerate() {
                 match item.as_array().map(Vec::as_slice) {
                     Some([Value::String(name), count, rest @ ..]) => {
+                        let name = public_key(name);
                         rows.extend(count.as_f64().map(|n| (format!("{path}[{name}]"), n)));
                         if let Some(mb) = rest.first().and_then(Value::as_f64) {
                             rows.push((format!("{path}_mb[{name}]"), mb));
@@ -488,6 +563,28 @@ fn flatten(path: String, value: &Value, rows: &mut Vec<(String, f64)>) {
         }
         _ => {}
     }
+}
+
+/// A list row's name as a capture may hold it: one that looks like a path, a UUID, an IP
+/// address or an e-mail (a resource pack or a mod may name a GPU object so) becomes `redacted`.
+fn public_key(name: &str) -> &str {
+    let path = name
+        .split_whitespace()
+        .any(|word| word.len() > 1 && word.starts_with(['/', '~']))
+        || name.contains(['\\', '@'])
+        || ["/home/", "/Users/"].iter().any(|p| name.contains(p));
+    let mut tokens = name.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '.'));
+    let id = tokens.any(|t| {
+        let hex: String = t.chars().filter(|&c| c != '-').collect();
+        (hex.len() == 32 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+            || t.parse::<std::net::Ipv4Addr>().is_ok()
+    });
+    let mut addresses = name.split(|c: char| !(c.is_ascii_alphanumeric() || c == ':' || c == '.'));
+    let v6 = addresses.any(|t| {
+        t.parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|a| !a.is_unspecified())
+    });
+    if path || id || v6 { "redacted" } else { name }
 }
 
 /// The `limit` rows with the biggest key first, ties by name.
@@ -546,6 +643,12 @@ fn player_census(hub: &Hub) -> Players {
         chunks_sent: top(3).into_iter().map(|(n, v, _)| (n, v)).collect(),
         tracked_entities: top(4).into_iter().map(|(n, v, _)| (n, v)).collect(),
         bytes,
+        ids: hub
+            .guests
+            .iter()
+            .filter(|g| g.participates_online())
+            .map(|g| (g.name.clone(), g.entity_id))
+            .collect(),
     }
 }
 
@@ -676,24 +779,62 @@ impl Game<'_> {
                 size_mb: mb(generation.1),
             },
             queue_bytes: generation.1 + light.1,
+            sweep: self.terrain_tiers.stats,
         }
     }
 
     pub(super) fn memory_report(&self) -> MemoryReport {
-        let (commit, peak_commit) = horizon_threads::allocator_commit();
-        let live = horizon_threads::allocator_stats::live_bytes();
-        let arenas = horizon_threads::allocator_stats::arenas();
-        let resident = horizon_threads::process_memory::resident_bytes();
-        let dedicated = self.options.dedicated.is_some();
-        // The single-player server thread's own levels: a second copy of the
-        // columns both hold, unless they share sections.
-        let server = if dedicated {
+        let server = if self.options.dedicated.is_some() {
             Some(self.server_side())
         } else {
             self.integrated
                 .as_ref()
                 .and_then(|i| i.call(|g| g.server_side()))
         };
+        self.memory_report_with(server)
+    }
+
+    /// Asks the single-player server thread for its part of the report without waiting; the answer comes on the channel.
+    pub(in crate::game) fn ask_server_side(&self) -> Option<Receiver<ServerSide>> {
+        let integrated = self.integrated.as_ref()?;
+        let (tx, rx) = sync_channel(1);
+        integrated
+            .post(move |g| {
+                let _ = tx.send(g.server_side());
+            })
+            .then_some(rx)
+    }
+
+    /// A capture's rows, without waiting for the server thread: `server` is its answer to [`Game::ask_server_side`].
+    /// A dedicated server is the server thread and reads its own part here.
+    pub(in crate::game) fn capture_memory_rows(
+        &self,
+        server: Option<ServerSide>,
+    ) -> Vec<(String, f64)> {
+        let server = if self.options.dedicated.is_some() {
+            Some(self.server_side())
+        } else {
+            server
+        };
+        let missing = server.is_none() && self.integrated.is_some();
+        let mut report = self.memory_report_with(server);
+        if let Some(players) = &mut report.players {
+            players.anonymise();
+        }
+        let mut rows = flatten_report(&serde_json::to_value(report).unwrap_or(Value::Null));
+        // Told apart from a server that holds nothing (`horizon_perf::view::SERVER_PART_MISSING`).
+        rows.extend(missing.then(|| ("server_part_missing".to_owned(), 1.0)));
+        rows
+    }
+
+    fn memory_report_with(&self, server: Option<ServerSide>) -> MemoryReport {
+        let (commit, peak_commit) = horizon_threads::allocator_commit();
+        let live = horizon_threads::allocator_stats::live_bytes();
+        let arenas = horizon_threads::allocator_stats::arenas();
+        let resident = horizon_threads::process_memory::resident_bytes();
+        let dedicated = self.options.dedicated.is_some();
+        // `server` is the single-player server thread's own levels: a second copy of the
+        // columns both hold, unless they share sections.
         let window = (!dedicated).then(|| self.level_census());
         // The window's sections the server thread holds too (lan/handoff.rs).
         let shared = server.as_ref().filter(|_| !dedicated).map(|s| {
@@ -744,6 +885,7 @@ impl Game<'_> {
                 cached,
                 kept,
                 kept_mb: mb(kept_bytes),
+                collections: lod.collections(),
             };
             (tiles, kept_bytes)
         });
@@ -780,7 +922,9 @@ impl Game<'_> {
             light_queue: None,
             generation_queue: None,
             far_tiles: far.map(|f| f.0),
+            pressure: PressureReport::now(),
             renderer: renderer.map(|r| r.0),
+            terrain_storage: self.terrain_storage(server.as_ref().map(|s| s.sweep)),
             heap_by_tag_mb: horizon_threads::HEAP_CENSUS
                 .then(|| heap_tag_rows(horizon_threads::heap_census::census())),
             heaps: horizon_threads::HEAP_OWNER.then(heaps),
@@ -804,6 +948,28 @@ impl Game<'_> {
         report
     }
 
+    fn terrain_storage(&self, sweep: Option<horizon_client::terrain_tiers::TierStats>) -> Value {
+        let w = horizon_core::paletted::warm_stats();
+        let reads = w.hits + w.misses;
+        serde_json::json!({
+            "packed_containers": w.live,
+            "packed_mb": mb(w.packed_bytes),
+            "unpacked_equivalent_mb": mb(w.unpacked_bytes),
+            "ratio": (w.unpacked_bytes > 0).then(|| (w.packed_bytes as f64 / w.unpacked_bytes as f64 * 1000.0).round() / 1000.0),
+            "compressed": w.compressed,
+            "skipped": w.skipped,
+            "promoted": w.promoted,
+            "cache_hits": w.hits,
+            "decodes": w.misses,
+            "hit_rate": (reads > 0).then(|| (w.hits as f64 / reads as f64 * 1000.0).round() / 1000.0),
+            "decode_mean_us": (w.misses > 0).then(|| (w.decode_ns as f64 / w.misses as f64 / 10.0).round() / 100.0),
+            "decode_max_us": (w.decode_max_ns as f64 / 10.0).round() / 100.0,
+            "compress_mean_us": (w.compressed + w.skipped > 0).then(|| (w.compress_ns as f64 / (w.compressed + w.skipped) as f64 / 10.0).round() / 100.0),
+            "sweep": sweep,
+            "swaps": horizon_client::lan::handoff::SWAPS.lock().ok().map(|s| s.stats),
+        })
+    }
+
     /// The report as JSON, for the control socket and the capture's rows.
     pub(super) fn memory_value(&self) -> Value {
         serde_json::to_value(self.memory_report()).unwrap_or(Value::Null)
@@ -812,7 +978,7 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{biggest, flatten_report, heap_tag_rows, unattributed};
+    use super::{Players, biggest, flatten_report, heap_tag_rows, unattributed};
     use serde_json::json;
 
     #[test]
@@ -900,6 +1066,52 @@ mod tests {
             "{rest} {resident} {}",
             report.named_mb
         );
+    }
+
+    #[test]
+    fn a_captures_rows_number_players_and_hold_no_paths_ids_or_addresses() {
+        let mut players = Players {
+            send_queue: vec![("Bob_Secret".into(), 1, 2.0)],
+            chunks_waiting: vec![("Ann_Secret".into(), 3)],
+            chunks_sent: vec![("Bob_Secret".into(), 4)],
+            tracked_entities: vec![("Ann_Secret".into(), 5)],
+            ids: vec![("Ann_Secret".into(), 31), ("Bob_Secret".into(), 7)],
+            ..Players::default()
+        };
+        players.anonymise();
+        let report = json!({
+            "players": players,
+            "renderer": { "gpu": { "by_label_mb": [
+                ["/home/someone/pack/composite", 1.0],
+                ["C:\\Users\\someone\\a.png", 1.0],
+                ["pack /opt/secret/a", 1.0],
+                ["skin 069a79f4-44e9-4726-a5be-fca90e38aaf5", 1.0],
+                ["server 192.168.1.20", 1.0],
+                ["server [2001:db8::1234]:25565", 1.0],
+                ["mod::pass", 1.0],
+                ["Section buffer arena", 1.0],
+            ] } },
+        });
+        let rows = flatten_report(&report);
+        let hidden: Vec<_> = rows.iter().filter(|r| r.0.contains("redacted")).collect();
+        assert_eq!(
+            hidden,
+            [&("renderer.gpu.by_label_mb[redacted]".to_owned(), 6.0)]
+        );
+        let paths: Vec<_> = rows.into_iter().map(|(p, _)| p).collect();
+        for expected in [
+            "players.send_queue[p7]",
+            "players.chunks_waiting[p31]",
+            "players.chunks_sent[p7]",
+            "players.tracked_entities[p31]",
+            "renderer.gpu.by_label_mb[mod::pass]",
+            "renderer.gpu.by_label_mb[Section buffer arena]",
+        ] {
+            assert!(paths.iter().any(|p| p == expected), "{expected}: {paths:?}");
+        }
+        for leak in ["Secret", "secret", "someone", "069a79f4", "192.168", "2001"] {
+            assert!(!paths.iter().any(|p| p.contains(leak)), "{leak}: {paths:?}");
+        }
     }
 
     #[test]

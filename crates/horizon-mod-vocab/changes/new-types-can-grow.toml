@@ -1,0 +1,13 @@
+ids = [
+    "handle:FaceSpritePickerRegistry::into_registrations",
+    "handle:LegacyRandom::skip_nonzero_draws",
+    "handle:PlayerBodyPose::bend_index",
+    "handle:PlayerBodyPose::index",
+    "handle:PlayerBodyPose::new",
+    "type:FaceSpritePickerRegistration",
+    "type:FaceSpritePickerRegistry",
+    "type:SpritePick",
+    "type:TicketFootprint",
+]
+why = "None of these is in a published SDK. TicketFootprint and SpritePick can get variants later. PlayerBodyPose::new takes the pose of each part by a function, so it stays as it is when more parts can be posed, and the numbers of the parts are its own. The picker registry and skip_nonzero_draws are the game's own and hidden."
+migrate = "Code for a build of main since the last SDK: a match on TicketFootprint or SpritePick needs a `_` arm, and PlayerBodyPose::new takes `|part| pose` twice, at rest and as vanilla posed it."

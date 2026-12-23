@@ -1933,8 +1933,14 @@ fn bounded_stream_workers_are_shared_and_cancelled_jobs_keep_their_slot_until_ex
 
     let refused = guest.backend.create(true).unwrap();
     let sound = Sound {
+        location: "minecraft:empty".to_owned(),
+        volume: crate::sound_events::Sampled::Constant(1.0),
+        pitch: crate::sound_events::Sampled::Constant(1.0),
+        weight: 1,
+        event: false,
         stream: true,
-        ..Sound::empty()
+        preload: false,
+        attenuation_distance: 16,
     };
     guest.backend.start(refused, &sound, true);
     let mut stopped = Vec::new();
@@ -1956,9 +1962,8 @@ fn stream_pcm_growth_waits_for_other_stream_slack_to_trim() {
     assert_eq!(first.grow(4, 12, &|| false), Some(12));
     assert!(!first.record_len(4));
 
-    let budget_b = budget.clone();
     let second = std::thread::spawn(move || {
-        let mut pcm = StreamPcm::new(budget_b);
+        let mut pcm = StreamPcm::new(budget);
         pcm.grow(8, 8, &|| false)
     });
 

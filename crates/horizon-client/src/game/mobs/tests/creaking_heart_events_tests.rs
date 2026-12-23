@@ -89,7 +89,7 @@ fn a_heart_spawn_posts_entity_place_and_the_poof() {
         "the creaking's ENTITY_PLACE: {events:?}"
     );
     let poofs: Vec<_> = game
-        .lan_entity_events
+        .queued_entity_packets()
         .iter()
         .filter(|(mob, event)| *mob == id as i32 && *event == 60)
         // The packet carries only the entity id and event; clients resolve
@@ -212,7 +212,7 @@ fn melee_hit_completes_creaking_heart_reaction_before_tick() {
     let sounds = game.audio.capture.take().unwrap_or_default();
 
     assert!(
-        game.lan_entity_events
+        game.queued_entity_packets()
             .iter()
             .any(|&(mob, event)| mob == id as i32 && event == 66),
         "entity event 66 must fire inside hurt_by_player: {:?}",
@@ -258,7 +258,7 @@ fn melee_hit_completes_creaking_heart_reaction_before_tick() {
     let tick_sounds = game.audio.capture.take().unwrap_or_default();
     assert!(
         !game
-            .lan_entity_events
+            .queued_entity_packets()
             .iter()
             .any(|&(mob, event)| mob == id as i32 && event == 66),
         "tick must not repeat entity event 66: {:?}",
@@ -314,7 +314,7 @@ fn player_arrow_completes_creaking_heart_reaction_before_tick() {
     let sounds = game.audio.capture.take().unwrap_or_default();
 
     assert!(
-        game.lan_entity_events
+        game.queued_entity_packets()
             .iter()
             .any(|&(mob, event)| mob == id as i32 && event == 66),
         "entity event 66 must fire inside projectile_hit: {:?}",
@@ -342,7 +342,7 @@ fn player_arrow_completes_creaking_heart_reaction_before_tick() {
     let tick_sounds = game.audio.capture.take().unwrap_or_default();
     assert!(
         !game
-            .lan_entity_events
+            .queued_entity_packets()
             .iter()
             .any(|&(mob, event)| mob == id as i32 && event == 66),
         "tick must not repeat entity event 66"
@@ -383,7 +383,7 @@ fn credited_blast_completes_creaking_heart_reaction_before_tick() {
     let sounds = game.audio.capture.take().unwrap_or_default();
 
     assert!(
-        game.lan_entity_events
+        game.queued_entity_packets()
             .iter()
             .any(|&(mob, event)| mob == id as i32 && event == 66),
         "entity event 66 must fire inside credited blast: {:?}",
@@ -411,7 +411,7 @@ fn credited_blast_completes_creaking_heart_reaction_before_tick() {
     let tick_sounds = game.audio.capture.take().unwrap_or_default();
     assert!(
         !game
-            .lan_entity_events
+            .queued_entity_packets()
             .iter()
             .any(|&(mob, event)| mob == id as i32 && event == 66),
         "tick must not repeat entity event 66"
@@ -430,9 +430,11 @@ fn credited_blast_completes_creaking_heart_reaction_before_tick() {
     );
 }
 
+/// `Creaking.hurtServer` returns before event 66, `creakingHurt` and `playHurtSound` when the
+/// direct entity is neither living nor a projectile and no player is to blame: fangs are neither.
 #[test]
 #[ignore = "daily"]
-fn fang_hit_completes_creaking_heart_reaction_before_tick() {
+fn a_heart_bound_creaking_ignores_an_evokers_fangs() {
     let mut resources = None;
     let mut game = game(&mut resources);
     let (id, at) = heart_with_a_creaking(&mut game);
@@ -465,53 +467,30 @@ fn fang_hit_completes_creaking_heart_reaction_before_tick() {
     let sounds = game.audio.capture.take().unwrap_or_default();
 
     assert!(
+        game.queued_entity_packets()
+            .iter()
+            .any(|&(mob, event)| mob != id as i32 && event == 4),
+        "the fangs must have struck: {:?}",
         game.lan_entity_events
+    );
+    assert!(
+        !game
+            .queued_entity_packets()
             .iter()
             .any(|&(mob, event)| mob == id as i32 && event == 66),
-        "entity event 66 must fire inside the fang bite: {:?}",
+        "no entity event 66: {:?}",
         game.lan_entity_events
     );
     assert!(
-        events
-            .iter()
-            .any(|(event, _, source)| *event == "minecraft:entity_action"
-                && *source == Some(Who::Mob(id))),
-        "ENTITY_ACTION must post inside the fang bite: {events:?}"
-    );
-    assert!(
-        sounds
+        !sounds
             .iter()
             .any(|s| s.event == "minecraft:entity.creaking.sway"),
-        "sway must play inside the fang bite: {sounds:?}"
+        "no sway: {sounds:?}"
     );
-    // The evoker, not a player, is to blame: no resin spread.
     assert!(
         !events
             .iter()
             .any(|(event, ..)| *event == "minecraft:block_place"),
-        "fang bite must not spread resin: {events:?}"
-    );
-
-    // Next mob tick must not repeat the reaction.
-    game.lan_entity_events.clear();
-    game.audio.capture = Some(Vec::new());
-    let tick_sounds = {
-        let _ = posted(&mut game, |g| {
-            g.tick_mobs().unwrap();
-        });
-        game.audio.capture.take().unwrap_or_default()
-    };
-    assert!(
-        !game
-            .lan_entity_events
-            .iter()
-            .any(|&(mob, event)| mob == id as i32 && event == 66),
-        "tick must not repeat entity event 66"
-    );
-    assert!(
-        !tick_sounds
-            .iter()
-            .any(|s| s.event == "minecraft:entity.creaking.sway"),
-        "tick must not repeat sway"
+        "no resin spread: {events:?}"
     );
 }

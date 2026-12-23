@@ -1,5 +1,6 @@
 //! The blocky look's building blocks and the hover tracking every look shares.
 use super::*;
+use crate::a11y::A11yName;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Kind {
@@ -8,17 +9,13 @@ pub(crate) enum Kind {
     Ghost,
 }
 
-/// The element under the pointer and the one it just left, with when that happened. Hover
-/// backgrounds ease in and out from these rather than snapping.
+/// The element under the pointer. Hover looks ease in and out from it ([`motion::toward`])
+/// rather than snapping.
 pub(crate) struct HoverState {
-    on: Option<(SharedString, Instant)>,
-    off: Option<(SharedString, Instant)>,
+    on: Option<SharedString>,
 }
 
-pub(crate) static HOVER: Mutex<HoverState> = Mutex::new(HoverState {
-    on: None,
-    off: None,
-});
+pub(crate) static HOVER: Mutex<HoverState> = Mutex::new(HoverState { on: None });
 
 pub(crate) fn track_hover(el: Stateful<Div>, id: SharedString) -> Stateful<Div> {
     el.on_hover(move |hovered, window, _| note_hover(&id, *hovered, window))
@@ -35,21 +32,17 @@ fn hover_is_in(hover: &Mutex<HoverState>, id: &SharedString) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .on
         .as_ref()
-        .is_some_and(|(h, _)| h == id)
+        .is_some_and(|h| h == id)
 }
 
 /// Records that `id` is now hovered or not, for [`hover_fade`]: an element whose own hover
 /// listener does more calls it.
 pub(crate) fn note_hover(id: &SharedString, hovered: bool, window: &mut Window) {
     let mut state = HOVER.lock().unwrap_or_else(|e| e.into_inner());
-    let is_on = state.on.as_ref().is_some_and(|(h, _)| h == id);
+    let is_on = state.on.as_ref().is_some_and(|h| h == id);
     if hovered && !is_on {
-        state.off = state.on.take();
-        let at = Instant::now();
-        state.on = Some((id.clone(), at));
-        glass_ui::note_hover_since(id, at);
+        state.on = Some(id.clone());
     } else if !hovered && is_on {
-        state.off = Some((id.clone(), Instant::now()));
         state.on = None;
     }
     window.refresh();
@@ -81,75 +74,116 @@ pub(crate) fn hover_fade(
     hover_ease(id, layer, paint, horizon_theme::QUICK)
 }
 
-/// [`hover_fade`] on any motion: the spring for the site's moving parts, QUICK for colour.
+/// [`hover_fade`] on any motion: the spring for the site's moving parts, QUICK for colour. A
+/// leave partway through turns back from wherever the layer had got to ([`motion::toward`]).
 pub(crate) fn hover_ease(
     id: &SharedString,
     layer: impl FnOnce() -> Div,
     paint: impl Fn(Div, f32) -> Div + 'static,
     on: horizon_theme::Motion,
 ) -> AnyElement {
-    let state = HOVER.lock().unwrap_or_else(|e| e.into_inner());
-    // Each transition gets its own animation id, from when it started, so it plays once.
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    let start = *START.get_or_init(Instant::now);
-    let key = |dir: &str, at: Instant| {
-        ElementId::named_usize(format!("{id}-{dir}"), (at - start).as_micros() as usize)
-    };
-    let ease = move || motion::eased(on);
-    if let Some((_, at)) = state.on.as_ref().filter(|(h, _)| h == id) {
-        return layer()
-            .with_animation(key("in", *at), ease(), paint)
-            .into_any_element();
+    let hovered = hover_is(id);
+    let t = motion::toward(&format!("{id}-{}", on.name), hovered, on);
+    if !hovered && t <= 0. {
+        // Not hovered: nothing to draw (out of the flow, so it takes no gap either).
+        return div().absolute().into_any_element();
     }
-    if let Some((_, at)) = state
-        .off
-        .as_ref()
-        .filter(|(h, at)| h == id && at.elapsed() < on.duration())
-    {
-        return layer()
-            .with_animation(key("out", *at), ease(), move |d, t| paint(d, 1. - t))
-            .into_any_element();
-    }
-    // Not hovered: nothing to draw (out of the flow, so it takes no gap either).
-    div().absolute().into_any_element()
+    paint(layer(), t).into_any_element()
 }
 
 /// The element `el` itself — not a layer inside it — eased between its rest and hovered looks on
 /// the spring, as the site's cards lift: `paint` draws it at a strength from 0 (rest) to 1
-/// (hovered), and the change plays out in reverse when the pointer leaves. `el` is made
-/// `relative()`, so a `top` offset moves it without moving its neighbours.
+/// (hovered), and a leave turns back from wherever it had got to. `el` is made `relative()`, so a
+/// `top` offset moves it without moving its neighbours.
 pub(crate) fn hover_move(
     id: &SharedString,
     el: Stateful<Div>,
     paint: impl Fn(Stateful<Div>, f32) -> Stateful<Div> + 'static,
 ) -> AnyElement {
-    let state = HOVER.lock().unwrap_or_else(|e| e.into_inner());
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    let start = *START.get_or_init(Instant::now);
-    let key = |dir: &str, at: Instant| {
-        ElementId::named_usize(
-            format!("{id}-move-{dir}"),
-            (at - start).as_micros() as usize,
-        )
+    let hovered = hover_is(id);
+    let t = motion::toward(&format!("{id}-move"), hovered, motion::SPRING);
+    if !hovered && t == 0. {
+        return el.into_any_element();
+    }
+    paint(el.relative(), t).into_any_element()
+}
+
+thread_local! {
+    /// The press transition for each button that has been clicked.
+    static PRESSES: std::cell::RefCell<std::collections::HashMap<SharedString, motion::PressState>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Records left-button presses on `el` for [`press_fade`]. Mouse down and up are discrete input
+/// events, unlike hover, so this does not ride the hover tracking that buttons avoid (#23838).
+pub(crate) fn track_press(el: Stateful<Div>, id: SharedString) -> Stateful<Div> {
+    let down = id.clone();
+    let up = id.clone();
+    let out = id;
+    el.on_mouse_down(gpui::MouseButton::Left, move |_, window, _| {
+        note_press(&down, true, window)
+    })
+    .on_mouse_up(gpui::MouseButton::Left, move |_, window, _| {
+        note_press(&up, false, window)
+    })
+    .on_mouse_up_out(gpui::MouseButton::Left, move |_, window, _| {
+        note_press(&out, false, window)
+    })
+}
+
+fn note_press(id: &SharedString, down: bool, window: &mut Window) {
+    let now = Instant::now();
+    let changed = PRESSES.with_borrow_mut(|presses| {
+        let Some(state) =
+            motion::PressState::transition(presses.get(id).copied(), down, now, motion::still())
+        else {
+            return false;
+        };
+        presses.insert(id.clone(), state);
+        true
+    });
+    if changed {
+        window.refresh();
+    }
+}
+
+/// The button's face `el` eased between its rest look and its pressed look: `paint` draws it at
+/// a strength from 0 (rest) to 1 (pressed) on QUICK, and back out when released. Under reduced
+/// motion the pressed look is drawn at once while down.
+pub(crate) fn press_fade(
+    id: &SharedString,
+    el: Div,
+    paint: impl Fn(Div, f32) -> Div + 'static,
+) -> AnyElement {
+    let state = PRESSES.with_borrow(|presses| presses.get(id).copied());
+    let Some(state) = state else {
+        return el.into_any_element();
     };
-    let spring = motion::eased(motion::SPRING);
-    if let Some((_, at)) = state.on.as_ref().filter(|(h, _)| h == id) {
+    let now = Instant::now();
+    let still = motion::still();
+    if !still && state.is_animating(now) {
+        // GPUI schedules frames. Use elapsed time from the input event for painting and
+        // reversing so the two paths agree even if the first repaint is delayed.
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let start = *START.get_or_init(|| state.changed);
+        let key = ElementId::named_usize(
+            format!("{id}-press"),
+            state.changed.saturating_duration_since(start).as_nanos() as usize,
+        );
         return el
-            .relative()
-            .with_animation(key("in", *at), spring, paint)
+            .with_animation(
+                key,
+                gpui::Animation::new(horizon_theme::QUICK.duration()),
+                move |d, _| paint(d, state.strength_at(Instant::now(), false)),
+            )
             .into_any_element();
     }
-    if let Some((_, at)) = state
-        .off
-        .as_ref()
-        .filter(|(h, at)| h == id && at.elapsed() < motion::SPRING.duration())
-    {
-        return el
-            .relative()
-            .with_animation(key("out", *at), spring, move |d, t| paint(d, 1. - t))
-            .into_any_element();
+    let strength = state.strength_at(now, still);
+    if strength == 0. {
+        el.into_any_element()
+    } else {
+        paint(el, strength).into_any_element()
     }
-    el.into_any_element()
 }
 
 /// Text set in one step of the type scale: headings (heading, title, display) in the pixel face.
@@ -281,6 +315,8 @@ pub(crate) fn button(
     let id: SharedString = id.into();
     let label: SharedString = label.into();
     let label = SharedString::from(tr(&label).to_string());
+    let name = label.clone();
+    let a11y_id = id.clone();
     if t.glass {
         return glass_ui::button(id, label, kind, t);
     }
@@ -299,8 +335,9 @@ pub(crate) fn button(
         Kind::Secondary => t.button.blend(hover.opacity(hover.a)),
         Kind::Ghost => hover.opacity(hover.a),
     };
-    let base = div()
-        .id(id.clone())
+    // The face moves inside the stateful button, so the press can ease it down and back without
+    // changing the button's layout or the element callers attach `on_click` to.
+    let face = div()
         .relative()
         .flex()
         .flex_none()
@@ -310,29 +347,24 @@ pub(crate) fn button(
         .px(px(14.))
         .font_family(theme::PIXEL)
         .text_size(px(15.))
-        .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer();
-    let base = match kind {
-        Kind::Primary => base
-            .border_2()
-            .border_color(t.outline)
+        .font_weight(FontWeight::MEDIUM);
+    let face = match kind {
+        Kind::Primary => face
             .children(blocks::edges(t.face_bevel, t.face_lip, theme::LIP))
             .bg(t.face)
             .hover(move |s| s.bg(hover_bg))
             .text_color(t.on_face),
-        Kind::Secondary => base
-            .border_2()
-            .border_color(t.outline)
+        Kind::Secondary => face
             .children(blocks::edges(t.button_bevel, t.lip, theme::LIP))
             .bg(t.button)
             .hover(move |s| s.bg(hover_bg))
             .text_color(t.ink),
-        Kind::Ghost => base
+        Kind::Ghost => face
             .text_color(t.muted)
             .hover(move |s| s.bg(hover_bg).text_color(t.ink)),
     };
     // The label sits on the block's face, above its lip; pressing pushes it down.
-    let base = base.child(
+    let face = face.child(
         div()
             .relative()
             .flex()
@@ -341,7 +373,23 @@ pub(crate) fn button(
             .pb(px(if kind == Kind::Ghost { 0. } else { 2. }))
             .child(label),
     );
-    keyboard(track_hover(base, id), &t).active(|s| s.opacity(theme::PRESSED).top(px(1.)))
+    let face = press_fade(&id, face, move |d, p| {
+        d.top(px(motion::PRESS * p))
+            .opacity(1. - (1. - theme::PRESSED) * p)
+    });
+    let base = div()
+        .id(id.clone())
+        .relative()
+        .flex()
+        .flex_none()
+        .cursor_pointer()
+        .child(face);
+    crate::a11y::control(
+        a11y_id,
+        keyboard(track_hover(track_press(base, id.clone()), id), &t),
+        gpui::Role::Button,
+        name,
+    )
 }
 
 /// Bytes of a copied single line shown whole in a confirmation toast; a longer line is cut
@@ -450,15 +498,14 @@ pub(crate) fn switch_face(id: impl Into<SharedString>, on: bool, t: &Theme) -> S
     }
     let t = *t;
     let id: SharedString = id.into();
+    let a11y_id = id.clone();
     let knob = if on { t.on_face } else { t.muted };
-    div()
+    let d = div()
         .id(id.clone())
         .relative()
         .flex_none()
         .w(px(44.))
         .h(px(24.))
-        .border_2()
-        .border_color(t.outline)
         .cursor_pointer()
         .bg(if on { t.face } else { t.well })
         .child(
@@ -481,7 +528,8 @@ pub(crate) fn switch_face(id: impl Into<SharedString>, on: bool, t: &Theme) -> S
                     Animation::new(theme::MOVE).with_easing(ease_out_quint()),
                     move |d, p| d.left(px(if on { 2. + 20. * p } else { 22. - 20. * p })),
                 ),
-        )
+        );
+    crate::a11y::switch(a11y_id, d, on)
 }
 
 /// A section's title inside a page: a pixel icon in the accent and the name in the pixel face.
@@ -519,8 +567,6 @@ pub(crate) fn segments<T: Copy + PartialEq + 'static>(
         .flex_none()
         .p(px(2.))
         .gap(px(2.))
-        .border_2()
-        .border_color(t.outline)
         .bg(t.well)
         .children(options.iter().map(|&(value, label)| {
             let active = current == value;
@@ -808,7 +854,16 @@ pub(crate) fn index_row(
     slot_row(None, name, detail, right, t)
 }
 
-/// A row with an icon slot (`blocks::slot`) on its left: a project in the Mods page's lists.
+/// The corners of a [`slot_row`]'s slot.
+pub(crate) fn slot_radius() -> f32 {
+    if glass_ui::flat() {
+        8.
+    } else {
+        0.
+    }
+}
+
+/// A row with an icon slot (`blocks::slot`, round at [`slot_radius`]) on its left: a project in the Mods page's lists.
 pub(crate) fn slot_row(
     slot: Option<Div>,
     name: impl IntoElement,
@@ -823,11 +878,10 @@ pub(crate) fn slot_row(
             .gap(px(14.))
             .px(px(16.))
             .py(px(12.))
-            .children(slot.map(|s| s.rounded(px(8.)).overflow_hidden()))
+            .children(slot)
             .child(
                 glass_ui::setting_row(name, detail, right)
                     .p_0()
-                    .border_0()
                     .bg(gpui::transparent_black())
                     .flex_1(),
             );
@@ -893,7 +947,9 @@ pub(crate) fn tab_action(
     t: &Theme,
 ) -> Stateful<Div> {
     let label: SharedString = label.into();
-    shell::action(id, shell::Action::Raised, t).child(shell::label(tr(&label).to_string()))
+    shell::action(id, shell::Action::Raised, t)
+        .a11y_name(tr(&label).to_string())
+        .child(shell::label(tr(&label).to_string()))
 }
 
 /// Floating text with no background
@@ -1027,7 +1083,7 @@ pub(crate) fn progress_bar(fraction: Option<(f32, f32)>, t: &Theme) -> Div {
         .flex_1()
         .h(px(6.))
         .bg(plate::alpha(n.card_hi, n.card_hi_alpha))
-        .overflow_hidden()
+        .cut_straight()
         .when(t.glass, |d| {
             d.h(px(4.))
                 .rounded_full()
@@ -1060,6 +1116,7 @@ pub(crate) fn progress_bar(fraction: Option<(f32, f32)>, t: &Theme) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_lock::poison_lock;
 
     #[test]
     fn a_notices_copy_button_id_follows_its_text() {
@@ -1092,27 +1149,12 @@ mod tests {
         );
     }
 
-    /// Poisons `lock` with a scoped thread that panics holding it, as a panicking launcher thread would.
-    fn poison_lock<T: Send>(lock: &std::sync::Mutex<T>) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            std::thread::scope(|scope| {
-                let thread = scope.spawn(|| {
-                    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    panic!("deliberately poisoned lock");
-                });
-                let _ = thread.join();
-            });
-        }));
-        assert!(lock.lock().is_err(), "the lock is poisoned");
-    }
-
     #[test]
     fn a_poisoned_hover_state_recovers() {
         let id: SharedString = "poisoned-hover-probe".into();
         let other: SharedString = "not-hovered".into();
         let hover = std::sync::Mutex::new(HoverState {
-            on: Some((id.clone(), Instant::now())),
-            off: None,
+            on: Some(id.clone()),
         });
         assert!(hover_is_in(&hover, &id));
         poison_lock(&hover);

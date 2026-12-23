@@ -716,23 +716,22 @@ impl Launcher {
             None => {}
         }
         let shown = lines.len().saturating_sub(LOG_LINES);
-        let body = self
-            .console
-            .log_box()
-            .h(px(320.))
-            .p(px(10.))
-            .border_2()
-            .border_color(t.outline)
-            .bg(t.well)
-            .children(empty.map(|note| div().text_color(t.muted).child(note)))
-            .children(lines.into_iter().skip(shown).map(|line| {
-                let color = match severity(&line) {
-                    2 => t.danger,
-                    1 => t.warn,
-                    _ => t.ink_soft,
-                };
-                div().text_color(color).child(line)
-            }));
+        let body = crate::pad_nav::viewport_scope(
+            self.console
+                .log_box()
+                .h(px(320.))
+                .p(px(10.))
+                .bg(t.well)
+                .children(empty.map(|note| div().text_color(t.muted).child(note)))
+                .children(lines.into_iter().skip(shown).map(|line| {
+                    let color = match severity(&line) {
+                        2 => t.danger,
+                        1 => t.warn,
+                        _ => t.ink_soft,
+                    };
+                    div().text_color(color).child(line)
+                })),
+        );
         Some((header, section.child(body)))
     }
 }
@@ -781,6 +780,7 @@ impl Launcher {
             .cursor_pointer()
             .child(ui::toggle(
                 "console-follow-switch",
+                tr("Follow"),
                 self.console.follow,
                 self.look.accent,
                 self.look.on_accent,
@@ -877,6 +877,7 @@ impl Launcher {
             .child(
                 ui::icon_button(
                     "console-folder",
+                    tr("Open the logs folder"),
                     "folder-01",
                     36.,
                     17.,
@@ -998,8 +999,6 @@ impl Launcher {
             .items_center()
             .h(px(32.))
             .px(px(12.))
-            .border_b_1()
-            .border_color(white(0.08))
             .child(
                 div()
                     .flex_1()
@@ -1009,42 +1008,43 @@ impl Launcher {
                     .text_color(white(ink::QUIET))
                     .child(title),
             );
-        let log = self
-            .console
-            .log_box()
-            .flex_1()
-            .min_h_0()
-            .px(px(14.))
-            .py(px(10.))
-            .line_height(px(20.))
-            .children(lines.into_iter().skip(shown).map(|line| {
-                let color = match severity(&line) {
-                    2 => ui::danger(),
-                    1 => ui::warn(),
-                    _ => white(0.75),
-                };
-                div().text_color(color).child(line)
-            }))
-            .children(empty.map(|note| div().text_color(white(ink::DIM)).child(note)))
-            .when(retry, |d| {
-                d.child(div().mt(px(10.)).child(
-                    ui::quiet("console-retry", tr("Retry"), 36., &t).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            this.console.file = None;
-                            cx.notify();
-                        },
-                    )),
-                ))
-            })
-            .when(game && self.client.is_some(), |d| {
-                d.child(
-                    div()
-                        .mt(px(2.))
-                        .w(px(7.))
-                        .h(px(14.))
-                        .bg(ui::color(ui::look().accent)),
-                )
-            });
+        let log = crate::pad_nav::viewport_scope(
+            self.console
+                .log_box()
+                .flex_1()
+                .min_h_0()
+                .px(px(14.))
+                .py(px(10.))
+                .line_height(px(20.))
+                .children(lines.into_iter().skip(shown).map(|line| {
+                    let color = match severity(&line) {
+                        2 => ui::danger(),
+                        1 => ui::warn(),
+                        _ => white(0.75),
+                    };
+                    div().text_color(color).child(line)
+                }))
+                .children(empty.map(|note| div().text_color(white(ink::DIM)).child(note)))
+                .when(retry, |d| {
+                    d.child(div().mt(px(10.)).child(
+                        ui::quiet("console-retry", tr("Retry"), 36., &t).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.console.file = None;
+                                cx.notify();
+                            },
+                        )),
+                    ))
+                })
+                .when(game && self.client.is_some(), |d| {
+                    d.child(
+                        div()
+                            .mt(px(2.))
+                            .w(px(7.))
+                            .h(px(14.))
+                            .bg(ui::color(ui::look().accent)),
+                    )
+                }),
+        );
         let terminal = div()
             .flex()
             .flex_col()
@@ -1052,10 +1052,8 @@ impl Launcher {
             .mx(px(12.))
             .mb(px(12.))
             .rounded(px(12.))
-            .overflow_hidden()
+            .cut_straight()
             .bg(gpui::black().opacity(0.42))
-            .border_1()
-            .border_color(white(0.12))
             .child(bar)
             .child(log);
         Some(body.children(status).child(terminal))
@@ -1088,10 +1086,12 @@ mod tests {
                     Level::All,
                 );
                 self.shown = view.lines.join("\n");
-                self.console.log_box().h(px(60.)).children(
-                    view.lines
-                        .into_iter()
-                        .map(|line| div().h(px(20.)).child(line)),
+                crate::pad_nav::viewport_scope(
+                    self.console.log_box().h(px(60.)).children(
+                        view.lines
+                            .into_iter()
+                            .map(|line| div().h(px(20.)).child(line)),
+                    ),
                 )
             }
         }

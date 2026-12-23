@@ -11,7 +11,7 @@ use crate::cit_glint::StackGlint;
 use crate::hud::cit_glint::{GlintTextures, layer_uv, vertex_color};
 use crate::hud::{HudBatch, Rect};
 use glam::{EulerRot, Mat4, Vec2, Vec3};
-use std::{collections::HashMap, f32::consts::PI, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, f32::consts::PI, sync::Arc};
 
 mod depth;
 
@@ -181,7 +181,6 @@ fn emit_cit(batch: &mut HudBatch, fans: &[Vec<Point>], cit: CitDraw) {
 
 /// Submit, light, cull, sort and clip one item's quads into `batch` at GUI
 /// position `(x, y)`.
-#[allow(clippy::too_many_arguments)]
 pub fn draw(
     state: &ItemRenderState,
     renderer: &ItemRenderer,
@@ -245,10 +244,20 @@ pub fn draw(
     }
 }
 
+/// Whether [`draw`] takes `state`'s vertices from its cache: no glint, no animation, no special
+/// renderer and no core shader, so the item draws the same wherever it is drawn again at the same
+/// position.
+pub fn is_static(
+    state: &ItemRenderState,
+    renderer: &ItemRenderer,
+    sprites: &HashMap<String, Rect>,
+) -> bool {
+    !renderer.core_gui_enabled() && DrawnKey::of(state, sprites, 0.0, 0.0).is_some()
+}
+
 /// [`draw`] clipped to `scissor` (`[x0, y0, x1, y1]`) as well as the item's slot:
 /// a list's scissor cuts the item of a half-visible row exactly. Not cached, the
 /// scissor is not part of the cache key.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_scissored(
     state: &ItemRenderState,
     renderer: &ItemRenderer,
@@ -404,7 +413,6 @@ impl DrawnKey {
 }
 
 /// [`draw`] without the cache.
-#[allow(clippy::too_many_arguments)]
 fn draw_now(
     state: &ItemRenderState,
     renderer: &ItemRenderer,
@@ -420,7 +428,9 @@ fn draw_now(
 ) {
     let pose = Mat4::from_translation(Vec3::new(x + 8.0, y + 8.0, 0.0))
         * Mat4::from_scale(Vec3::new(16.0, -16.0, 16.0));
-    let mut quads: Vec<ItemQuad> = Vec::new();
+    // Kept between items: growing a new list for each one reallocated it several times.
+    let mut quads = QUADS.take();
+    quads.clear();
     state.submit(renderer, sprites, host, pose, &mut quads);
     let block_light = state.uses_block_light();
     let lights = if block_light {
@@ -472,6 +482,12 @@ fn draw_now(
         cit,
         renderer.core_gui_enabled().then_some(block_light),
     );
+    QUADS.set(quads);
+}
+
+thread_local! {
+    /// [`draw_now`]'s quad list, for its capacity.
+    static QUADS: std::cell::Cell<Vec<ItemQuad>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// Lights, culls, sorts far to near and clips `quads` (GUI positions) to
@@ -486,7 +502,7 @@ fn draw_quads(
     draw_quads_with(quads, lights, batch, rect, glint, None, None);
 }
 
-/// [`draw_quads`], then a stack's CIT glint layers over every face.
+/// [`draw_quads`], then a stack's CIT glint over its own faces only.
 fn draw_quads_with(
     quads: &[ItemQuad],
     lights: (Vec3, Vec3),
@@ -498,28 +514,34 @@ fn draw_quads_with(
 ) {
     // The faces the CIT layers go over once the item is drawn.
     let mut fans = Vec::new();
+    let mut points = Vec::new();
+    let [left, top, right, bottom] = rect;
+    let inside = |v: &Point| v.p.x >= left && v.p.x <= right && v.p.y >= top && v.p.y <= bottom;
     for face in depth::sort(quads) {
         let q = &quads[face.quad];
-        let points: Vec<_> = face
-            .corners
-            .iter()
-            .map(|v| Point {
-                p: v.pos.truncate(),
-                z: v.pos.z,
-                uv: v.uv,
-                glint_uv: v.glint_uv,
-                cit_uv: v.cit_uv,
-            })
-            .collect();
+        let apply_cit = cit.is_some() && !q.nested;
+        points.clear();
+        points.extend(face.corners.iter().map(|v| Point {
+            p: v.pos.truncate(),
+            z: v.pos.z,
+            uv: v.uv,
+            glint_uv: v.glint_uv,
+            cit_uv: v.cit_uv,
+        }));
         let color = lit_color(q, lights);
         for i in 1..points.len().saturating_sub(1) {
             let tri = [points[0], points[i], points[i + 1]];
-            let fan = clip_triangle(tri, rect);
+            // Nearly every face is inside the slot: nothing to cut, nothing to allocate.
+            let fan = if tri.iter().all(inside) {
+                Cow::Borrowed(&tri[..])
+            } else {
+                Cow::Owned(clip_triangle(tri, rect))
+            };
             if fan.len() < 3 {
                 continue;
             }
             if let Some(block_light) = pack_light
-                && cit.is_none()
+                && !apply_cit
                 && q.foil == Foil::None
                 && q.gui_glint_uv.is_some()
             {
@@ -542,8 +564,8 @@ fn draw_quads_with(
             if q.foil != Foil::None {
                 emit(batch, &fan, |_| color, glint);
             }
-            if cit.is_some() {
-                fans.push(fan);
+            if apply_cit {
+                fans.push(fan.into_owned());
             }
         }
     }
@@ -713,10 +735,12 @@ mod tests {
             normal: Vec3::Z,
             color,
             foil: Foil::None,
+            nested: false,
             light_emission: 0,
             cull_back: false,
             translucent: false,
             oit: false,
+            entity_sprite: None,
         }
     }
 
@@ -866,8 +890,10 @@ mod tests {
         batch.glint_alpha = 0.5;
         let mut quad = face(0.0, 8.0, |_| 0.0, 0xFFFF_FFFF);
         quad.gui_glint_uv = Some([[42.0, 42.0]; 4]);
+        let mut nested = face(8.0, 16.0, |_| 0.0, 0xFFFF_FFFF);
+        nested.nested = true;
         draw_quads_with(
-            &[quad],
+            &[quad, nested],
             (Vec3::Z, Vec3::Z),
             &mut batch,
             [0.0, 0.0, 16.0, 16.0],
@@ -875,13 +901,14 @@ mod tests {
             Some(cit),
             None,
         );
-        // The square's two triangles, then the one layer over both: six vertices a triangle.
-        assert_eq!(batch.vertices.len(), 24);
+        // Both squares draw, but only the outer item's two triangles get the CIT overlay.
+        assert_eq!(batch.vertices.len(), 36);
         assert_eq!(
             batch.runs(),
-            [(0..12, Blend::Alpha), (12..24, Blend::CitGlint(1))]
+            [(0..24, Blend::Alpha), (24..36, Blend::CitGlint(1))]
         );
-        for v in &batch.vertices[12..] {
+        for v in &batch.vertices[24..] {
+            assert!(v.pos[1] <= 8.0);
             // Slot 1 in red; full intensity at half the glint strength in alpha.
             assert_eq!(v.color.to_le_bytes(), [1, 0, 0, 128]);
             assert_eq!(v.glint_uv, v.pos, "CIT retains the sprite-local UVs");
@@ -996,6 +1023,7 @@ mod tests {
         super::super::LayerRender {
             geometry: super::super::LayerGeometry::Quads(baked),
             tints,
+            nested: false,
             foil: super::super::FoilType::None,
             matrix,
             particle: String::new(),

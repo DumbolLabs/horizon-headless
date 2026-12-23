@@ -25,20 +25,18 @@ drawn part's posed positions is compared too.
 """
 import argparse
 import json
-import math
 import os
 from pathlib import Path
 import random
 import re
 import subprocess
 import sys
+import zipfile
 
 try:
     from . import lab, test_rust_parity as base, test_model_baking_parity as baking
 except ImportError:
     import lab, test_rust_parity as base, test_model_baking_parity as baking
-
-CLIENT = lab.GAME / 'sources' / 'client' / 'net' / 'minecraft' / 'client'
 
 # Models that no renderer builds with a plain `new Model(context.bakeLayer(CONSTANT))`.
 EXTRAS = [
@@ -90,18 +88,33 @@ def layer_constant(name):
     return name.split(':')[1].split('#')[0].upper()
 
 
-def renderer_pairs():
-    pairs = {}
-    pattern = re.compile(r'new (\w+)\(\s*(?:context|this\.context|\w*)\.bakeLayer\(ModelLayers\.(\w+)\)')
-    for path in sorted((CLIENT / 'renderer').rglob('*.java')):
-        for match in pattern.finditer(path.read_text()):
-            pairs[match.group(2)] = match.group(1)
+def baked_layers(bytecode):
+    """{ModelLayers constant: model class} for each `new Model(context.bakeLayer(ModelLayers.CONSTANT))` in what javap -c
+    prints, the model class generic or not."""
+    pattern = re.compile(r'new +#\d+ +// class (?:[\w$]+/)*(?:\w+\$)*(\w+)\n'
+                         r'\s*\d+: dup\n'
+                         r'\s*\d+: aload\S*(?: +\d+)?\n'
+                         r'(?:\s*\d+: getfield .*\n)?'
+                         r'\s*\d+: getstatic .*// Field net/minecraft/client/model/geom/ModelLayers\.(\w+):.*\n'
+                         r'\s*\d+: invokevirtual .*\.bakeLayer:')
+    return {constant: model for model, constant in pattern.findall(bytecode)}
+
+
+def renderer_pairs(client):
+    """baked_layers of every renderer in the client jar: its classes, so no decompiled sources are needed."""
+    with zipfile.ZipFile(client) as jar:
+        names = sorted(name.removesuffix('.class').replace('/', '.') for name in jar.namelist()
+                       if name.startswith('net/minecraft/client/renderer/') and name.endswith('.class'))
+    pairs = baked_layers(subprocess.run(['javap', '-c', '-p', '-cp', str(client), *names], check=True,
+                                        capture_output=True, text=True).stdout)
+    if len(pairs) < 150:  # 185 in 26.3
+        sys.exit(f'only {len(pairs)} models found in the renderers: javap prints them in another form now')
     return pairs
 
 
-def layers(models):
+def layers(models, client):
     chosen = {}
-    pairs = renderer_pairs()
+    pairs = renderer_pairs(client)
     for key in models:
         if not key.endswith('#main') or SKIP_LAYERS.search(key):
             continue
@@ -376,7 +389,7 @@ def main():
     build = lab.LOCAL / 'rust-entity-model-parity'; build.mkdir(parents=True, exist_ok=True)
     resources = lab.RESOURCES
     models = json.loads((resources / 'entity-models.json').read_text())
-    chosen = {k: v for k, v in layers(models).items() if args.filter in k}
+    chosen = {k: v for k, v in layers(models, jars['client']).items() if args.filter in k}
     extra_cases = json.loads((Path(__file__).with_suffix('.cases.json')).read_text()) \
         if Path(__file__).with_suffix('.cases.json').exists() else {}
     lines = []

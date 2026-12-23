@@ -114,6 +114,36 @@ impl Game<'_> {
         self.dialogs.open_dialog().map(dialog_view)
     }
 
+    /// The last multiplayer disconnect, kept for the disconnected screen.
+    /// No session gate: that screen is where the read is for. The address goes
+    /// through the same redaction as `client_server`.
+    pub(super) fn native_client_last_disconnect(&self) -> Option<mod_api::ClientDisconnect> {
+        let last = self.last_server.last_disconnect()?;
+        Some(mod_api::ClientDisconnect::new(
+            last.reason.clone(),
+            last.address
+                .as_deref()
+                .map(horizon_client::net::shown_address),
+            match last.kind {
+                horizon_client::last_server::DisconnectKind::UserQuit => {
+                    mod_api::ClientDisconnectKind::UserQuit
+                }
+                horizon_client::last_server::DisconnectKind::Kicked => {
+                    mod_api::ClientDisconnectKind::Kicked
+                }
+                horizon_client::last_server::DisconnectKind::ServerClosed => {
+                    mod_api::ClientDisconnectKind::ServerClosed
+                }
+                horizon_client::last_server::DisconnectKind::NetworkError => {
+                    mod_api::ClientDisconnectKind::NetworkError
+                }
+                horizon_client::last_server::DisconnectKind::Other => {
+                    mod_api::ClientDisconnectKind::Other
+                }
+            },
+        ))
+    }
+
     /// The title, subtitle and action bar on screen now: a title or action bar whose time has
     /// run out reads as None, and a subtitle shows only with its title. None outside a
     /// logged-in client world.
@@ -153,6 +183,13 @@ impl Game<'_> {
                 .map(|bar| mod_api::ClientBossBarEntry::new(text(&bar.name), bar.progress))
                 .collect(),
         )
+    }
+
+    /// The listed players' skins as the Tab overlay draws them ([`player_skins`]); None outside
+    /// a logged-in client world.
+    pub(super) fn native_client_player_skins(&self) -> Option<mod_api::ClientPlayerSkins> {
+        let remote = self.native_session()?;
+        Some(player_skins(&remote.listed_player_skins()))
     }
 
     /// The local player's item use (`isUsingItem`, `getUsedItemHand`, `getTicksUsingItem`,
@@ -274,6 +311,15 @@ impl Game<'_> {
             .filter(|stack| stack.count > 0 && &*stack.item != "minecraft:air")
     }
 
+    /// Checked by the local rotation setters and reads: a logged-in client world with a local
+    /// player, else `NoWorld`.
+    fn local_rotation_ready(&self) -> Result<(), mod_api::LocalRotationError> {
+        if self.native_session().is_none() || self.player.is_none() {
+            return Err(mod_api::LocalRotationError::NoWorld);
+        }
+        Ok(())
+    }
+
     /// `setYRot` / `setXRot` of the local player by a client mod: yaw as given, pitch `% 360`
     /// clamped to -90..90, the previous angles moved by as much (`Entity.turn`). Sends nothing:
     /// the tick's player sync (`remote_send_state`) carries the look.
@@ -282,9 +328,7 @@ impl Game<'_> {
         yaw: f32,
         pitch: f32,
     ) -> Result<(), mod_api::LocalRotationError> {
-        if self.native_session().is_none() || self.player.is_none() {
-            return Err(mod_api::LocalRotationError::NoWorld);
-        }
+        self.local_rotation_ready()?;
         if !(yaw.is_finite() && pitch.is_finite()) {
             return Err(mod_api::LocalRotationError::NotFinite);
         }
@@ -298,6 +342,132 @@ impl Game<'_> {
             model.previous_head_pitch += turned_pitch;
             model.head_pitch = pitch;
         }
+        Ok(())
+    }
+
+    /// The local player's previous view angles (`Entity.yRotO`, `Entity.xRotO`) set directly,
+    /// without wrapping or clamping and without changing the current view.
+    pub(in crate::game) fn set_local_rotation_previous(
+        &mut self,
+        yaw: f32,
+        pitch: f32,
+    ) -> Result<(), mod_api::LocalRotationError> {
+        self.local_rotation_ready()?;
+        if !(yaw.is_finite() && pitch.is_finite()) {
+            return Err(mod_api::LocalRotationError::NotFinite);
+        }
+        self.local_player_model()?.previous_head_pitch = pitch;
+        self.rope_rot_old = (yaw, pitch);
+        Ok(())
+    }
+
+    /// The local player's body yaw as `[current, previous]`
+    /// (`LivingEntity.yBodyRot`, `yBodyRotO`). `[0.0, 0.0]` before the body model exists.
+    pub(in crate::game) fn local_body_yaw(&self) -> Option<[f32; 2]> {
+        if self.native_session().is_none() || self.player.is_none() {
+            return None;
+        }
+        Some(
+            self.player_model
+                .as_ref()
+                .map_or([0.0, 0.0], |m| [m.body_yaw, m.previous_body_yaw]),
+        )
+    }
+
+    /// Builds the local player's body model from the player's position and type when it is not
+    /// there yet, with the same initial body yaw as `tick_player_model`.
+    fn ensure_local_player_model(&mut self) -> bool {
+        // Reconfiguration removes the player before its unload hook runs: a model left over
+        // from then is not the local player's.
+        let Some(p) = self.player.as_ref() else {
+            return false;
+        };
+        if self.player_model.is_some() {
+            return true;
+        }
+        let Some(kind) = self.res.player_type().clone() else {
+            return false;
+        };
+        let mut m = horizon_client::mobs::Mob::new(0, kind, p.position, self.yaw);
+        m.body_yaw = 0.0;
+        m.previous_body_yaw = 0.0;
+        m.head_pitch = self.pitch;
+        // The view turns from its own previous pitch, not from level, on the first frame.
+        m.previous_head_pitch = self.rope_rot_old.1;
+        if let Some(mount) = self
+            .riding
+            .and_then(|id| self.mobs.iter().find(|mob| mob.id == id))
+        {
+            m.extra.mount = Some(mount.id);
+            m.extra.vehicle_body = Some((mount.id, mount.previous_body_yaw, mount.body_yaw));
+        }
+        self.player_model = Some(m);
+        true
+    }
+
+    /// The local player's body model, built when it is not there yet; `NoWorld` when it cannot be.
+    fn local_player_model(
+        &mut self,
+    ) -> Result<&mut horizon_client::mobs::Mob, mod_api::LocalRotationError> {
+        self.ensure_local_player_model();
+        self.player_model
+            .as_mut()
+            .ok_or(mod_api::LocalRotationError::NoWorld)
+    }
+
+    /// Sets the local player's head yaw (`Entity.setYHeadRot`) without wrapping or touching the
+    /// previous head yaw.
+    pub(in crate::game) fn set_local_head_yaw(
+        &mut self,
+        yaw: f32,
+    ) -> Result<(), mod_api::LocalRotationError> {
+        self.local_rotation_ready()?;
+        if !yaw.is_finite() {
+            return Err(mod_api::LocalRotationError::NotFinite);
+        }
+        self.local_player_model()?.head_yaw = yaw;
+        Ok(())
+    }
+
+    /// Sets the local player's previous-frame head yaw (`Entity.yHeadRotO`) without wrapping or
+    /// touching the current head yaw.
+    pub(in crate::game) fn set_local_head_yaw_previous(
+        &mut self,
+        yaw: f32,
+    ) -> Result<(), mod_api::LocalRotationError> {
+        self.local_rotation_ready()?;
+        if !yaw.is_finite() {
+            return Err(mod_api::LocalRotationError::NotFinite);
+        }
+        self.local_player_model()?.previous_head_yaw = yaw;
+        Ok(())
+    }
+
+    /// Sets the local player's body yaw (`LivingEntity.setYBodyRot`) without wrapping or
+    /// touching the previous body yaw.
+    pub(in crate::game) fn set_local_body_yaw(
+        &mut self,
+        yaw: f32,
+    ) -> Result<(), mod_api::LocalRotationError> {
+        self.local_rotation_ready()?;
+        if !yaw.is_finite() {
+            return Err(mod_api::LocalRotationError::NotFinite);
+        }
+        self.local_player_model()?.body_yaw = yaw;
+        Ok(())
+    }
+
+    /// Sets the local player's previous-frame body yaw (`LivingEntity.yBodyRotO`) without
+    /// wrapping or touching the current body yaw.
+    pub(in crate::game) fn set_local_body_yaw_previous(
+        &mut self,
+        yaw: f32,
+    ) -> Result<(), mod_api::LocalRotationError> {
+        self.local_rotation_ready()?;
+        if !yaw.is_finite() {
+            return Err(mod_api::LocalRotationError::NotFinite);
+        }
+        self.local_player_model()?.previous_body_yaw = yaw;
         Ok(())
     }
 
@@ -326,6 +496,35 @@ impl Game<'_> {
     ) -> Option<Vec<Option<horizon_client::items::ItemStack>>> {
         self.native_session()?;
         Some(self.inventory.clone())
+    }
+
+    /// The local player's synced progress on advancement `id`, from the tree and
+    /// progress the server sent this client, as the advancements screen reads
+    /// them. None outside a logged-in client world and for an id the client
+    /// does not hold. Sends nothing.
+    pub(in crate::game) fn local_advancement_progress(
+        &self,
+        id: &mod_api::Identifier,
+    ) -> Option<mod_api::AdvancementProgress> {
+        self.native_session()?;
+        let tree = &self.adv.tree;
+        let advancement = tree.get(&id.to_string())?;
+        // A held child whose parent chain does not reach a root is not part of
+        // the tree the screen shows: treat it as unknown. Bounded so a cycle
+        // cannot loop forever.
+        let mut current = advancement;
+        for _ in 0..=tree.list.len() {
+            match current.parent.as_deref() {
+                None => {
+                    return Some(super::advancements::progress_snapshot(
+                        advancement,
+                        &self.adv.progress,
+                    ));
+                }
+                Some(parent) => current = tree.get(parent)?,
+            }
+        }
+        None
     }
 
     /// Two of the local player's 36 main inventory slots swapped, hotbar first
@@ -539,25 +738,8 @@ impl Game<'_> {
         if !yaw.is_finite() || self.native_local_status(player).is_none() {
             return Ok(false);
         }
-        let Some(p) = self.player.as_ref() else {
+        if !self.ensure_local_player_model() {
             return Ok(false);
-        };
-        if self.player_model.is_none() {
-            let Some(kind) = self.res.player_type().clone() else {
-                return Ok(false);
-            };
-            let mut m = horizon_client::mobs::Mob::new(0, kind, p.position, self.yaw);
-            m.body_yaw = 0.0;
-            m.previous_body_yaw = 0.0;
-            m.head_pitch = self.pitch;
-            if let Some(mount) = self
-                .riding
-                .and_then(|id| self.mobs.iter().find(|mob| mob.id == id))
-            {
-                m.extra.mount = Some(mount.id);
-                m.extra.vehicle_body = Some((mount.id, mount.previous_body_yaw, mount.body_yaw));
-            }
-            self.player_model = Some(m);
         }
         if let Some(m) = self.player_model.as_mut() {
             m.body_yaw = yaw;
@@ -725,6 +907,18 @@ fn waypoints(waypoints: &horizon_client::locator_bar::ClientWaypoints) -> mod_ap
         })
         .collect();
     mod_api::ClientWaypoints::new(entries)
+}
+
+/// `Remote::listed_player_skins` as `ClientPlayerSkin`s, so the read cannot drift from what the
+/// tab list draws.
+fn player_skins(skins: &[(u128, String, bool, bool)]) -> mod_api::ClientPlayerSkins {
+    let entries = skins
+        .iter()
+        .map(|(uuid, skin, slim, show_hat)| {
+            mod_api::ClientPlayerSkin::new(*uuid, skin.clone(), *slim, *show_hat)
+        })
+        .collect();
+    mod_api::ClientPlayerSkins::new(entries)
 }
 
 #[cfg(test)]
@@ -1131,13 +1325,20 @@ pub(super) mod tests {
                 }
             }
             assert!(
-                game.client_session().client_fishing_hook().unwrap().open_water,
+                game.client_session()
+                    .client_fishing_hook()
+                    .unwrap()
+                    .open_water,
                 "open water under the bobber reads open during the lure wait"
             );
             // One solid block in the area encloses it.
             game.world.set(4, 6, 6, stone).unwrap();
             assert!(
-                !game.client_session().client_fishing_hook().unwrap().open_water,
+                !game
+                    .client_session()
+                    .client_fishing_hook()
+                    .unwrap()
+                    .open_water,
                 "enclosed water reads not open"
             );
 
@@ -1157,6 +1358,29 @@ pub(super) mod tests {
             let hook = game.client_session().client_fishing_hook().unwrap();
             assert_eq!(hook.position, mod_api::Vec3::new(4.0, 5.0, 6.0));
         });
+    }
+
+    /// The listed players' skins as `client_player_skins` reads them: the resolved path, the
+    /// slim flag, and hat visibility, joined on UUID.
+    #[test]
+    fn the_player_skins_read_as_the_tab_list_draws_them() {
+        let skins = player_skins(&[
+            (1, "skins/abc123".to_owned(), true, false),
+            (2, "entity/player/wide/steve".to_owned(), false, true),
+            (3, "entity/player/slim/alex".to_owned(), true, false),
+        ]);
+        assert_eq!(skins.entries.len(), 3, "every listed player's skin");
+        assert_eq!(skins.entries[0].uuid, 1);
+        assert_eq!(skins.entries[0].skin, "skins/abc123");
+        assert!(skins.entries[0].slim, "a downloaded slim skin stays slim");
+        assert!(!skins.entries[0].show_hat, "a hidden hat stays hidden");
+        assert_eq!(skins.entries[1].uuid, 2);
+        assert_eq!(skins.entries[1].skin, "entity/player/wide/steve");
+        assert!(!skins.entries[1].slim, "a wide default is not slim");
+        assert!(skins.entries[1].show_hat, "a shown hat stays shown");
+        assert_eq!(skins.entries[2].uuid, 3);
+        assert!(skins.entries[2].slim, "a slim default is slim");
+        assert!(!skins.entries[2].show_hat, "a default can hide its hat");
     }
 
     /// A lectern read follows the block entity this client tracks.
@@ -1452,20 +1676,8 @@ pub(super) mod tests {
         with_client_game(|game| {
             let _server = logged_client(game);
             // No container open: remote_menu() is (0, "inventory").
-            let armor = ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: "minecraft:diamond_chestplate".into(),
-                count: 1,
-                damage: 0,
-                extra: None,
-            };
-            let hotbar0 = ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: "minecraft:iron_chestplate".into(),
-                count: 1,
-                damage: 0,
-                extra: None,
-            };
+            let armor = ItemStack::new("minecraft:diamond_chestplate", 1);
+            let hotbar0 = ItemStack::new("minecraft:iron_chestplate", 1);
             game.armor[1] = Some(armor.clone());
             game.inventory[0] = Some(hotbar0.clone());
             game.screen = Screen::Inventory;
@@ -1500,13 +1712,7 @@ pub(super) mod tests {
         use horizon_client::items::ItemStack;
         with_client_game(|game| {
             let _server = logged_client(game);
-            let stack = ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: "minecraft:diamond_chestplate".into(),
-                count: 1,
-                damage: 0,
-                extra: None,
-            };
+            let stack = ItemStack::new("minecraft:diamond_chestplate", 1);
             game.armor[1] = Some(stack.clone());
             game.screen = Screen::Creative;
             game.station = None;
@@ -1531,13 +1737,7 @@ pub(super) mod tests {
         use horizon_client::items::ItemStack;
         with_client_game(|game| {
             let _server = logged_client(game);
-            let stack = ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: "minecraft:diamond_chestplate".into(),
-                count: 1,
-                damage: 0,
-                extra: None,
-            };
+            let stack = ItemStack::new("minecraft:diamond_chestplate", 1);
             game.armor[1] = Some(stack.clone());
             if let Some(r) = game.remote.as_mut() {
                 r.menu.set(Some((1, "minecraft:chest".to_owned())));
@@ -1738,6 +1938,99 @@ pub(super) mod tests {
         });
     }
 
+    /// `set_local_rotation_previous`, `local_body_yaw` and the local head/body yaw setters: each
+    /// writes its own field without disturbing the others, and needs a logged-in client world
+    /// with a local player.
+    #[ignore = "daily"]
+    #[test]
+    fn local_head_body_yaw_and_previous_rotation_setters() {
+        use mod_api::LocalRotationError;
+        with_client_game(|game| {
+            assert_eq!(game.local_body_yaw(), None, "no client world");
+            assert_eq!(
+                game.set_local_body_yaw(10.0),
+                Err(LocalRotationError::NoWorld)
+            );
+            assert_eq!(
+                game.set_local_rotation_previous(10.0, 5.0),
+                Err(LocalRotationError::NoWorld)
+            );
+            let _server = logged_client(game);
+            assert_eq!(game.local_body_yaw(), None, "no local player");
+            game.player = Some(
+                horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    horizon_core::geometry::Vec3::ZERO,
+                )
+                .unwrap(),
+            );
+            game.yaw = 15.0;
+            game.pitch = -30.0;
+            game.rope_rot_old = (1.0, 2.0);
+            assert_eq!(game.local_body_yaw(), Some([0.0, 0.0]));
+
+            // Each yaw setter may be the one that builds the model: the pitch the view turns
+            // from is kept.
+            for set in [
+                super::Game::set_local_head_yaw,
+                super::Game::set_local_head_yaw_previous,
+                super::Game::set_local_body_yaw,
+                super::Game::set_local_body_yaw_previous,
+            ] {
+                game.player_model = None;
+                assert_eq!(set(game, 5.0), Ok(()));
+                let model = game.player_model.as_ref().unwrap();
+                assert_eq!((model.previous_head_pitch, model.head_pitch), (2.0, -30.0));
+            }
+            game.player_model = None;
+
+            assert_eq!(game.set_local_rotation_previous(100.0, -12.0), Ok(()));
+            assert_eq!(game.rope_rot_old, (100.0, -12.0));
+            assert_eq!(game.local_rotation(), Some([15.0, -30.0]));
+            assert_eq!(
+                game.set_local_rotation_previous(f32::NAN, 0.0),
+                Err(LocalRotationError::NotFinite)
+            );
+            assert_eq!(game.rope_rot_old, (100.0, -12.0));
+
+            assert_eq!(game.set_local_body_yaw(395.5), Ok(()));
+            assert_eq!(game.local_body_yaw(), Some([395.5, 0.0]));
+            assert_eq!(game.set_local_body_yaw_previous(12.5), Ok(()));
+            assert_eq!(game.local_body_yaw(), Some([395.5, 12.5]));
+            assert_eq!(
+                game.set_local_body_yaw(f32::INFINITY),
+                Err(LocalRotationError::NotFinite)
+            );
+            assert_eq!(game.local_body_yaw(), Some([395.5, 12.5]));
+
+            assert_eq!(game.set_local_head_yaw(77.0), Ok(()));
+            assert_eq!(game.set_local_head_yaw_previous(66.0), Ok(()));
+            let model = game.player_model.as_ref().unwrap();
+            assert_eq!((model.head_yaw, model.previous_head_yaw), (77.0, 66.0));
+            assert_eq!(model.previous_head_pitch, -12.0);
+            assert_eq!(
+                game.set_local_head_yaw(f32::NAN),
+                Err(LocalRotationError::NotFinite)
+            );
+            assert_eq!(
+                game.set_local_head_yaw_previous(f32::NAN),
+                Err(LocalRotationError::NotFinite)
+            );
+            let model = game.player_model.as_ref().unwrap();
+            assert_eq!((model.head_yaw, model.previous_head_yaw), (77.0, 66.0));
+            assert_eq!(game.yaw, 15.0, "the view yaw is untouched");
+            assert_eq!(game.pitch, -30.0, "the view pitch is untouched");
+
+            let player = game.local_player().unwrap();
+            game.player = None;
+            assert!(
+                matches!(game.player_set_body_yaw(player, 1.0), Ok(false)),
+                "a model left without its player is not written"
+            );
+            assert_eq!(game.player_model.as_ref().unwrap().body_yaw, 395.5);
+        });
+    }
+
     /// `local_chest_armor` returns `None` when the chest armor slot is empty and `Some`
     /// when occupied; `local_selected_slot`, `local_rotation` and the `local_is_*` reads
     /// work on a logged-in client.
@@ -1749,13 +2042,7 @@ pub(super) mod tests {
         with_client_game(|game| {
             let _server = logged_client(game);
             assert_eq!(game.local_chest_armor(), None, "empty chest armor slot");
-            let chest = ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: "minecraft:iron_chestplate".into(),
-                count: 1,
-                damage: 0,
-                extra: None,
-            };
+            let chest = ItemStack::new("minecraft:iron_chestplate", 1);
             game.armor[1] = Some(chest.clone());
             assert_eq!(
                 game.local_chest_armor().as_ref().map(|s| s.item.as_ref()),
@@ -1783,6 +2070,163 @@ pub(super) mod tests {
             let _swimming = game.local_is_swimming();
             let _fall_flying = game.local_is_fall_flying();
             game.screen = Screen::Inventory;
+        });
+    }
+
+    /// `local_advancement_progress` reads the synced local tree: untouched,
+    /// partial with the packet's real obtained date, and complete; unknown,
+    /// orphan, removed, and reset-away ids read `None`, as does a read with
+    /// no logged-in client world. A snapshot already read does not change
+    /// when later progress arrives.
+    #[test]
+    #[ignore = "daily"]
+    fn local_advancement_progress_reads_the_synced_tree() {
+        use horizon_protocol::packets::play::{
+            Advancement as WireAdvancement, Clientbound, UpdateAdvancements,
+        };
+        fn wire(id: &str, parent: Option<&str>, requirements: Vec<Vec<&str>>) -> WireAdvancement {
+            WireAdvancement {
+                id: id.to_owned(),
+                parent: parent.map(str::to_owned),
+                display: None,
+                requirements: requirements
+                    .into_iter()
+                    .map(|group| group.into_iter().map(str::to_owned).collect())
+                    .collect(),
+                telemetry: false,
+                x: 0.0,
+                y: 0.0,
+            }
+        }
+        let two_step = mod_api::Identifier::parse("testmod:two_step").unwrap();
+        let untouched = mod_api::Identifier::parse("testmod:untouched").unwrap();
+        let orphan = mod_api::Identifier::parse("testmod:orphan").unwrap();
+        let missing = mod_api::Identifier::parse("testmod:missing").unwrap();
+        with_client_game(|game| {
+            // No logged-in client world yet.
+            assert_eq!(game.local_advancement_progress(&two_step), None);
+            let _server = logged_client(game);
+            // Logged in, but no tree sent yet: unknown, not not-started.
+            assert_eq!(game.local_advancement_progress(&two_step), None);
+            game.apply_packet(Clientbound::UpdateAdvancements(UpdateAdvancements {
+                reset: true,
+                added: vec![
+                    wire(
+                        "testmod:two_step",
+                        None,
+                        vec![vec!["alpha", "beta"], vec!["gamma"]],
+                    ),
+                    wire("testmod:untouched", None, vec![vec!["done"]]),
+                    wire("testmod:orphan", Some("testmod:absent"), vec![vec!["done"]]),
+                ],
+                removed: Vec::new(),
+                progress: vec![(
+                    "testmod:two_step".to_owned(),
+                    vec![
+                        // 2026-11-11 10:00:00 UTC in epoch milliseconds.
+                        ("alpha".to_owned(), Some(1_794_391_200_000)),
+                        ("beta".to_owned(), None),
+                        ("gamma".to_owned(), None),
+                    ],
+                )],
+                show: false,
+            }))
+            .unwrap();
+            let partial = game.local_advancement_progress(&two_step).unwrap();
+            assert_eq!(
+                partial.criteria,
+                vec![
+                    mod_api::CriterionProgress::new(
+                        "alpha".into(),
+                        Some("2026-11-11 10:00:00 +0000".into()),
+                    ),
+                    mod_api::CriterionProgress::new("beta".into(), None),
+                    mod_api::CriterionProgress::new("gamma".into(), None),
+                ],
+                "the packet's obtained time reads back as a real date, never empty"
+            );
+            assert_eq!(partial.completed_requirements, 1);
+            assert!(!partial.done);
+            let fresh = game.local_advancement_progress(&untouched).unwrap();
+            assert_eq!(
+                fresh.criteria,
+                vec![mod_api::CriterionProgress::new("done".into(), None)]
+            );
+            assert_eq!(fresh.completed_requirements, 0);
+            assert!(!fresh.done);
+            assert_eq!(game.local_advancement_progress(&orphan), None);
+            assert_eq!(game.local_advancement_progress(&missing), None);
+            // Completing the last group flips done; the earlier snapshot stays.
+            game.apply_packet(Clientbound::UpdateAdvancements(UpdateAdvancements {
+                reset: false,
+                added: Vec::new(),
+                removed: Vec::new(),
+                progress: vec![(
+                    "testmod:two_step".to_owned(),
+                    vec![
+                        ("alpha".to_owned(), Some(1_794_391_200_000)),
+                        ("gamma".to_owned(), Some(1_794_391_500_000)),
+                    ],
+                )],
+                show: false,
+            }))
+            .unwrap();
+            let complete = game.local_advancement_progress(&two_step).unwrap();
+            assert_eq!(complete.completed_requirements, 2);
+            assert!(complete.done);
+            assert_eq!(
+                complete.criteria[2].obtained_at.as_deref(),
+                Some("2026-11-11 10:05:00 +0000")
+            );
+            assert!(!partial.done, "a held snapshot does not change");
+            // A removal drops the id back to unknown.
+            game.remote_advancements(UpdateAdvancements {
+                reset: false,
+                added: Vec::new(),
+                removed: vec!["testmod:two_step".to_owned()],
+                progress: Vec::new(),
+                show: false,
+            });
+            assert_eq!(game.local_advancement_progress(&two_step), None);
+            // Give `untouched` obtained progress so the reset has something to clear.
+            game.apply_packet(Clientbound::UpdateAdvancements(UpdateAdvancements {
+                reset: false,
+                added: Vec::new(),
+                removed: Vec::new(),
+                progress: vec![(
+                    "testmod:untouched".to_owned(),
+                    vec![("done".to_owned(), Some(1_794_391_200_000))],
+                )],
+                show: false,
+            }))
+            .unwrap();
+            let seeded = game.local_advancement_progress(&untouched).unwrap();
+            assert_eq!(
+                seeded.criteria,
+                vec![mod_api::CriterionProgress::new(
+                    "done".into(),
+                    Some("2026-11-11 10:00:00 +0000".into()),
+                )],
+                "seeded progress reads back before the reset"
+            );
+            assert!(seeded.done);
+            // A reset replaces the tree wholesale; nothing leaks across.
+            game.remote_advancements(UpdateAdvancements {
+                reset: true,
+                added: vec![wire("testmod:untouched", None, vec![vec!["done"]])],
+                removed: Vec::new(),
+                progress: Vec::new(),
+                show: false,
+            });
+            assert_eq!(game.local_advancement_progress(&two_step), None);
+            let after_reset = game.local_advancement_progress(&untouched).unwrap();
+            assert_eq!(
+                after_reset.criteria,
+                vec![mod_api::CriterionProgress::new("done".into(), None)],
+                "the reset cleared the seeded progress"
+            );
+            assert_eq!(after_reset.completed_requirements, 0);
+            assert!(!after_reset.done);
         });
     }
 

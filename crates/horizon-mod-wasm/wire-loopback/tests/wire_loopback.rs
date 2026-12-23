@@ -12,6 +12,27 @@ include!(concat!(env!("OUT_DIR"), "/wire_loopback_hooks.rs"));
 mod boundary {
     include!(concat!(env!("OUT_DIR"), "/wire_host_generated.rs"));
 }
+// `boundary::serve` grows a frame with every hook, and debug builds overflow libtest's default 2 MiB thread stack.
+// Raise it before main, while the process is still single-threaded, so every test thread reads it (the same
+// constructor pattern as horizon-threads' test_game_dir).
+extern "C" fn raise_test_thread_stack() {
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        // SAFETY: runs before main, so no other thread reads the environment.
+        unsafe { std::env::set_var("RUST_MIN_STACK", (16usize << 20).to_string()) };
+    }
+}
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static RAISE_TEST_THREAD_STACK: extern "C" fn() = raise_test_thread_stack;
+#[cfg(target_vendor = "apple")]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static RAISE_TEST_THREAD_STACK: extern "C" fn() = raise_test_thread_stack;
+#[cfg(target_os = "windows")]
+#[used]
+#[unsafe(link_section = ".CRT$XCU")]
+static RAISE_TEST_THREAD_STACK: extern "C" fn() = raise_test_thread_stack;
 /// The generated proxies' refusal reason; the loopback refuses only on its own encode errors.
 fn wasm_call_refusal() -> String {
     "loopback refused".into()
@@ -19,7 +40,7 @@ fn wasm_call_refusal() -> String {
 thread_local! {
     static EXPECTED_LOOT_HAND: std::cell::RefCell<Option<mod_api::ItemStack>> = const { std::cell::RefCell::new(None) };
 }
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct WasmMod {
     group: u8,
     subscribed: &'static [Option<mod_api::HookId>],
@@ -135,13 +156,18 @@ impl WasmMod {
             LOOPBACK_TRANSPORT.with(|active| active.borrow_mut().replace(transport.clone()));
         let _transport = TransportScope(previous);
         guest::set_transport(Some(transport));
-        let mut input = Writer::new();
+        let older = OLDER_GUEST.get();
+        let mut input =
+            older.map_or_else(Writer::new, |(revision, _)| Writer::for_revision(revision));
         if let Some(handler) = handler {
             input.put(&handler);
         }
         encode(&mut input);
         if input.error().is_some() {
             return None;
+        }
+        if let Some((revision, guest)) = older {
+            return decode(&mut Reader::for_revision(&guest(input.bytes()), revision)).ok();
         }
         prepared_equip::record(id, input.bytes());
         let at = guest::input(input.bytes().len());
@@ -274,12 +300,7 @@ fn wire_loopback_machine_tick_uses_checked_snapshot_writeback() {
     let born = entity.revision().identity();
     let proxy = WasmHandler {
         index: id,
-        module: WasmMod {
-            subscribed: &[],
-            listeners: &[],
-            group: 0,
-            corrupt: false,
-        },
+        module: WasmMod::default(),
     };
     proxy.block_entity_tick(
         &mut guest::Guest,
@@ -296,10 +317,8 @@ fn wire_loopback_machine_tick_uses_checked_snapshot_writeback() {
     let bad = WasmHandler {
         index: id,
         module: WasmMod {
-            subscribed: &[],
-            listeners: &[],
-            group: 0,
             corrupt: true,
+            ..Default::default()
         },
     };
     bad.block_entity_tick(
@@ -583,12 +602,7 @@ fn wire_loopback_readonly_private_projection() {
     impl mod_api::ClientHost for Client {}
     mod_api::impl_client_host_areas!(Client);
     install_counter();
-    let module = WasmMod {
-        group: 0,
-        subscribed: &[],
-        listeners: &[],
-        corrupt: false,
-    };
+    let module = WasmMod::default();
     let stack = mod_api::ItemStack::new(REGISTERED_ITEM.get().unwrap(), 1).unwrap();
     let hidden = Tag::compound([(
         "hidden_components",
@@ -648,10 +662,8 @@ fn wire_loopback_answered_collect_names_the_guest_mod() {
         mod_api::ModEntry::new(
             "wire_test",
             Box::new(WasmMod {
-                group: 0,
                 subscribed: &[Some(mod_api::HookId::RegisterJsonAnimationTypes)],
-                listeners: &[],
-                corrupt: false,
+                ..Default::default()
             }),
         ),
     ];
@@ -689,12 +701,7 @@ fn wire_loopback_answered_collect_names_the_guest_mod() {
 fn wire_loopback_biome_region_declaration_reaches_the_host_bit_exact() {
     let mods = [mod_api::ModEntry::new(
         "wire_test",
-        Box::new(WasmMod {
-            group: 0,
-            subscribed: &[],
-            listeners: &[],
-            corrupt: false,
-        }),
+        Box::<WasmMod>::default(),
     )];
     mod_api::__private::install_parts(
         &mods,
@@ -708,6 +715,94 @@ fn wire_loopback_biome_region_declaration_reaches_the_host_bit_exact() {
     assert_eq!(declared[0].id, "wire_test:ember_marsh");
     assert_eq!(declared[0].region, biome_region_registration::region());
 }
+/// The SDK of 7ec3f5b (revision 2) knew an effect tick's first four changes. Its mods' own changes
+/// and `keep` arrive, whatever the list held before them, and what they never saw stays.
+#[test]
+fn wire_loopback_an_older_mod_adds_its_effect_tick_changes() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    use mod_api::EffectTickChange::{Heal, StopNavigation};
+    struct World;
+    impl mod_api::Host for World {}
+    mod_api::impl_host_areas!(World);
+    let mods = [mod_api::ModEntry::new(
+        "wire_test",
+        Box::new(WasmMod {
+            subscribed: &[Some(mod_api::HookId::ApplyEffectTick)],
+            ..Default::default()
+        }),
+    )];
+    mod_api::__private::install_parts(
+        &mods,
+        &mod_api::__private::part_tests::rule_schema(),
+        |_| false,
+    )
+    .unwrap();
+    // The changes as that SDK wrote them: a count, then each change's number and amount.
+    fn list(amounts: &[f32]) -> Vec<u8> {
+        let mut bytes = (amounts.len() as u32).to_le_bytes().to_vec();
+        for amount in amounts {
+            bytes.extend(0u32.to_le_bytes());
+            bytes.extend(amount.to_le_bytes());
+        }
+        bytes
+    }
+    fn holder() -> mod_api::LivingRef {
+        mod_api::LivingRef::new(mod_api::EntityRef::new(mod_api::WorldEpoch::new(1), 7))
+    }
+    // Its whole answer: the event's own values as they were, `keep` cleared, then its list.
+    fn answer(amounts: &[f32]) -> Vec<u8> {
+        let mut out = Writer::for_revision(2);
+        out.put(&REGISTERED_EFFECT.get().unwrap());
+        out.put(&Some(7i32));
+        out.put(&0i32);
+        out.put(&holder());
+        out.put(&10f32);
+        out.put(&20f32);
+        out.put(&None::<mod_api::PlayerFood>);
+        out.put(&false);
+        [out.into_bytes(), list(amounts)].concat()
+    }
+    let holder = holder();
+    let tick = |mut changes: Vec<mod_api::EffectTickChange>, guest: fn(&[u8]) -> Vec<u8>| {
+        OLDER_GUEST.set(Some((2, guest)));
+        let mut keep = true;
+        mod_api::dispatch_apply_effect_tick(
+            &World,
+            mod_api::__private::ApplyEffectTickCall {
+                effect: REGISTERED_EFFECT.get().unwrap(),
+                dimension: "test:world",
+                entity: Some(7),
+                amplifier: 0,
+                holder,
+                health: 10.,
+                max_health: 20.,
+                food: None,
+                changes: &mut changes,
+                keep: &mut keep,
+            },
+        );
+        OLDER_GUEST.set(None);
+        (changes, keep)
+    };
+    mod_api::testing::with_mods(Arc::from(mods), || {
+        assert_eq!(tick(vec![], |_| answer(&[2.5])), (vec![Heal(2.5)], false));
+        // `StopNavigation` is newer than the mod: it is sent, and hands back, the `Heal` alone.
+        assert_eq!(
+            tick(vec![StopNavigation, Heal(1.0)], |sent| {
+                let known = list(&[1.0]);
+                assert!(sent.windows(known.len()).any(|bytes| bytes == known));
+                answer(&[1.0, 2.5])
+            }),
+            (vec![StopNavigation, Heal(1.0), Heal(2.5)], false)
+        );
+        // A change it was sent and did not hand back as it was refuses its answer.
+        assert_eq!(
+            tick(vec![StopNavigation, Heal(1.0)], |_| { answer(&[4.0, 2.5]) }),
+            (vec![StopNavigation, Heal(1.0)], true)
+        );
+    });
+}
 #[test]
 fn wire_loopback_checked_append_is_atomic_and_bit_exact() {
     mod_api::__private::initialize().unwrap();
@@ -719,10 +814,8 @@ fn wire_loopback_checked_append_is_atomic_and_bit_exact() {
     let mods = [mod_api::ModEntry::new(
         "wire_test",
         Box::new(WasmMod {
-            group: 0,
             subscribed: &[Some(mod_api::HookId::ApplyEffectTick)],
-            listeners: &[],
-            corrupt: false,
+            ..Default::default()
         }),
     )];
     mod_api::__private::install_parts(
@@ -735,7 +828,13 @@ fn wire_loopback_checked_append_is_atomic_and_bit_exact() {
     mod_api::testing::with_mods(Arc::from(mods), || {
         for attack in [0, 1, 2, 3] {
             APPEND_ATTACK.set(attack);
-            let mut changes = vec![EffectTickChange::Heal(f32::from_bits(0x7fc01234))];
+            // The earlier changes a guest must hand back untouched, one of each shape.
+            let mut changes = vec![
+                EffectTickChange::Heal(f32::from_bits(0x7fc01234)),
+                EffectTickChange::StopNavigation,
+                EffectTickChange::SetTarget(Some(holder)),
+            ];
+            let prefix = changes[1..].to_vec();
             let mut keep = true;
             mod_api::dispatch_apply_effect_tick(
                 &World,
@@ -753,15 +852,20 @@ fn wire_loopback_checked_append_is_atomic_and_bit_exact() {
                 },
             );
             assert!(matches!(changes[0], EffectTickChange::Heal(v) if v.to_bits() == 0x7fc01234));
+            assert_eq!(changes[1..3], prefix);
             if attack == 0 {
                 assert!(!keep);
                 assert_eq!(
-                    &changes[1..],
+                    &changes[3..],
                     &[
                         EffectTickChange::Heal(2.5),
                         EffectTickChange::Hurt("minecraft:wither".into(), 3.),
                         EffectTickChange::Eat(2, 0.25),
-                        EffectTickChange::AddExhaustion(0.5)
+                        EffectTickChange::AddExhaustion(0.5),
+                        EffectTickChange::SetDeltaMovement([0.0, -0.5, 0.25]),
+                        EffectTickChange::StopNavigation,
+                        EffectTickChange::SetTarget(None),
+                        EffectTickChange::SetTarget(Some(holder)),
                     ]
                 );
             } else {
@@ -769,7 +873,7 @@ fn wire_loopback_checked_append_is_atomic_and_bit_exact() {
                     keep,
                     "refused prefix must also refuse the public keep writeback"
                 );
-                assert_eq!(changes.len(), 1);
+                assert_eq!(changes.len(), 3);
             }
         }
         APPEND_ATTACK.set(0);
@@ -791,12 +895,7 @@ fn wire_loopback_optional_borrowed_render_record() {
         }
     }
     install_counter();
-    let module = WasmMod {
-        group: 0,
-        subscribed: &[],
-        listeners: &[],
-        corrupt: false,
-    };
+    let module = WasmMod::default();
     let mob = mod_api::MobRender {
         id: 1,
         kind: "test:mob",
@@ -853,12 +952,7 @@ fn wire_loopback_optional_borrowed_record() {
     impl mod_api::ServerHost for World {}
     mod_api::impl_server_host_areas!(World);
     install_counter();
-    let module = WasmMod {
-        group: 0,
-        subscribed: &[],
-        listeners: &[],
-        corrupt: false,
-    };
+    let module = WasmMod::default();
     let actor: mod_api::GameRuleActor = mod_api::GameRuleActor {
         uuid: 123,
         entity_id: 45,
@@ -884,12 +978,7 @@ fn wire_loopback_item_picked_up_post_carries_the_original_and_writes_back_the_re
     impl mod_api::ServerHost for World {}
     mod_api::impl_server_host_areas!(World);
     install_counter();
-    let module = WasmMod {
-        group: 0,
-        subscribed: &[],
-        listeners: &[],
-        corrupt: false,
-    };
+    let module = WasmMod::default();
     let original = mod_api::ItemStack::new(REGISTERED_ITEM.get().unwrap(), 5).unwrap();
     let mut remaining = None;
     let item = mod_api::ItemEntityRef::new(mod_api::EntityRef::new(mod_api::WorldEpoch::new(1), 9));
@@ -920,12 +1009,7 @@ fn wire_loopback_item_toss_carries_the_item_entity_and_its_cancel() {
     impl mod_api::ServerHost for World {}
     mod_api::impl_server_host_areas!(World);
     install_counter();
-    let module = WasmMod {
-        group: 0,
-        subscribed: &[],
-        listeners: &[],
-        corrupt: false,
-    };
+    let module = WasmMod::default();
     let item =
         mod_api::ItemEntityRef::new(mod_api::EntityRef::new(mod_api::WorldEpoch::new(1), 11));
     let mut event = mod_api::ItemTossEvent {
@@ -950,12 +1034,7 @@ fn wire_loopback_item_picked_up_partial_carries_the_original_and_writes_back_the
     impl mod_api::ServerHost for World {}
     mod_api::impl_server_host_areas!(World);
     install_counter();
-    let module = WasmMod {
-        group: 0,
-        subscribed: &[],
-        listeners: &[],
-        corrupt: false,
-    };
+    let module = WasmMod::default();
     let original = mod_api::ItemStack::new(REGISTERED_ITEM.get().unwrap(), 8).unwrap();
     let mut remaining = Some(mod_api::ItemStack::new(REGISTERED_ITEM.get().unwrap(), 3).unwrap());
     let mut event = mod_api::ItemPickedUpPartialEvent {
@@ -1091,13 +1170,7 @@ fn wire_loopback_borrowed_tuple_inside_optional_context() {
     }
     .into();
     let mut drops = vec![mod_api::ItemStack::new(REGISTERED_ITEM.get().unwrap(), 1).unwrap()];
-    WasmMod {
-        subscribed: &[],
-        listeners: &[],
-        group: 0,
-        corrupt: false,
-    }
-    .loot_drops(
+    WasmMod::default().loot_drops(
         &mut World,
         &mut mod_api::LootDropsEvent {
             context: &context,
@@ -1130,13 +1203,7 @@ fn wire_loopback_item_fished_edits_catch() {
         rod_damage: 1,
         cancelled: false,
     };
-    let flow = WasmMod {
-        subscribed: &[],
-        listeners: &[],
-        group: 0,
-        corrupt: false,
-    }
-    .item_fished(&mut World, &mut event);
+    let flow = WasmMod::default().item_fished(&mut World, &mut event);
     assert!(matches!(flow, mod_api::Flow::Continue));
     assert_eq!(event.rod_damage, 5);
     assert!(!event.cancelled);
@@ -1146,12 +1213,7 @@ fn wire_loopback_item_fished_edits_catch() {
 fn wire_loopback_nested_tuple_reference_writes_back() {
     mod_api::__private::initialize().unwrap();
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
-    let module = WasmMod {
-        subscribed: &[],
-        listeners: &[],
-        group: 0,
-        corrupt: false,
-    };
+    let module = WasmMod::default();
     install_counter();
     let mut carried = Some(mod_api::ItemStack::new(REGISTERED_ITEM.get().unwrap(), 1).unwrap());
     let mut clicked = guest::Guest;
@@ -1180,6 +1242,9 @@ thread_local! {
     static REGISTERED_ITEM:std::cell::Cell<Option<mod_api::ItemKey>> = const {std::cell::Cell::new(None)};
     static REGISTERED_BLOCK:std::cell::Cell<Option<mod_api::BlockKey>> = const {std::cell::Cell::new(None)};
     static REGISTERED_EFFECT:std::cell::Cell<Option<mod_api::EffectKey>> = const {std::cell::Cell::new(None)};
+    /// A mod built with an earlier revision of the wire form: its answer to a call's bytes.
+    static OLDER_GUEST: std::cell::Cell<Option<(u32, fn(&[u8]) -> Vec<u8>)>> =
+        const { std::cell::Cell::new(None) };
     static APPEND_ATTACK:std::cell::Cell<u8> = const {std::cell::Cell::new(0)};
     static REGISTERED_KIND:std::cell::Cell<Option<mod_api::BlockEntityTypeKey>> = const {std::cell::Cell::new(None)};
     static PICKED_UP_POST: std::cell::Cell<Option<(u128, u32, u32, Option<u32>)>> = const { std::cell::Cell::new(None) };
@@ -1189,12 +1254,7 @@ thread_local! {
 fn install_counter() {
     let mods = [mod_api::ModEntry::new(
         "wire_test",
-        Box::new(WasmMod {
-            subscribed: &[],
-            listeners: &[],
-            group: 0,
-            corrupt: false,
-        }),
+        Box::<WasmMod>::default(),
     )];
     mod_api::__private::install_parts(
         &mods,
@@ -1228,12 +1288,7 @@ fn wire_loopback_tagged_frame_enum_preserves_side() {
     ))]);
     let proxy = WasmHandler {
         index,
-        module: WasmMod {
-            subscribed: &[],
-            listeners: &[],
-            group: 0,
-            corrupt: false,
-        },
+        module: WasmMod::default(),
     };
     let mut event = mod_api::BlockEntityEvent {
         block: "test:machine",
@@ -1267,12 +1322,7 @@ fn wire_loopback_owned_box_handlers_inside_result_and_vec() {
     }
     assert_eq!(out.error(), None);
     let mut cx = boundary::Cx::default();
-    let module = WasmMod {
-        subscribed: &[],
-        listeners: &[],
-        group: 0,
-        corrupt: false,
-    };
+    let module = WasmMod::default();
     cx.module = &module;
     {
         let _resources = unsafe { boundary::resource_scope(&mut cx, true) };
@@ -1496,6 +1546,12 @@ fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeba
         fn block_container_keeps_contents(&self, _: &str) -> bool {
             false
         }
+        fn block_container_facing(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn block_energy_facing(&self, _: &str) -> Option<String> {
+            None
+        }
         fn block_fluids(&self, _: &str) -> Option<ModFluidTanks> {
             None
         }
@@ -1519,12 +1575,7 @@ fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeba
     mod_api::impl_host_areas!(World);
     install_counter();
     let world = World;
-    let module = WasmMod {
-        group: 0,
-        subscribed: &[],
-        listeners: &[],
-        corrupt: false,
-    };
+    let module = WasmMod::default();
     let mut cx = Box::new(boundary::Cx::default());
     let mut frame = boundary::Frame::default();
     frame.set_host(&world);
@@ -1650,12 +1701,7 @@ fn wire_loopback_erased_resource_restores_identity_and_refuses_other_groups() {
         outbound.put(&original);
     }
     let mut cx = boundary::Cx::default();
-    let module = WasmMod {
-        group: 0,
-        subscribed: &[],
-        listeners: &[],
-        corrupt: false,
-    };
+    let module = WasmMod::default();
     cx.module = &module;
     let native: mod_api::OwnProvider = {
         let _scope = unsafe { boundary::resource_scope(&mut cx, true) };
@@ -1678,9 +1724,7 @@ fn wire_loopback_erased_resource_restores_identity_and_refuses_other_groups() {
     }
     let other_module = WasmMod {
         group: 1,
-        subscribed: &[],
-        listeners: &[],
-        corrupt: false,
+        ..Default::default()
     };
     cx.module = &other_module;
     for _ in 0..2 {
@@ -1757,12 +1801,7 @@ fn wire_loopback_builtin_provider_invokes_nested_box_handler() {
         out.put(&ItemProviderOf::EnergyHandler(provider));
     }
     let mut cx = boundary::Cx::default();
-    let module = WasmMod {
-        group: 0,
-        subscribed: &[],
-        listeners: &[],
-        corrupt: false,
-    };
+    let module = WasmMod::default();
     cx.module = &module;
     let decoded: ItemProviderOf = {
         let _scope = unsafe { boundary::resource_scope(&mut cx, true) };
@@ -1843,9 +1882,47 @@ fn wire_loopback_roundtrip_and_atomic_writeback() {
         group: 0,
         corrupt: false,
     };
+    struct TestLivingView;
+    impl mod_api::LivingEntityView for TestLivingView {
+        fn id(&self) -> u32 {
+            42
+        }
+        fn kind(&self) -> Option<mod_api::EntityTypeKey> {
+            None
+        }
+        fn health(&self) -> Option<f32> {
+            Some(14.5)
+        }
+        fn absorption(&self) -> Option<f32> {
+            Some(2.0)
+        }
+        fn max_health(&self) -> Option<f32> {
+            Some(20.0)
+        }
+        fn effect(&self, _: mod_api::EffectKey) -> Option<mod_api::ActiveEffect> {
+            None
+        }
+        fn effects(&self) -> Option<Vec<mod_api::ActiveEffect>> {
+            Some(Vec::new())
+        }
+        fn potion_affected(&self, _: mod_api::EffectKey) -> bool {
+            false
+        }
+        fn attribute_value(&self, id: &str) -> Option<f64> {
+            (id == "minecraft:jump_strength").then_some(0.42)
+        }
+        fn attribute_base_value(&self, id: &str) -> Option<f64> {
+            (id == "minecraft:jump_strength").then_some(0.42)
+        }
+        fn no_ai(&self) -> Option<bool> {
+            Some(false)
+        }
+    }
+    let living = TestLivingView;
     let mut event = mod_api::LivingJumpPowerEvent {
         entity: 42,
         kind: "original",
+        living: &living,
         power: 1.5,
     };
     module.living_jump_power(&Context, &mut event);
@@ -1963,17 +2040,14 @@ fn wire_loopback_resource_load_restores_module_after_cross_group_unwind() {
     let mut first = Box::new(boundary::Cx::default());
     let first_module = WasmMod {
         group: 1,
-        subscribed: &[],
-        listeners: &[],
-        corrupt: false,
+        ..Default::default()
     };
     first.module = &first_module;
     let mut second = Box::new(boundary::Cx::default());
     let second_module = WasmMod {
         group: 2,
-        subscribed: &[],
-        listeners: &[],
         corrupt: true,
+        ..Default::default()
     };
     second.module = &second_module;
     let _outer = unsafe { boundary::resource_scope(&mut *first, true) };
@@ -1994,12 +2068,7 @@ fn wire_loopback_resource_load_restores_module_after_cross_group_unwind() {
 fn listener_metadata_and_cancellation_cross_the_real_guest() {
     mod_api::__private::initialize().unwrap();
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
-    let module = WasmMod {
-        group: 0,
-        subscribed: &[],
-        listeners: &[],
-        corrupt: false,
-    };
+    let module = WasmMod::default();
     let metadata: Vec<(String, i32, bool)> = module
         .call(
             CallClass::Load,
@@ -2048,12 +2117,7 @@ fn wire_loopback_render_living_pre_hidden_parts_write_back() {
         }
     }
     install_counter();
-    let module = WasmMod {
-        group: 0,
-        subscribed: &[],
-        listeners: &[],
-        corrupt: false,
-    };
+    let module = WasmMod::default();
     let mob = mod_api::MobRender {
         id: 1,
         kind: "test:mob",
@@ -2327,12 +2391,7 @@ fn wire_loopback_block_entity_data_received_preserves_tag_and_handle() {
     let index = guest::add_handler(vec![guest::view::<dyn BlockEntityPart>(Arc::new(Notice))]);
     let proxy = WasmHandler {
         index,
-        module: WasmMod {
-            group: 0,
-            subscribed: &[],
-            listeners: &[],
-            corrupt: false,
-        },
+        module: WasmMod::default(),
     };
     let tag = [("count".into(), Tag::Int(3))].into();
     proxy.block_entity_data_received(
@@ -2356,12 +2415,7 @@ fn datapack_sync_recipient_and_answer_cross_the_wire() {
     impl mod_api::ServerHost for World {}
     mod_api::impl_server_host_areas!(World);
     install_counter();
-    let module = WasmMod {
-        group: 0,
-        subscribed: &[],
-        listeners: &[],
-        corrupt: false,
-    };
+    let module = WasmMod::default();
     for uuid in [12, 13] {
         let player = mod_api::__private::game::player_ref(
             mod_api::EntityRef::new(mod_api::WorldEpoch::new(7), uuid as u32),

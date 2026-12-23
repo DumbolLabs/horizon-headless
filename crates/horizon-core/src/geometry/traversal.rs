@@ -40,33 +40,36 @@ impl Dda {
         if !origin.is_finite() || !finish.is_finite() || delta.iter().any(|v| !v.is_finite()) {
             return Err(TraversalError::NonFinite);
         }
-        let position = origin.components().map(floor_i32);
-        let sign = delta.map(|v| {
-            if v == 0.0 {
+        // One axis at a time, inlined: every blast ray builds one of these.
+        #[inline(always)]
+        fn axis(origin: f64, delta: f64) -> (i32, f64, f64) {
+            let sign = if delta == 0.0 {
                 0i32
-            } else if v > 0.0 {
+            } else if delta > 0.0 {
                 1
             } else {
                 -1
-            }
-        });
-        let step = std::array::from_fn::<_, 3, _>(|i| {
-            if sign[i] == 0 {
+            };
+            let step = if sign == 0 {
                 f64::MAX
             } else {
-                sign[i] as f64 / delta[i]
-            }
-        });
-        let boundary = std::array::from_fn::<_, 3, _>(|i| {
-            let value = origin.components()[i];
-            let fraction = value - crate::jmath::floor_i64(value) as f64;
-            step[i]
-                * if sign[i] > 0 {
-                    1.0 - fraction
-                } else {
-                    fraction
-                }
-        });
+                sign as f64 / delta
+            };
+            let fraction = origin - crate::jmath::floor_i64(origin) as f64;
+            let boundary = step * if sign > 0 { 1.0 - fraction } else { fraction };
+            (sign, step, boundary)
+        }
+        let x = axis(origin.x, delta[0]);
+        let y = axis(origin.y, delta[1]);
+        let z = axis(origin.z, delta[2]);
+        let position = [
+            floor_i32(origin.x),
+            floor_i32(origin.y),
+            floor_i32(origin.z),
+        ];
+        let sign = [x.0, y.0, z.0];
+        let step = [x.1, y.1, z.1];
+        let boundary = [x.2, y.2, z.2];
         Ok(Self {
             position,
             boundary,
@@ -117,6 +120,7 @@ pub fn traverse_blocks<T>(
 /// As [`traverse_blocks`], but outside `height` visit only the first cell of
 /// each horizontal column. This keeps unloaded-column checks in traversal
 /// order without stepping through arbitrarily long vertical spans of air.
+#[inline]
 pub fn traverse_blocks_in_height<T>(
     start: Vec3,
     end: Vec3,
@@ -265,10 +269,10 @@ pub fn traverse_blocks_skipping<T>(
 mod tests {
     use super::*;
 
-    /// A ray visits no cell outside the floors of its two ends grown by one (what a blast's ray shortcut reads
+    /// A ray visits no cell outside the floors of its two ends moved out by 1e-3 (what a blast's ray shortcut reads
     /// instead of casting): random segments, short and long, axis-aligned and diagonal, ends on cell borders.
     #[test]
-    fn a_ray_stays_within_the_floors_of_its_ends_and_one_more() {
+    fn a_ray_stays_within_the_floors_of_its_ends() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = || {
             seed ^= seed << 13;
@@ -292,8 +296,8 @@ mod tests {
                     b[i] = b[i].floor() + 0.5;
                 }
             }
-            let lo: [i32; 3] = std::array::from_fn(|i| a[i].min(b[i]).floor() as i32 - 1);
-            let hi: [i32; 3] = std::array::from_fn(|i| a[i].max(b[i]).floor() as i32 + 1);
+            let lo: [i32; 3] = std::array::from_fn(|i| (a[i].min(b[i]) - 1e-3).floor() as i32);
+            let hi: [i32; 3] = std::array::from_fn(|i| (a[i].max(b[i]) + 1e-3).floor() as i32);
             let start = Vec3::new(a[0], a[1], a[2]);
             let end = Vec3::new(b[0], b[1], b[2]);
             let outside = traverse_blocks(start, end, 4096, |p| {

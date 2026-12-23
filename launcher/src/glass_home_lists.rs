@@ -4,6 +4,7 @@
 //! besides (back up, copy, data packs, folder, delete). A server's row has Join, and Remove
 //! (clicked twice) under the pointer. Dark appearance only.
 use super::*;
+use crate::a11y::A11yName;
 use crate::glass_ui::{self as ui, white};
 use gpui::{deferred, ExternalPaths};
 use horizon_launcher::worlds::World;
@@ -118,7 +119,12 @@ impl Launcher {
         facts.extend(w.version.clone());
         facts.push(glass_home::last_played(w.last_played));
         let hover = self.list_hover_listener(key.clone(), cx);
-        let mut row = ui::list_row(key.clone(), hovered || menu_open, hover, &t);
+        let row = if can_play {
+            ui::list_row(key.clone(), hovered || menu_open, hover, &t)
+        } else {
+            ui::list_row_static(key.clone(), hovered || menu_open, hover, &t)
+        };
+        let mut row = row.a11y_name(w.name.clone());
         if can_play {
             let folder = w.folder.clone();
             row = row
@@ -162,6 +168,7 @@ impl Launcher {
         };
         let more = ui::icon_button(
             SharedString::from(format!("{key}-more")),
+            tr("More for this world"),
             "more-horizontal",
             36.,
             17.,
@@ -183,7 +190,8 @@ impl Launcher {
                 cx.notify();
             }
         }));
-        // Under the pointer only, as the mockup's row actions: the size keeps the row's end.
+        // Always rendered, like the other list rows' menus: keyboard and controller users cannot
+        // hover to reveal it, and the row must not drop its focused menu button mid-operation.
         let mut more = div().relative().child(more);
         if menu_open {
             more = more.child(world_menu_overlay(self.world_menu(w, cx)));
@@ -191,7 +199,7 @@ impl Launcher {
         div().child(
             row.child(ui::list_text(w.name.clone(), facts.join(" · ")))
                 .child(size.relative())
-                .when(hovered || menu_open, |r| r.child(more)),
+                .child(more),
         )
     }
 
@@ -428,6 +436,7 @@ impl Launcher {
                 danger_button(
                     SharedString::from(format!("{key}-remove")),
                     tr("Click again to remove").into(),
+                    &t,
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.remove_server(i, &gone);
@@ -439,6 +448,7 @@ impl Launcher {
                     .child(
                         ui::icon_button(
                             SharedString::from(format!("{key}-delete")),
+                            tr("Remove this server"),
                             "delete-02",
                             36.,
                             17.,
@@ -457,7 +467,8 @@ impl Launcher {
                     .into_any_element()
             }
         });
-        ui::list_row(key, hovered || confirming, hover, &t)
+        ui::list_row_static(key, hovered || confirming, hover, &t)
+            .a11y_name(server.name.clone())
             .child(div().relative().flex_none().child(ui::dot(tone)))
             .when(pictures, |r| {
                 r.child(picture(icon.map(gpui::ImageSource::from), "globe-02"))
@@ -527,27 +538,22 @@ pub(super) fn danger_line(message: String) -> Div {
 
 /// A destructive button's second step (the menu's "Click again to delete"): its red text on
 /// red at 12 % under the pointer.
-pub(super) fn danger_button(id: SharedString, label: SharedString) -> Stateful<Div> {
-    div()
-        .id(id)
-        .relative()
-        .flex()
-        .flex_none()
-        .items_center()
-        .h(px(36.))
-        .px(px(12.))
-        .rounded(px(radius::CONTROL))
+pub(super) fn danger_button(
+    id: SharedString,
+    label: SharedString,
+    t: &theme::Theme,
+) -> Stateful<Div> {
+    let face = ui::control_face()
+        .h(px(ui::CONTROL_HEIGHT))
+        .id(id.clone())
         .cursor_pointer()
+        .text_color(ui::danger())
         .child(ui::back_tint(
             radius::CONTROL,
             gpui::rgba(horizon_theme::glass::DANGER_HOVER << 8 | 0x1f).into(),
         ))
-        .child(
-            ui::text(13., FontWeight::MEDIUM, ink::FULL)
-                .relative()
-                .text_color(ui::danger())
-                .child(label),
-        )
+        .child(div().relative().child(label.clone()));
+    crate::a11y::control(id, keyboard(face, t), gpui::Role::Button, label)
 }
 
 #[cfg(all(test, debug_assertions))]

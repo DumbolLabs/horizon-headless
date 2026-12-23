@@ -175,6 +175,50 @@ fn general_rider_selector_and_mixed_boat_save_keep_boarding_order() {
         );
     });
 }
+/// A saved stack loads at most 16 riders deep, so the mount that would build a
+/// deeper one is refused, forced or not, whichever part of the stack boards last.
+#[test]
+#[ignore = "daily"]
+fn general_stack_deeper_than_a_save_can_hold_is_refused() {
+    use horizon_client::chunk::Chunk;
+    with_types(|game| {
+        game.options.dedicated = Some(Vec::new());
+        game.world
+            .chunks
+            .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+        for n in 0..18 {
+            let tag = record_tag("mymod:robot", [n, 0, 0, 1], b"", Vec::new());
+            game.load_listed("mymod:robot", None, None, tag).unwrap();
+        }
+        let ids: Vec<u32> = (game.resident_entities.general.rows.iter())
+            .map(|row| row.id)
+            .collect();
+        let rows: Vec<_> = ids.iter().map(|id| game.entity(*id).unwrap()).collect();
+        for n in 1..16 {
+            assert!(game.entity_start_riding(rows[n], rows[n - 1], false), "{n}");
+        }
+        // Fifteen riders so far: a rider with its own passenger makes seventeen.
+        assert!(game.entity_start_riding(rows[17], rows[16], false));
+        assert!(!game.entity_start_riding(rows[16], rows[15], true));
+        assert_eq!(game.entity_vehicle(rows[16]), None);
+        assert!(game.entity_stop_riding(rows[17]));
+        assert!(game.entity_start_riding(rows[16], rows[15], false));
+        assert!(!game.entity_start_riding(rows[17], rows[16], true));
+        // The same limit when the whole stack boards something below it.
+        assert!(!game.entity_start_riding(rows[0], rows[17], true));
+
+        let saved = saved_chunk(game, (0, 0));
+        assert_eq!(saved.len(), 2);
+        game.resident_entities.general.rows.clear();
+        for tag in saved {
+            game.load_listed("mymod:robot", None, None, tag).unwrap();
+        }
+        let rows = &game.resident_entities.general.rows;
+        assert_eq!(rows.len(), 18);
+        assert_eq!(rows.iter().filter(|row| row.mount.is_some()).count(), 16);
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn general_rider_nested_discard_cannot_override_the_inflight_dismount_veto() {
@@ -253,9 +297,11 @@ fn general_vehicle_ride_command_saves_mob_passenger_and_root_walks_mixed_tree() 
         // `/ride` must use `start_riding_target` for mobs boarding a general vehicle,
         // and refuse unsupported non-mob/non-general/non-player riders rather than
         // creating an unpersisted `passenger_slots` link.
-        assert!(game.run_command(
-            "ride @e[type=minecraft:pig,limit=1] mount @e[type=mymod:robot,limit=1]"
-        ));
+        assert!(
+            game.run_command(
+                "ride @e[type=minecraft:pig,limit=1] mount @e[type=mymod:robot,limit=1]"
+            )
+        );
         assert_eq!(
             game.mobs
                 .iter()
@@ -325,6 +371,41 @@ fn general_vehicle_ride_command_saves_mob_passenger_and_root_walks_mixed_tree() 
             game.entity_root_vehicle(game.entity(game.mobs[0].id).unwrap()),
             Some(reloaded_boat)
         );
+    });
+}
+
+/// A projectile whose hit lands after it left the level's list still writes a
+/// general rider once under `Passengers`: the by-mount walk lists it already.
+#[test]
+#[ignore = "daily"]
+fn a_landed_projectile_saves_its_general_rider_once() {
+    use horizon_client::{chunk::Chunk, projectiles::ProjectileKind};
+    with_types(|game| {
+        game.options.dedicated = Some(Vec::new());
+        game.build_registries();
+        game.world
+            .chunks
+            .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+        game.set_allow_commands(true);
+        assert!(game.run_command("summon minecraft:snowball 0.5 64 0.5 {NoGravity:1b}"));
+        let tag = record_tag("mymod:robot", [10, 20, 30, 40], b"rider", Vec::new());
+        game.load_listed("mymod:robot", None, None, tag).unwrap();
+        let robot = game.resident_entities.general.rows[0].id;
+        let index = game
+            .creatures
+            .projectiles
+            .iter()
+            .position(|p| p.kind == ProjectileKind::Snowball)
+            .unwrap();
+        let snowball = game.creatures.projectiles.get(index).unwrap().id;
+        // The link `load_passengers` makes for a rider of a saved vehicle.
+        game.link_loaded_passenger(robot, snowball);
+        let landed = game.creatures.projectiles.remove(index);
+        let nbt = game.projectile_nbt(&landed).unwrap();
+        let Some(Tag::List(riders)) = nbt.get("Passengers") else {
+            panic!("the landed projectile saved no Passengers");
+        };
+        assert_eq!(riders.len(), 1, "the robot rides once");
     });
 }
 
@@ -857,23 +938,17 @@ fn loaded_mods_unknown_type_skips() {
     });
 }
 
-/// An unknown `minecraft:` kind keeps its existing path unchanged —
-/// preserved whatever its size, outside the quarantine bounds.
+/// An unknown `minecraft:` kind names no entity type (`EntityType.by`): as in
+/// vanilla it loads nothing, and no missing-mod quarantine keeps it.
 #[test]
 #[ignore = "daily"]
-fn unknown_minecraft_kind_keeps_its_existing_path() {
+fn unknown_minecraft_kind_loads_nothing() {
     with_types(|game| {
         game.others.clear();
-        let mut oversized = record_tag("minecraft:mystery", [7, 7, 7, 7], b"", Vec::new());
-        if let Tag::Compound(map) = &mut oversized {
-            map.insert(
-                "Extra".into(),
-                Tag::ByteArray(vec![0; limits::QUARANTINE_RECORD_LIMIT as usize + 1]),
-            );
-        }
-        game.spawn_loaded_entity((0, 0), oversized, None);
-        assert_eq!(game.others.len(), 1);
-        assert_eq!(game.others[0].kind, "minecraft:mystery");
+        let record = record_tag("minecraft:mystery", [7, 7, 7, 7], b"", Vec::new());
+        game.spawn_loaded_entity((0, 0), record, None);
+        assert!(game.others.is_empty());
+        assert!(game.persist.unknown.values().all(Vec::is_empty));
     });
 }
 
@@ -1303,6 +1378,7 @@ fn general_entity_custom_name_and_visibility_save_reload_and_sync() {
                 path: play::PositionPath::Linear([2.0, 65.0, 3.0]),
                 yaw: 40.0,
                 pitch: 10.0,
+                head_yaw: 40.0,
                 on_ground: false,
             }))
             .unwrap();
@@ -1369,7 +1445,9 @@ fn general_entity_custom_name_too_deep_to_reload_is_refused() {
             record_tag("mymod:robot", [1, 2, 3, 4], b"n", Vec::new()),
         )
         .unwrap();
-        let named = game.entity(game.resident_entities.general.rows[0].id).unwrap();
+        let named = game
+            .entity(game.resident_entities.general.rows[0].id)
+            .unwrap();
 
         // Control: a shallow name sets.
         let shallow = Text::colored("Clank", 0xFFAA00);

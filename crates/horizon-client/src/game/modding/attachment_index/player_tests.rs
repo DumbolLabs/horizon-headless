@@ -36,6 +36,7 @@ fn saved_placement_respawn_removal_and_reconnect_publish_player_rows() {
         game.world_root = game.save.root.clone();
         game.options.dedicated = Some(Vec::new());
         game.native_level_opened(Dim::Overworld);
+        crate::game::native_entity_refs::tests::load_join_area(game);
         let guests = &mut game.lan.as_mut().unwrap().hub.guests;
         VALUE
             .set(guests.attachments_mut(12).unwrap(), Holder::Level, 31)

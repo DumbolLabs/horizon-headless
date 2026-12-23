@@ -92,7 +92,10 @@ where WebGL2's minimum 16 was reported before), so a pipeline layout the driver 
 not refused. Its GL backend copies depth and stencil textures with a framebuffer blit, where
 `glCopyTexSubImage` read only colour and left the copy empty. Its DirectX 12 backend leaves out
 an adapter that offers neither `IDXGIAdapter4` nor `IDXGIAdapter3`, where an `unwrap` ended the
-program. It is licensed under MIT or
+program. Its Metal backend offers mesh shaders only with Metal 3 (macOS 13 / iOS 16) on physical
+devices, where older systems lack the mesh encoder selectors (#26623). Its Vulkan backend answers
+a device poll on a lost device with unfinished work, where
+wgpu panicked on the error. It is licensed under MIT or
 Apache-2.0; both licenses are in that folder
 (`LICENSE.MIT`, `LICENSE.APACHE`).
 
@@ -113,13 +116,19 @@ It limits recursive parsing and lowering of GLSL after preprocessing and reports
 when the nesting limit is exceeded.
 The HLSL backend writes an ordinary level-zero texture sample as `SampleLevel(..., 0.0)`, while
 comparison textures keep `SampleCmpLevelZero`; HLSL has no ordinary `SampleLevelZero` method.
+The MSL backend leaves `@invariant` out before MSL 2.1, which has no such attribute, where it
+refused the shader.
 The shared interpolation defaults also compile with `glsl-in` alone, without needing the
 SPIR-V or WGSL frontend to enable them.
 The HLSL backend's texture-sampling offset cast preserves the offset's scalar or vector width,
 including `int` for 1D and `int3` for 3D textures instead of always using `int2`.
-The SPIR-V backend leaves out the counter and exit it adds to every loop (`force_loop_bounding`) where
-`back/bounded_loop.rs`, a module of Horizon's, proves that the loop ends by itself: a local integer
-counter that only the loop's own step changes, compared with a bound it cannot wrap past.
+The SPIR-V and MSL backends leave out the counter and exit they add to every loop
+(`force_loop_bounding`) where `back/bounded_loop.rs`, a module of Horizon's, proves that the loop
+ends by itself: a local integer counter that only the loop's own step changes, compared with a
+bound it cannot wrap past.
+The SPIR-V backend preserves unordered float inequality and switch fall-through past shared case
+labels. GLSL image atomics carry the previous texel value through the IR so writers can use the
+atomic result.
 
 ## DirectX Shader Compiler
 
@@ -175,7 +184,7 @@ by The Pixelify Sans Project Authors, licensed under the SIL Open Font License 1
 
 ## GreatDocBrown controller glyphs
 
-`crates/horizon-client/assets/horizon/textures/gui/controller/{xb,psx,nx}_*.png` adapt
+`crates/horizon-client/assets/horizon/textures/gui/controller/{xb,psx,nx,st}_*.png` adapt
 [GreatDocBrown's Gamepad UI / Controller Prompts Pack](https://greatdocbrown.itch.io/gamepad-ui),
 released by its author under
 [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/). Atreus171 directed and

@@ -468,7 +468,6 @@ impl Game<'_> {
     /// turned with the body), in the order they were added; `parts` are its humanoid parts as the
     /// vanilla draw posed them. Returns the vertex ranges of any redrawn [`StockLayer::Wings`]
     /// geometry (for no-cull / glint handling in GUI previews).
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn registered_layer_geometry(
         &self,
         mob: &Mob,
@@ -497,6 +496,7 @@ impl Game<'_> {
                     self.guarded_entity_draw(
                         &layer.failed,
                         partial,
+                        Some(horizon_client::mobs::render::entity_transform(mob)),
                         block,
                         pose,
                         step,
@@ -510,10 +510,17 @@ impl Game<'_> {
             };
             let failed = &layer.failed;
             let mut recorder = StockLayerRecorder::new(mob, stock_context);
-            let ok =
-                self.guarded_entity_draw(failed, partial, block, pose, step, light, out, |draw| {
-                    layer.inner.submit(&entity, parts, draw, &mut recorder)
-                });
+            let ok = self.guarded_entity_draw(
+                failed,
+                partial,
+                Some(horizon_client::mobs::render::entity_transform(mob)),
+                block,
+                pose,
+                step,
+                light,
+                out,
+                |draw| layer.inner.submit(&entity, parts, draw, &mut recorder),
+            );
             if ok && !recorder.requested.is_empty() {
                 for stock_layer in recorder.requested {
                     let start = out.len();
@@ -568,12 +575,13 @@ impl Game<'_> {
     ) {
         with_stock_layer_redraw_scope(layer, context.first_person, || {
             let is_player = &*mob.kind.id == PLAYER;
+            let avatar = horizon_client::mobs::render::avatar(mob);
             match layer {
                 StockLayer::Armor(_, _) => {
                     let atlas = &self.gui.atlas;
                     let lookup =
                         |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
-                    if is_player {
+                    if avatar {
                         let armor = if context.local_player {
                             self.player_armor_layers()
                         } else {
@@ -707,6 +715,7 @@ mod tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Default::default(),
             item_stack_limits: Default::default(),
             gravity: 0.08,
@@ -716,6 +725,8 @@ mod tests {
             water_slowdown: 0.8,
             air_speed: 0.02,
             baby_scale: 0.5,
+            always_baby: false,
+            experience_multiplier: 1.0,
             head_rot_speed: 10.0,
             max_head_x_rot: 40.0,
             max_head_y_rot: 75.0,

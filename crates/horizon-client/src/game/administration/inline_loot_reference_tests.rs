@@ -241,6 +241,6 @@ fn inline_references_follow_the_codec_and_the_reloaded_registry() {
         said.first()
             .map(horizon_client::text::Text::plain)
             .as_deref(),
-        Some("Unknown function parity:il_bad")
+        Some("Unknown function 'parity:il_bad'")
     );
 }

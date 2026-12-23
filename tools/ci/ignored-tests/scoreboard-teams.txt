@@ -1,0 +1,5 @@
+# Scoreboard team reads, friendly fire and client invisibility mod-API tests read the prepared data.
+horizon-client game::native_teams::tests::client_team_and_invisible_to_follow_vanilla_team_rules lib daily resources
+horizon-client game::native_teams::tests::entity_teams_and_allies_are_read_from_the_scoreboard lib daily resources
+horizon-client game::native_teams::tests::pets_allays_and_illagers_are_allied_as_vanilla_says lib daily resources
+horizon-client game::native_teams::tests::team_of_and_friendly_fire_follow_the_worlds_scoreboard lib daily resources

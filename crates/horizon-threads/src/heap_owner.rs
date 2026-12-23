@@ -311,10 +311,12 @@ fn publish() {
         .name()
         .map(str::to_owned)
         .unwrap_or_else(|| "unnamed".to_string());
-    if let Ok(mut named) = NAMED.lock()
-        && !named.iter().any(|(_, nid)| *nid == id)
-    {
-        named.push((name, id));
+    if let Ok(mut named) = NAMED.lock() {
+        // A new thread can get an exited one's identity: the name is the newest thread's.
+        match named.iter_mut().find(|(_, nid)| *nid == id) {
+            Some(exited) => exited.0 = name,
+            None => named.push((name, id)),
+        }
     }
 }
 

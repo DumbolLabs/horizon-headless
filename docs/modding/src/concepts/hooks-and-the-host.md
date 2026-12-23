@@ -25,7 +25,9 @@ A hook with no receiver gets no `Host`.
 
 ## Explosion membership
 
-`explosion_detonate` version 2 exposes mutable `blocks` and `entities` lists
+`explosion_detonate` version 3 gives listeners the priming player's UUID in
+`tnt_owner` for TNT with a known player owner. All other blasts pass `None`.
+The event exposes mutable `blocks` and `entities` lists
 before an explosion applies its effects. The initial entity query excludes the
 exploding source. Remove entries to spare them, or add live handles to make them
 eligible; additions still obey normal distance, exposure and immunity checks.
@@ -108,6 +110,22 @@ carry rather than reading back intermediate ones.
 
 Native and wasm mods use the same listener ordering and cancellation rules. Wasm subscription records carry the hook name, signed priority, and receive-cancelled flag through the shared-memory Wire boundary at load time. The event's `cancelled` field crosses with its other writable fields.
 
+## Who an event is about
+
+Newer hooks carry a handle (`EntityRef`, `LivingRef`, `PlayerRef`). Older ones carry an id, and the common ones among
+them turn it into a handle: `event.player_ref(host)` for a player, `event.entity_ref(host)` for an entity.
+
+```rust,ignore
+fn living_death(&self, host: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
+    let Some(entity) = event.entity_ref(host) else { return Flow::Continue };
+    // …
+}
+```
+
+Both answer `None` once the player or entity is gone, and `player_ref` also for a fake player. Ask inside the hook: an entity id can name another entity later, so
+a mod that needs it afterwards keeps the handle, not the event. For an event without them, use `host.player(uuid)` or
+`host.entity(id)`; a `LevelHost` has neither.
+
 ## Events and shared state
 
 Each hook method takes its host, where it has one, and one event:
@@ -151,9 +169,10 @@ state with interior mutability so these calls can share the instance safely. Dat
 hooks can run on any loading thread; item default changes must be identical on every side.
 
 A few hooks do not run on the thread that ticks the world, and their docs say so. The mesher asks the
-`SectionGeometry`, colour resolver and tint source a mod registers (`add_section_geometry`, `register_color_resolvers`,
-`register_block_tint_sources`) on its worker threads, and a `SkinProcessor` (`register_skin_processors`) runs on the
-skin download workers. The worldgen Part methods (`alter_ground`, `mirror`, `rotate`,
+`SectionGeometry`, colour resolver, tint source and face sprite picker a mod registers (`add_section_geometry`,
+`register_color_resolvers`, `register_block_tint_sources`, `register_face_sprite_pickers`) on its worker threads, and a
+`SkinProcessor` (`register_skin_processors`) runs on the skin download workers. The worldgen Part methods
+(`alter_ground`, `mirror`, `rotate`,
 `on_tree_grow`) run on the worldgen worker threads as well as the server thread, and `block_entity_update_tag` runs on
 another thread for a saved chunk sent past the view distance. These get no `Host` that writes, or none at all, so
 keep no mutable state in them that another thread could reach. The worldgen Part methods' `WorldgenHost` reads the
@@ -200,6 +219,8 @@ announces the bound defaults; it does not rebind those defaults.
 
 `LevelHost` also carries redstone signal reads (`try_signal`, `try_direct_signal`, `try_direct_signal_to`, `try_best_neighbor_signal`, `try_has_neighbor_signal`) and `collision_shape(pos)`. The existing `LevelTicksHost` signal methods keep their non-optional results. Each `try_` signal read returns `Option`: `Some` on hosts that carry the simulation's ticks (placement, survival, tick, and shape-update hooks) and `None` where the callback's level has no signal view. `collision_shape(pos)` returns the block-local collision boxes at `pos` (empty for no collision; `None` for unloaded positions or outside the build height, without loading a chunk).
 
+`LevelHost` also provides `block_entity_data_at(pos)`: it reads the current block entity at a position as saved data without identity metadata, the same shape as `block_entity_data(entity)`. It returns `None` when no block entity is there, its chunk is not loaded, or the view cannot read one. This is the read to use from a hook that knows a position without an entity handle, such as `analog_output`.
+
 `LevelHost` has no random access: a draw from a read-only hook inside a level write would shift the level's random sequence away from vanilla's order. A hook that may draw is given a `LevelRandomHost`.
 `LevelRandomHost::with_random` draws from the level on the side running the hook.
 On the server it advances the same stream as `LevelRef::with_random`. On the client
@@ -211,11 +232,23 @@ same value when predicting movement.
 mod draws come in vanilla's order. Damage listeners (`living_incoming_damage`, `living_damage_pre`, `living_damage_post`) can call `level.hit()` on their `LevelRandomHost` to borrow a `HitHost` with read-only live views of the victim (`HitHost::victim`) and causing entity (`HitHost::causing`) as `LivingView`s, plus read-only access to their attachments via `view.holder()` (writes refuse with `AttachmentError::ReadOnlyHolder`). On wasm, `level.hit()` returns `None`: live bodies cannot cross the guest boundary. `LevelTicksHost` adds scheduling through
 `schedule_block_tick` and `schedule_fluid_tick`, while
 `LevelWriteHost` adds random access, `set_block`, `set_block_property`, `play_sound` and
-`send_particles` and `level_event` (`levelEvent`, queued in order with the write's own events).
+`send_particles` and `level_event` (`levelEvent`, queued in order with the write's own events)
+and `explode` (a queued `Level.explode`, going off when the write's events play).
 In a native `BlockPart::tick_block` callback, call `level.game_time()` on the
 `LevelWriteHost` passed to the callback. It returns `Some(tick)` in game ticks
 since the world started, using the same clock as the scheduler. It returns
 `None` if a host has no level clock. This callback host read is native-only.
+
+The level host of `living_incoming_damage` also answers `hit_entity()` for the entity the hit is about: a read-only
+`HitEntity` snapshot of its id, position (`Entity.position`), health and maximum health
+(`LivingEntity.getHealth`/`getMaxHealth`), absorption hearts and whether it is alive. The hurt entity
+is in the middle of its own tick and the level does not own it, so the hook cannot take an entity or
+victim handle for it. The snapshot is read in the same tick, where `living_incoming_damage` runs, so a
+listener can decide the hit on the victim's own state without queueing it to a later tick: to scale
+the damage by its health fraction, read `hit_entity()`, then change `event.container` as usual.
+Only that hook reads it, and only for its call in progress: `hit_entity()` is `None` in every other hook,
+the other damage hooks (`living_damage_pre`, `living_damage_post`, `living_knockback` and the rest)
+and block callbacks included.
 
 Outside a write, a `LevelRef` plays level events, and their global form for every player on the server
 ([Playing level events](../how-to/world/level-events.md)).

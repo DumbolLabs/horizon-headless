@@ -25,6 +25,14 @@ RENAMES = [
     "block:minecraft:chain=minecraft:iron_chain",
     "item:minecraft:chain=minecraft:iron_chain",
     "command_argument_type:minecraft:color=minecraft:team_color",
+    "command_argument_type:brigadier:bool=minecraft:bool",
+    "command_argument_type:brigadier:double=minecraft:double",
+    "command_argument_type:brigadier:float=minecraft:float",
+    "command_argument_type:brigadier:integer=minecraft:integer",
+    "command_argument_type:brigadier:long=minecraft:long",
+    "command_argument_type:brigadier:string=minecraft:word",
+    "command_argument_type:minecraft:resource_key=minecraft:resource",
+    "command_argument_type:minecraft:resource_or_tag_key=minecraft:resource_or_tag",
     "entity_type:minecraft:potion=minecraft:splash_potion",
 ]
 ATTRIBUTES = {
@@ -65,7 +73,9 @@ RELEASES = {
     "1.21.10": (None, True, False, [], "", False),
     "1.21.11": (None, True, False, [], "", False),
     "26.1.2": (None, True, False, [], "", False),
-    "26.2": (None, True, False, [], "", False),
+    "26.2": (None, True, False, ["data_component_type:minecraft:swing_animation=minecraft:attack_animation"], "", False),
+    "26.3": (None, True, False, [], "", False),
+    "26.4": (None, True, False, [], "", False),
 }
 
 
@@ -78,6 +88,8 @@ def release_args(version, versions):
                             (aliases, "--name-aliases")):
         if enabled:
             args.append(option)
+    if version == "1.20.6":  # the oldest release a Horizon server lets join
+        args.append("--lacked-names")
     for rename in RENAMES + renames:
         args += ["--rename", "minecraft:" + rename]
     for name in names.split():
@@ -90,6 +102,13 @@ def release_args(version, versions):
                 for natural in ("false", "true"):
                     args += ["--state-alias", f"minecraft:creaking_heart[axis={axis},creaking={old}]="
                              f"minecraft:creaking_heart[axis={axis},creaking_heart_state={new},natural={natural}]"]
+    if version not in ("1.20.6", "1.21.6", "26.4"):
+        # 26.4 gave the jukebox `playlist_mode`. An older one never has it on; both states map back.
+        # 1.20.6 and 1.21.6 take their block states from the module they inherit.
+        for record in ("false", "true"):
+            for playlist in ("false", "true"):
+                args += ["--state-alias", f"minecraft:jukebox[has_record={record}]="
+                         f"minecraft:jukebox[has_record={record},playlist_mode={playlist}]"]
     return args
 
 

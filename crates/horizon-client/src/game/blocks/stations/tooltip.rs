@@ -291,10 +291,7 @@ impl Game<'_> {
     /// `RenderTooltipEvent.GatherComponents`): what the creative search
     /// indexes when a mod reshapes tooltips. Empty when a mod cancels
     /// the tooltip - nothing of it is searchable then.
-    pub(in crate::game) fn creative_search_tooltip_lines(
-        &self,
-        stack: &ItemStack,
-    ) -> Vec<String> {
+    pub(in crate::game) fn creative_search_tooltip_lines(&self, stack: &ItemStack) -> Vec<String> {
         let lines = self.stack_tooltip_lines(stack, false, true);
         match self.gather_tooltip_components(stack, lines, Vec::new(), (0.0, 0.0)) {
             Some(elements) => elements
@@ -487,10 +484,24 @@ pub(super) fn draw_tooltip_box(
     let component_style = stack
         .and_then(|stack| stack.tooltip_style(items.get(&stack.item)))
         .and_then(|style| Identifier::parse(&style).ok());
-    if let Some(style) = texture.or(component_style.as_ref()) {
+    let style = texture.or(component_style.as_ref());
+    if let Some(style) = style {
         let [background, frame] =
             horizon_client::ui::tooltip_style_sprites(style.namespace(), style.path());
         let sprites = [background.as_str(), frame.as_str()];
+        if horizon_client::ui::tooltip_sprites(batch, atlas, sprites, [x, y, w, h]) {
+            return;
+        }
+    }
+    // `TooltipRenderUtil`: without a style, the default sprites, which resource packs
+    // replace. Colours a mod changed keep the fills.
+    if style.is_none()
+        && [background, border_top, border_bottom] == [0xf0100010, 0x505000ff, 0x5028007f]
+    {
+        let sprites = [
+            "gui/sprites/tooltip/background",
+            "gui/sprites/tooltip/frame",
+        ];
         if horizon_client::ui::tooltip_sprites(batch, atlas, sprites, [x, y, w, h]) {
             return;
         }

@@ -89,6 +89,8 @@ impl TryIntoEngine<()> for mod_api::BlockProperties {
             ignited_by_lava: self.ignited_by_lava,
             replaceable: self.replaceable,
             skip_same_block_faces: self.skip_same_block_faces,
+            // `Block::redstone_conductor`.
+            redstone_conductor: None,
         })
     }
 }
@@ -162,7 +164,10 @@ impl TryIntoEngine<()> for mod_api::Block {
             menu: None,
             growing_plant: None,
             pick_item: self.pick_item.clone(),
-            properties: self.properties.try_into_engine(&())?,
+            properties: engine::BlockProperties {
+                redstone_conductor: self.redstone_conductor,
+                ..self.properties.try_into_engine(&())?
+            },
             shapes: self
                 .shapes
                 .as_ref()
@@ -250,6 +255,7 @@ impl TryIntoEngine<()> for mod_api::Item {
             components: component_patch("item", &self.id, &self.components)?,
             crafting_remainder: self.crafting_remainder.clone(),
             block: self.block.clone(),
+            shrink_after_ticks: None,
             arm_pose: self
                 .arm_pose
                 .map(|pose| pose.try_into_engine(&()))

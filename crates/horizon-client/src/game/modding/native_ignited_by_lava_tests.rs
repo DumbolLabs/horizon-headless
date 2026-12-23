@@ -57,6 +57,7 @@ fn a_block_part_decides_whether_lava_lights_it() {
             );
             // A client's copy of the level asks no Part.
             game.options.dedicated = None;
+            game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
             assert_eq!(ignites(game, stone, Direction::Up), None);
         })
     });

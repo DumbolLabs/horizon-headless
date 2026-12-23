@@ -58,7 +58,11 @@ impl Game<'_> {
             self.physical_hotbar_stamps
                 .iter_mut()
                 .for_each(std::collections::VecDeque::clear);
+            self.legacy_block_suppressed = None;
             return;
+        }
+        if !self.right {
+            self.legacy_block_suppressed = None;
         }
         // The remote client's handleKeybinds path (integrated and dedicated
         // servers): offer the same replaceable click input as the local hand.
@@ -191,6 +195,13 @@ impl Game<'_> {
     /// and whether it is living. A painting or item frame is not: on this
     /// client `skipAttackInteraction` hurts it and stops the attack there.
     pub(super) fn remote_attacked_object_body(&self, id: i32) -> Option<(String, bool)> {
+        if let Some(row) = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.general_entities.shown(id))
+        {
+            return Some((row.kind.clone(), false));
+        }
         let id = id as u32;
         if let Some(b) = self.boats.iter().find(|b| b.id == id) {
             return Some((b.entity_type(), false));
@@ -458,12 +469,24 @@ impl Game<'_> {
     }
     /// ChatScreen.handleChatInput fires the client event for chat, not commands.
     pub(super) fn send_chat_from_screen_body(&mut self, message: &str) {
-        if message.starts_with('/') || !mod_api::__private::listened(mod_api::HookId::ClientChat) {
+        if message.starts_with('/')
+            || (!mod_api::__private::listened(mod_api::HookId::ClientChat)
+                && !mod_api::__private::listened(mod_api::HookId::ClientChatSend))
+        {
             self.send_signed_chat_input(message);
         } else if let Some(uuid) = self.remote.as_ref().map(|r| r.profile) {
             let id = self.own_entity_id();
             let sent = chat_after_event(message, |outgoing, cancel| {
-                self.native_client_chat(id, uuid, message, outgoing, cancel);
+                if mod_api::__private::listened(mod_api::HookId::ClientChat) {
+                    self.native_client_chat(id, uuid, message, outgoing, cancel);
+                }
+                if !*cancel && mod_api::__private::listened(mod_api::HookId::ClientChatSend) {
+                    self.native_client_chat_send(mod_api::__private::ClientChatSendCall {
+                        original_message: message,
+                        message: outgoing,
+                        cancel,
+                    });
+                }
             });
             if let Some(outgoing) = sent {
                 self.send_signed_chat(&outgoing);
@@ -496,7 +519,7 @@ impl Game<'_> {
     /// (ServerboundPlayerActionPacket SWAP_ITEM_WITH_OFFHAND at BlockPos.ZERO, facing down) and
     /// sends both slots back; nothing is predicted.
     pub(super) fn remote_swap_hands_body(&mut self) {
-        self.send_action(7);
+        self.send_action(8);
         // Equal stacks swap with no slot update to wait for.
         let (main, off) = (self.stack_in(self.selected), self.offhand.as_ref());
         let moves = !super::super::hand::matches_for_swap(main, off);

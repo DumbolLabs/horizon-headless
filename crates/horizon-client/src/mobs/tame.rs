@@ -280,7 +280,7 @@ fn owner_view<'a>(m: &Mob, w: &'a MobWorld) -> Option<&'a PlayerView> {
 }
 /// The owner's position, eye height and spectator flag when tame.
 fn owner(m: &Mob, w: &MobWorld) -> Option<(Vec3, f64, bool)> {
-    let p = owner_view(m, w)?;
+    let p = owner_view(m, w).filter(|p| !p.hidden)?;
     Some((p.position, p.eye[1], p.spectator))
 }
 /// Whether the player the mob sees is the one saved as its owner (with
@@ -1185,7 +1185,7 @@ pub fn tint(m: &Mob, partial: f32) -> u32 {
     let c = (shade * 255.0) as u32;
     0xFF00_0000 | c << 16 | c << 8 | c
 }
-/// `Wolf.getTexture`.
+/// `Wolf.getTexture`: the variant's baby or adult assets, tame, angry or wild.
 pub fn texture(m: &Mob) -> &'static str {
     const WILD: [&str; 9] = [
         "entity/wolf/wolf",
@@ -1253,6 +1253,18 @@ pub fn texture(m: &Mob) -> &'static str {
         "entity/wolf/wolf_chestnut_angry_baby",
         "entity/wolf/wolf_striped_angry_baby",
     ];
+    // The server's entry: a pack's wolf draws its own textures.
+    if let Some(look) = super::finalize::variant_look(m) {
+        use super::pack_variants::VariantLook;
+        let kind = if m.extra.tame {
+            VariantLook::TAME
+        } else if angry(m) {
+            VariantLook::ANGRY
+        } else {
+            VariantLook::WILD
+        };
+        return look.texture(m.is_baby(), kind);
+    }
     let i = (m.extra.variant as usize).min(8);
     match (m.extra.tame, angry(m), m.is_baby()) {
         (true, _, true) => TAME_BABY[i],
@@ -1799,8 +1811,10 @@ fn can_sit_on(w: &MobWorld, p: [i32; 3]) -> bool {
         // and the copper golems' own count.
         "minecraft:chest" => {
             let key = (p[0], p[1], p[2]);
+            // The golems' openers are kept at the chest's stored position.
+            let stored = w.world.block_entities.stored(key);
             !w.lid_openers.contains_key(&key)
-                && w.world.chest_openers.get(&key).is_none_or(|o| o.0 < 1)
+                && w.world.chest_openers.get(&stored).is_none_or(|o| o.0 < 1)
         }
         // A bed's foot only (`BedBlock.PART != HEAD`).
         _ => w.prop(p[0], p[1], p[2], "part") != Some("head"),
@@ -1932,7 +1946,12 @@ pub fn cat_variant(w_moon_full: bool, r: &mut impl RandomSource) -> u8 {
     let n = if w_moon_full { 11 } else { 10 };
     r.next_int_bound(n).unwrap_or(0) as u8
 }
+/// `CatVariant.assetInfo`: the server's entry's texture, else the game's own
+/// entry's.
 pub fn cat_texture(m: &Mob) -> &'static str {
+    if let Some(look) = super::finalize::variant_look(m) {
+        return look.texture(m.is_baby(), 0);
+    }
     const ADULT: [&str; 11] = [
         "entity/cat/cat_tabby",
         "entity/cat/cat_black",
@@ -2063,14 +2082,13 @@ pub fn feline(p: &mut Poses, s: &State, st: &Feline) {
         if !baby {
             p.xrot("body", PI / 2.0);
         }
+        p.xrot("left_hind_leg", (pos * 0.6662).mcos() * sp);
         if sprinting {
-            p.xrot("left_hind_leg", (pos * 0.6662).mcos() * sp);
             p.xrot("right_hind_leg", (pos * 0.6662 + 0.3).mcos() * sp);
             p.xrot("left_front_leg", (pos * 0.6662 + PI + 0.3).mcos() * sp);
             p.xrot("right_front_leg", (pos * 0.6662 + PI).mcos() * sp);
             p.xrot("tail2", 1.727_876_1 + PI / 10.0 * pos.mcos() * sp);
         } else {
-            p.xrot("left_hind_leg", (pos * 0.6662).mcos() * sp);
             p.xrot("right_hind_leg", (pos * 0.6662 + PI).mcos() * sp);
             p.xrot("left_front_leg", (pos * 0.6662 + PI).mcos() * sp);
             p.xrot("right_front_leg", (pos * 0.6662).mcos() * sp);
@@ -2272,6 +2290,31 @@ mod tests {
             eprintln!("skipped: no extracted vanilla data");
         }
     }
+    #[test]
+    #[ignore = "daily"]
+    fn a_pet_only_follows_its_owner_after_vanish_ends() {
+        let ran = crate::mobs::world::with_test_world(&[], |world, _| {
+            let mut world = world.clone();
+            let mut player = crate::mobs::world::test_player(Vec3::new(20.5, 64.0, 0.5));
+            let mut pet = wolf();
+            set_tame(&mut pet, true);
+            pet.extra.owner = Some(player.uuid);
+            let mut goal = FollowOwner::new(1.0, 10.0, 2.0);
+            let mut fixture = crate::health::TestLevel::new(0);
+            for hidden in [true, false] {
+                player.hidden = hidden;
+                world.player = Some(player.clone());
+                let mut cx = Cx {
+                    w: &world,
+                    level: &mut fixture.level(),
+                    events: &mut Vec::new(),
+                };
+                assert_eq!(goal.can_use(&mut pet, &mut cx), !hidden);
+            }
+        });
+        assert!(ran, "requires extracted vanilla data");
+    }
+
     /// A stone slab thick enough that the morning-gift hop's target height
     /// (the centre's block y plus -2..=2) always has teleportable ground
     /// below it within the loaded chunks.
@@ -3415,6 +3458,13 @@ mod texture_table_tests {
 
     #[test]
     fn wolf_texture_table_matches_every_variant_mood_and_age() {
+        // The built-in tables are the fallback when no variant registry has
+        // been synced: keep a parallel test's installed looks (process-global)
+        // out, and clear any a finished one left behind.
+        let _looks = crate::mobs::pack_variants::looks_test_guard();
+        crate::mobs::pack_variants::install_synced_looks(
+            &horizon_protocol::registry::Dynamic::default(),
+        );
         const EXPECTED_BASES: [&str; 9] = [
             "wolf",
             "wolf_spotted",
@@ -3430,7 +3480,9 @@ mod texture_table_tests {
         let mut wolf = kind();
         Arc::make_mut(&mut wolf).species = Species::Wolf;
         let mut m = Mob::new(1, wolf, Vec3::ZERO, 0.0);
-        for variant in (0u8..=10).chain([255]) {
+        // Past the game's own entries only 255: the indices after them are the
+        // entries packs add (`pack_variants`), which draw with their own textures.
+        for variant in (0u8..=8).chain([255]) {
             m.extra.variant = variant;
             let base = EXPECTED_BASES[usize::from(variant).min(EXPECTED_BASES.len() - 1)];
             for (tame, anger, mood) in [
@@ -3458,6 +3510,11 @@ mod texture_table_tests {
 
     #[test]
     fn cat_texture_table_matches_every_variant_and_age() {
+        // As the wolf table above: no synced looks may stand.
+        let _looks = crate::mobs::pack_variants::looks_test_guard();
+        crate::mobs::pack_variants::install_synced_looks(
+            &horizon_protocol::registry::Dynamic::default(),
+        );
         const EXPECTED_STEMS: [&str; 11] = [
             "tabby",
             "black",
@@ -3475,7 +3532,9 @@ mod texture_table_tests {
         let mut cat = kind();
         Arc::make_mut(&mut cat).species = Species::Cat;
         let mut m = Mob::new(1, cat, Vec3::ZERO, 0.0);
-        for variant in (0u8..=12).chain([255]) {
+        // Past the game's own entries only 255: the indices after them are the
+        // entries packs add (`pack_variants`), which draw with their own textures.
+        for variant in (0u8..=10).chain([255]) {
             m.extra.variant = variant;
             let stem = EXPECTED_STEMS[usize::from(variant).min(EXPECTED_STEMS.len() - 1)];
             for baby in [false, true] {

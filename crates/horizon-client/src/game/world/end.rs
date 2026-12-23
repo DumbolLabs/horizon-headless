@@ -151,6 +151,16 @@ pub(super) fn chunks_around(around: [i32; 3], reach: i32) -> impl Iterator<Item 
     span(around[2]).flat_map(move |cz| span(around[0]).map(move |cx| (cx, cz)))
 }
 
+/// `TeleportTransition` for a traveller through an End portal: where it
+/// lands, the angles it faces (`None`: a relative rotation, so unchanged) and
+/// whether the respawn block it named is gone.
+pub(super) struct EndArrival {
+    pub at: Vec3,
+    pub yaw: Option<f32>,
+    pub pitch: Option<f32>,
+    pub missing_respawn_block: bool,
+}
+
 /// The one fallback when neither a level's own spawn nor the world spawn is set. Vanilla's
 /// `LevelData.RespawnData.DEFAULT` names the Overworld's `BlockPos.ZERO`; the spawn finder
 /// then raises that to a standing spot on the surface. Horizon's finders and column landings
@@ -165,6 +175,93 @@ pub(super) fn fallback_spawn(own: Option<Vec3>, world: Option<[i32; 3]>) -> Vec3
         Vec3::new(f64::from(x), f64::from(y), f64::from(z))
     });
     Vec3::new(s.x.floor() + 0.5, s.y, s.z.floor() + 0.5)
+}
+
+/// [`Game::end_arrival`] with the angles and the missing respawn block too:
+/// `TeleportTransition` for a traveller through an End portal.
+pub(super) fn end_arrival_transition(
+    game: &mut Game<'_>,
+    target: Vec3,
+    finder: &mut Option<PlayerSpawnFinder>,
+    own_point: bool,
+) -> Result<Option<EndArrival>> {
+    if game.dim == Dim::End {
+        // EndPlatformFeature.createEndPlatform below the spawn point.
+        let origin = [END_SPAWN[0], END_SPAWN[1] - 1, END_SPAWN[2]];
+        for dz in -2..=2 {
+            for dx in -2..=2 {
+                for dy in -1..3 {
+                    let p = [origin[0] + dx, origin[1] + dy, origin[2] + dz];
+                    let name = if dy == -1 {
+                        "minecraft:obsidian"
+                    } else {
+                        "minecraft:air"
+                    };
+                    if &*game.block_name(p) != name {
+                        // Portal arrivals rebuild the platform with drops enabled.
+                        game.with_level(|b, level, ticks| {
+                            b.destroy_block(level, ticks, BlockPos::new(p[0], p[1], p[2]), true);
+                        });
+                        game.set_state_named(p, name, &[])?;
+                    }
+                }
+            }
+        }
+        game.native_portal_create("minecraft:the_end", origin);
+        // EndPortalBlock.getPortalDestination: Direction.WEST.toYRot(),
+        // the pitch a relative X_ROT of 0, so the traveller keeps its own.
+        return Ok(Some(EndArrival {
+            at: target,
+            yaw: Some(90.0),
+            pitch: None,
+            missing_respawn_block: false,
+        }));
+    }
+    // ServerPlayer.findRespawnPositionAndUseSpawnBlock: where the bed or
+    // anchor puts the player, facing it and level; else the level's own
+    // spawn point and angles.
+    let mut target = target;
+    let mut missing = false;
+    if let Some(c) = game
+        .respawn_config
+        .filter(|c| own_point && c.dim == game.dim)
+    {
+        if let Some((at, yaw, pitch)) = game.find_respawn_and_use(c, false)? {
+            return Ok(Some(EndArrival {
+                at,
+                yaw: Some(yaw),
+                pitch: Some(pitch),
+                missing_respawn_block: false,
+            }));
+        }
+        // TeleportTransition.missingRespawnBlock: the shared spawn, and
+        // the player is told its spawn block is gone.
+        target = fallback_spawn(game.spawn, game.level.world_spawn);
+        missing = true;
+    }
+    // TeleportTransition.createDefault and missingRespawnBlock: the
+    // respawn data's angles, which ServerPlayer.teleport sets whole. A
+    // vehicle's rider keeps its own, as before.
+    let angles = own_point.then_some(game.level.world_spawn_angle);
+    let arrival = |at| EndArrival {
+        at,
+        yaw: angles.map(|[yaw, _]| yaw),
+        pitch: angles.map(|[_, pitch]| pitch),
+        missing_respawn_block: missing,
+    };
+    let (x, z) = (target.x.floor() as i32, target.z.floor() as i32);
+    // PlayerSpawnFinder around the world spawn.
+    if let Some(world) = game.level.world_spawn.filter(|w| w[0] == x && w[2] == z) {
+        return Ok(match game.search_spawn(world, finder) {
+            Ok(at) => Some(arrival(at)),
+            Err(chunk) => {
+                game.spawn_wait.push((game.dim, chunk));
+                None
+            }
+        });
+    }
+    let y = game.land_column(x, z).map_or(target.y, f64::from);
+    Ok(Some(arrival(Vec3::new(target.x, y, target.z))))
 }
 
 /// Ticks to cache a foreign-gateway exit resolved via `GatewayJob::Find` while concurrent
@@ -372,9 +469,10 @@ impl EndState {
         for arrival in std::mem::take(&mut self.arrivals) {
             let moves = match &arrival.traveller {
                 Arriving::Live(id) => moved_ids.contains(id),
-                Arriving::Pearl(p) => {
-                    owns_chunk(((p.position.x.floor() as i32) >> 4, (p.position.z.floor() as i32) >> 4))
-                }
+                Arriving::Pearl(p) => owns_chunk((
+                    (p.position.x.floor() as i32) >> 4,
+                    (p.position.z.floor() as i32) >> 4,
+                )),
             };
             if moves {
                 if let Arriving::Pearl(p) = &arrival.traveller
@@ -560,8 +658,10 @@ impl Game<'_> {
             if !ticking(o.position.x.floor() as i32, o.position.z.floor() as i32) {
                 return true;
             }
-            // Entity.baseTick: a burning eye's loaded Fire counts down.
+            // Entity.baseTick: the loaded PortalCooldown and a burning eye's
+            // loaded Fire count down.
             if let Some(raw) = self.persist.raw.get_mut(&o.id) {
+                horizon_client::entity_nbt::count_down_portal_cooldown(raw);
                 horizon_client::entity_nbt::count_down_fire(raw);
             }
             let m = eye.motion;
@@ -617,7 +717,7 @@ impl EyeOfEnder {
     fn update_delta(old: glam::DVec3, position: glam::DVec3, target: glam::DVec3) -> glam::DVec3 {
         let horizontal = glam::DVec3::new(target.x - position.x, 0.0, target.z - position.z);
         let length = horizontal.length();
-        let old_horizontal = old.x.hypot(old.z);
+        let old_horizontal = (old.x * old.x + old.z * old.z).sqrt();
         let mut wanted_speed = old_horizontal + 0.0025 * (length - old_horizontal);
         let mut y = old.y;
         if length < 1.0 {
@@ -672,13 +772,7 @@ impl Game<'_> {
             .get(&(pos.x >> 4, pos.z >> 4))
             .map(|c| &biomes.get(c.biome(pos.x, pos.y, pos.z)).attributes);
         let clock = |name: &str| self.named_clock_time(name);
-        match environment.value_at(
-            "gameplay/creaking_active",
-            &clock,
-            weather,
-            noise,
-            None,
-        ) {
+        match environment.value_at("gameplay/creaking_active", &clock, weather, noise, None) {
             Some(horizon_world::environment_attributes::Value::Bool(active)) => active,
             _ => false,
         }
@@ -928,14 +1022,25 @@ impl Game<'_> {
         // A dragon or its fireball can leave a cloud in any dimension,
         // even one without an EnderDragonFight.
         self.tick_breath();
-        if let Some((id, from, to)) = self.dragon.as_ref().map(|d| (d.id, d.previous, d.position)) {
-            self.entity_section_step(id, [from.x, from.y, from.z], [to.x, to.y, to.z]);
+        let dragon_steps: Vec<_> = self
+            .dragon
+            .iter()
+            .map(|dragon| {
+                (
+                    dragon.id,
+                    [dragon.previous.x, dragon.previous.y, dragon.previous.z],
+                    [dragon.position.x, dragon.position.y, dragon.position.z],
+                )
+            })
+            .collect();
+        for (id, from, to) in dragon_steps {
+            self.entity_section_step(id, from, to);
         }
         // The spikes' crystals (placed above) join before they light a fire:
         // a mod that cancels one keeps its fire out too.
         self.native_joins_flush(false, 0);
         self.tick_crystals();
-        self.clear_crystal_fire();
+        self.count_down_crystal_portal_cooldowns();
         self.tick_eyes();
         self.tick_pending_gateways()?;
         if self.dimension_type().has_ender_dragon_fight {
@@ -1005,64 +1110,7 @@ impl Game<'_> {
         finder: &mut Option<PlayerSpawnFinder>,
         own_point: bool,
     ) -> Result<Option<(Vec3, Option<f32>)>> {
-        if self.dim == Dim::End {
-            // EndPlatformFeature.createEndPlatform below the spawn point.
-            let origin = [END_SPAWN[0], END_SPAWN[1] - 1, END_SPAWN[2]];
-            for dz in -2..=2 {
-                for dx in -2..=2 {
-                    for dy in -1..3 {
-                        let p = [origin[0] + dx, origin[1] + dy, origin[2] + dz];
-                        let name = if dy == -1 {
-                            "minecraft:obsidian"
-                        } else {
-                            "minecraft:air"
-                        };
-                        if &*self.block_name(p) != name {
-                            // Portal arrivals rebuild the platform with drops enabled.
-                            self.with_level(|b, level, ticks| {
-                                b.destroy_block(
-                                    level,
-                                    ticks,
-                                    BlockPos::new(p[0], p[1], p[2]),
-                                    true,
-                                );
-                            });
-                            self.set_state_named(p, name, &[])?;
-                        }
-                    }
-                }
-            }
-            self.native_portal_create("minecraft:the_end", origin);
-            // Direction.WEST.toYRot().
-            return Ok(Some((target, Some(90.0))));
-        }
-        // ServerPlayer.findRespawnPositionAndUseSpawnBlock: where the bed or
-        // anchor puts the player, facing it; else onto the spawn column.
-        let mut target = target;
-        if let Some(c) = self
-            .respawn_config
-            .filter(|c| own_point && c.dim == self.dim)
-        {
-            // This existing owner transition adapter carries yaw only; its pitch path remains open.
-            if let Some((at, yaw, _pitch)) = self.find_respawn_and_use(c, false)? {
-                return Ok(Some((at, Some(yaw))));
-            }
-            target = fallback_spawn(self.spawn, self.level.world_spawn);
-        }
-        let (x, z) = (target.x.floor() as i32, target.z.floor() as i32);
-        // TeleportTransition.missingRespawnBlock: PlayerSpawnFinder around
-        // the world spawn.
-        if let Some(world) = self.level.world_spawn.filter(|w| w[0] == x && w[2] == z) {
-            return Ok(match self.search_spawn(world, finder) {
-                Ok(at) => Some((at, None)),
-                Err(chunk) => {
-                    self.spawn_wait.push(chunk);
-                    None
-                }
-            });
-        }
-        let y = self.land_column(x, z).map_or(target.y, f64::from);
-        Ok(Some((Vec3::new(target.x, y, target.z), None)))
+        Ok(end_arrival_transition(self, target, finder, own_point)?.map(|a| (a.at, a.yaw)))
     }
 
     /// EnderDragonFight without a dragon: once the centre of the main island
@@ -1072,9 +1120,7 @@ impl Game<'_> {
     /// gateway: vanilla places one only when the dragon dies
     /// (`setDragonKilled` → `spawnNewGateway`), and a removed one stays removed.
     pub(super) fn ensure_exit_portal(&mut self) -> Result<()> {
-        if !(-1..=0).all(|cz| (-1..=0).all(|cx| self.streaming.is_lit(cx, cz)))
-            || !self.fight_ready()
-        {
+        if !self.podium_lit() || !self.fight_ready() {
             return Ok(());
         }
         let won = self.fight.previously_killed;
@@ -1087,22 +1133,23 @@ impl Game<'_> {
         if self.exit_portal().is_some() {
             return Ok(());
         }
-        // getHeightmapPos(MOTION_BLOCKING_NO_LEAVES, podium location).below()
-        let mut y = (0..256)
-            .rev()
-            .find(|&y| {
-                let f = self.res.facts().get(self.world.block(0, y, 0));
-                (f.full_collision || f.fluid != horizon_client::blocks::Fluid::None)
-                    && !f.name.ends_with("_leaves")
-            })
-            .unwrap_or(0);
-        while &*self.block_name([0, y, 0]) == "minecraft:bedrock" && y > 63 {
-            y -= 1;
-        }
-        let origin = [0, y.max(1), 0];
+        let origin = self.podium_ground();
         self.set_exit_portal(origin);
         self.place_podium(origin, won)?;
         Ok(())
+    }
+    /// `spawnExitPortal`'s place for a portal the fight knows no location of:
+    /// `getHeightmapPos(MOTION_BLOCKING_NO_LEAVES, podium location).below()`.
+    fn podium_ground(&self) -> [i32; 3] {
+        let mut y = self.motion_blocking_no_leaves(0, 0) - 1;
+        while &*self.block_name([0, y, 0]) == "minecraft:bedrock" && y > 63 {
+            y -= 1;
+        }
+        [0, y.max(self.world.bottom_y() + 1), 0]
+    }
+    /// Whether the chunks the podium stands in are here to read.
+    fn podium_lit(&self) -> bool {
+        (-1..=0).all(|cz| (-1..=0).all(|cx| self.streaming.is_lit(cx, cz)))
     }
     /// The portal level of the podium around the centre column, read from the
     /// bedrock that EndPodiumFeature places (rim at the portal level, disc
@@ -1131,14 +1178,20 @@ impl Game<'_> {
             .max()
             .map(|(_, y)| y)
     }
-    /// `spawnExitPortal(true)` after the dragon dies.
+    /// `spawnExitPortal(true)` after the dragon dies. The fight remembers a
+    /// place it did not know yet, for the respawn's crystals.
     pub(super) fn activate_exit_portal(&mut self) -> Result<()> {
         let origin = match self.exit_portal() {
             Some(o) => o,
-            None => {
-                // The rim's level, found without assuming the centre column is intact.
-                [0, self.podium_level().unwrap_or(61), 0]
+            // The rim's level, found without assuming the centre column is intact.
+            None if self.podium_lit() => {
+                let origin = self
+                    .podium_level()
+                    .map_or_else(|| self.podium_ground(), |level| [0, level, 0]);
+                self.set_exit_portal(origin);
+                origin
             }
+            None => [0, 61, 0],
         };
         self.place_podium(origin, true)
     }
@@ -1692,8 +1745,21 @@ impl Game<'_> {
             if rel.length_squared() > 256.0 * 256.0 {
                 return;
             }
-            self.mark_entity(out.len(), "minecraft:end_crystal");
             self.mark_object_motion(out.len(), crystal.id);
+            if !self.mod_entity_pre(camera, out, || {
+                super::native_thing_draw::Thing::new(
+                    crystal.id,
+                    "minecraft:end_crystal",
+                    partial,
+                    feet,
+                    feet,
+                )
+                .turned(None, crystal.rotation)
+                .aged(crystal.time as f32)
+            }) {
+                return;
+            }
+            self.mark_entity(out.len(), "minecraft:end_crystal");
             let age = crystal.time as f32 + partial;
             let light = self.world.light(
                 feet.x.floor() as i32,
@@ -1776,7 +1842,7 @@ impl Game<'_> {
         );
         // EyeOfEnder.signalTo.
         let delta = target - start;
-        let horizontal = delta.x.hypot(delta.z);
+        let horizontal = (delta.x * delta.x + delta.z * delta.z).sqrt();
         let target = if horizontal > 12.0 {
             start
                 + glam::DVec3::new(
@@ -1930,6 +1996,19 @@ impl Game<'_> {
             self.mark_entity(out.len(), "minecraft:eye_of_ender");
             self.mark_object_motion(out.len(), eye.id);
             let p = eye.previous + (eye.position - eye.previous) * alpha;
+            if !self.mod_entity_pre(camera, out, || {
+                super::native_thing_draw::Thing::new(
+                    eye.id,
+                    "minecraft:eye_of_ender",
+                    alpha as f32,
+                    eye.previous,
+                    eye.position,
+                )
+                .aged(eye.life as f32)
+                .lit(light)
+            }) {
+                return;
+            }
             let owner = super::item_draw::owner_at(p.to_array(), 0.0, "minecraft:eye_of_ender");
             let state = self.resolve_item(
                 &eye.item,
@@ -2058,13 +2137,7 @@ impl Game<'_> {
             .map(|p| {
                 let [width, height, _] = p.dims();
                 (
-                    p.id,
-                    p.owner,
-                    p.guest,
-                    p.previous,
-                    p.position,
-                    width,
-                    height,
+                    p.id, p.owner, p.guest, p.previous, p.position, width, height,
                 )
             })
             .collect();
@@ -2254,6 +2327,9 @@ impl Game<'_> {
 
     /// `Entity.teleportToPortalDestination` for an entity that goes through an
     /// End gateway: an ordinary same-level entity stays live while the exit loads.
+    /// A gateway's destination is its own level (`EndGatewayBlock` builds the
+    /// transition in the source level), so `Entity.canTeleport`'s
+    /// End-to-Overworld credits gate never applies here, passengers included.
     fn send_through_gateway(&mut self, id: u32, gateway: BlockPos) {
         if matches!(
             self.level_entity(id as i32),
@@ -2719,7 +2795,10 @@ mod tests {
         ids.insert(30);
         let taken = src.take_live_arrivals(&ids);
         assert_eq!(
-            taken.iter().filter_map(GatewayArrival::live_id).collect::<Vec<_>>(),
+            taken
+                .iter()
+                .filter_map(GatewayArrival::live_id)
+                .collect::<Vec<_>>(),
             vec![30]
         );
         assert_eq!(

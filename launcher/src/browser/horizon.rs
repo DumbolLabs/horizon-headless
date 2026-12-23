@@ -5,17 +5,19 @@
 //! manifest), and files the index says were taken down are refused and turned off. The index itself is the one
 //! Horizon's signed registry list pins ([`list`]).
 use super::{
-    details::{Details, GitHub, Link},
+    details::{Dependency, DependencyKind, Details, GitHub, Link},
     download, installed, java, FileRef, Kind, Project, Query, SearchPage, Source, SourceId,
     Version, GAME,
 };
 use crate::i18n::{tr, trf};
 use horizon_platform::mod_package::index::{self, Index, Trust};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+pub mod wasm;
 
 /// The registry's pages on the website, `<SITE>/<id>`.
 const SITE: &str = "https://playhorizon.dev/mods";
@@ -420,6 +422,25 @@ pub fn trust_and_capabilities(
     let Some(p) = index.project(id) else {
         return Vec::new();
     };
+    let mut lines = trust(&index, p);
+    if p.kind == index::Kind::NativeMod {
+        if let Some(pin) = installable(&index, p).and_then(native_pin) {
+            lines.push(
+                instance
+                    .and_then(|i| crate::native_fit::line(i, pin))
+                    .unwrap_or_else(|| {
+                        trf(
+                            "Built for {build}",
+                            &[("build", &crate::native_mods::sdk_cache::known_name(pin))],
+                        )
+                    }),
+            );
+        }
+    }
+    lines
+}
+
+fn trust(index: &Index, p: &index::Project) -> Vec<String> {
     // Shown to players: in their words, through `tr`; the policy is a link beside them
     // ([`POLICY`]), not a bare address in the text.
     let mut lines = vec![if official(p) {
@@ -441,20 +462,8 @@ pub fn trust_and_capabilities(
         lines.push(
             tr("Native code: it is built into the game and runs with full access to your computer. Its source was reviewed before it was listed").to_string(),
         );
-        if let Some(pin) = installable(&index, p).and_then(native_pin) {
-            lines.push(
-                instance
-                    .and_then(|i| crate::native_fit::line(i, pin))
-                    .unwrap_or_else(|| {
-                        trf(
-                            "Built for {build}",
-                            &[("build", &crate::native_mods::sdk_cache::known_name(pin))],
-                        )
-                    }),
-            );
-        }
     }
-    if let Some(v) = p.versions.first().filter(|_| p.kind == index::Kind::Mod) {
+    if let Some(v) = installable(index, p).filter(|_| p.kind == index::Kind::Mod) {
         lines.extend(
             v.capabilities
                 .known()
@@ -491,6 +500,45 @@ enum Blocked {
     TakenDown(String),
     /// Shader packs made for this shader API, which the installed game doesn't serve.
     OtherShaderApi(String),
+    /// Wasm mods whose versions for this game won't load on this Horizon.
+    IncompatibleWasm(String),
+    /// A required dependency has no installable build for this game.
+    MissingDependency(index::MissingDependency),
+}
+
+fn missing_dependency_for(
+    index: &Index,
+    p: &index::Project,
+    v: &index::Version,
+) -> Option<index::MissingDependency> {
+    index.missing_dependency_by(p, v, &|p, v| fits(index, p, v))
+}
+
+/// Whether the installed game may get `v` of `p`, its dependencies aside: made for this game, not
+/// taken down, asking for no capability this launcher doesn't know, built with a mod SDK the
+/// game's own fits and (a shader pack) for a shader API line it serves. What the browser offers
+/// and the installer takes both go by it.
+fn fits(index: &Index, p: &index::Project, v: &index::Version) -> bool {
+    v.targets(&p.kind, GAME)
+        && index.revoked(&p.id, &v.file.sha256).is_none()
+        && unsupported_capabilities(&v.capabilities).is_none()
+        && wasm::listed(v).is_none()
+        && !needs_other_shader_api(p, v)
+}
+
+fn missing_dependency_message(dep: &index::MissingDependency) -> String {
+    let name = dep.name.as_deref().unwrap_or(&dep.id);
+    if dep.version.is_empty() || dep.version == "*" {
+        trf(
+            "Requires {dep}, which has no installable build for Minecraft {game}.",
+            &[("dep", name), ("game", GAME)],
+        )
+    } else {
+        trf(
+            "Requires {dep} {version}, which has no installable build for Minecraft {game}.",
+            &[("dep", name), ("version", &dep.version), ("game", GAME)],
+        )
+    }
 }
 
 /// Whether version `v` of `p` is a shader pack made for a shader API line the installed game
@@ -505,6 +553,10 @@ fn needs_other_shader_api(p: &index::Project, v: &index::Version) -> bool {
 fn installable<'a>(index: &Index, p: &'a index::Project) -> Option<&'a index::Version> {
     match p.kind {
         index::Kind::Shader => index.installable_for(p, GAME, &crate::game_shader_api::served()),
+        index::Kind::Mod | index::Kind::NativeMod => p
+            .versions
+            .iter()
+            .find(|v| fits(index, p, v) && missing_dependency_for(index, p, v).is_none()),
         _ => index.installable(p, GAME),
     }
 }
@@ -524,7 +576,19 @@ fn blocked(index: &Index, p: &index::Project) -> Option<Blocked> {
 }
 
 fn blocked_single(index: &Index, p: &index::Project) -> Option<Blocked> {
-    let for_game: Vec<&index::Version> = p.versions.iter().filter(|v| v.game == GAME).collect();
+    let for_game: Vec<&index::Version> = p
+        .versions
+        .iter()
+        .filter(|v| v.targets(&p.kind, GAME))
+        .collect();
+    if for_game.is_empty()
+        && p.kind == index::Kind::Mod
+        && p.versions
+            .iter()
+            .any(|v| index::previous_game(&v.game, GAME))
+    {
+        return Some(Blocked::EarlierSystem);
+    }
     if for_game.is_empty() || installable(index, p).is_some() {
         return None;
     }
@@ -534,6 +598,27 @@ fn blocked_single(index: &Index, p: &index::Project) -> Option<Blocked> {
         if let Some(v) = index.installable_for(p, GAME, &apis) {
             return Some(Blocked::OtherShaderApi(v.api.clone()));
         }
+    }
+    if p.kind == index::Kind::Mod {
+        // Relax only the Wasm compatibility check for browsing, keeping revocations and
+        // capability checks.
+        if let Some(why) = for_game.iter().find_map(|v| {
+            (v.capabilities.unknown().is_empty() && index.revoked(&p.id, &v.file.sha256).is_none())
+                .then(|| wasm::listed(v))
+                .flatten()
+        }) {
+            return Some(Blocked::IncompatibleWasm(why));
+        }
+    }
+    if let Some(dep) = for_game.iter().find_map(|v| {
+        (v.capabilities.unknown().is_empty()
+            && index.revoked(&p.id, &v.file.sha256).is_none()
+            && !needs_other_shader_api(p, v)
+            && wasm::listed(v).is_none())
+        .then(|| missing_dependency_for(index, p, v))
+        .flatten()
+    }) {
+        return Some(Blocked::MissingDependency(dep));
     }
     let revoked = for_game
         .iter()
@@ -552,7 +637,8 @@ fn native_pin(v: &index::Version) -> Option<&str> {
 }
 
 fn built_for(index: &Index, p: &index::Project, blocked: Option<&Blocked>) -> Option<String> {
-    let v = installable(index, p).or_else(|| p.versions.iter().find(|v| v.game == GAME))?;
+    let v =
+        installable(index, p).or_else(|| p.versions.iter().find(|v| v.targets(&p.kind, GAME)))?;
     match p.kind {
         index::Kind::NativeMod => {
             let pin = native_pin(v)?;
@@ -599,6 +685,8 @@ fn project_of(index: &Index, p: &index::Project) -> Option<Project> {
             tr("Made for Horizon's earlier mod system: it can't be installed yet.").to_string()
         }
         Blocked::OtherShaderApi(api) => made_for_other_shader_api(&api),
+        Blocked::IncompatibleWasm(why) => why,
+        Blocked::MissingDependency(dep) => missing_dependency_message(&dep),
     });
     Some(Project {
         source: SourceId::Horizon,
@@ -625,6 +713,55 @@ fn project_of(index: &Index, p: &index::Project) -> Option<Project> {
     })
 }
 
+/// A Horizon registry project by id from the already-loaded index (never the network).
+pub fn known_project(id: &str) -> Option<Project> {
+    let index = known_index()?;
+    let p = index.project(id)?;
+    project_of(&index, p)
+}
+
+/// The dependencies of the Horizon registry project version this launcher would install
+/// (see [`installable`]), resolved from the already-loaded index (never the network).
+pub fn project_dependencies(id: &str) -> Vec<Dependency> {
+    let Some(index) = known_index() else {
+        return Vec::new();
+    };
+    let Some(p) = index.project(id) else {
+        return Vec::new();
+    };
+    let Some(v) = installable(&index, p)
+        .or_else(|| p.versions.iter().find(|v| v.targets(&p.kind, GAME)))
+        .or_else(|| p.versions.first())
+    else {
+        return Vec::new();
+    };
+    dependencies_of(&index, v)
+}
+
+fn dependencies_of(index: &Index, v: &index::Version) -> Vec<Dependency> {
+    v.requirements()
+        .iter()
+        .map(|r| Dependency {
+            id: r.id.clone(),
+            name: index.project(&r.id).map(|m| m.name.clone()),
+            kind: DependencyKind::Required,
+            version_req: (!r.version.is_empty()).then(|| r.version.clone()),
+        })
+        .collect()
+}
+
+/// Dependencies shown on a registry project's page: taken from the version [`install_from`]
+/// would install ([`newest`]), falling back to the newest listed version only when none is
+/// installable here.
+fn details_dependencies(index: &Index, p: &index::Project) -> Vec<Dependency> {
+    newest(index, p)
+        .ok()
+        .or_else(|| p.versions.iter().find(|v| v.targets(&p.kind, GAME)))
+        .or_else(|| p.versions.first())
+        .map(|v| dependencies_of(index, v))
+        .unwrap_or_default()
+}
+
 /// Version `v` of `p` as the browser shows it; blocked when taken down.
 fn version_of(index: &Index, p: &index::Project, v: &index::Version) -> Version {
     Version {
@@ -642,13 +779,41 @@ fn version_of(index: &Index, p: &index::Project, v: &index::Version) -> Version 
             sha1: None,
             primary: true,
         }],
-        required: v.requires.iter().map(|r| r.id.clone()).collect(),
+        required: v.requirements().iter().map(|r| r.id.clone()).collect(),
         optional: Vec::new(),
+        dependencies: dependencies_of(index, v),
+        pinned: Vec::new(),
         blocked: index
             .revoked(&p.id, &v.file.sha256)
             .map(|r| format!("taken down: {}", r.reason))
             .or_else(|| unsupported_capabilities(&v.capabilities))
-            .or_else(|| needs_other_shader_api(p, v).then(|| other_shader_api(&v.api))),
+            .or_else(|| {
+                (index::previous_game(&v.game, GAME)
+                    && !v.targets(&p.kind, GAME)
+                    && p.kind == index::Kind::Mod)
+                    .then(|| {
+                        tr("Made for Horizon's earlier mod system: it can't be installed yet.")
+                            .to_string()
+                    })
+            })
+            .or_else(|| needs_other_shader_api(p, v).then(|| other_shader_api(&v.api)))
+            .or_else(|| wasm::listed(v))
+            .or_else(|| {
+                missing_dependency_for(index, p, v).map(|dep| missing_dependency_message(&dep))
+            }),
+    }
+}
+
+fn incompatible_wasm(reason: &index::WasmIncompatible) -> String {
+    match reason {
+        index::WasmIncompatible::DeniedCalls(calls) => trf(
+            "Incompatible WebAssembly mod: imports removed host calls ({calls}) and needs a rebuild.",
+            &[("calls", &calls.join(", "))],
+        ),
+        index::WasmIncompatible::LegacyTransport => tr(
+            "Incompatible WebAssembly mod: built for an older Horizon mod ABI and needs a rebuild.",
+        )
+        .to_string(),
     }
 }
 
@@ -752,7 +917,7 @@ fn search_page(index: &Index, query: &Query) -> SearchPage {
                 || index
                     .group_of(p)
                     .iter()
-                    .any(|m| m.versions.iter().any(|v| v.game == GAME))
+                    .any(|m| m.versions.iter().any(|v| v.targets(&m.kind, GAME)))
         })
         .collect();
     let day = |p: &index::Project, newest: bool| {
@@ -796,8 +961,8 @@ fn search_page(index: &Index, query: &Query) -> SearchPage {
 /// The rest of [`search_page`] on its sorted primary projects: the build filter
 /// and blocked handling, then paging.
 fn finish_search(index: &Index, query: &Query, found: Vec<&index::Project>) -> SearchPage {
-    // Filter before paging. Compare the version Install would pick, not an older pin
-    // the user would never receive. An unknown local revision cannot rule a mod out.
+    // Filter before paging. Install picks a native mod's version by what it uses, so only one
+    // already known not to fit is ruled out: the page checks the others it shows.
     let plays = query
         .plays
         .as_ref()
@@ -805,18 +970,18 @@ fn finish_search(index: &Index, query: &Query, found: Vec<&index::Project>) -> S
     let mut found: Vec<_> = found
         .into_iter()
         .filter(|p| match (p.kind == index::Kind::NativeMod, plays) {
-            (true, Some(plays)) => installable(index, p)
-                .and_then(native_pin)
-                .is_none_or(|pin| {
-                    crate::native_fit::fit(pin, plays) == crate::native_fit::Fit::Fits
-                }),
+            (true, Some(plays)) => !fit::ruled_out(index, p, plays),
             _ => true,
         })
         .filter_map(|p| {
             let unavailable = match blocked(index, p) {
                 None => false,
                 Some(_) if query.everything => true,
-                Some(Blocked::OtherShaderApi(_)) if !query.filters.works_on => true,
+                Some(
+                    Blocked::OtherShaderApi(_)
+                    | Blocked::IncompatibleWasm(_)
+                    | Blocked::MissingDependency(_),
+                ) if !query.filters.works_on => true,
                 _ => return None,
             };
             Some((p, unavailable))
@@ -948,6 +1113,35 @@ fn companion_projects_in(index: &Index, id: &str) -> Vec<Project> {
         .collect()
 }
 
+/// The number of companion packages grouped under the primary project `id`,
+/// by the index already read (never the network), without building `Project`
+/// values for each companion.
+pub fn companion_count(id: &str) -> usize {
+    known_index()
+        .map(|i| {
+            i.companions_of(id)
+                .iter()
+                .filter(|p| kind_of(&p.kind).is_some())
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// How many companion packages of `id` are present in `installed`, by the
+/// index already read, without building `Project` values for each companion.
+pub fn installed_companion_count(id: &str, installed: &[installed::Entry]) -> usize {
+    known_index()
+        .map(|i| {
+            i.companions_of(id)
+                .iter()
+                .filter(|p| {
+                    kind_of(&p.kind).is_some() && installed.iter().any(|x| x.project == p.id)
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 /// The titles of the companion packages grouped under `id` (see
 /// [`companion_projects`]).
 pub fn companion_titles(id: &str) -> Vec<String> {
@@ -971,7 +1165,10 @@ pub fn companion_primary(id: &str) -> Option<Project> {
 /// The title of the primary project `id` is a companion of, when it is one:
 /// what a row for the package says beside its own name.
 pub fn primary_title(id: &str) -> Option<String> {
-    companion_primary(id).map(|p| p.title)
+    let index = known_index()?;
+    let p = index.project(id)?;
+    let primary = index.primary_project(p);
+    (primary.id != p.id && kind_of(&primary.kind).is_some()).then(|| primary.name.clone())
 }
 
 /// The registry as a browser source.
@@ -1039,7 +1236,7 @@ impl Source for Registry {
         let p = index
             .project(&project.id)
             .ok_or_else(|| format!("{} isn't in Horizon's registry.", project.title))?;
-        let newest = p.versions.first();
+        let newest_any = p.versions.first();
         let body = details_body(&index, p);
         // Who publishes it: the GitHub accounts the registry checked at submission.
         let owners = p.owners.iter().filter(|o| github_login(o)).map(|o| Link {
@@ -1071,13 +1268,14 @@ impl Source for Registry {
                 .last()
                 .map(|v| v.published.clone())
                 .unwrap_or_default(),
-            updated: newest.map(|v| v.published.clone()).unwrap_or_default(),
+            updated: newest_any.map(|v| v.published.clone()).unwrap_or_default(),
             categories: p.categories.clone(),
             gallery: gallery_of(p),
             github: github_repo(&p.source).map(|url| GitHub {
                 url,
                 stars: p.stars,
             }),
+            dependencies: details_dependencies(&index, p),
             ..Details::default()
         })
     }
@@ -1161,6 +1359,469 @@ pub fn install(
     install_from(&l.index, &l.files, project, home, progress)
 }
 
+/// [`install`] that only goes forward: when it would put an older version of a mod in place of
+/// the installed one, it stops with what `refusal` says about that mod and version.
+pub fn install_forward(
+    project: &Project,
+    home: &Path,
+    refusal: Refusal<'_>,
+    progress: &dyn Fn(&str, f32),
+) -> Result<Vec<installed::Entry>, String> {
+    let l = loaded()?;
+    let p = project_in(&l.index, project)?;
+    let pick = Pick {
+        exact: None,
+        back: Some(refusal),
+    };
+    install_planned(&l.index, &l.files, p, home, pick, || Ok(()), progress)
+}
+
+fn project_in<'a>(index: &'a Index, project: &Project) -> Result<&'a index::Project, String> {
+    index
+        .project(&project.id)
+        .ok_or_else(|| format!("{} isn't in Horizon's registry.", project.title))
+}
+
+/// How deep required dependencies are followed when installing a Horizon registry mod.
+const MAX_DEPTH: usize = 4;
+
+struct InstallStep<'a> {
+    project: &'a index::Project,
+    version: &'a index::Version,
+    dependency: bool,
+}
+
+struct InstallPlanner<'a> {
+    index: &'a Index,
+    home: &'a Path,
+    installed: &'a installed::Installed,
+    selected: HashMap<&'a str, (&'a str, &'a str)>,
+    steps: Vec<InstallStep<'a>>,
+    downloads: Option<Downloads<'a>>,
+    /// Takes no Wasm build the game can't be compared with ([`wasm::unverified`]), not even the
+    /// newest one.
+    only_compared: bool,
+}
+
+/// Apply the same manifest checks while choosing a version and when installing or
+/// re-enabling it. The registry does not list a Wasm mod's game internals.
+fn package_refusal(
+    p: &index::Project,
+    v: &index::Version,
+    package: &horizon_platform::mod_package::Package,
+    path: &Path,
+) -> Result<Option<String>, String> {
+    if let Some(why) = wasm::inspect(package, path)? {
+        return Ok(Some(format!("{}: {why}", p.name)));
+    }
+    Ok(
+        (v.game != GAME && !package.manifest.internals.is_empty()).then(|| {
+            trf(
+                "{mod} uses game internals and needs an update for Minecraft {game}.",
+                &[("mod", &p.name), ("game", GAME)],
+            )
+            .to_string()
+        }),
+    )
+}
+
+/// Keep the verified candidate until publication. Separate subdirectories allow two
+/// projects to use the same filename. The caller owns the staging directory.
+struct Downloads<'a> {
+    files: &'a Files,
+    folder: &'a Path,
+    progress: &'a dyn Fn(&str, f32),
+    paths: HashMap<String, PathBuf>,
+    /// Why a file couldn't be had, when nobody answered for it ([`download::unanswered`]).
+    unanswered: std::cell::RefCell<Option<String>>,
+}
+
+impl Downloads<'_> {
+    fn fetch(
+        &self,
+        index: &Index,
+        p: &index::Project,
+        v: &index::Version,
+    ) -> Result<PathBuf, String> {
+        let folder = tempfile::tempdir_in(self.folder)
+            .map_err(|e| e.to_string())?
+            .keep();
+        let line = format!("{} {}", p.name, v.version);
+        let file = &version_of(index, p, v).files[0];
+        fetch(file, &folder, self.files, &|f| (self.progress)(&line, f)).inspect_err(|why| {
+            if download::unanswered(why) {
+                self.unanswered.replace(Some(why.clone()));
+            }
+        })
+    }
+}
+
+impl<'a> InstallPlanner<'a> {
+    fn new(index: &'a Index, home: &'a Path, installed: &'a installed::Installed) -> Self {
+        Self {
+            index,
+            home,
+            installed,
+            selected: HashMap::new(),
+            steps: Vec::new(),
+            downloads: None,
+            only_compared: false,
+        }
+    }
+
+    /// Whether `v` of `p` is one this launcher may install now ([`fits`]).
+    fn installable_now(&self, p: &index::Project, v: &index::Version) -> bool {
+        fits(self.index, p, v)
+    }
+
+    /// Try only eligible versions, keeping an installed dependency when it still fits.
+    /// No fallback on a bad download or malformed package, only a proven incompatibility, and
+    /// then never to an older build whose SDK this game cannot be compared with.
+    fn choose<'w>(
+        &mut self,
+        p: &'w index::Project,
+        req: Option<&semver::VersionReq>,
+        keep: bool,
+    ) -> Result<Option<&'w index::Version>, String> {
+        let preferred = keep.then(|| self.installed_satisfying(p, req)).flatten();
+        let mut refused = None;
+        let mut native = Vec::new();
+        for v in preferred.into_iter().chain(p.versions.iter().filter(|v| {
+            preferred.is_none_or(|old| old.file.sha256 != v.file.sha256)
+                && req.is_none_or(|r| {
+                    horizon_platform::mod_package::dependencies::parse_version(&v.version)
+                        .is_ok_and(|ver| r.matches(&ver))
+                })
+        })) {
+            if !self.installable_now(p, v) {
+                if let Some(why) = wasm::listed(v).filter(|_| v.targets(&p.kind, GAME)) {
+                    refused.get_or_insert(format!("{}: {why}", p.name));
+                }
+                continue;
+            }
+            // An installed build is kept as it is; any other needs its own dependencies.
+            if preferred.is_none_or(|old| old.file.sha256 != v.file.sha256)
+                && missing_dependency_for(self.index, p, v).is_some()
+            {
+                continue;
+            }
+            if p.kind == index::Kind::NativeMod {
+                native.push(v);
+                continue;
+            }
+            if let Some(why) = self.probe(p, v, refused.as_deref())? {
+                refused.get_or_insert(why);
+            } else {
+                return Ok(Some(v));
+            }
+        }
+        match refused {
+            Some(why) => Err(why),
+            None => self.choose_native(p, &native, preferred),
+        }
+    }
+
+    /// The `installed` one of `offered`, native releases of `p`, unless it can't work; else the
+    /// first that fits the game played, else the first that only a build can tell about. One that
+    /// can't be compared with it (offline, a developer build) is never taken, except the one made for it.
+    fn choose_native<'w>(
+        &mut self,
+        p: &index::Project,
+        offered: &[&'w index::Version],
+        installed: Option<&'w index::Version>,
+    ) -> Result<Option<&'w index::Version>, String> {
+        let first = offered.first().copied();
+        let target = crate::game_shader_api::wasm_target();
+        let build = target.as_ref().and_then(|target| target.native());
+        let (Some(newest), true) = (first, self.downloads.is_some()) else {
+            return Ok(first);
+        };
+        let build = build.ok_or_else(|| fit::not_checked(p))?;
+        if let Some(v) = installed.filter(|v| offered.contains(v)) {
+            let verdict = fit::fits(p, v, build, || self.checked_file(p, v))?;
+            if verdict.is_some_and(fit::Verdict::installs) {
+                return Ok(Some(v));
+            }
+        }
+        let made_for_it = fit::exact(offered, build);
+        let mut untested = None;
+        let mut refused = 0;
+        for v in fit::compared(offered) {
+            match fit::fits(p, v, build, || self.checked_file(p, v))? {
+                Some(fit::Verdict::Fits) => return Ok(Some(v)),
+                Some(fit::Verdict::Untested) => {
+                    untested.get_or_insert(v);
+                }
+                Some(_) => refused += 1,
+                // Nothing can be compared. A release that can't be read, though, is no reason to
+                // go to an older one.
+                None => {
+                    return made_for_it
+                        .filter(|_| build.sdk_id().is_none())
+                        .or(untested)
+                        .ok_or_else(|| fit::not_checked(p))
+                        .map(Some)
+                }
+            }
+        }
+        match made_for_it.or(untested) {
+            Some(v) => Ok(Some(v)),
+            None if refused < offered.len() => Err(fit::none_found(p, refused, build)),
+            None => Err(fit::none_fits(p, newest, build)),
+        }
+    }
+
+    /// The file of native release `v`, checked against the index: the installed one when it is
+    /// that file, else a download kept for the install.
+    fn checked_file(&mut self, p: &index::Project, v: &index::Version) -> Result<PathBuf, String> {
+        let ours = |e: &&installed::Entry| {
+            e.version == v.version
+                && index::sha256_file(&self.home.join(&e.file)).is_ok_and(|s| s == v.file.sha256)
+        };
+        if let Some(entry) = self.installed.find(SourceId::Horizon, &p.id).filter(ours) {
+            return Ok(self.home.join(&entry.file));
+        }
+        let downloads = self.downloads.as_mut().ok_or("no folder to download to")?;
+        if let Some(path) = downloads.paths.get(&v.file.sha256) {
+            return Ok(path.clone());
+        }
+        let path = downloads.fetch(self.index, p, v)?;
+        index::check_file(self.index, p, v, &path)?;
+        downloads.paths.insert(v.file.sha256.clone(), path.clone());
+        Ok(path)
+    }
+
+    /// Why `v` can't be installed, checked in its own file. `refused` is why a newer version
+    /// couldn't be, when this one is only a fallback for it.
+    fn probe(
+        &mut self,
+        p: &index::Project,
+        v: &index::Version,
+        refused: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let Some(downloads) = &mut self.downloads else {
+            return Ok(None);
+        };
+        if p.kind != index::Kind::Mod {
+            return Ok(None);
+        }
+        let relative = relative(Kind::Mod, &p.id, &v.file.name)?;
+        let installed = self.installed.find(SourceId::Horizon, &p.id).filter(|e| {
+            e.version == v.version && stale_entry(self.home, e, false, &relative).is_none()
+        });
+        let path = if let Some(entry) = installed {
+            self.home.join(&entry.file)
+        } else {
+            downloads.fetch(self.index, p, v)?
+        };
+        index::check_file(self.index, p, v, &path)?;
+        let package = horizon_platform::mod_package::Package::read(&path)?;
+        let mut why = package_refusal(p, v, &package, &path)?;
+        if why.is_none()
+            && (refused.is_some() || self.only_compared)
+            && wasm::unverified(&package, &path)?
+        {
+            let not_compared = || format!("{}: {}", p.name, wasm::not_comparable());
+            why = Some(refused.map_or_else(not_compared, str::to_owned));
+        }
+        if installed.is_none() {
+            if why.is_none() {
+                downloads.paths.insert(v.file.sha256.clone(), path);
+            } else {
+                fs::remove_file(path).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(why)
+    }
+
+    /// The installed version of `dep` when it satisfies `req` (any version when `None`) and
+    /// is the file the index lists for it: version, recorded checksum and file digest agree.
+    fn installed_satisfying<'w>(
+        &self,
+        dep: &'w index::Project,
+        req: Option<&semver::VersionReq>,
+    ) -> Option<&'w index::Version> {
+        let e = self.installed.find(SourceId::Horizon, &dep.id)?;
+        if req.is_some_and(|r| {
+            !horizon_platform::mod_package::dependencies::parse_version(&e.version)
+                .is_ok_and(|ver| r.matches(&ver))
+        }) {
+            return None;
+        }
+        dep.versions.iter().find(|w| {
+            w.version == e.version
+                && e.checksum.strip_prefix("SHA-256:") == Some(w.file.sha256.as_str())
+                && !installed::file_missing(self.home, e)
+                && index::sha256_file(&self.home.join(&e.file)).is_ok_and(|s| s == w.file.sha256)
+        })
+    }
+
+    /// The installed version of `dep` when `v` would step it back.
+    fn newer_installed(&self, dep: &index::Project, v: &index::Version) -> Option<&'a str> {
+        let version = horizon_platform::mod_package::dependencies::parse_version;
+        let e = self.installed.find(SourceId::Horizon, &dep.id)?;
+        let back =
+            matches!((version(&v.version), version(&e.version)), (Ok(v), Ok(now)) if v < now);
+        (back && !installed::file_missing(self.home, e)).then_some(e.version.as_str())
+    }
+
+    fn add(
+        &mut self,
+        p: &'a index::Project,
+        v: &'a index::Version,
+        dependency: bool,
+        depth: usize,
+    ) -> Result<(), String> {
+        if let Some(&(prev_ver, prev_sha)) = self.selected.get(p.id.as_str()) {
+            if prev_ver == v.version && prev_sha == v.file.sha256 {
+                return Ok(());
+            }
+            return Err(trf(
+                "{dep} is required at conflicting versions ({first} and {second}).",
+                &[
+                    ("dep", &p.name),
+                    ("first", prev_ver),
+                    ("second", &v.version),
+                ],
+            ));
+        }
+        if depth > MAX_DEPTH {
+            return Err(trf(
+                "{pack}'s dependencies go too deep.",
+                &[("pack", &p.name)],
+            ));
+        }
+        self.selected
+            .insert(&p.id, (v.version.as_str(), v.file.sha256.as_str()));
+        if matches!(p.kind, index::Kind::Mod | index::Kind::NativeMod) {
+            for req in v.requirements() {
+                let dep = self.index.project(&req.id).ok_or_else(|| {
+                    trf(
+                        "{pack} needs {dep}, which isn't in Horizon's registry.",
+                        &[("pack", &p.name), ("dep", &req.id)],
+                    )
+                })?;
+                let dep_version = if req.sha256.is_empty() {
+                    // A mod's own requirement (see `index::Requirement`): `version` is the
+                    // manifest's version requirement, empty for any version. Resolve the
+                    // newest installable version satisfying it, keeping an installed (or
+                    // already-selected) one that satisfies it instead of replacing it.
+                    let want = match req.version.as_str() {
+                        "" => None,
+                        _ => match semver::VersionReq::parse(&req.version) {
+                            Ok(r) if r == semver::VersionReq::STAR => None,
+                            Ok(r) => Some(r),
+                            Err(_) => {
+                                return Err(trf(
+                                    "{pack} needs {dep} {version}, which isn't in Horizon's registry.",
+                                    &[
+                                        ("pack", &p.name),
+                                        ("dep", &dep.name),
+                                        ("version", &req.version),
+                                    ],
+                                ));
+                            }
+                        },
+                    };
+                    let satisfies = |w: &index::Version| {
+                        want.as_ref().is_none_or(|r| {
+                            horizon_platform::mod_package::dependencies::parse_version(&w.version)
+                                .is_ok_and(|ver| r.matches(&ver))
+                        })
+                    };
+                    let selected = self.selected.get(req.id.as_str()).and_then(|&(sv, ssha)| {
+                        dep.versions
+                            .iter()
+                            .find(|w| w.version == sv && w.file.sha256 == ssha && satisfies(w))
+                    });
+                    match selected {
+                        Some(w) => w,
+                        None => match self.choose(dep, want.as_ref(), true)? {
+                            Some(w) => w,
+                            None if want.is_none() => newest(self.index, dep)?,
+                            None => {
+                                return Err(trf(
+                                    "{pack} needs {dep} {version}, which isn't in Horizon's registry.",
+                                    &[
+                                        ("pack", &p.name),
+                                        ("dep", &dep.name),
+                                        ("version", &req.version),
+                                    ],
+                                ));
+                            }
+                        },
+                    }
+                } else {
+                    dep.versions
+                        .iter()
+                        .find(|w| w.version == req.version && w.file.sha256 == req.sha256)
+                        .ok_or_else(|| {
+                            trf(
+                                "{pack} needs {dep} {version}, which isn't in Horizon's registry.",
+                                &[
+                                    ("pack", &p.name),
+                                    ("dep", &dep.name),
+                                    ("version", &req.version),
+                                ],
+                            )
+                        })?
+                };
+                // Another installed mod may need the newer one: going back is only ever the
+                // player's own choice, for that mod itself.
+                if let Some(now) = self.newer_installed(dep, dep_version) {
+                    let needs = match req.version.as_str() {
+                        "" | "*" => &dep_version.version,
+                        range => range,
+                    };
+                    return Err(trf(
+                        "{pack} needs {dep} {version}, but the newer {dep} {installed} is installed, which other mods may need.",
+                        &[
+                            ("pack", &p.name),
+                            ("dep", &dep.name),
+                            ("version", needs),
+                            ("installed", now),
+                        ],
+                    ));
+                }
+                if !req.sha256.is_empty() && !self.selected.contains_key(dep.id.as_str()) {
+                    if !self.installable_now(dep, dep_version) {
+                        return Err(trf(
+                            "{mod} {version} cannot be installed for this game.",
+                            &[("mod", &dep.name), ("version", &dep_version.version)],
+                        ));
+                    }
+                    if let Some(why) = self.probe(dep, dep_version, None)? {
+                        return Err(format!("{}: {why}", dep.name));
+                    }
+                }
+                self.add(dep, dep_version, true, depth + 1)?;
+            }
+        }
+        if dependency
+            && self
+                .installed
+                .find(SourceId::Horizon, &p.id)
+                .is_some_and(|e| {
+                    e.version == v.version
+                        && e.checksum.strip_prefix("SHA-256:") == Some(v.file.sha256.as_str())
+                        && !installed::file_missing(self.home, e)
+                        && index::sha256_file(&self.home.join(&e.file))
+                            .is_ok_and(|s| s == v.file.sha256)
+                        && (!matches!(p.kind, index::Kind::Mod | index::Kind::NativeMod)
+                            || java::is_enabled(self.home, &p.id))
+                })
+        {
+            return Ok(());
+        }
+        self.steps.push(InstallStep {
+            project: p,
+            version: v,
+            dependency,
+        });
+        Ok(())
+    }
+}
+
 /// One installable version of a registry mod ([`candidates`]), newest first as the index lists them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Candidate {
@@ -1187,9 +1848,10 @@ pub fn candidates(id: &str) -> Result<Option<Vec<Candidate>>, String> {
         p.versions
             .iter()
             .filter(|v| {
-                v.game == GAME
+                v.targets(&p.kind, GAME)
                     && index.revoked(&p.id, &v.file.sha256).is_none()
                     && v.capabilities.unknown().is_empty()
+                    && wasm::listed(v).is_none()
                     && !needs_other_shader_api(p, v)
             })
             .map(|v| Candidate {
@@ -1230,6 +1892,24 @@ fn pinned_version<'a>(
         ));
     }
     Ok((p, v))
+}
+
+/// Check the exact file fetched during GitHub dependency planning with
+/// the same build and manifest rules used by the registry installer. `fallback`: a newer
+/// version was refused, so one this game cannot be compared with is refused too.
+pub(crate) fn dependency_refused(
+    id: &str,
+    version: &str,
+    sha256: &str,
+    package: &horizon_platform::mod_package::Package,
+    path: &Path,
+    fallback: bool,
+) -> Result<bool, String> {
+    let index = index()?;
+    let (p, v) = pinned_version(&index, id, version, sha256)?;
+    Ok(p.kind == index::Kind::Mod
+        && (package_refusal(p, v, package, path)?.is_some()
+            || fallback && wasm::unverified(package, path)?))
 }
 
 /// Downloads the pinned registry version `version` of `id` into `folder` and checks it against
@@ -1299,7 +1979,8 @@ pub fn install_pinned(
     Ok(vec![entry])
 }
 
-/// [`install`] from `index`.
+/// [`install`] from `index`: plans the full dependency set under the game-home lock, then
+/// downloads, verifies, and activates all mods together as one staged change.
 fn install_from(
     index: &Index,
     files: &Files,
@@ -1307,17 +1988,273 @@ fn install_from(
     home: &Path,
     progress: &dyn Fn(&str, f32),
 ) -> Result<Vec<installed::Entry>, String> {
-    let _game = crate::game_shader_api::for_home(home);
+    let p = project_in(index, project)?;
+    install_planned(index, files, p, home, Pick::default(), || Ok(()), progress)
+}
+
+/// Whether version `v` of a registry mod is older than version `than` of it.
+fn older(v: &str, than: &str) -> bool {
+    let version = horizon_platform::mod_package::dependencies::parse_version;
+    matches!((version(v), version(than)), (Ok(v), Ok(than)) if v < than)
+}
+
+/// Whether installing version `number` over registry mod `entry` goes back to an older version,
+/// which can lose what the newer one added to worlds: only done for a player who said so.
+pub fn goes_back(entry: &installed::Entry, number: &str) -> bool {
+    entry.source == SourceId::Horizon && entry.kind == Kind::Mod && older(number, &entry.version)
+}
+
+/// Says why the installed entry isn't replaced by this older version of it; `None` when it may be.
+pub type Refusal<'a> = &'a dyn Fn(&installed::Entry, &str) -> Option<String>;
+
+/// Which version [`install_planned`] installs.
+#[derive(Clone, Copy, Default)]
+struct Pick<'a> {
+    /// This one, not the newest that fits.
+    exact: Option<&'a index::Version>,
+    /// Asked before an installed mod is replaced by an older version of it.
+    back: Option<Refusal<'a>>,
+}
+
+/// Why an update leaves `entry` alone when `number` is the newest version for this game.
+pub fn only_older(entry: &installed::Entry, number: &str) -> String {
+    trf(
+        "{mod} {installed} doesn't fit this Horizon version. {version} does, but it is older: install it from the Mods page if you want to go back.",
+        &[
+            ("mod", &entry.title),
+            ("installed", &entry.number),
+            ("version", number),
+        ],
+    )
+}
+
+/// The command that installs `project` in `instance` (none: the selected one) even where that goes
+/// back to an older version.
+pub fn go_back_command(project: &str, instance: Option<&str>) -> String {
+    let there = instance.map_or_else(String::new, |name| format!(" --instance \"{name}\""));
+    format!("horizon-launcher mods install {project} --source horizon --go-back{there}")
+}
+
+/// Why `mods install` doesn't put version `number` in place of `entry` unasked, and the `command`
+/// that does.
+pub fn asks_to_go_back(entry: &installed::Entry, number: &str, command: &str) -> String {
+    trf(
+        "{mod} {installed} doesn't fit this Horizon version. {version} does, but it is older: going back can lose what the newer version added to your worlds. To go back anyway: {command}",
+        &[
+            ("mod", &entry.title),
+            ("installed", &entry.number),
+            ("version", number),
+            ("command", command),
+        ],
+    )
+}
+
+/// Whether the file of registry mod `entry` isn't the one that was installed.
+fn changed_by_hand(home: &Path, entry: &installed::Entry) -> bool {
+    let installed = entry.checksum.strip_prefix("SHA-256:");
+    index::sha256_file(&home.join(&entry.file)).is_ok_and(|now| Some(now.as_str()) != installed)
+}
+
+/// The version updating mod `entry` of game folder `home` would install, when it is another one.
+/// An installed build the game refuses gets the newest version that fits, even an older one: only
+/// ever offered, as [`auto`] goes forward alone. One it still runs is never moved back, though an
+/// install would pass over it (its dependency was taken down), nor is a file changed by hand or a
+/// modpack's own mod.
+pub fn update_for(home: &Path, entry: &installed::Entry) -> Result<Option<Version>, String> {
+    let l = loaded()?;
+    update_from(&l.index, &l.files, home, entry)
+}
+
+/// Whether the registry has a newer version of `entry` than the installed one, by the index already
+/// read: with nothing to update to, that one doesn't fit the game. A file changed by hand isn't any
+/// listed version.
+pub fn newer_listed(home: &Path, entry: &installed::Entry) -> bool {
+    !changed_by_hand(home, entry)
+        && known_index().is_some_and(|index| {
+            let p = index.project(&entry.project);
+            p.and_then(|p| p.versions.iter().position(|v| v.version == entry.version))
+                .is_some_and(|at| at > 0)
+        })
+}
+
+/// [`update_for`] from `index`.
+fn update_from(
+    index: &Index,
+    files: &Files,
+    home: &Path,
+    entry: &installed::Entry,
+) -> Result<Option<Version>, String> {
     let p = index
-        .project(&project.id)
-        .ok_or_else(|| format!("{} isn't in Horizon's registry.", project.title))?;
+        .project(&entry.project)
+        .ok_or_else(|| format!("{} isn't in Horizon's registry.", entry.title))?;
+    let _game = crate::game_shader_api::for_home(home);
+    let listed = installable(index, p);
+    let other = |v: Option<&index::Version>| {
+        v.filter(|v| v.version != entry.version)
+            .map(|v| version_of(index, p, v))
+    };
+    let older = |v: &index::Version| older(&v.version, &entry.version);
+    let installed = installed::Installed::load(home)?;
+    let mut planner = InstallPlanner::new(index, home, &installed);
+    // Only a plain file is read: a pipe in its place would block here.
+    let native = p.kind == index::Kind::NativeMod;
+    let plain = matches!(p.kind, index::Kind::Mod | index::Kind::NativeMod)
+        && !auto::in_pack(home)
+        && fs::symlink_metadata(home.join(&entry.file)).is_ok_and(|m| m.is_file());
+    if native && plain && changed_by_hand(home, entry) {
+        return Ok(None);
+    }
+    let current = plain.then(|| planner.installed_satisfying(p, None));
+    let Some(current) = current.flatten() else {
+        let now = p.versions.iter().find(|v| v.version == entry.version);
+        let stays = match p.kind {
+            index::Kind::Mod => true,
+            // Its dependency taken down doesn't stop a native mod from running either.
+            index::Kind::NativeMod => now.is_none_or(|v| fits(index, p, v)),
+            _ => false,
+        };
+        return Ok(other(listed.filter(|v| !(stays && older(v)))));
+    };
+    // What an install would choose: whether a version fits shows only in its own file. Asked once
+    // for this game, file and offered versions, as the Mods page checks each time it opens.
+    static CHOSEN: Mutex<BTreeMap<[String; 4], String>> = Mutex::new(BTreeMap::new());
+    let chosen = || CHOSEN.lock().unwrap_or_else(|e| e.into_inner());
+    let list = p.versions.iter().filter(|v| {
+        index.revoked(&p.id, &v.file.sha256).is_none()
+            && missing_dependency_for(index, p, v).is_none()
+    });
+    let list = list.map(|v| v.file.sha256.as_str()).collect::<String>();
+    let list = index::sha256(list.as_bytes());
+    let game = if native {
+        fit::game()
+    } else {
+        wasm::game_tag()
+    };
+    let key = game.map(|game| [game, p.id.clone(), current.file.sha256.clone(), list]);
+    let known = key.as_ref().and_then(|key| chosen().get(key).cloned());
+    if let Some(v) = known
+        .and_then(|known| p.versions.iter().find(|v| v.version == known))
+        .filter(|v| planner.installable_now(p, v))
+    {
+        return Ok(other(Some(v)));
+    }
+    // Whether the game runs the installed build, whatever became of its dependencies in the index.
+    let allowed = planner.installable_now(p, current);
+    let runs = || -> Result<bool, String> {
+        let path = home.join(&entry.file);
+        if native {
+            return Ok(allowed && fit::plays(p, current, path));
+        }
+        Ok(allowed && {
+            let package = horizon_platform::mod_package::Package::read(&path)?;
+            package_refusal(p, current, &package, &path)?.is_none()
+        })
+    };
+    if listed.is_none_or(|v| v.version == current.version || older(v)) && runs()? {
+        if let Some(key) = key {
+            chosen().insert(key, current.version.clone());
+        }
+        return Ok(None);
+    }
+    // Outside the game folder: without its lock, an install could clear a staging folder in it.
+    let staging = tempfile::tempdir().map_err(|e| e.to_string())?;
+    planner.downloads = Some(Downloads {
+        files,
+        folder: staging.path(),
+        progress: &|_, _| {},
+        paths: HashMap::new(),
+        unanswered: Default::default(),
+    });
+    let v = match planner.choose(p, None, false) {
+        // Not checked (offline, say): a newer version stays on offer, and installing it says why.
+        Err(_) if !native && listed.is_some_and(|v| v.version != current.version) => {
+            return Ok(other(listed))
+        }
+        v => v?,
+    };
+    let v = match v {
+        Some(v) if older(v) && runs()? => Some(current),
+        v => v,
+    };
+    if let (Some(key), Some(v)) = (key, v) {
+        chosen().insert(key, v.version.clone());
+    }
+    Ok(other(v))
+}
+
+/// Installs the version of `p` that `home`'s game can load, and what it needs.
+/// `before_publish` runs once, after every download and check, right before the files are
+/// published; what it returns (a lock) is held until they are all in place.
+fn install_planned<G>(
+    index: &Index,
+    files: &Files,
+    p: &index::Project,
+    home: &Path,
+    pick: Pick<'_>,
+    before_publish: impl Fn() -> Result<G, String>,
+    progress: &dyn Fn(&str, f32),
+) -> Result<Vec<installed::Entry>, String> {
+    let _game = crate::game_shader_api::for_home(home);
     // Before the version is picked: by the launcher's own line, a pack made only for the
     // game's line would look like one for another game.
     if p.kind == index::Kind::Shader {
         crate::game_shader_api::said().map_err(|e| format!("{}: {e}.", p.name))?;
     }
-    let v = newest(index, p)?;
-    install_version(index, files, p, v, home, progress).map(|e| vec![e])
+    let newest = pick.exact.map_or_else(|| newest(index, p), Ok)?;
+    let _lock = crate::browser::lock_home(home).map_err(|e| e.to_string())?;
+    let installed = installed::Installed::load(home)?;
+    let mut planner = InstallPlanner::new(index, home, &installed);
+    let staging;
+    if matches!(p.kind, index::Kind::Mod | index::Kind::NativeMod) {
+        staging = installed::staging(home)?;
+        planner.downloads = Some(Downloads {
+            files,
+            folder: staging.path(),
+            progress,
+            paths: HashMap::new(),
+            unanswered: Default::default(),
+        });
+    }
+    let choose = matches!(p.kind, index::Kind::Mod | index::Kind::NativeMod);
+    let v = if choose && pick.exact.is_none() {
+        planner.choose(p, None, false)?.unwrap_or(newest)
+    } else {
+        newest
+    };
+    planner.add(p, v, false, 0)?;
+    if let Some(refusal) = pick.back {
+        for step in &planner.steps {
+            let old = installed.find(SourceId::Horizon, &step.project.id);
+            let number = &step.version.version;
+            let old = old.filter(|old| goes_back(old, number));
+            if let Some(why) = old.and_then(|old| refusal(old, number)) {
+                return Err(why);
+            }
+        }
+    }
+    let steps: Vec<StagedStep<'_>> = planner
+        .steps
+        .into_iter()
+        .map(|step| StagedStep {
+            project: step.project,
+            version: step.version,
+            as_dependency: Some(step.dependency),
+            staged: planner
+                .downloads
+                .as_ref()
+                .and_then(|d| d.paths.get(&step.version.file.sha256))
+                .map(PathBuf::as_path),
+        })
+        .collect();
+    install_staged(
+        index,
+        files,
+        &steps,
+        home,
+        |_, _| Ok(Some(true)),
+        before_publish,
+        progress,
+    )
 }
 
 /// Downloads the newest version of the registry's data pack `project` into `folder`, checked
@@ -1356,24 +2293,39 @@ fn fetch_datapack_from(
 /// Horizon doesn't know (as [`Index::installable`], which the page and automatic updates go by)
 /// and, for a shader pack, is for a shader API line the installed game serves.
 fn newest<'a>(index: &Index, p: &'a index::Project) -> Result<&'a index::Version, String> {
-    let (mut taken_down, mut other_api, mut earlier) = (None, None, None);
-    for v in p.versions.iter().filter(|v| v.game == GAME) {
+    let (mut taken_down, mut other_api, mut earlier, mut incompatible, mut missing_dep) =
+        (None, None, None, None, None);
+    for v in p.versions.iter().filter(|v| v.targets(&p.kind, GAME)) {
         if let Some(r) = index.revoked(&p.id, &v.file.sha256) {
             taken_down.get_or_insert(r);
         } else if let Some(why) = unsupported_capabilities(&v.capabilities) {
             earlier.get_or_insert(why);
         } else if needs_other_shader_api(p, v) {
             other_api.get_or_insert(v.api.as_str());
+        } else if let Some(why) = wasm::listed(v) {
+            incompatible.get_or_insert(why);
+        } else if let Some(dep) = missing_dependency_for(index, p, v) {
+            missing_dep.get_or_insert(dep);
         } else {
             return Ok(v);
         }
     }
-    Err(match (taken_down, other_api, earlier) {
-        (_, Some(api), _) => format!("{} {}.", p.name, other_shader_api(api)),
-        (_, None, Some(why)) => format!("{}: {why}.", p.name),
-        (Some(r), None, None) => format!("{} was taken down: {}", p.name, r.reason),
-        (None, None, None) => format!("{} has no version for {GAME} to install.", p.name),
-    })
+    Err(
+        match (taken_down, other_api, earlier, incompatible, missing_dep) {
+            (_, Some(api), _, _, _) => format!("{} {}.", p.name, other_shader_api(api)),
+            (_, None, _, Some(why), _) => format!("{}: {}", p.name, why),
+            (_, None, _, None, Some(dep)) => {
+                format!("{}: {}", p.name, missing_dependency_message(&dep))
+            }
+            (_, None, Some(why), None, None) => format!("{}: {why}.", p.name),
+            (Some(r), None, None, None, None) => format!("{} was taken down: {}", p.name, r.reason),
+            (None, None, None, None, None) => trf(
+                "{mod} has no version for {game} to install.",
+                &[("mod", &p.name), ("game", GAME)],
+            )
+            .to_string(),
+        },
+    )
 }
 
 /// What the browser and the installed packs say of a shader pack made for shader API `api`,
@@ -1396,6 +2348,7 @@ fn other_shader_api(api: &str) -> String {
 
 /// Installs version `v` of the registry's mod, resource pack or shader pack `p` into the game
 /// folder `home`.
+#[cfg(test)]
 fn install_version(
     index: &Index,
     files: &Files,
@@ -1559,18 +2512,20 @@ fn install_version_guarded(
     guard: impl FnOnce(&Path) -> Result<Option<bool>, String>,
     progress: &dyn Fn(&str, f32),
 ) -> Result<installed::Entry, String> {
-    install_version_with_jars(
+    install_version_with_jars_and_dep(
         Install {
             index,
             files,
             project: p,
             version: v,
         },
+        None,
+        None,
         home,
         guard,
+        || Ok(()),
         progress,
         |home, reqs| crate::jars::prepare(home, reqs, crate::jars::Permission::Allow),
-        false,
     )
 }
 
@@ -1621,175 +2576,412 @@ fn install_version_with_jars(
     home: &Path,
     guard: impl FnOnce(&Path) -> Result<Option<bool>, String>,
     progress: &dyn Fn(&str, f32),
-    mut prepare_jars: impl FnMut(
+    prepare_jars: impl FnMut(
         &Path,
         &[horizon_platform::mod_package::manifest::JarRequirement],
     ) -> Result<(), crate::jars::PrepareError>,
     dependency: bool,
 ) -> Result<installed::Entry, String> {
-    let Install {
+    install_version_with_jars_and_commit(
+        install,
+        home,
+        guard,
+        || Ok(()),
+        progress,
+        prepare_jars,
+        dependency,
+    )
+}
+
+fn install_version_with_jars_and_commit(
+    install: Install<'_>,
+    home: &Path,
+    guard: impl FnOnce(&Path) -> Result<Option<bool>, String>,
+    before_publish: impl FnOnce() -> Result<(), String>,
+    progress: &dyn Fn(&str, f32),
+    prepare_jars: impl FnMut(
+        &Path,
+        &[horizon_platform::mod_package::manifest::JarRequirement],
+    ) -> Result<(), crate::jars::PrepareError>,
+    dependency: bool,
+) -> Result<installed::Entry, String> {
+    install_version_with_jars_and_dep(
+        install,
+        Some(dependency),
+        None,
+        home,
+        guard,
+        before_publish,
+        progress,
+        prepare_jars,
+    )
+}
+
+/// One registry project version in a staged batch install ([`install_staged`]).
+pub(super) struct StagedStep<'a> {
+    pub(super) project: &'a index::Project,
+    pub(super) version: &'a index::Version,
+    pub(super) as_dependency: Option<bool>,
+    /// A copy the caller already downloaded, to publish instead of fetching it again.
+    pub(super) staged: Option<&'a Path>,
+}
+
+/// Downloads, checks, and activates every step in `steps` as one atomic staged change under
+/// `home`'s lock. If any download, check, guard, jar preparation, or publish step fails, nothing
+/// in `home` is modified and any previously installed files stay intact.
+pub(super) fn install_staged<G>(
+    index: &Index,
+    files: &Files,
+    steps: &[StagedStep<'_>],
+    home: &Path,
+    guard: impl FnMut(usize, &Path) -> Result<Option<bool>, String>,
+    before_publish: impl FnOnce() -> Result<G, String>,
+    progress: &dyn Fn(&str, f32),
+) -> Result<Vec<installed::Entry>, String> {
+    install_staged_with_jars(
         index,
         files,
-        project: p,
-        version: v,
-    } = install;
+        steps,
+        home,
+        guard,
+        before_publish,
+        progress,
+        |home, reqs| crate::jars::prepare(home, reqs, crate::jars::Permission::Allow),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_version_with_jars_and_dep(
+    install: Install<'_>,
+    as_dependency: Option<bool>,
+    staged: Option<&Path>,
+    home: &Path,
+    guard: impl FnOnce(&Path) -> Result<Option<bool>, String>,
+    before_publish: impl FnOnce() -> Result<(), String>,
+    progress: &dyn Fn(&str, f32),
+    prepare_jars: impl FnMut(
+        &Path,
+        &[horizon_platform::mod_package::manifest::JarRequirement],
+    ) -> Result<(), crate::jars::PrepareError>,
+) -> Result<installed::Entry, String> {
+    let mut guard = Some(guard);
+    let mut done = install_staged_with_jars(
+        install.index,
+        install.files,
+        &[StagedStep {
+            project: install.project,
+            version: install.version,
+            as_dependency,
+            staged,
+        }],
+        home,
+        |_, path| guard.take().expect("single step")(path),
+        before_publish,
+        progress,
+        prepare_jars,
+    )?;
+    Ok(done.pop().expect("single step produces one entry"))
+}
+
+struct PreparedFile<'a> {
+    project: &'a index::Project,
+    old: Option<installed::Entry>,
+    stale: Option<Stale>,
+    target: PathBuf,
+    staged_path: PathBuf,
+    entry: installed::Entry,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_staged_with_jars<G>(
+    index: &Index,
+    files: &Files,
+    steps: &[StagedStep<'_>],
+    home: &Path,
+    mut guard: impl FnMut(usize, &Path) -> Result<Option<bool>, String>,
+    before_publish: impl FnOnce() -> Result<G, String>,
+    progress: &dyn Fn(&str, f32),
+    mut prepare_jars: impl FnMut(
+        &Path,
+        &[horizon_platform::mod_package::manifest::JarRequirement],
+    ) -> Result<(), crate::jars::PrepareError>,
+) -> Result<Vec<installed::Entry>, String> {
+    if steps.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _game = crate::game_shader_api::for_home(home);
     let _lock = crate::browser::lock_home(home).map_err(|e| e.to_string())?;
-    let project =
-        project_of(index, p).ok_or_else(|| format!("{} can't be installed here.", p.name))?;
-    if let Some(r) = index.revoked(&p.id, &v.file.sha256) {
-        return Err(format!("{} was taken down: {}", p.name, r.reason));
-    }
-    // Every install comes here, a modpack's pinned ones too: refused before the download.
-    if p.kind == index::Kind::Shader {
-        crate::game_shader_api::said().map_err(|e| format!("{}: {e}.", p.name))?;
-    }
-    if needs_other_shader_api(p, v) {
-        return Err(format!("{} {}.", p.name, other_shader_api(&v.api)));
-    }
-    let native = p.kind == index::Kind::NativeMod;
-    let relative = match native {
-        true => format!("{}/{}.hmod", crate::native_mods::INSTALLED, p.id),
-        false => relative(project.kind, &p.id, &v.file.name)?,
-    };
     let mut list = installed::Installed::load(home)?;
-    let ours = |e: &installed::Entry| e.source == SourceId::Horizon && e.project == p.id;
-    let old = list.entries.iter().find(|e| ours(e)).cloned();
-    let stale = old
-        .as_ref()
-        .and_then(|old| stale_entry(home, old, native, &relative));
-    if let Some(old) = &old {
-        let mut different = old.kind != project.kind;
-        let path = home.join(&old.file);
-        if !different && stale.is_none() && project.kind == Kind::Mod {
-            let installed_native = index::native::holds(&path);
-            let kind = if installed_native {
-                index::Kind::NativeMod
-            } else {
-                index::Kind::Mod
-            };
-            index::inspect(&kind, &path)
-                .map_err(|e| format!("Cannot inspect installed {}: {e}", p.name))?;
-            different = installed_native != native;
+    let staging = installed::staging(home)?;
+
+    let mut done = Vec::with_capacity(steps.len());
+    let mut prepared = Vec::new();
+    let mut enable_changes: Vec<(&str, bool)> = Vec::new();
+    let mut jar_checks: Vec<(&str, PathBuf)> = Vec::new();
+    let mut old_jars = Vec::new();
+    let mut claimed_targets = std::collections::HashSet::new();
+    // What earlier steps of this batch move away from: a later step may install there.
+    let mut moved_projects = std::collections::HashSet::new();
+    let mut released = std::collections::HashSet::new();
+
+    // Phase 1: Validate, download, verify, and run guards for every step before
+    // touching any installed file, horizon-mods.txt, or mod-browser.json.
+    for (idx, step) in steps.iter().enumerate() {
+        let p = step.project;
+        let v = step.version;
+        let project =
+            project_of(index, p).ok_or_else(|| format!("{} can't be installed here.", p.name))?;
+        if let Some(r) = index.revoked(&p.id, &v.file.sha256) {
+            return Err(format!("{} was taken down: {}", p.name, r.reason));
         }
-        if different {
+        // Every install comes here, a modpack's pinned ones too: refused before the download.
+        if p.kind == index::Kind::Shader {
+            crate::game_shader_api::said().map_err(|e| format!("{}: {e}.", p.name))?;
+        }
+        if needs_other_shader_api(p, v) {
+            return Err(format!("{} {}.", p.name, other_shader_api(&v.api)));
+        }
+        if let Some(why) = wasm::listed(v) {
+            return Err(format!("{}: {}", p.name, why));
+        }
+        if !v.targets(&p.kind, GAME) {
+            return Err(trf(
+                "{mod} has no version for {game} to install.",
+                &[("mod", &p.name), ("game", GAME)],
+            )
+            .to_string());
+        }
+        let native = p.kind == index::Kind::NativeMod;
+        let relative = match native {
+            true => format!("{}/{}.hmod", crate::native_mods::INSTALLED, p.id),
+            false => relative(project.kind, &p.id, &v.file.name)?,
+        };
+        let ours = |e: &installed::Entry| e.source == SourceId::Horizon && e.project == p.id;
+        let old = list.entries.iter().find(|e| ours(e)).cloned();
+        let stale = old
+            .as_ref()
+            .and_then(|old| stale_entry(home, old, native, &relative));
+        if let Some(old) = &old {
+            let mut different = old.kind != project.kind;
+            let path = home.join(&old.file);
+            if !different && stale.is_none() && project.kind == Kind::Mod {
+                let installed_native = index::native::holds(&path);
+                let kind = if installed_native {
+                    index::Kind::NativeMod
+                } else {
+                    index::Kind::Mod
+                };
+                index::inspect(&kind, &path)
+                    .map_err(|e| format!("Cannot inspect installed {}: {e}", p.name))?;
+                different = installed_native != native;
+            }
+            if different {
+                return Err(format!(
+                    "{} has a different installed kind: remove it before installing this version.",
+                    p.name
+                ));
+            }
+        }
+        if stale.is_none() && old.as_ref().is_some_and(|o| o.version == v.version) {
+            let old = old.expect("checked");
+            let installed_path = home.join(&old.file);
+            if p.kind == index::Kind::Mod {
+                let package = horizon_platform::mod_package::Package::read(&installed_path)?;
+                if let Some(why) = package_refusal(p, v, &package, &installed_path)? {
+                    return Err(why);
+                }
+            }
+            let enabled = guard(idx, &installed_path)?;
+            if project.kind == Kind::Mod {
+                jar_checks.push((p.name.as_str(), installed_path));
+            }
+            if let (Kind::Mod, Some(on)) = (project.kind, enabled) {
+                enable_changes.push((p.id.as_str(), on));
+            }
+            done.push(old);
+            continue;
+        }
+        if let Some(old) = old.as_ref().filter(|_| native && stale.is_none()) {
+            if changed_by_hand(home, old) {
+                return Err(trf(
+                    "{mod}'s file was changed by hand, so it is kept. Remove the mod first to install another version.",
+                    &[("mod", &p.name)],
+                ));
+            }
+        }
+        let target = home.join(&relative);
+        let taken_by = list.entries.iter().find(|e| {
+            !ours(e)
+                && e.file == relative
+                && !(e.source == SourceId::Horizon && moved_projects.contains(e.project.as_str()))
+        });
+        let folder_mod = home.join(java::MODS_DIR).join(&p.id);
+        if let Some(other) = taken_by {
             return Err(format!(
-                "{} has a different installed kind: remove it before installing this version.",
-                p.name
+                "{relative} belongs to {}: remove it first.",
+                other.title
             ));
         }
-    }
-    if stale.is_none() && old.as_ref().is_some_and(|o| o.version == v.version) {
-        let old = old.expect("checked");
-        let installed_path = home.join(&old.file);
-        let enabled = guard(&installed_path)?;
+        if !claimed_targets.insert(relative.clone()) {
+            return Err(trf(
+                "{file} is already claimed by this install.",
+                &[("file", &relative)],
+            ));
+        }
+        let clash = target.exists()
+            && old.as_ref().is_none_or(|o| o.file != relative)
+            && !released.contains(&relative);
+        if project.kind == Kind::Mod && (clash || (!native && folder_mod.exists())) {
+            return Err(format!(
+                "A mod with the id {} is already in {}: move it away first.",
+                p.id,
+                java::MODS_DIR
+            ));
+        }
+        if clash {
+            return Err(format!("{relative} is already there: move it away first."));
+        }
+        let line = format!("{} {}", p.name, v.version);
+        let file = &version_of(index, p, v).files[0];
+        let step_dir = staging.path().join(format!("step-{idx}"));
+        fs::create_dir(&step_dir).map_err(|e| format!("{}: {e}", step_dir.display()))?;
+        let path = match step.staged {
+            Some(path) => path.to_owned(),
+            None => fetch(file, &step_dir, files, &|f| progress(&line, f))?,
+        };
+        // A shader pack for a line the game serves and this launcher doesn't: the game checks it.
+        let served = match p.kind {
+            index::Kind::Shader => crate::game_shader_api::served(),
+            _ => vec![horizon_shader_api::API.to_owned()],
+        };
+        let checked = index::check_file_for(index, p, v, &path, &served).and_then(|trust| {
+            // Only Rust and TOML sources, for the mod the index names: nothing in it runs here.
+            match native {
+                true => {
+                    index::native::Bundle::read(&path).and_then(|b| match b.manifest.id == p.id {
+                        true => Ok(trust),
+                        false => Err(format!("it is {}, not {}", b.manifest.id, p.id)),
+                    })
+                }
+                false => Ok(trust),
+            }
+        });
+        let trust = checked?;
+        if p.kind == index::Kind::Mod {
+            let package = horizon_platform::mod_package::Package::read(&path)?;
+            if let Some(why) = package_refusal(p, v, &package, &path)? {
+                return Err(why);
+            }
+        }
+        if let (Kind::Mod, Some(on)) = (project.kind, guard(idx, &path)?) {
+            enable_changes.push((p.id.as_str(), on));
+        }
         if project.kind == Kind::Mod {
-            ensure_mod_jars(home, &p.name, &installed_path, &mut prepare_jars, progress)?;
+            jar_checks.push((p.name.as_str(), path.clone()));
         }
-        if let (Kind::Mod, Some(on)) = (project.kind, enabled) {
-            java::set_enabled(home, &p.id, on)?;
+        if let Some(old_entry) = old
+            .as_ref()
+            .filter(|o| o.kind == Kind::Mod && stale.is_none())
+        {
+            old_jars.extend(crate::jars::listed_in_package(&home.join(&old_entry.file)));
         }
-        return Ok(old);
-    }
-    let target = home.join(&relative);
-    let taken_by = list.entries.iter().find(|e| !ours(e) && e.file == relative);
-    let folder_mod = home.join(java::MODS_DIR).join(&p.id);
-    if let Some(other) = taken_by {
-        return Err(format!(
-            "{relative} belongs to {}: remove it first.",
-            other.title
-        ));
-    }
-    let clash = target.exists() && old.as_ref().is_none_or(|o| o.file != relative);
-    if project.kind == Kind::Mod && (clash || (!native && folder_mod.exists())) {
-        return Err(format!(
-            "A mod with the id {} is already in {}: move it away first.",
-            p.id,
-            java::MODS_DIR
-        ));
-    }
-    if clash {
-        return Err(format!("{relative} is already there: move it away first."));
-    }
-    let line = format!("{} {}", p.name, v.version);
-    let file = &version_of(index, p, v).files[0];
-    let staging = installed::staging(home)?;
-    let path = fetch(file, staging.path(), files, &|f| progress(&line, f))?;
-    // A shader pack for a line the game serves and this launcher doesn't: the game checks it.
-    let served = match p.kind {
-        index::Kind::Shader => crate::game_shader_api::served(),
-        _ => vec![horizon_shader_api::API.to_owned()],
-    };
-    let checked = index::check_file_for(index, p, v, &path, &served).and_then(|trust| {
-        // Only Rust and TOML sources, for the mod the index names: nothing in it runs here.
-        match native {
-            true => index::native::Bundle::read(&path).and_then(|b| match b.manifest.id == p.id {
-                true => Ok(trust),
-                false => Err(format!("it is {}, not {}", b.manifest.id, p.id)),
+        if let (Some(Stale::Retired), Some(old_entry)) = (stale, &old) {
+            check_retired(home, old_entry, list.entries.iter().filter(|e| !ours(e)))?;
+        }
+        let entry = installed::Entry {
+            source: SourceId::Horizon,
+            project: p.id.clone(),
+            slug: p.id.clone(),
+            title: p.name.clone(),
+            kind: project.kind,
+            version: v.version.clone(),
+            number: v.version.clone(),
+            file: relative,
+            checksum: format!("SHA-256:{}", v.file.sha256),
+            page: project.page.clone(),
+            dependency: old.as_ref().map_or(step.as_dependency == Some(true), |o| {
+                o.dependency && step.as_dependency != Some(false)
             }),
-            false => Ok(trust),
+            verdict: Some(trust_label(trust).into()),
+            skipped: Vec::new(),
+            namespaces: Vec::new(),
+            required_deps: v.requirements().iter().map(|r| r.id.clone()).collect(),
+            pinned_deps: Default::default(),
+        };
+        if let Some(old) = &old {
+            moved_projects.insert(p.id.as_str());
+            if old.file != entry.file {
+                released.insert(old.file.clone());
+            }
         }
-    });
-    let trust = checked?;
-    let settings = if let (Kind::Mod, Some(on)) = (project.kind, guard(&path)?) {
-        Some(java::settings(home, &[&p.id], on.then_some(&p.id))?)
-    } else {
+        done.push(entry.clone());
+        prepared.push(PreparedFile {
+            project: p,
+            old,
+            stale,
+            target,
+            staged_path: path,
+            entry,
+        });
+    }
+
+    // Prepare any required original jars after all downloads and checks have passed,
+    // still before any installed file or manifest is touched.
+    for (name, path) in &jar_checks {
+        ensure_mod_jars(home, name, path, &mut prepare_jars, progress)?;
+    }
+
+    // Phase 2: Displace outdated files (rolling back any backup copies on error),
+    // then publish all file changes, horizon-mods.txt, and mod-browser.json together.
+    let _held = before_publish()?;
+    let settings = if enable_changes.is_empty() {
         None
+    } else {
+        Some(java::settings_many(home, &enable_changes)?)
     };
-    if project.kind == Kind::Mod {
-        ensure_mod_jars(home, &p.name, &path, &mut prepare_jars, progress)?;
-    }
-    let old_jars = old
-        .as_ref()
-        .filter(|o| o.kind == Kind::Mod && stale.is_none())
-        .map(|o| crate::jars::listed_in_package(&home.join(&o.file)))
-        .unwrap_or_default();
-    if let (Some(Stale::Retired), Some(old)) = (stale, &old) {
-        check_retired(home, old, list.entries.iter().filter(|e| !ours(e)))?;
-    }
-    let displaced = match (stale, &old) {
-        (Some(Stale::Outdated), Some(old)) => displace(home, old, &target)?,
-        _ => None,
-    };
-    let entry = installed::Entry {
-        source: SourceId::Horizon,
-        project: p.id.clone(),
-        slug: p.id.clone(),
-        title: p.name.clone(),
-        kind: project.kind,
-        version: v.version.clone(),
-        number: v.version.clone(),
-        file: relative,
-        checksum: format!("SHA-256:{}", v.file.sha256),
-        page: project.page.clone(),
-        dependency,
-        verdict: Some(trust_label(trust).into()),
-        skipped: Vec::new(),
-        namespaces: Vec::new(),
-    };
-    list.entries.retain(|e| !ours(e));
-    list.entries.push(entry.clone());
-    list.publish(
-        home,
-        old.as_ref().map(|o| o.file.as_str()),
-        Some((&entry.file, &path)),
-        settings,
-        false,
-    )
-    .inspect_err(|_| {
-        if let Some(backup) = &displaced {
-            let _ = fs::remove_file(backup);
+    let mut displaced: Vec<(&str, &str, PathBuf)> = Vec::new();
+    for item in &prepared {
+        if let (Some(Stale::Outdated), Some(old_entry)) = (item.stale, &item.old) {
+            match displace(home, old_entry, &item.target) {
+                Ok(Some(backup)) => {
+                    displaced.push((&item.project.name, &item.entry.file, backup));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    for (_, _, backup) in &displaced {
+                        let _ = fs::remove_file(backup);
+                    }
+                    return Err(e);
+                }
+            }
         }
-    })?;
-    crate::jars::prune_unused(home, &old_jars);
-    if let Some(backup) = displaced {
-        eprintln!(
-            "{}: kept your previous {} as {}",
-            p.name,
-            entry.file,
-            backup.display()
-        );
     }
-    Ok(entry)
+    for item in &prepared {
+        list.entries
+            .retain(|e| !(e.source == SourceId::Horizon && e.project == item.project.id));
+        list.entries.push(item.entry.clone());
+    }
+    let file_changes: Vec<installed::FileChange<'_>> = prepared
+        .iter()
+        .map(|item| installed::FileChange {
+            old: item.old.as_ref().map(|o| o.file.as_str()),
+            new: Some((item.entry.file.as_str(), item.staged_path.as_path())),
+            directory: false,
+        })
+        .collect();
+    list.publish_batch(home, &file_changes, settings)
+        .inspect_err(|_| {
+            for (_, _, backup) in &displaced {
+                let _ = fs::remove_file(backup);
+            }
+        })?;
+
+    // Phase 3: Post-commit cleanup.
+    crate::jars::prune_unused(home, &old_jars);
+    for (name, file, backup) in displaced {
+        eprintln!("{name}: kept your previous {file} as {}", backup.display());
+    }
+    Ok(done)
 }
 
 /// The mod id of an installed mod (`horizon-mods/<id>`, `horizon-mods/<id>.hmod` or
@@ -1882,9 +3074,11 @@ fn before_play_with(home: &Path, sync: impl FnOnce(&Path) -> Option<String>) {
 }
 
 pub mod auto;
+pub mod fit;
 #[cfg(test)]
 mod jar_tests;
 pub(super) mod list;
+pub(crate) mod next_build;
 pub mod pack;
 #[cfg(test)]
 mod tests;

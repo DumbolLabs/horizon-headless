@@ -5,6 +5,7 @@ use super::*;
 use crate::lan::menu::{Menu, Slots};
 use horizon_protocol::buf::Codec;
 use horizon_protocol::item::{Component, Template, component};
+use horizon_protocol::menu_data;
 
 /// A shulker box holding 27 stacks of its own: copying it copies all of them,
 /// which is what the sync used to do for every slot of every guest every tick.
@@ -76,6 +77,27 @@ fn slots_sent(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<play::Cont
         let mut reader = horizon_protocol::buf::Reader::new(&body);
         let id = reader.varint().unwrap();
         if let C::ContainerSetSlot(packet) = C::decode(id, reader.rest()).unwrap() {
+            sent.push(packet);
+        }
+    }
+    sent
+}
+
+/// The `SetCursorItem` packets the guest was sent since the last drain.
+fn cursor_sent(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<play::SetCursorItem> {
+    let mut bodies = Vec::new();
+    while let Ok(out) = rx.try_recv() {
+        match out {
+            crate::lan::Out::Packet(body) => bodies.push(body),
+            crate::lan::Out::Packets(batch) => bodies.extend(batch),
+            crate::lan::Out::Disconnect(_) => {}
+        }
+    }
+    let mut sent = Vec::new();
+    for body in bodies {
+        let mut reader = horizon_protocol::buf::Reader::new(&body);
+        let id = reader.varint().unwrap();
+        if let C::SetCursorItem(packet) = C::decode(id, reader.rest()).unwrap() {
             sent.push(packet);
         }
     }
@@ -220,6 +242,59 @@ fn an_open_container_syncs_the_slots_that_changed_and_no_others() {
     let resent = slots_sent(&rx);
     assert_eq!(resent.len(), 36, "the 36 player slots have no record");
     assert!(resent.iter().all(|p| p.item.is_none()), "and hold nothing");
+}
+
+/// `AbstractContainerMenu.broadcastChanges` ends with
+/// `synchronizeCarriedToRemote`: the inventory menu's per-tick sync tells
+/// the client a carried stack that changed outside any click answer,
+/// once, and nothing while it stays as last sent.
+#[test]
+fn the_inventory_sync_tells_a_carried_stack_changed_outside_a_click() {
+    let (mut hub, rx) = hub_with_a_guest();
+    // A fresh guest carries nothing and was told nothing: no packet.
+    hub.sync_player_state(0);
+    assert!(cursor_sent(&rx).is_empty(), "nothing carried, nothing sent");
+    // The server puts a stack on the cursor (no click involved).
+    hub.guests
+        .update(0, |g| g.carried = Some(ItemStack::new("minecraft:dirt", 3)));
+    hub.sync_player_state(0);
+    let sent = cursor_sent(&rx);
+    assert_eq!(sent.len(), 1, "the new carried stack, once");
+    assert_eq!(sent[0].item.as_ref().map(|item| item.count), Some(3));
+    hub.sync_player_state(0);
+    assert!(cursor_sent(&rx).is_empty(), "and only once");
+    // It leaves the cursor again, again outside a click.
+    hub.guests.update(0, |g| g.carried = None);
+    hub.sync_player_state(0);
+    let sent = cursor_sent(&rx);
+    assert_eq!(sent.len(), 1, "the empty cursor, once");
+    assert!(sent[0].item.is_none(), "and empty");
+    hub.sync_player_state(0);
+    assert!(cursor_sent(&rx).is_empty(), "and only once");
+}
+
+/// The open container's per-tick sync carries the same ending: a carried
+/// stack changed outside a click answer reaches the client once.
+#[test]
+fn an_open_container_sync_tells_a_carried_stack_changed_outside_a_click() {
+    let (mut hub, rx) = hub_with_a_guest();
+    let world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    hub.guests.update(0, |g| g.menu = Some(ender_menu(3)));
+    hub.sync_containers(&world);
+    assert!(cursor_sent(&rx).is_empty(), "nothing carried, nothing sent");
+    hub.guests
+        .update(0, |g| g.carried = Some(ItemStack::new("minecraft:dirt", 5)));
+    hub.sync_containers(&world);
+    let sent = cursor_sent(&rx);
+    assert_eq!(sent.len(), 1, "the new carried stack, once");
+    assert_eq!(sent[0].item.as_ref().map(|item| item.count), Some(5));
+    hub.sync_containers(&world);
+    assert!(cursor_sent(&rx).is_empty(), "and only once");
+    hub.guests.update(0, |g| g.carried = None);
+    hub.sync_containers(&world);
+    let sent = cursor_sent(&rx);
+    assert_eq!(sent.len(), 1, "the empty cursor, once");
+    assert!(sent[0].item.is_none(), "and empty");
 }
 
 /// A slot the click didn't touch but that changed before its answer (a block's
@@ -395,6 +470,241 @@ fn an_explicit_mod_type_settles_a_colliding_menu_kind() {
         [(mod_window, 0, 7), (mod_window, 1, 0)],
         "the entity's one data slot, padded to the type's two"
     );
+}
+
+/// The machine [`open_machine`] places.
+const MACHINE: (i32, i32, i32) = (0, 64, 0);
+
+/// A Horizon guest with the menu of a mod's machine open: a mod menu of
+/// `data_slots` data slots, or a stock menu for `None`. The machine's data is
+/// `data`, not sent yet. Last is the menu's window id.
+fn open_machine(
+    data_slots: Option<usize>,
+    data: Vec<i32>,
+) -> (Hub, std::sync::mpsc::Receiver<crate::lan::Out>, World, i32) {
+    use crate::containers::{BlockEntity, ModBlockEntity, ModBlockEntityFields, ModMenuType};
+    use horizon_core::nbt::Tag;
+    let mut sync = SyncData::empty();
+    sync.builtin.registries.insert(
+        "minecraft:menu".to_string(),
+        horizon_protocol::registry::Ids::from_names(vec!["minecraft:generic_9x1".to_string()]),
+    );
+    let (mut hub, rx) = hub_with_sync(sync);
+    hub.guests.update(0, |g| g.brand = "horizon".into());
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    world.block_entities.insert(
+        MACHINE,
+        BlockEntity::Mod(Box::new(ModBlockEntity::new(
+            "test:machine".into(),
+            ModBlockEntityFields {
+                items: vec![None; 9],
+                data,
+                ..Default::default()
+            },
+        ))),
+    );
+    let mod_type = data_slots.map(|data_slots| -> &'static ModMenuType {
+        Box::leak(Box::new(ModMenuType {
+            id: "minecraft:generic_9x1",
+            slots: 9,
+            data_slots,
+            results: Vec::new(),
+            inputs: Vec::new(),
+            crafting: None,
+            links: None,
+            player_equipment: false,
+        }))
+    });
+    hub.open_container(
+        1,
+        "minecraft:generic_9x1",
+        mod_type,
+        Tag::String("test".into()),
+        MACHINE,
+        Slots::Block(MACHINE),
+        vec![None; 9],
+        mod_type.map(|_| vec![9]),
+    );
+    let window = hub.guests[0].menu.as_ref().expect("the menu").window;
+    packets_sent(&rx);
+    (hub, rx, world, window)
+}
+
+/// The machine's data slots, as its tick sets them.
+fn set_machine_data(world: &mut World, data: Vec<i32>) {
+    let Some(crate::containers::BlockEntity::Mod(e)) = world.block_entities.get_mut(&MACHINE)
+    else {
+        panic!("the machine");
+    };
+    e.data = data;
+}
+
+/// What a broadcast sends of the data slots: the `horizon:menu_data` payloads,
+/// then the shorts as `(container, id, value)`, which must go out after them.
+fn sync_data_sent(
+    hub: &mut Hub,
+    world: &World,
+    rx: &std::sync::mpsc::Receiver<crate::lan::Out>,
+) -> (Vec<menu_data::Values>, Vec<(i32, i16, i16)>) {
+    hub.sync_containers(world);
+    let sent = packets_sent(rx);
+    let shorts: Vec<(i32, i16, i16)> = sent
+        .iter()
+        .filter_map(|packet| match packet {
+            C::ContainerSetData(data) => Some((data.container, data.id, data.value)),
+            _ => None,
+        })
+        .collect();
+    let wide: Vec<menu_data::Values> = sent
+        .iter()
+        .filter_map(|packet| match packet {
+            C::CustomPayload(p) if p.channel == menu_data::CHANNEL => {
+                Some(menu_data::decode(&p.data).unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    let first_short = sent
+        .iter()
+        .position(|packet| matches!(packet, C::ContainerSetData(_)));
+    let last_wide = sent.iter().rposition(
+        |packet| matches!(packet, C::CustomPayload(p) if p.channel == menu_data::CHANNEL),
+    );
+    if let (Some(short), Some(wide)) = (first_short, last_wide) {
+        assert!(
+            wide < short,
+            "the whole values go before the shorts: {sent:?}"
+        );
+    }
+    (wide, shorts)
+}
+
+/// A mod's data slots are i32, but `ContainerSetData` carries a short. When
+/// more than one changed, or one's value is outside the short, or was, a
+/// Horizon guest is sent the broadcast's changed slots whole on
+/// `horizon:menu_data` before their shorts, so it never holds a short, or half
+/// of a value in two slots, in between; one change inside the short goes as
+/// the short alone, and a vanilla guest gets the shorts alone. A change the
+/// short cannot show (by a multiple of 65536) still goes out.
+#[test]
+fn a_mod_menus_data_slots_go_whole_to_a_horizon_guest() {
+    let (mut hub, rx, mut world, window) = open_machine(Some(3), vec![7, 100_000, -70_000]);
+
+    assert_eq!(
+        sync_data_sent(&mut hub, &world, &rx),
+        (
+            vec![menu_data::Values {
+                window,
+                slots: vec![(0, 7), (1, 100_000), (2, -70_000)],
+            }],
+            vec![(window, 0, 7), (window, 1, -31_072), (window, 2, -4_464)],
+        ),
+        "every changed slot whole, then the shorts a vanilla client could store"
+    );
+
+    set_machine_data(&mut world, vec![7, 100_000 + 65_536, -1]);
+    assert_eq!(
+        sync_data_sent(&mut hub, &world, &rx),
+        (
+            vec![menu_data::Values {
+                window,
+                slots: vec![(1, 165_536), (2, -1)],
+            }],
+            vec![(window, 1, -31_072), (window, 2, -1)],
+        ),
+        "a change the short cannot show still goes out, and -1 went from outside to inside"
+    );
+
+    set_machine_data(&mut world, vec![7, -31_072, 5]);
+    assert_eq!(
+        sync_data_sent(&mut hub, &world, &rx),
+        (
+            vec![menu_data::Values {
+                window,
+                slots: vec![(1, -31_072), (2, 5)],
+            }],
+            vec![(window, 1, -31_072), (window, 2, 5)],
+        ),
+        "-31072 fits, but the 165536 before it had the same short"
+    );
+
+    set_machine_data(&mut world, vec![8, -31_072, 6]);
+    assert_eq!(
+        sync_data_sent(&mut hub, &world, &rx),
+        (
+            vec![menu_data::Values {
+                window,
+                slots: vec![(0, 8), (2, 6)],
+            }],
+            vec![(window, 0, 8), (window, 2, 6)],
+        ),
+        "two slots that changed together, the halves of one value, arrive together"
+    );
+
+    set_machine_data(&mut world, vec![8, -31_072, 9]);
+    assert_eq!(
+        sync_data_sent(&mut hub, &world, &rx),
+        (Vec::new(), vec![(window, 2, 9)]),
+        "one value inside the short that was inside it goes as its short alone"
+    );
+    assert_eq!(
+        sync_data_sent(&mut hub, &world, &rx),
+        (Vec::new(), Vec::new()),
+        "nothing changed, nothing sent"
+    );
+
+    hub.guests.update(0, |g| g.brand = "vanilla".into());
+    set_machine_data(&mut world, vec![5, 200_000, 9]);
+    assert_eq!(
+        sync_data_sent(&mut hub, &world, &rx),
+        (Vec::new(), vec![(window, 0, 5), (window, 1, 3_392)]),
+        "a vanilla guest gets the shorts alone"
+    );
+}
+
+/// A stock menu (no mod type) sends as many data slots as the machine has, and
+/// its client keeps the value of one that went away. When the slot comes back,
+/// it is compared with that value: 65543 has the short 7, so a 7 sent as the
+/// short alone would leave the client at 65543.
+#[test]
+fn a_data_slot_that_comes_back_is_compared_with_what_the_guest_holds() {
+    let (mut hub, rx, mut world, window) = open_machine(None, vec![0, 65_543]);
+    assert_eq!(
+        sync_data_sent(&mut hub, &world, &rx),
+        (
+            vec![menu_data::Values {
+                window,
+                slots: vec![(0, 0), (1, 65_543)],
+            }],
+            vec![(window, 0, 0), (window, 1, 7)],
+        )
+    );
+
+    for (data, whole, shorts, why) in [
+        (vec![0], None, vec![], "a slot that went away sends nothing"),
+        (vec![0, 65_543], None, vec![], "the guest still holds 65543"),
+        (vec![0], None, vec![], "it went away again"),
+        (
+            vec![0, 7],
+            Some((1, 7)),
+            vec![(window, 1, 7)],
+            "7 goes whole, for 65543 has its short",
+        ),
+    ] {
+        set_machine_data(&mut world, data);
+        let whole: Vec<menu_data::Values> = whole
+            .map(|slot| menu_data::Values {
+                window,
+                slots: vec![slot],
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(
+            sync_data_sent(&mut hub, &world, &rx),
+            (whole, shorts),
+            "{why}"
+        );
+    }
 }
 
 /// The registered half of the collision above: with a mod menu type actually

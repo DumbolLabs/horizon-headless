@@ -1,10 +1,24 @@
 //! Group resident fine tiles at upload, not at every draw. Each tile lives in
 //! just one map. Tiles at least a cell wide have nothing to share a test with.
-use super::{Bounds, DVec3, Frustum, FxHashMap, Instant, SectionGpu, Tile, TileKey, Visible};
+//! The maps keep their entries side by side, so a frame walks them in order
+//! and reads a tile it saw again by place (`At`), without hashing its key.
+use super::{Bounds, DVec3, Frustum, Instant, SectionGpu, Tile, TileKey, Visible};
+use crate::fast_hash::FxBuild;
+use indexmap::IndexMap;
 
 const WIDTH: i32 = 128;
 type Coord = (i32, i32);
-type Members<M> = FxHashMap<TileKey, Tile<M>>;
+type Members<M> = IndexMap<TileKey, Tile<M>, FxBuild>;
+
+/// Where a tile lies until a tile is next added or removed.
+#[derive(Clone, Copy, Default)]
+pub(in crate::gfx) struct At {
+    /// `COARSE`, or the tile's cell.
+    cell: u32,
+    member: u32,
+}
+
+const COARSE: u32 = u32::MAX;
 
 fn cell(key: TileKey) -> Option<Coord> {
     (key.size() < WIDTH).then(|| {
@@ -38,7 +52,7 @@ impl<M> Cell<M> {
 
 pub(in crate::gfx) struct Tiles<M = SectionGpu> {
     coarse: Members<M>,
-    fine: FxHashMap<Coord, Cell<M>>,
+    fine: IndexMap<Coord, Cell<M>, FxBuild>,
     len: usize,
 }
 
@@ -74,13 +88,13 @@ impl<M> Tiles<M> {
     pub(super) fn remove(&mut self, key: &TileKey) -> Option<Tile<M>> {
         let tile = if let Some(coord) = cell(*key) {
             let group = self.fine.get_mut(&coord)?;
-            let tile = group.tiles.remove(key)?;
+            let tile = group.tiles.swap_remove(key)?;
             if group.tiles.is_empty() {
-                self.fine.remove(&coord);
+                self.fine.swap_remove(&coord);
             }
             tile
         } else {
-            self.coarse.remove(key)?
+            self.coarse.swap_remove(key)?
         };
         self.len -= 1;
         Some(tile)
@@ -102,6 +116,53 @@ impl<M> Tiles<M> {
             Some(coord) => self.fine.get_mut(&coord)?.tiles.get_mut(key),
             None => self.coarse.get_mut(key),
         }
+    }
+
+    /// The tile a walk of this frame listed as `v`.
+    pub(in crate::gfx) fn listed(&self, v: &Visible) -> &Tile<M> {
+        let At { cell, member } = v.at;
+        let members = match cell {
+            COARSE => &self.coarse,
+            _ => &self.fine[cell as usize].tiles,
+        };
+        let (key, tile) = members.get_index(member as usize).expect("listed tile");
+        debug_assert_eq!(*key, v.key, "tiles moved since the walk");
+        tile
+    }
+
+    pub(in crate::gfx) fn listed_mut(&mut self, v: &Visible) -> &mut Tile<M> {
+        let At { cell, member } = v.at;
+        let members = match cell {
+            COARSE => &mut self.coarse,
+            _ => &mut self.fine[cell as usize].tiles,
+        };
+        let (key, tile) = members.get_index_mut(member as usize).expect("listed tile");
+        debug_assert_eq!(*key, v.key, "tiles moved since the walk");
+        tile
+    }
+
+    /// `iter`, with where each tile lies.
+    pub(in crate::gfx) fn places(&self) -> impl Iterator<Item = (At, &TileKey, &Tile<M>)> {
+        let coarse = self.coarse.iter().enumerate().map(|(member, (key, tile))| {
+            let at = At {
+                cell: COARSE,
+                member: member as u32,
+            };
+            (at, key, tile)
+        });
+        coarse.chain(self.fine.values().enumerate().flat_map(|(cell, group)| {
+            group
+                .tiles
+                .iter()
+                .enumerate()
+                .map(move |(member, (key, tile))| {
+                    let at = At {
+                        cell: cell as u32,
+                        member: member as u32,
+                    };
+                    (at, key, tile)
+                })
+        }))
     }
 
     pub(in crate::gfx) fn iter(&self) -> impl Iterator<Item = (&TileKey, &Tile<M>)> {
@@ -144,8 +205,10 @@ impl<M> Tiles<M> {
                 .values()
                 .map(|c| c.tiles.capacity())
                 .sum::<usize>();
-        capacity * (size_of::<TileKey>() + size_of::<Tile<M>>() + 1)
-            + self.fine.capacity() * (size_of::<Coord>() + size_of::<Cell<M>>() + 1)
+        // Each entry beside its hash, and the table of places over them.
+        let entry = |pair: usize| pair + size_of::<u64>() + size_of::<usize>() + 1;
+        capacity * entry(size_of::<(TileKey, Tile<M>)>())
+            + self.fine.capacity() * entry(size_of::<(Coord, Cell<M>)>())
     }
 
     pub(in crate::gfx) fn visible(
@@ -156,16 +219,75 @@ impl<M> Tiles<M> {
         out: &mut Vec<Visible>,
     ) {
         let whole = now.checked_sub(super::FADE);
-        let fine = self.fine.iter().filter_map(|(&coord, group)| {
-            group
-                .intersects(coord, camera, view)
-                .then_some(&group.tiles)
-        });
-        for tiles in std::iter::once(&self.coarse).chain(fine) {
-            for (&key, tile) in tiles {
-                if let Some(v) = tile.visible(key, camera, view, now, whole) {
+        let mut walk = |cell: u32, members: &Members<M>| {
+            for (member, (&key, tile)) in members.iter().enumerate() {
+                if let Some(mut v) = tile.visible(key, camera, view, now, whole) {
+                    v.at = At {
+                        cell,
+                        member: member as u32,
+                    };
                     out.push(v);
                 }
+            }
+        };
+        walk(COARSE, &self.coarse);
+        if self.fine.len() < 4 || view.warp.is_some() {
+            for (cell, (&coord, group)) in self.fine.iter().enumerate() {
+                if group.intersects(coord, camera, view) {
+                    walk(cell as u32, &group.tiles);
+                }
+            }
+            return;
+        }
+
+        const CELL_BATCH: usize = 64;
+        let mut refs: [Option<(u32, &Members<M>)>; CELL_BATCH] = [None; CELL_BATCH];
+        let mut min_x = [0.0f32; CELL_BATCH];
+        let mut min_y = [0.0f32; CELL_BATCH];
+        let mut min_z = [0.0f32; CELL_BATCH];
+        let mut max_x = [0.0f32; CELL_BATCH];
+        let mut max_y = [0.0f32; CELL_BATCH];
+        let mut max_z = [0.0f32; CELL_BATCH];
+        let mut count = 0usize;
+
+        let total = self.fine.len();
+        for (idx, (&(x, z), group)) in self.fine.iter().enumerate() {
+            if group.tiles.len() == 1 {
+                walk(idx as u32, &group.tiles);
+            } else {
+                let first = DVec3::new(f64::from(x * WIDTH), 0.0, f64::from(z * WIDTH));
+                let last = first + DVec3::new(WIDTH as f64, 0.0, WIDTH as f64);
+                let lo = (first - camera + group.bounds.min.as_dvec3()).as_vec3();
+                let hi = (last - camera + group.bounds.max.as_dvec3()).as_vec3();
+                refs[count] = Some((idx as u32, &group.tiles));
+                min_x[count] = lo.x;
+                min_y[count] = lo.y;
+                min_z[count] = lo.z;
+                max_x[count] = hi.x;
+                max_y[count] = hi.y;
+                max_z[count] = hi.z;
+                count += 1;
+            }
+            if count == CELL_BATCH || (idx + 1 == total && count > 0) {
+                let batch = crate::gfx::AabbBatch {
+                    min_x: &min_x[..count],
+                    min_y: &min_y[..count],
+                    min_z: &min_z[..count],
+                    max_x: &max_x[..count],
+                    max_y: &max_y[..count],
+                    max_z: &max_z[..count],
+                };
+                let mut mask = [0u64; 1];
+                view.intersects_batch_soa_masks(&batch, &mut mask);
+                let mut m = mask[0];
+                while m != 0 {
+                    let bit = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if let Some((cell, tiles)) = refs[bit] {
+                        walk(cell, tiles);
+                    }
+                }
+                count = 0;
             }
         }
     }

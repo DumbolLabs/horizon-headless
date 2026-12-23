@@ -335,18 +335,21 @@ pub fn attribute_lines_filtered(
 }
 
 /// The attribute modifiers a mob effect adds per amplifier level
-/// (`MobEffects`): attribute, amount, operation id.
+/// (`MobEffects`): attribute, amount, operation id. The gameplay table
+/// (`effects::effect_modifier`) is the one source for them.
 fn effect_modifier(effect: &str) -> Option<(&'static str, f64, usize)> {
-    Some(match effect {
-        "speed" => ("movement_speed", 0.2, 2),
-        "slowness" => ("movement_speed", -0.15, 2),
-        "strength" => ("attack_damage", 3.0, 0),
-        "weakness" => ("attack_damage", -4.0, 0),
-        "jump_boost" => ("safe_fall_distance", 1.0, 0),
-        "luck" => ("luck", 1.0, 0),
-        "invisibility" => ("waypoint_transmit_range", -1.0, 2),
+    let (attribute, _, amount, operation) = crate::effects::effect_modifier(effect)?;
+    let operation = match operation {
+        "add_value" => 0,
+        "add_multiplied_base" => 1,
+        "add_multiplied_total" => 2,
         _ => return None,
-    })
+    };
+    Some((
+        attribute.trim_start_matches("minecraft:"),
+        amount,
+        operation,
+    ))
 }
 
 fn is_potion_item(item: &str) -> bool {
@@ -1608,6 +1611,9 @@ pub fn container_lines(
 }
 
 /// Every line of `stack`'s tooltip, name first. `style` is as [`detail_lines`]'s.
+/// The lines are the search trees' (`SessionSearchTrees.getTooltipLines`), so
+/// literal `§` codes in a custom name or lore are stripped as
+/// `ChatFormatting.stripFormatting` strips them.
 pub fn lines(
     stack: &ItemStack,
     info: Option<&ItemInfo>,
@@ -1618,7 +1624,7 @@ pub fn lines(
 ) -> Vec<String> {
     let mut lines = vec![name_line(stack, translate)];
     if tooltip_display(stack).shows("minecraft:lore") {
-        lines.extend(lore_texts(stack).into_iter().map(|t| t.plain()));
+        lines.extend(lore_search_lines(stack));
     }
     lines.extend(detail_lines(
         stack,
@@ -1629,6 +1635,29 @@ pub fn lines(
         style,
     ));
     lines
+        .into_iter()
+        .map(|l| crate::clipboard::strip_formatting(&l))
+        .collect()
+}
+
+/// The lore lines as `Component.getString` gives them, for the search trees:
+/// the component text before any legacy resolution, so `strip_formatting`
+/// in [`lines`] sees the same codes vanilla's does (an invalid `§z` and a
+/// trailing lone `§` stay). A string entry is that literal itself; a
+/// component entry keeps its `§` codes in its spans until stripped.
+fn lore_search_lines(stack: &ItemStack) -> Vec<String> {
+    let Some(raw) = stack.data().and_then(|d| d.other("minecraft:lore")) else {
+        return Vec::new();
+    };
+    let plain = |entry: &Tag| match entry {
+        Tag::String(s) => s.to_string_lossy(),
+        t => crate::entity_nbt::name_text(t).plain(),
+    };
+    match raw {
+        Tag::List(entries) => entries.iter().map(plain).collect(),
+        Tag::Compound(_) | Tag::String(_) => vec![plain(raw)],
+        _ => Vec::new(),
+    }
 }
 
 /// `ItemLore.addToTooltip`: each lore component under dark purple italic, with
@@ -1642,19 +1671,18 @@ pub fn lore_texts(stack: &ItemStack) -> Vec<crate::text::Text> {
         italic: Some(true),
         ..Default::default()
     };
-    let lines: Vec<crate::text::Text> = match raw {
-        Tag::List(entries) => entries
-            .iter()
-            .map(|entry| crate::entity_nbt::name_text(entry).resolve_legacy())
-            .collect(),
-        Tag::Compound(_) | Tag::String(_) => {
-            vec![crate::entity_nbt::name_text(raw).resolve_legacy()]
-        }
-        _ => Vec::new(),
+    let lines: &[Tag] = match raw {
+        Tag::List(entries) => entries,
+        Tag::Compound(_) | Tag::String(_) => std::slice::from_ref(raw),
+        _ => return Vec::new(),
     };
     lines
-        .into_iter()
-        .map(|text| text.with_style(&base))
+        .iter()
+        .map(|entry| {
+            crate::entity_nbt::name_text(entry)
+                .resolve_legacy()
+                .with_style(&base)
+        })
         .collect()
 }
 
@@ -1755,6 +1783,41 @@ mod tests {
         assert_eq!(text.spans[1].style.color, Some(0x0000ff));
         assert!(!text.spans[0].style.is_italic());
         assert!(text.spans[1].style.is_italic());
+    }
+
+    #[test]
+    fn tooltip_lines_strip_literal_section_codes() {
+        // `SessionSearchTrees.getTooltipLines` maps each line through
+        // `ChatFormatting.stripFormatting`: valid codes (colour, `§r`, an
+        // uppercase decoration) go, an invalid `§z` and a trailing lone `§`
+        // stay.
+        let mut stack = ItemStack::new("minecraft:stick", 1);
+        stack.data_mut().custom_name = Some(Tag::compound([(
+            "text",
+            Tag::String("§aRed§r Blade §z§".into()),
+        )]));
+        stack.data_mut().set_other(
+            "minecraft:lore",
+            Some(Tag::List(vec![
+                Tag::String("§cSharp §Kedge".into()),
+                // Invalid and trailing codes in lore stay, in string and in
+                // component form alike (no legacy resolution runs first).
+                Tag::String("§zY§".into()),
+                Tag::compound([("text", Tag::String("§zY§".into()))]),
+            ])),
+        );
+        let lines = lines(
+            &stack,
+            None,
+            &NoAttributeListener,
+            &Enchantments::default(),
+            &|_| None,
+            &|_| None,
+        );
+        assert_eq!(lines[0], "Red Blade §z§");
+        assert_eq!(lines[1], "Sharp edge");
+        assert_eq!(lines[2], "§zY§");
+        assert_eq!(lines[3], "§zY§");
     }
 
     #[test]
@@ -1969,6 +2032,55 @@ mod tests {
             .map(|l| l.0)
             .collect();
         assert_eq!(lines, ["", "When Applied:", "+3 Attack Damage"]);
+    }
+
+    /// `MobEffect.createModifiers` covers haste, mining fatigue, health boost,
+    /// absorption and unluck too, each scaled by its amplifier.
+    #[test]
+    fn every_modifier_bearing_effect_is_listed_on_a_potion() {
+        let translate = |key: &str| match key {
+            "potion.whenDrank" => Some("When Applied:".to_owned()),
+            "attribute.modifier.plus.0" => Some("+%s %s".to_owned()),
+            "attribute.modifier.take.0" => Some("-%s %s".to_owned()),
+            "attribute.modifier.plus.2" => Some("+%s%% %s".to_owned()),
+            "attribute.modifier.take.2" => Some("-%s%% %s".to_owned()),
+            "attribute.name.attack_speed" => Some("Attack Speed".to_owned()),
+            "attribute.name.max_health" => Some("Max Health".to_owned()),
+            "attribute.name.max_absorption" => Some("Max Absorption".to_owned()),
+            "attribute.name.luck" => Some("Luck".to_owned()),
+            _ => None,
+        };
+        let custom = |id: &str, amplifier: i32| {
+            Tag::compound([
+                ("id", Tag::String(id.into())),
+                ("duration", Tag::Int(600)),
+                ("amplifier", Tag::Int(amplifier)),
+            ])
+        };
+        let mut potion = ItemStack::new("minecraft:potion", 1);
+        potion.data_mut().potion_extra = vec![(
+            "custom_effects".into(),
+            Tag::List(vec![
+                custom("minecraft:haste", 1),
+                custom("minecraft:mining_fatigue", 0),
+                custom("minecraft:health_boost", 0),
+                custom("minecraft:absorption", 2),
+                custom("minecraft:unluck", 0),
+            ]),
+        )];
+        let (blue, red) = (rgba(85, 85, 255, 255), rgba(255, 85, 85, 255));
+        assert_eq!(
+            potion_modifier_lines(&potion, &translate),
+            [
+                (String::new(), u32::MAX),
+                ("When Applied:".to_owned(), rgba(170, 0, 170, 255)),
+                ("+20% Attack Speed".to_owned(), blue),
+                ("-10% Attack Speed".to_owned(), red),
+                ("+4 Max Health".to_owned(), blue),
+                ("+12 Max Absorption".to_owned(), blue),
+                ("-1 Luck".to_owned(), red),
+            ]
+        );
     }
 
     #[test]

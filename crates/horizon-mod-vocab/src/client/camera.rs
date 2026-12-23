@@ -43,7 +43,7 @@ pub enum UseItem {
 // exhaustive: a closed set the game matches without a wildcard
 #[derive(horizon_mod_api_macros::Wire)]
 pub enum LocalRotationError {
-    /// No client world is open.
+    /// No client world is open, or it has no local player whose body model can be turned.
     NoWorld,
     /// The yaw or the pitch is NaN or infinite.
     NotFinite,

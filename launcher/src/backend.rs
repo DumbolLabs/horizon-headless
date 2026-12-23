@@ -9,7 +9,6 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 pub mod prepare_job;
@@ -1085,7 +1084,7 @@ fn short_path(path: &Path) -> Option<PathBuf> {
     (got != 0 && got < need).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..got])))
 }
 
-fn versions_dir() -> PathBuf {
+pub(crate) fn versions_dir() -> PathBuf {
     data_dir().join("versions")
 }
 
@@ -1180,6 +1179,16 @@ fn installed_checked_in(versions: &Path) -> Result<Vec<String>, String> {
     let mut tags = read().map_err(|e| format!("{}: {e}", versions.display()))?;
     newest_first(&mut tags, crate::nightly::published_at);
     Ok(tags)
+}
+
+/// `installed` with `tag` too, in the order [`installed`] will list them, and whether that order is
+/// certain ([`newest_first`]).
+pub(crate) fn installed_with(mut installed: Vec<String>, tag: &str) -> (Vec<String>, bool) {
+    if !installed.iter().any(|t| t == tag) {
+        installed.push(tag.to_owned());
+    }
+    let certain = newest_first(&mut installed, crate::nightly::published_at);
+    (installed, certain)
 }
 
 /// Sorts `tags` newest first: by [`release_order`], then Nightlies of one day by when they came
@@ -1330,7 +1339,8 @@ fn pinned_file(
 /// it by the current release keys), checks it and unpacks it; `progress` gets the fraction done.
 pub fn install(release: &Release, progress: impl Fn(f32)) -> Result<(), String> {
     crate::launcher_log::info("Install: resolving the game build");
-    let result = install_release(release, progress);
+    let result = crate::held_update::before_install(&release.tag)
+        .and_then(|()| install_release(release, progress));
     crate::launcher_log::outcome("Install game build", result.is_ok());
     result
 }
@@ -1394,7 +1404,7 @@ fn listed_asset<'a>(
 }
 
 mod developer_play;
-pub use developer_play::client_as;
+pub use developer_play::{client_as, client_as_with_recheck};
 
 /// Downloads `release`'s archive for this platform, checks it against `sha256` (its signed
 /// checksum), and unpacks it as the installed version `tag`.
@@ -1452,7 +1462,9 @@ fn disk_use_in(dir: &Path) -> u64 {
                 Ok(t) if t.is_dir() => size(&e.path()),
                 // `fs::metadata` follows the link (a file link counts its
                 // target); `file_type` above is what stops the recursion.
-                Ok(_) => fs::metadata(e.path()).map_or(0, |m| m.len()),
+                Ok(t) if t.is_symlink() => fs::metadata(e.path()).map_or(0, |m| m.len()),
+                // Windows already returned this metadata with the directory entry.
+                Ok(_) => e.metadata().map_or(0, |m| m.len()),
                 Err(_) => 0,
             })
             .sum()
@@ -1608,7 +1620,7 @@ pub fn forget_prepared() {
 /// document and no top-level table a killed preparation or an interrupted
 /// copy left empty. Such a folder used to count as prepared, so Play started
 /// the game on it and the loader crashed on the empty file.
-fn prepared_at(resources: &Path) -> bool {
+pub(crate) fn prepared_at(resources: &Path) -> bool {
     if read_json(&resources.join(RESOURCES_MANIFEST)).is_none() {
         return false;
     }
@@ -2380,8 +2392,9 @@ fn download_for_owner(
     log: &dyn Fn(String),
 ) -> OwnerDownload {
     let mut accounts = account::Accounts::load();
-    // Any account that owns the game may download it (`launch`), not only the one that plays.
-    let pass = account::launch(
+    // Any account that owns the game may download it, not only the one that plays; a kept
+    // trusted answer lets Play start but does not authorize a download, so ask afresh.
+    let pass = account::launch_fresh(
         &account::Endpoints::live(),
         account::client_id().as_deref(),
         account::store(),
@@ -4038,6 +4051,11 @@ pub fn client(tag: &str) -> Result<Command, String> {
     client_as(tag, None)
 }
 
+/// [`client`] with the account to recheck once the game runs ([`client_as_with_recheck`]).
+pub fn client_with_recheck(tag: &str) -> Result<(Command, Option<String>), String> {
+    client_as_with_recheck(tag, None)
+}
+
 /// What the command line adds to a refusal to play for want of an account.
 pub const SIGN_IN_HINT: &str = "Sign in with `horizon-launcher account sign-in`.";
 
@@ -4212,10 +4230,18 @@ fn launcher_update_from(releases: &[Release], own: &str) -> Option<Release> {
 
 /// Load the game's release list and both update kinds from the same snapshot. A list error
 /// reaches both.
+/// `fresh`: the bases are asked now, never the list read in the last [`FRESH`] (the Versions
+/// page's Refresh).
 pub fn releases_and_updates(
+    fresh: bool,
     on_releases: impl FnOnce(Result<Vec<Release>, String>),
 ) -> Result<Updates, String> {
-    releases_and_updates_with(release_list, installed, launcher_releases_in, on_releases)
+    releases_and_updates_with(
+        || release_list_with(fresh),
+        installed,
+        launcher_releases_in,
+        on_releases,
+    )
 }
 
 fn releases_and_updates_with(
@@ -4265,7 +4291,7 @@ fn architecture_update(releases: &[Release], installed: &[String]) -> Option<Rel
 
 /// A release-list check for both kinds of update.
 pub fn check_updates() -> Result<Updates, String> {
-    releases_and_updates(|_| {})
+    releases_and_updates(false, |_| {})
 }
 
 mod update_selection;
@@ -4291,9 +4317,11 @@ fn install_tag_with(
     let target = if as_update {
         None
     } else {
-        let id = Settings::load_checked()?
+        let settings = Settings::load_checked()?;
+        let id = settings
             .instance
-            .unwrap_or_else(|| crate::instances::DEFAULT.into());
+            .clone()
+            .unwrap_or_else(|| crate::instances::selected_with(&settings).id);
         Some(crate::instances::manual_install_target(id)?)
     };
     let releases = releases()?;
@@ -4658,6 +4686,20 @@ pub fn remove_replaced_binaries() {
     });
 }
 
+/// Suffixes written by Windows setup and self-update beside the launcher executable:
+/// `.update-<pid>`, `.update-<pid>-<nanoseconds>` ([`copy_name`]) and `.old-<pid>-<n>`.
+pub(crate) fn is_windows_update_copy(suffix: &str) -> bool {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let pair = |s: &str| {
+        s.split_once('-')
+            .is_some_and(|(pid, n)| number(pid) && number(n))
+    };
+    suffix
+        .strip_prefix(".update-")
+        .is_some_and(|s| number(s) || pair(s))
+        || suffix.strip_prefix(".old-").is_some_and(pair)
+}
+
 /// One pass of [`remove_replaced_binaries`]: true when nothing is left. Nothing goes while a
 /// launcher holds the update lock, whose `.update-` copy and the `.old-` file it would put
 /// back after a failure are in use.
@@ -4677,9 +4719,7 @@ pub(crate) fn remove_replaced_once(dir: &Path, name: &str, own_pid: u32, lock: &
     let Ok(entries) = fs::read_dir(dir) else {
         return true;
     };
-    let old = format!("{name}.old-");
-    let update = format!("{name}.update-");
-    let own = format!("{update}{own_pid}");
+    let own = format!("{name}.update-{own_pid}");
     // This process's copies: `<own>` and, one per attempt, `<own>-<nanoseconds>` ([`copy_name`]).
     let is_own = |file: &str| {
         file.strip_prefix(&own)
@@ -4689,7 +4729,7 @@ pub(crate) fn remove_replaced_once(dir: &Path, name: &str, own_pid: u32, lock: &
     for entry in entries.flatten() {
         let file = entry.file_name();
         let file = file.to_string_lossy();
-        if file.starts_with(&old) || (file.starts_with(&update) && !is_own(&file)) {
+        if !is_own(&file) && file.strip_prefix(name).is_some_and(is_windows_update_copy) {
             left |= fs::remove_file(entry.path()).is_err();
         }
     }
@@ -5285,52 +5325,18 @@ pub struct Running {
 }
 
 pub use crate::run_leases::control::startup_cleanup;
-pub use play_log::{prepare_command, RuntimeGuard};
+pub use play_log::{prepare_command, starting, RuntimeGuard};
 
 /// Spawn a terminal-attached game through the same lifetime protocol as GUI launches.
 pub fn spawn_attached(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     crate::run_leases::spawn(cmd, false)
 }
 
-pub fn spawn(job: Job, cmd: Command, tx: Sender<Msg>) -> Result<Running, String> {
-    let (mut cmd, mut runtime) = prepare_command(cmd)?;
-    if let Some(warning) = runtime.warning.take() {
-        let _ = tx.send(Msg::Line(job, warning));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    crate::process::hide_console(&mut cmd);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let direct = job == Job::Client && crate::refusals::runs_horizon_directly(&cmd);
-    let mut child = play_log::spawn(&mut cmd)?;
-    let stdin = child.stdin.take();
-    let out = child
-        .stdout
-        .take()
-        .map(|o| Box::new(o) as Box<dyn Read + Send>);
-    let err = child
-        .stderr
-        .take()
-        .map(|o| Box::new(o) as Box<dyn Read + Send>);
-    let streams: Vec<Box<dyn Read + Send>> = [out, err].into_iter().flatten().collect();
-    let child = Arc::new(Mutex::new(child));
-    let leases_refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    process_output::monitor_process(
-        child.clone(),
-        streams,
-        process_output::MonitorConfig::new(job, direct, leases_refused.clone(), Some(runtime), tx),
-    );
-    Ok(Running {
-        child,
-        stdin,
-        leases_refused,
-    })
-}
+mod game_start;
+pub use game_start::{
+    hand_over, has_started, spawn, stage, start_game, stop_start, stop_unless_started,
+    take_late_stop, Launched, RunFolder, Started,
+};
 
 mod settings;
 pub use settings::{Appearance, Settings, WhilePlaying};
@@ -5342,6 +5348,7 @@ mod java_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_lock::poison_lock;
 
     #[test]
     fn disk_use_does_not_recurse_through_links() {
@@ -5364,6 +5371,13 @@ mod tests {
         if file_link(dir.join("a.txt"), dir.join("filelink")).is_ok() {
             expected += 100;
         }
+        // A dangling link counts 0 (`fs::metadata` on it fails, like a
+        // missing file), so creating one must not change the total. If the
+        // symlink arm ever dropped to entry metadata, this would count the
+        // target-name length instead and fail here.
+        let broken = file_link(dir.join("missing-target"), dir.join("brokenlink"));
+        // Windows refuses links without Developer Mode or admin rights.
+        assert!(cfg!(windows) || broken.is_ok(), "{broken:?}");
         if dir_link(dir.clone(), dir.join("cycle")).is_ok() {
             expected += fs::metadata(&dir).unwrap().len();
         }
@@ -5763,31 +5777,38 @@ mod tests {
         ))
     }
 
+    /// Run each removal in a child with its own launcher directories. Only the child gets the root.
+    fn removal_test_root(key: &str, test: &str) -> Option<std::ffi::OsString> {
+        if let Some(root) = std::env::var_os(key) {
+            return Some(root);
+        }
+        let root = tempfile::tempdir().unwrap();
+        assert!(Command::new(std::env::current_exe().unwrap())
+            .args(["--include-ignored", "--exact", test])
+            .env(key, root.path())
+            .env("HORIZON_LAUNCHER_HOME", root.path())
+            .env("HORIZON_HOME", root.path().join("home"))
+            .env("XDG_DATA_HOME", root.path().join("xdg-data"))
+            .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
+            .env("HORIZON_LAUNCHER_TRASH", root.path().join("trash"))
+            .env("HORIZON_LAUNCHER_CLIPBOARD", root.path().join("clipboard"))
+            .env("HORIZON_LAUNCHER_DESKTOP", root.path().join("desktop"))
+            .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
+            .env("HORIZON_NO_AUDIO", "1")
+            .status()
+            .unwrap()
+            .success());
+        None
+    }
+
     #[test]
     #[cfg(windows)]
     fn failed_removal_is_incomplete_and_can_be_retried() {
         use std::os::windows::fs::OpenOptionsExt;
-        let Some(root) = std::env::var_os("REMOVE_TEST_ROOT") else {
-            let root = tempfile::tempdir().unwrap();
-            assert!(Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "backend::tests::failed_removal_is_incomplete_and_can_be_retried"
-                ])
-                .env("REMOVE_TEST_ROOT", root.path())
-                .env("HORIZON_LAUNCHER_HOME", root.path())
-                .env("HORIZON_HOME", root.path().join("home"))
-                .env("XDG_DATA_HOME", root.path().join("xdg-data"))
-                .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
-                .env("HORIZON_LAUNCHER_TRASH", root.path().join("trash"))
-                .env("HORIZON_LAUNCHER_CLIPBOARD", root.path().join("clipboard"))
-                .env("HORIZON_LAUNCHER_DESKTOP", root.path().join("desktop"))
-                .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
-                .env("HORIZON_NO_AUDIO", "1")
-                .status()
-                .unwrap()
-                .success());
+        let Some(root) = removal_test_root(
+            "REMOVE_TEST_ROOT",
+            "backend::tests::failed_removal_is_incomplete_and_can_be_retried",
+        ) else {
             return;
         };
         let versions = PathBuf::from(root).join("versions");
@@ -5825,27 +5846,10 @@ mod tests {
     /// a lease, stays refused.
     #[test]
     fn a_version_whose_client_predates_runtime_leases_is_removed() {
-        let Some(root) = std::env::var_os("LEGACY_REMOVE_TEST_ROOT") else {
-            let root = tempfile::tempdir().unwrap();
-            assert!(Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "backend::tests::a_version_whose_client_predates_runtime_leases_is_removed"
-                ])
-                .env("LEGACY_REMOVE_TEST_ROOT", root.path())
-                .env("HORIZON_LAUNCHER_HOME", root.path())
-                .env("HORIZON_HOME", root.path().join("home"))
-                .env("XDG_DATA_HOME", root.path().join("xdg-data"))
-                .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
-                .env("HORIZON_LAUNCHER_TRASH", root.path().join("trash"))
-                .env("HORIZON_LAUNCHER_CLIPBOARD", root.path().join("clipboard"))
-                .env("HORIZON_LAUNCHER_DESKTOP", root.path().join("desktop"))
-                .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
-                .env("HORIZON_NO_AUDIO", "1")
-                .status()
-                .unwrap()
-                .success());
+        let Some(root) = removal_test_root(
+            "LEGACY_REMOVE_TEST_ROOT",
+            "backend::tests::a_version_whose_client_predates_runtime_leases_is_removed",
+        ) else {
             return;
         };
         let root = PathBuf::from(root);
@@ -5879,27 +5883,10 @@ mod tests {
     /// folder is gone (a stale pick resolves through the installed fallbacks).
     #[test]
     fn a_version_is_removed_even_when_the_selection_refresh_fails() {
-        let Some(root) = std::env::var_os("REMOVE_SETTINGS_FAIL_ROOT") else {
-            let root = tempfile::tempdir().unwrap();
-            assert!(Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "backend::tests::a_version_is_removed_even_when_the_selection_refresh_fails"
-                ])
-                .env("REMOVE_SETTINGS_FAIL_ROOT", root.path())
-                .env("HORIZON_LAUNCHER_HOME", root.path())
-                .env("HORIZON_HOME", root.path().join("home"))
-                .env("XDG_DATA_HOME", root.path().join("xdg-data"))
-                .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
-                .env("HORIZON_LAUNCHER_TRASH", root.path().join("trash"))
-                .env("HORIZON_LAUNCHER_CLIPBOARD", root.path().join("clipboard"))
-                .env("HORIZON_LAUNCHER_DESKTOP", root.path().join("desktop"))
-                .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
-                .env("HORIZON_NO_AUDIO", "1")
-                .status()
-                .unwrap()
-                .success());
+        let Some(root) = removal_test_root(
+            "REMOVE_SETTINGS_FAIL_ROOT",
+            "backend::tests::a_version_is_removed_even_when_the_selection_refresh_fails",
+        ) else {
             return;
         };
         let root = PathBuf::from(root);
@@ -5932,27 +5919,10 @@ mod tests {
     #[cfg(windows)]
     fn a_running_legacy_version_is_refused_whole_and_removed_once_it_closes() {
         use std::os::windows::fs::OpenOptionsExt;
-        let Some(root) = std::env::var_os("OPEN_LEGACY_TEST_ROOT") else {
-            let root = tempfile::tempdir().unwrap();
-            assert!(Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "backend::tests::a_running_legacy_version_is_refused_whole_and_removed_once_it_closes"
-                ])
-                .env("OPEN_LEGACY_TEST_ROOT", root.path())
-                .env("HORIZON_LAUNCHER_HOME", root.path())
-                .env("HORIZON_HOME", root.path().join("home"))
-                .env("XDG_DATA_HOME", root.path().join("xdg-data"))
-                .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
-                .env("HORIZON_LAUNCHER_TRASH", root.path().join("trash"))
-                .env("HORIZON_LAUNCHER_CLIPBOARD", root.path().join("clipboard"))
-                .env("HORIZON_LAUNCHER_DESKTOP", root.path().join("desktop"))
-                .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
-                .env("HORIZON_NO_AUDIO", "1")
-                .status()
-                .unwrap()
-                .success());
+        let Some(root) = removal_test_root(
+            "OPEN_LEGACY_TEST_ROOT",
+            "backend::tests::a_running_legacy_version_is_refused_whole_and_removed_once_it_closes",
+        ) else {
             return;
         };
         let root = PathBuf::from(root);
@@ -5988,27 +5958,10 @@ mod tests {
     /// takes its resources from as well — not only a removal a player asks for.
     #[test]
     fn a_version_a_native_build_takes_its_resources_from_is_kept() {
-        let Some(root) = std::env::var_os("DEPENDENT_BASE_TEST_ROOT") else {
-            let root = tempfile::tempdir().unwrap();
-            assert!(Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "backend::tests::a_version_a_native_build_takes_its_resources_from_is_kept"
-                ])
-                .env("DEPENDENT_BASE_TEST_ROOT", root.path())
-                .env("HORIZON_LAUNCHER_HOME", root.path())
-                .env("HORIZON_HOME", root.path().join("home"))
-                .env("XDG_DATA_HOME", root.path().join("xdg-data"))
-                .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
-                .env("HORIZON_LAUNCHER_TRASH", root.path().join("trash"))
-                .env("HORIZON_LAUNCHER_CLIPBOARD", root.path().join("clipboard"))
-                .env("HORIZON_LAUNCHER_DESKTOP", root.path().join("desktop"))
-                .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
-                .env("HORIZON_NO_AUDIO", "1")
-                .status()
-                .unwrap()
-                .success());
+        let Some(root) = removal_test_root(
+            "DEPENDENT_BASE_TEST_ROOT",
+            "backend::tests::a_version_a_native_build_takes_its_resources_from_is_kept",
+        ) else {
             return;
         };
         let root = PathBuf::from(root);
@@ -6212,7 +6165,7 @@ mod tests {
             &backend[start..start + backend[start + 1..].find("\n}\n").unwrap()]
         };
         assert!(body("download_for").contains("mojang::download_http("));
-        assert!(body("download_for_owner").contains("account::launch("));
+        assert!(body("download_for_owner").contains("account::launch_fresh("));
         assert!(!body("download_for_owner").contains("launch_for_game("));
         // `download_for` is defined once and called once, by `download_for_owner`.
         assert_eq!(backend.matches("download_for(").count(), 2);
@@ -9117,13 +9070,13 @@ pub fn {f}("
         // Once there they stay as they are, even when the scratch output is gone.
         fs::remove_dir_all(versions.join("v2026.10.13/.local/datagen")).unwrap();
         assert!(complete_reports(&versions, "v2026.10.13"));
-        let left: Vec<_> = fs::read_dir(resources("v2026.10.14"))
+        let left = fs::read_dir(resources("v2026.10.14"))
             .unwrap()
             .flatten()
             .map(|e| e.file_name().into_string().unwrap())
             .filter(|n| n.contains("partial"))
-            .collect();
-        assert!(left.is_empty());
+            .count();
+        assert_eq!(left, 0);
         let _ = fs::remove_dir_all(&versions);
     }
 
@@ -9951,20 +9904,6 @@ pub fn {f}("
         assert!(error.ends_with(download), "{error}");
     }
 
-    /// Poisons `lock` with a scoped thread that panics holding it, as a panicking launcher thread would.
-    fn poison_lock<T: Send>(lock: &std::sync::Mutex<T>) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            std::thread::scope(|scope| {
-                let thread = scope.spawn(|| {
-                    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    panic!("deliberately poisoned lock");
-                });
-                let _ = thread.join();
-            });
-        }));
-        assert!(lock.lock().is_err(), "the lock is poisoned");
-    }
-
     #[test]
     fn a_poisoned_log_and_exit_slots_recover() {
         let child = Command::new(std::env::current_exe().unwrap())
@@ -10108,4 +10047,4 @@ pub fn {f}("
 }
 
 mod messages;
-pub use messages::Msg;
+pub use messages::{Msg, PlayFound};

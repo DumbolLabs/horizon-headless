@@ -40,7 +40,7 @@ public final class VanillaPortalOracle {
     static final class Poi extends PoiManager {
         Map<Long, PoiSection> sections;
         Poi() {
-            super(null, null, null, false, null, null, null);
+            super(null, null, null, false, null, null);
         }
         @Override protected Optional<PoiSection> getOrLoad(long key) { return Optional.ofNullable(sections.get(key)); }
         @Override public void ensureLoadedAndValid(net.minecraft.world.level.LevelReader reader, BlockPos center, int radius) { }
@@ -131,6 +131,16 @@ public final class VanillaPortalOracle {
         copy.add("seed", f.get("seed"));
         var w = VanillaBlockUpdateOracle.build(copy);
         w.type = nether ? NETHER : OVERWORLD;
+        // A case's `logical_height` gives the destination a different
+        // `getLogicalHeight` than the built-in type, as a data pack would:
+        // copy the record with only that component changed.
+        if (cells.equals("target") && f.has("logical_height")) {
+            var base = w.type;
+            w.type = new net.minecraft.world.level.dimension.DimensionType(base.hasFixedTime(), base.hasSkyLight(),
+                base.hasCeiling(), base.hasEnderDragonFight(), base.coordinateScale(), base.minY(), base.height(),
+                f.get("logical_height").getAsInt(), base.infiniburn(), base.ambientLight(), base.monsterSettings(),
+                base.skybox(), base.cardinalLightType(), base.attributes(), base.timelines(), base.defaultClock());
+        }
         w.dimensionKey = nether ? Level.NETHER : Level.OVERWORLD;
         return w;
     }
@@ -153,7 +163,7 @@ public final class VanillaPortalOracle {
         var poi = (Poi) VanillaBlockUpdateOracle.allocate.invoke(VanillaBlockUpdateOracle.unsafe, Poi.class);
         poi.sections = new HashMap<>();
         VanillaBlockUpdateOracle.set(net.minecraft.world.level.chunk.storage.SectionStorage.class, poi, "levelHeightAccessor", target);
-        var portalType = BuiltInRegistries.POINT_OF_INTEREST_TYPE.getOrThrow(PoiTypes.NETHER_PORTAL);
+        var portalType = PoiTypes.NETHER_PORTAL;
         for (var p : f.getAsJsonArray("pois")) {
             BlockPos at = VanillaBlockUpdateOracle.readPos(p.getAsJsonArray());
             poi.sections.computeIfAbsent(SectionPos.asLong(at), k -> new PoiSection(() -> { })).add(at, portalType);

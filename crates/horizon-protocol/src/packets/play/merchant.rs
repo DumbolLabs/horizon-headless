@@ -3,7 +3,7 @@ use crate::{
     Error, Result,
     adapter::{ids, pinned_ids::item::BARRIER},
     buf::{Bool, Codec, Reader, VarInt, Writer},
-    item::{Component, Slot, Stack},
+    item::{Component, Slot, Stack, never_empty},
     packet,
 };
 
@@ -100,9 +100,12 @@ impl Codec<Vec<NetOffer>> for Offers {
             // Written for an older client, the item and the component types are its own ids, as a slot's are;
             // a component type it lacks is left out, as a stack's patch leaves it out.
             let older = matches!(ids::active(), Some((_, ids::Way::Down)));
+            let name = crate::adapter::stand_in::cost_name(c.item)
+                .filter(|(name, _)| c.components.iter().all(|(kind, _)| kind != name));
             let components: Vec<_> = c
                 .components
                 .iter()
+                .chain(&name)
                 .filter(|(kind, value)| !older || crate::item::sendable_added(*kind, value))
                 .collect();
             w.varint(if older { older_item(c.item) } else { c.item });
@@ -119,7 +122,8 @@ impl Codec<Vec<NetOffer>> for Offers {
         w.varint(v.len() as i32);
         for o in v {
             cost(&o.cost_a, w);
-            Slot::write(&Some(older_result(&o.result)), w);
+            // An empty result is refused ("Empty ItemStack not allowed").
+            Slot::write(&Some(never_empty(&o.result).into_owned()), w);
             w.bool(o.cost_b.is_some());
             if let Some(b) = &o.cost_b {
                 cost(b, w);
@@ -140,16 +144,6 @@ fn older_item(item: i32) -> i32 {
     match ids::item(item) {
         id if id >= 0 => id,
         _ => ids::item(BARRIER),
-    }
-}
-/// A trade's result as an older client is sent it: the stack, or a barrier of the same count when that client
-/// has no id for the item. An empty result is refused ("Empty ItemStack not allowed"), see [`older_item`].
-fn older_result(result: &Stack) -> Stack {
-    let lacks = matches!(ids::active(), Some((_, ids::Way::Down))) && ids::item(result.item) < 0;
-    if lacks {
-        Stack::new(BARRIER, result.count)
-    } else {
-        result.clone()
     }
 }
 packet!(
@@ -220,8 +214,8 @@ mod tests {
     use super::*;
     use crate::adapter::{ServerVersion, ids::Way};
 
-    /// A 1.21.11 server's emerald is item 899 there and 1013 in the pinned version (whose 899 is the
-    /// bamboo door): a trade's costs are renumbered on read, as stack items are.
+    /// A 1.21.11 server's emerald is item 899 there and 1036 in the pinned version (whose 899 is the
+    /// spruce pressure plate): a trade's costs are renumbered on read, as stack items are.
     #[test]
     fn an_older_servers_trade_costs_are_renumbered() {
         let offers = vec![NetOffer {
@@ -248,8 +242,70 @@ mod tests {
         Offers::write(&offers, &mut w);
         let _up = ids::renumbering(ServerVersion::V1_21_11.ids().unwrap(), Way::Up);
         let read = Offers::read(&mut Reader::new(&w.data)).unwrap();
-        assert_eq!(read[0].cost_a.item, 1013);
-        assert_eq!(read[0].cost_b.as_ref().unwrap().item, 1013);
-        assert_eq!(read[0].result.item, 1013);
+        assert_eq!(read[0].cost_a.item, 1036);
+        assert_eq!(read[0].cost_b.as_ref().unwrap().item, 1036);
+        assert_eq!(read[0].result.item, 1036);
+    }
+
+    /// The inverse of `an_older_servers_trade_costs_are_renumbered`: a pinned trade written for a
+    /// 1.21.11 client renumbers down (emerald 1036 there is 899 in 1.21.11), and a pinned item with
+    /// no 1.21.11 counterpart falls back to barrier (502 there).
+    #[test]
+    fn trade_costs_and_results_are_renumbered_for_an_older_client() {
+        let pinned_without_1_21_11_id = 52; // cinnabar: no stand-in
+        let offers = vec![
+            NetOffer {
+                cost_a: NetCost {
+                    item: 1036,
+                    count: 1,
+                    components: Vec::new(),
+                },
+                result: Stack::new(1036, 1),
+                cost_b: Some(NetCost {
+                    item: 1036,
+                    count: 2,
+                    components: Vec::new(),
+                }),
+                out_of_stock: false,
+                uses: 0,
+                max_uses: 12,
+                xp: 1,
+                special_price: 0,
+                price_multiplier: 0.05,
+                demand: 0,
+            },
+            NetOffer {
+                cost_a: NetCost {
+                    item: pinned_without_1_21_11_id,
+                    count: 1,
+                    components: Vec::new(),
+                },
+                result: Stack::new(pinned_without_1_21_11_id, 3),
+                cost_b: None,
+                out_of_stock: false,
+                uses: 0,
+                max_uses: 1,
+                xp: 0,
+                special_price: 0,
+                price_multiplier: 0.0,
+                demand: 0,
+            },
+        ];
+        let mut w = Writer::new();
+        let older_barrier = {
+            let _down = ids::renumbering(ServerVersion::V1_21_11.ids().unwrap(), Way::Down);
+            assert!(ids::item(pinned_without_1_21_11_id) < 0);
+            Offers::write(&offers, &mut w);
+            ids::item(BARRIER)
+        };
+        // Pinned barrier 594 renumbers down to 502 in 1.21.11.
+        assert_eq!(older_barrier, 502);
+        let read = Offers::read(&mut Reader::new(&w.data)).unwrap();
+        assert_eq!(read[0].cost_a.item, 899);
+        assert_eq!(read[0].cost_b.as_ref().unwrap().item, 899);
+        assert_eq!(read[0].result.item, 899);
+        assert_eq!(read[1].cost_a.item, 502);
+        assert_eq!(read[1].result.item, 502);
+        assert_eq!(read[1].result.count, 3);
     }
 }

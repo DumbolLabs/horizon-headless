@@ -3,10 +3,12 @@
 pub mod convert;
 mod factory;
 mod gate;
+mod registries;
+mod structure_frontier;
 
 use horizon_chunk_codec::{
-    ChunkCodec, Codec, DeltaCodec, DurableLoad, PreparedSave, SavePlan, SaveRecord, encode_tag,
-    is_native_record, read_tag, read_tag_with_delta,
+    ChunkCodec, Codec, DeltaCodec, DurableLoad, PreparedSave, SavePlan, SaveRecord, TableResolver,
+    encode_tag, is_native_record, read_tag, read_tag_with_delta,
 };
 use horizon_chunk_store::{
     KIND_CHUNK, KIND_ENTITIES, KIND_PART, KIND_POI, Key, RecordStore, Write,
@@ -20,6 +22,7 @@ use horizon_client_lib::{
 use horizon_core::{nbt::NamedTag, provenance};
 use horizon_threads::sizing::{self, Pool};
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
+use registries::RegistryStore;
 use std::{
     collections::BTreeMap,
     io,
@@ -37,31 +40,57 @@ const MAINTENANCE_BYTES: u64 = 1 << 20;
 
 fn encode_pool() -> Option<&'static ThreadPool> {
     static POOL: OnceLock<ThreadPool> = OnceLock::new();
+    static SERIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static START: Mutex<()> = Mutex::new(());
     if let Some(pool) = POOL.get() {
         return Some(pool);
     }
-    let _start = START.lock().unwrap();
-    if POOL.get().is_none() {
-        let workers = std::env::var("HORIZON_SAVE_THREADS")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .filter(|&count| count > 0)
-            .unwrap_or_else(|| sizing::for_pool(Pool::SaveCompression));
-        let pool = ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .thread_name(|index| format!("horizon-native-save-{index}"))
-            .build()
-            .ok()?;
-        return Some(POOL.get_or_init(|| pool));
+    if SERIAL.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
     }
-    POOL.get()
+    let _start = START.lock().unwrap();
+    if let Some(pool) = POOL.get() {
+        return Some(pool);
+    }
+    if SERIAL.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let workers = std::env::var("HORIZON_SAVE_THREADS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&count| count > 0)
+        .unwrap_or_else(|| sizing::for_pool(Pool::SaveCompression));
+    if workers <= 1 {
+        SERIAL.store(true, std::sync::atomic::Ordering::Release);
+        return None;
+    }
+    let pool = ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .thread_name(|index| format!("horizon-native-save-{index}"))
+        .start_handler(|_| {
+            horizon_threads::behind_server();
+            horizon_threads::release_if_asked();
+        })
+        .build()
+        .ok()?;
+    let pool = POOL.get_or_init(|| pool);
+    horizon_threads::register_release_helper(|| {
+        if let Some(pool) = POOL.get()
+            && pool.current_thread_index().is_none()
+        {
+            pool.spawn_broadcast(|_| {
+                horizon_threads::release_if_asked();
+            });
+        }
+    });
+    Some(pool)
 }
 
 struct NativeBackend {
     store: SectorStore,
     root: PathBuf,
     shape: LevelShape,
+    registries: Arc<RegistryStore>,
     decoder: Arc<ChunkCodec>,
     tracker: Mutex<DeltaCodec>,
     positions: gate::Positions,
@@ -123,7 +152,7 @@ impl NativeBackend {
         health: Arc<WorldHealth>,
     ) -> io::Result<Self> {
         let store = SectorStore::open(
-            vfs,
+            Arc::clone(&vfs),
             root,
             SectorOptions {
                 commit_each_flush: true,
@@ -131,20 +160,25 @@ impl NativeBackend {
                 ..SectorOptions::default()
             },
         )?;
-        Ok(Self::from_store(store, root, shape, health))
+        Ok(Self::from_store(store, vfs, root, shape, health, false))
     }
 
     fn from_store(
         store: SectorStore,
+        vfs: Arc<dyn Vfs>,
         root: &Path,
         shape: LevelShape,
         health: Arc<WorldHealth>,
+        read_only: bool,
     ) -> Self {
-        let tracker = DeltaCodec::new(Codec::default());
+        let registries = Arc::new(RegistryStore::new(vfs, root, read_only));
+        let resolver: Arc<dyn TableResolver> = registries.clone();
+        let tracker = DeltaCodec::with_resolver(Codec::default(), resolver);
         Self {
             store,
             root: root.into(),
             shape,
+            registries,
             decoder: tracker.codec(),
             tracker: Mutex::new(tracker),
             positions: gate::Positions::default(),
@@ -257,7 +291,15 @@ impl NativeBackend {
         if plans.len() >= MIN_PARALLEL_RECORDS
             && let Some(encoders) = encode_pool()
         {
-            encoders.install(|| plans.into_par_iter().map(encode).collect())
+            encoders.install(|| {
+                plans
+                    .into_par_iter()
+                    .map(|plan| {
+                        horizon_threads::server_core::leave_reserved();
+                        encode(plan)
+                    })
+                    .collect()
+            })
         } else {
             plans.into_iter().map(encode).collect()
         }
@@ -330,6 +372,39 @@ impl Backend for NativeBackend {
         )
     }
 
+    fn load_chunk_strict(
+        &self,
+        x: i32,
+        z: i32,
+        context: &BackendContext<'_>,
+    ) -> Result<Option<BackendChunk>> {
+        self.check_shape(context.shape)?;
+        let _read = self.positions.read((x, z));
+        self.read(
+            || format!("strict load chunk {x},{z}"),
+            || {
+                let Some((base, delta)) = self.pair(x, z)? else {
+                    return Ok(None);
+                };
+                if is_native_record(&base) {
+                    let chunk =
+                        self.decoder
+                            .decode_with_delta_strict(&base, delta.as_deref(), context)?;
+                    if (chunk.x, chunk.z) != (x, z) {
+                        return Err("chunk coordinates disagree with the native key".into());
+                    }
+                    self.check_failure()?;
+                    Ok(Some(BackendChunk::Chunk(chunk)))
+                } else {
+                    let tag = read_tag_with_delta(&base, delta.as_deref())?;
+                    check_tag_position(&tag, x, z)?;
+                    self.check_failure()?;
+                    Ok(Some(BackendChunk::Tag(tag)))
+                }
+            },
+        )
+    }
+
     fn read_tag(&self, folder: &str, x: i32, z: i32) -> Result<Option<NamedTag>> {
         let kind = kind(folder)?;
         let _read = self.positions.read((x, z));
@@ -387,6 +462,17 @@ impl Backend for NativeBackend {
         if published {
             let _publishing = self.health.publishing.lock().unwrap();
             self.check_failure()?;
+            if kind == KIND_CHUNK {
+                for (record, result) in records.values().zip(&staged) {
+                    if result.is_ok()
+                        && let BackendRecord::Chunk(_, context, _) = record
+                        && let Err(err) = self.registries.ensure_saved(&self.decoder, context)
+                    {
+                        self.latch_failure(&format!("write {folder} registries"), &err);
+                        return Err(err.into());
+                    }
+                }
+            }
             if let Err(err) = self.publish(writes) {
                 self.latch_failure(&format!("write {folder}"), &err);
                 return Err(err.into());
@@ -416,6 +502,22 @@ impl Backend for NativeBackend {
                 let keys = self.store.keys_in_region(KIND_CHUNK, rx, rz)?;
                 self.check_failure()?;
                 Ok(keys.into_iter().map(|key| (key.x, key.z)).collect())
+            },
+        )
+    }
+
+    fn saved_chunk_positions(&self) -> Result<Vec<Position>> {
+        self.read(
+            || "list all saved chunks".into(),
+            || {
+                let mut out = Vec::new();
+                for (rx, rz) in self.store.region_keys()? {
+                    for key in self.store.keys_in_region(KIND_CHUNK, rx, rz)? {
+                        out.push((key.x, key.z));
+                    }
+                }
+                self.check_failure()?;
+                Ok(out)
             },
         )
     }

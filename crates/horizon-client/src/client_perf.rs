@@ -135,7 +135,6 @@ impl ClientPerf {
     }
 
     /// [`ClientPerf::frame`], where `gpu` is asked for the pass timings only when this frame ends the capture's window.
-    #[allow(clippy::too_many_arguments)]
     pub fn frame_with_gpu(
         &mut self,
         t: f64,
@@ -217,6 +216,11 @@ impl ClientPerf {
             options,
             trigger,
         })
+    }
+
+    /// Keeps the running capture open past its window: the caller is about to stop it.
+    pub fn hold_open(&mut self) {
+        self.window = None;
     }
 
     /// Ends the running capture; its file is finished off this thread and comes back from [`ClientPerf::take_saved`].

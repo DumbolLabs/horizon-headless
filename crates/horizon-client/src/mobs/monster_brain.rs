@@ -433,9 +433,16 @@ fn visible_test(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
 }
 /// `NearestVisibleLivingEntities.findClosest`.
 fn find_closest(m: &mut Mob, w: &MobWorld, filter: impl Fn(&Mob, Who) -> bool) -> Option<Who> {
-    let list = mem_ref(m).visible_mobs.get()?.list.clone();
-    list.into_iter()
-        .find(|&who| filter(m, who) && visible_test(m, w, who))
+    // By index, copying each `Who` out, instead of cloning the list (the
+    // visibility cache is filled as it goes); same order, same first match.
+    let n = mem_ref(m).visible_mobs.get()?.list.len();
+    for i in 0..n {
+        let who = mem_ref(m).visible_mobs.get()?.list[i];
+        if filter(m, who) && visible_test(m, w, who) {
+            return Some(who);
+        }
+    }
+    None
 }
 /// `NearestVisibleLivingEntities.contains(entity)`.
 fn visible_contains(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
@@ -469,16 +476,24 @@ fn sense_players(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
 /// `BreezeAttackEntitySensor`: the nearest living entity (not a creative or
 /// spectator player) it may attack.
 fn sense_breeze_attack(m: &mut Mob, w: &MobWorld) {
-    let list = mem_ref(m).mobs.value().unwrap_or_default();
-    let found = list.into_iter().find(|&who| {
+    // By index over the living list instead of cloning it; same first match.
+    let n = mem_ref(m).mobs.get().map_or(0, |l| l.len());
+    let mut found = None;
+    for i in 0..n {
+        let Some(who) = mem_ref(m).mobs.get().map(|l| l[i]) else {
+            break;
+        };
         let shown = match who {
             Who::Player => w
                 .selected_player()
                 .is_some_and(|p| !p.creative && !p.spectator && !p.hidden),
             Who::Mob(_) => true,
         };
-        shown && attackable(m, w, who)
-    });
+        if shown && attackable(m, w, who) {
+            found = Some(who);
+            break;
+        }
+    }
     mem(m).nearest_attackable.set_opt(found);
 }
 
@@ -975,10 +990,10 @@ impl B {
                 }
             }
             B::LookAtTargetSink(t) => {
-                let visible = match mem(m).look_target.value() {
-                    Some(look) => tracker_visible(m, cx.w, look),
-                    None => false,
-                };
+                let visible = mem(m)
+                    .look_target
+                    .value()
+                    .is_some_and(|look| tracker_visible(m, cx.w, look));
                 if now > t.end || !visible {
                     self.do_stop(m, cx);
                 } else if let Some(at) = mem(m).look_target.value().and_then(|l| l.position(cx.w)) {
@@ -1431,28 +1446,15 @@ fn sorted(mut v: Vec<(i32, Act, B)>) -> Vec<Entry> {
 /// The parts' behaviors for this brain (arismoko/horizon#824): each joins the list with its
 /// activity and priority, refused where this brain has no such activity.
 fn attach_behaviors(mob_id: &str, list: &mut Vec<Entry>) {
-    struct Reg<'a> {
-        list: &'a mut Vec<Entry>,
-        mob_id: &'a str,
-    }
-    impl mod_api::BehaviorRegistrarBackend for Reg<'_> {
-        fn add_behavior(
-            &mut self,
-            r: mod_api::RegisteredBehavior,
-        ) -> Result<(), mod_api::BehaviorRefusal> {
-            let act = act_of(r.activity)?;
-            self.list.push(Entry {
-                prio: r.priority,
-                act,
-                b: B::Mod(super::mod_behaviors::ModBehavior::new(r)),
-            });
-            Ok(())
-        }
-        fn mob_id(&self) -> &str {
-            self.mob_id
-        }
-    }
-    super::mod_behaviors::attach(mob_id, &mut Reg { list, mob_id });
+    super::mod_behaviors::attach_with(mob_id, |r| {
+        let act = act_of(r.activity)?;
+        list.push(Entry {
+            prio: r.priority,
+            act,
+            b: B::Mod(super::mod_behaviors::ModBehavior::new(r)),
+        });
+        Ok(())
+    });
 }
 
 /// This brain's slot for a mod-api activity.

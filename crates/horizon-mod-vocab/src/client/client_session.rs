@@ -160,6 +160,23 @@ impl ClientWaypoints {
         Self { entries }
     }
 }
+/// The listed players' skins as the Tab overlay draws them, read with
+/// `ClientSession::client_player_skins`: what this client has been sent, changing as the server
+/// updates the list and skins download.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ClientPlayerSkins {
+    /// The listed players' skins, in no order; join on `uuid`.
+    pub entries: Vec<ClientPlayerSkin>,
+}
+
+impl ClientPlayerSkins {
+    /// Skins from their entries.
+    pub fn new(entries: Vec<ClientPlayerSkin>) -> Self {
+        Self { entries }
+    }
+}
 
 /// One tracked waypoint (`TrackedWaypoint`) as the locator bar holds it.
 #[derive(Clone, Debug, PartialEq)]
@@ -283,6 +300,7 @@ pub struct ClientFishingHook {
     /// tests, so it already answers during the lure wait, before any bite. Before the
     /// bobber has floated on water it only reflects the surroundings at its block, so a
     /// cast still in flight over land or high above water reads false.
+    #[wire(since = 3, absent = false)]
     pub open_water: bool,
 }
 
@@ -382,5 +400,87 @@ impl ClientDialogInput {
     /// An input from its parts.
     pub fn new(key: String, label: Text, kind: ClientDialogInputKind) -> Self {
         Self { key, label, kind }
+    }
+}
+
+/// One listed player's skin (`PlayerInfo`) as the Tab overlay draws it.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ClientPlayerSkin {
+    /// The profile UUID.
+    pub uuid: u128,
+    /// The skin texture path as the Tab overlay draws it: a downloaded skin (`skins/<hash>`) or
+    /// the profile's default (`entity/player/{slim,wide}/<name>`). Draw the face with a blit of
+    /// uv [8, 8], src [8, 8] over tex [64, 64], then the hat at uv [40, 8] when `show_hat`.
+    pub skin: String,
+    /// Whether the skin uses the slim (Alex) model.
+    pub slim: bool,
+    /// Whether the Tab overlay draws the skin's hat layer for this player
+    /// (`PlayerInfo.showHat`).
+    pub show_hat: bool,
+}
+
+impl ClientPlayerSkin {
+    /// A player's skin from its parts.
+    pub fn new(uuid: u128, skin: String, slim: bool, show_hat: bool) -> Self {
+        Self {
+            uuid,
+            skin,
+            slim,
+            show_hat,
+        }
+    }
+}
+
+/// Why the last multiplayer connection ended, read with
+/// `ClientSession::client_last_disconnect`. This is a coarse classification of
+/// the reason as shown, not a guarantee that a retry is safe or welcome; a mod
+/// must still cap retries, default off, and not retry a kick or a ban.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum ClientDisconnectKind {
+    /// The player left on purpose. Nothing to retry.
+    UserQuit,
+    /// The server removed the player: a kick, a ban, or a whitelist refusal.
+    Kicked,
+    /// The server closed, is restarting, or the attempt timed out: retryable.
+    ServerClosed,
+    /// The connection itself failed: a reset or a protocol error.
+    NetworkError,
+    /// Anything else, including a server reason this client does not classify.
+    Other,
+}
+
+/// The last multiplayer disconnect, read with
+/// `ClientSession::client_last_disconnect`: the reason as shown to the player,
+/// the server address in the form `TitleRequest::Connect` accepts, and a coarse
+/// kind that classifies the reason as shown, not a guarantee that a retry is
+/// safe or welcome. Kept after the disconnect so a mod on the disconnected
+/// screen can decide whether to ask for a reconnect; a mod must still cap
+/// retries and default off. Cleared when a new connection starts.
+/// Friend-invite secrets are redacted from the address, as in `ClientServer`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ClientDisconnect {
+    /// The disconnect reason as shown to the player; empty for a user quit.
+    pub reason: String,
+    /// The last server address (`host` or `host:port`), when there was one.
+    pub address: Option<String>,
+    /// The coarse kind of disconnect: a classification of the reason as shown,
+    /// not a guarantee a retry is safe or welcome.
+    pub kind: ClientDisconnectKind,
+}
+
+impl ClientDisconnect {
+    /// A disconnect from its parts.
+    pub fn new(reason: String, address: Option<String>, kind: ClientDisconnectKind) -> Self {
+        Self {
+            reason,
+            address,
+            kind,
+        }
     }
 }

@@ -18,10 +18,16 @@ use horizon_world::{
 };
 
 /// A living entity is about to heal. Mods may change the amount or cancel.
-/// `entity` identifies the affected entity.
+/// `entity` identifies the affected entity and `living` lends a read-only live view of it.
 #[inline(never)]
-pub fn native_living_heal(context: &LoopContext, entity: u32, amount: &mut f32, cancel: &mut bool) {
-    crate::native_client_hooks::living_heal(context, entity, amount, cancel);
+pub fn native_living_heal(
+    context: &LoopContext,
+    entity: u32,
+    living: &dyn mod_api::LivingEntityView,
+    amount: &mut f32,
+    cancel: &mut bool,
+) {
+    crate::native_client_hooks::living_heal(context, entity, living, amount, cancel);
 }
 
 /// A living entity healed by `amount` for `cause` (`living_heal_cause`, listen only).
@@ -58,7 +64,14 @@ impl PlayerMotion {
             if health < maximum {
                 let mut amount = 1.0;
                 let mut cancel = false;
-                native_living_heal(context, self.entity_id as u32, &mut amount, &mut cancel);
+                let view = crate::health::LiveEntityView::player(self, None);
+                native_living_heal(
+                    context,
+                    self.entity_id as u32,
+                    &view,
+                    &mut amount,
+                    &mut cancel,
+                );
                 if !cancel {
                     let h = &mut self.health;
                     let mut observer = Updates(&mut self.events);
@@ -91,8 +104,9 @@ impl PlayerMotion {
     /// Whether `FoodData.tick` would do nothing but `timer = 0` this tick: no exhaustion to pay (at most 4),
     /// food left (the starvation branch is for food at 0 or below), and no healing to count (natural
     /// regeneration off, or the health not below a maximum that is current: its attribute instance is not
-    /// dirty, so `is_hurt`'s read recomputes nothing, or the health at 0 or below or NaN, which `is_hurt`
-    /// answers false before it reads the maximum). False whenever the full tick has anything to do or to read.
+    /// dirty, so `can_heal_naturally`'s read recomputes nothing, or the health at 0 or below or NaN, which
+    /// `can_heal_naturally` answers false before it reads the maximum). False whenever the full tick has
+    /// anything to do or to read.
     fn food_tick_idle(&self, rules: HealthRules) -> bool {
         let food = &self.health.food;
         // `exhaustion > 4.0` is false for NaN too, as in `FoodData::tick`.
@@ -111,7 +125,7 @@ impl PlayerMotion {
         self.attributes
             .clean_value_of("minecraft:max_health")
             .is_some_and(|max| {
-                // Incomparable (a NaN maximum) is not Less, as `is_hurt`'s `<` answers false there.
+                // Incomparable (a NaN maximum) is not Less, as `can_heal_naturally`'s `<` answers false there.
                 health.partial_cmp(&(max as f32)) != Some(std::cmp::Ordering::Less)
             })
     }
@@ -167,12 +181,15 @@ impl PlayerMotion {
             status: &self.status,
             random: &mut self.random,
             shoulders_to_remove: false,
+            stopped_sleeping: false,
         };
         let result = h.food.tick(&mut world);
         // `FoodData.tick`'s starvation `hurtServer` reached offset 48:
         // record it on the body for the game's shoulder step this tick
         // (the food tick runs after that tick's shoulder poll).
         let shoulders = world.shoulders_to_remove;
+        // The same hit gets a starving sleeper up.
+        self.wake_pending |= world.stopped_sleeping && self.sleeping;
         result?;
         if shoulders {
             self.shoulder_removal_pending = true;
@@ -216,6 +233,33 @@ struct TickWorld<'a> {
     random: &'a mut horizon_core::random::EntityRandom,
     /// A starvation hurt reached `removeEntitiesOnShoulder` (offset 48).
     shoulders_to_remove: bool,
+    /// A starvation hurt reached `LivingEntity.stopSleeping`.
+    stopped_sleeping: bool,
+}
+impl TickWorld<'_> {
+    /// The hurt entity's read-only snapshot for a starvation hurt's incoming hook
+    /// (`LevelHost::hit_entity`), read from the current player state as an ordinary
+    /// player hit takes it.
+    fn hit_entity(&self) -> Option<mod_api::HitEntity> {
+        let max_health = self
+            .attributes
+            .computed_value_of("minecraft:max_health")
+            .ok()? as f32;
+        let health = self.data.get(self.ids.health).ok()?;
+        let absorption = self.data.get(self.ids.absorption).ok()?;
+        Some(mod_api::HitEntity::new(
+            self.entity,
+            horizon_core::geometry::Vec3::new(
+                self.victim.position[0],
+                self.victim.position[1],
+                self.victim.position[2],
+            ),
+            health,
+            max_health,
+            absorption,
+            !(health <= 0.0 || *self.dead),
+        ))
+    }
 }
 impl FoodWorld for TickWorld<'_> {
     type Error = Box<dyn std::error::Error>;
@@ -231,7 +275,7 @@ impl FoodWorld for TickWorld<'_> {
     fn natural_regeneration(&mut self, _: (), _: &mut FoodData) -> Result<bool> {
         Ok(self.rules.natural_regeneration)
     }
-    fn is_hurt(&mut self, _: &mut FoodData) -> Result<bool> {
+    fn can_heal_naturally(&mut self, _: &mut FoodData) -> Result<bool> {
         let health = self
             .data
             .get(self.ids.health)
@@ -249,9 +293,30 @@ impl FoodWorld for TickWorld<'_> {
             as f32;
         Ok(health < max_health)
     }
-    fn heal(&mut self, _: &mut FoodData, mut amount: f32) -> Result<()> {
+    fn heal_naturally(&mut self, _: &mut FoodData, mut amount: f32) -> Result<()> {
         let mut cancel = false;
-        native_living_heal(self.context, self.entity as u32, &mut amount, &mut cancel);
+        let health = self
+            .data
+            .get(self.ids.health)
+            .expect("validated health field");
+        let absorption = self
+            .data
+            .get(self.ids.absorption)
+            .expect("validated absorption field");
+        let view = crate::health::LiveEntityView::player_parts(
+            self.entity as u32,
+            health,
+            absorption,
+            self.attributes,
+            &self.status.active_effects,
+        );
+        native_living_heal(
+            self.context,
+            self.entity as u32,
+            &view,
+            &mut amount,
+            &mut cancel,
+        );
         if cancel {
             return Ok(());
         }
@@ -263,7 +328,7 @@ impl FoodWorld for TickWorld<'_> {
             *self.dead,
             &mut observer,
         )?
-        .heal(amount)?;
+        .heal_naturally(amount)?;
         native_living_heal_cause(self.context, self.entity as u32, "satiated", amount);
         Ok(())
     }
@@ -279,12 +344,20 @@ impl FoodWorld for TickWorld<'_> {
             .damage
             .id("minecraft:starve")
             .expect("validated starvation source");
+        // The level does not own a player's entity, so its starvation hit hands the
+        // incoming hook the hurt entity's snapshot itself, taken only when one listens.
+        let hit_entity = if self.level.hears_incoming_damage() {
+            self.hit_entity()
+        } else {
+            None
+        };
         let mut environment = Environment {
             level: self.level.reborrow(),
             invulnerability_checked: None,
             can_harm_player: true,
             entity: self.entity,
             victim: self.victim,
+            hit_entity,
             causing: 0,
             invulnerable: self.invulnerable,
             permanently_invulnerable: false,
@@ -320,6 +393,7 @@ impl FoodWorld for TickWorld<'_> {
             canceled: false,
             dealt: 0.0,
             shoulders_to_remove: false,
+            stopped_sleeping: false,
         };
         let hurt =
             ServerPlayerCombat::new(self.attributes, self.data, food, self.ids, &mut environment)?
@@ -330,6 +404,7 @@ impl FoodWorld for TickWorld<'_> {
         if shoulders {
             self.shoulders_to_remove = true;
         }
+        self.stopped_sleeping |= environment.stopped_sleeping;
         if hurt {
             environment
                 .events

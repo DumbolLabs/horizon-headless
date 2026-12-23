@@ -233,7 +233,11 @@ impl Game<'_> {
             return false;
         }
         let (system, kind, player) = (false, Some(chat_type), player.as_ref());
-        if !error && !self.chat_received(system, false, sender, kind, player, &mut line) {
+        if !error
+            && self
+                .chat_received(system, false, sender, kind, player, &mut line)
+                .is_none()
+        {
             return false;
         }
         let source = horizon_client::chat::ChatSource::Player;
@@ -555,7 +559,10 @@ mod tests {
             queue(game, Event::Reconfigured(1, registries));
             game.poll_remote().unwrap();
             list(game);
-            queue(game, Event::Packet(Box::new(player_chat(0, "after restart"))));
+            queue(
+                game,
+                Event::Packet(Box::new(player_chat(0, "after restart"))),
+            );
             game.poll_remote().unwrap();
             horizon_client::social::set_chat_friends_only(was_only);
             assert!(game.remote.is_some(), "still connected");
@@ -654,10 +661,8 @@ mod tests {
                 spawn: play::SpawnInfo {
                     dimension_type: 0,
                     dimension: "minecraft:overworld".into(),
-                    seed: 1,
                     game_type: 0,
                     previous_game_type: None,
-                    debug: false,
                     flat: false,
                     last_death: None,
                     portal_cooldown: 0,

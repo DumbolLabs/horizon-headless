@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use horizon_perf_format::v1::{Side, Stop};
+use horizon_perf_format::v1::{Capture, Side, Stop};
 
 use super::{Line, Section, SummaryOptions, megabytes, thousands};
 use crate::diff::{Diff, signed};
@@ -12,7 +12,21 @@ use crate::query::traffic::{self, PlayerRate};
 use crate::query::warning_text;
 use crate::view::{SpanRow, SpanTable, TickSpan, TickUnit, View, Window, is_megabytes};
 
-pub(super) const NOTE: &str = "note    chunk coordinates and entity/block type names are included; no names, UUIDs, addresses, seed or world name";
+/// What a reader may find in the file: a server side names its players in `net`.
+pub(super) fn note(capture: &Capture) -> String {
+    let named = capture
+        .net
+        .iter()
+        .any(|n| n.players.iter().any(|p| !p.name.is_empty()));
+    let names = if named {
+        "the net section holds player names, marks what was typed; no UUIDs"
+    } else {
+        "the net section holds no player names, marks what was typed; no UUIDs"
+    };
+    format!(
+        "note    chunk coordinates and entity/block type names are included; {names}, addresses, seed or world name"
+    )
+}
 
 const PHASE_ROWS: usize = 20;
 const CHILDREN_PER_SPAN: usize = 6;
@@ -31,9 +45,20 @@ pub(super) fn all(
     base: Option<&Diff>,
 ) -> Result<Vec<Section>, Error> {
     let mut parts = vec![phases(view, side, options, base)?];
+    if side == Side::Server
+        && !options.slow
+        && options.thread.is_none()
+        && view.resolve_thread(side, Some("Region workers")).is_ok()
+    {
+        let workers = SummaryOptions {
+            thread: Some("Region workers".into()),
+            ..SummaryOptions::default()
+        };
+        parts.push(phases(view, side, &workers, None)?);
+    }
     parts.extend(super::hot::sections(view, side, options));
     parts.extend([
-        worst(view, side),
+        worst(view, side, options),
         net(view, side),
         gpu(view, side),
         memory(view, side),
@@ -171,16 +196,23 @@ fn phases(
         .unwrap_or(0)
         .clamp(12, NAME_WIDTH_CAP)
         + 2;
-    let share = if side == Side::Client {
+    // `--slow` always reads the main thread's ring, whatever thread was named.
+    let regional = !options.slow && options.thread.as_deref() == Some("Region workers");
+    let share = if regional {
+        "%region"
+    } else if side == Side::Client {
         "%frame"
     } else {
         "%MSPT"
     };
-    let what = if options.slow {
+    let what = if regional {
+        format!("Region workers ({} ticks)", table.units)
+    } else if options.slow {
         format!("slow {unit} phases")
     } else {
         format!("{unit} phases")
     };
+    let width = width.max(what.len());
     let mut lines = vec![Line::heading(match base {
         Some(_) => format!(
             "{:<w$}{:>8}{:>8}  verdict",
@@ -255,9 +287,10 @@ fn culprits(spans: &[TickSpan]) -> Vec<&TickSpan> {
     shown
 }
 
-fn worst(view: &View, side: Side) -> Vec<Line> {
+fn worst(view: &View, side: Side, options: &SummaryOptions) -> Vec<Line> {
+    let thread = view.resolve_thread(side, options.thread.as_deref()).ok();
     let mut units: Vec<TickUnit> = view
-        .tick_units(side, View::main_unit(side))
+        .thread_units(side, View::main_unit(side), thread)
         .into_iter()
         .filter(|u| u.t >= 0.0)
         .collect();
@@ -385,6 +418,7 @@ fn memory(view: &View, side: Side) -> Vec<Line> {
                 |(_, rest)| rest.trim_end_matches(']'),
             );
             let change = first
+                .filter(|f| !f.unmeasured(last, path))
                 .map(|f| format!(" ({:+.0})", value - f.get(path).unwrap_or(0.0)))
                 .unwrap_or_default();
             format!(

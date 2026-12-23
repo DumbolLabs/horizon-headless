@@ -494,6 +494,200 @@ impl Game<'_> {
         self.world.random = random;
         value
     }
+    /// `Mob.doHurtTarget` on the player: with a recorded blow (`motion`
+    /// `Some`) the weapon's effects run over the base amount; without, the
+    /// event already carries its final amount.
+    pub(in crate::game) fn mob_melee_amount_on_player(
+        &mut self,
+        attacker: u32,
+        amount: f32,
+        motion: Option<(f64, bool)>,
+    ) -> (f32, String) {
+        let Some(motion) = motion else {
+            return (amount, "minecraft:mob_attack".to_owned());
+        };
+        let victim = self.player.as_ref().map(|p| p.entity_id as u32);
+        self.mob_weapon_damage(attacker, "minecraft:player", victim, amount, motion)
+    }
+    /// `Mob.doHurtTarget`'s damage: the attacker's held weapon runs
+    /// `EnchantmentHelper.modifyDamage` over the base amount
+    /// (`getAttributeValue(ATTACK_DAMAGE)`, weapon modifiers included),
+    /// every damage-effect enchantment the registry holds — the shipped
+    /// Sharpness, Smite and Bane of Arthropods and a datapack's own alike —
+    /// then the weapon's `getAttackDamageBonus` is added (a mace's smash
+    /// bonus by fall distance, Density included). Returns the amount and
+    /// the damage type the weapon's source carries (`minecraft:mace_smash`
+    /// for a smash, `minecraft:mob_attack` otherwise). `victim` is the
+    /// target's kind id (`"this"` of the effects' contexts); `victim_id`
+    /// its entity id when known, for a mod's custom damage effect. A mob
+    /// gone, or holding nothing, keeps the base amount. `motion` is the
+    /// attacker's fall state when the blow was struck, as the attack event
+    /// recorded it: the smash bonus, the damage type and the effects'
+    /// `direct_motion` read that, not the fall at delivery, which this
+    /// tick's travel has since grown (no landing) or reset (a landing).
+    pub(in crate::game) fn mob_weapon_damage(
+        &mut self,
+        attacker: u32,
+        victim: &str,
+        victim_id: Option<u32>,
+        base: f32,
+        motion: (f64, bool),
+    ) -> (f32, String) {
+        use horizon_client::mobs::finalize as f;
+        let Some(m) = self.mobs.iter().find(|m| m.id == attacker) else {
+            return (base, "minecraft:mob_attack".into());
+        };
+        let Some(held) = f::item_stack(m, f::MAINHAND) else {
+            return (base, "minecraft:mob_attack".into());
+        };
+        let kind = m.kind.id.clone();
+        let damage_type = self.stack_melee_damage_type(Some(&held), motion, false);
+        // `Enchantment.damageContext`: ORIGIN is the victim's position, on
+        // this context itself, so the smash bonus below (run on a copy of
+        // it) carries it too, as the player path's `smash_damage_bonus`
+        // does — `evaluate_weapon_damage`'s own origin fill would only
+        // reach its copy.
+        let origin = victim_id.and_then(|v| self.entity_origin(v));
+        let ctx = EffectContext {
+            this: Some(victim),
+            attacker: Some(&kind),
+            direct_attacker: Some(&kind),
+            is_direct: true,
+            damage_type: Some(&damage_type),
+            attacker_motion: Some(motion),
+            direct_motion: Some(motion),
+            origin,
+            ..Default::default()
+        };
+        let actors = victim_id.map(|v| (attacker, v));
+        let mut amount = self.evaluate_weapon_damage(&held, actors, ctx, base);
+        if &*held.item == "minecraft:mace" && super::mace::can_smash(motion.0, motion.1) {
+            let ctx = EffectContext {
+                items: Some(world_items!(self)),
+                ..ctx
+            };
+            amount += super::mace::stack_smash_damage(
+                &world_stations!(self).enchantments,
+                &held,
+                motion.0,
+                &ctx,
+                &mut self.world.random,
+            );
+        }
+        (amount, damage_type)
+    }
+    /// `Mob.doHurtTarget` against a mob victim: `mob_weapon_damage` over
+    /// the base amount, with the source's kind replaced by the weapon's
+    /// resolved damage type, as `ItemStack.getDamageSource` resolves it
+    /// for any victim (a smash is `minecraft:mace_smash`, an item
+    /// `damage_type` component's type keeps its kind, an ordinary blow
+    /// stays `minecraft:mob_attack`). Without a recorded blow (`motion`), a
+    /// mob attacker or a victim still here, the amount and kind stay.
+    pub(in crate::game) fn mob_weapon_damage_for_mob(
+        &mut self,
+        source: Damage,
+        target: u32,
+        amount: f32,
+        motion: Option<(f64, bool)>,
+    ) -> (f32, Damage) {
+        let attacker = match source.attacker {
+            Some(Who::Mob(id)) => Some(id),
+            _ => None,
+        };
+        let victim = self
+            .mobs
+            .iter()
+            .find(|m| m.id == target)
+            .map(|m| m.kind.id.clone());
+        match (attacker, victim, motion) {
+            (Some(id), Some(victim), Some(motion)) => {
+                let (amount, kind) =
+                    self.mob_weapon_damage(id, &victim, Some(target), amount, motion);
+                let kind = Self::damage_kind(&self.health_resources.damage, &kind);
+                (amount, Damage { kind, ..source })
+            }
+            _ => (amount, source),
+        }
+    }
+    /// `LivingEntity.postPiercingAttack` for a mob (`Mob.doHurtTarget`'s
+    /// last step, unconditional): the `post_piercing_attack` effects of the
+    /// weapon in its main hand on itself. Lunge's requirements are read as
+    /// the player port reads them — not riding, not fall flying, not in
+    /// water, and the food term passes for a non-player — and its effects
+    /// (wear, exhaustion, the look impulse, the sound) run from the
+    /// definition; exhaustion is a player's side, so a mob skips it.
+    pub(in crate::game) fn mob_post_piercing_attack(&mut self, attacker: u32) {
+        use horizon_client::mobs::finalize as f;
+        let Some(m) = self.mobs.iter().find(|m| m.id == attacker) else {
+            return;
+        };
+        if m.extra.mount.is_some() || m.extra.fall_flying || m.fluids.in_water {
+            return;
+        }
+        let Some(held) = f::item_stack(m, f::MAINHAND) else {
+            return;
+        };
+        let mut effects = Vec::new();
+        for (id, level) in held.all_enchantments().iter() {
+            let Some(def) = self.stations().enchantments.get(id) else {
+                continue;
+            };
+            for entry in def.effects["minecraft:post_piercing_attack"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                effects.push((*level, entry["effect"].clone()));
+            }
+        }
+        for (level, effect) in effects {
+            self.apply_mob_piercing_effect(attacker, &effect, level);
+        }
+    }
+    /// One `post_piercing_attack` effect on the mob `attacker`: `AllOf`,
+    /// `ChangeItemDamage` (the weapon's wear), `ApplyEntityImpulse` along
+    /// its look and `PlaySoundEffect`; `ApplyExhaustion` has no mob side.
+    fn apply_mob_piercing_effect(&mut self, attacker: u32, effect: &serde_json::Value, level: u32) {
+        use horizon_client::mobs::finalize as f;
+        let amount = || level_value(&effect["amount"], level);
+        match effect["type"].as_str() {
+            Some("minecraft:all_of") => {
+                for e in effect["effects"].as_array().into_iter().flatten() {
+                    self.apply_mob_piercing_effect(attacker, e, level);
+                }
+            }
+            Some("minecraft:change_item_damage") => {
+                self.wear_mob_piece(attacker, f::MAINHAND, amount() as u32)
+            }
+            Some("minecraft:apply_impulse") => {
+                let Some(m) = self.mobs.iter().find(|m| m.id == attacker) else {
+                    return;
+                };
+                let impulse = look_impulse(effect, level, m.yaw, m.head_pitch);
+                if let Some(m) = self.mobs.iter_mut().find(|m| m.id == attacker) {
+                    m.velocity = m.velocity.add_vector(impulse);
+                }
+            }
+            Some("minecraft:play_sound") => {
+                let sounds: Vec<&str> = match &effect["sound"] {
+                    serde_json::Value::Array(list) => {
+                        list.iter().filter_map(|s| s.as_str()).collect()
+                    }
+                    one => one.as_str().into_iter().collect(),
+                };
+                let index = (level as usize).saturating_sub(1);
+                if let Some(sound) = sounds.get(index.min(sounds.len().saturating_sub(1))) {
+                    let float = |key: &str| effect[key].as_f64().unwrap_or(1.0) as f32;
+                    if let Some(m) = self.mobs.iter().find(|m| m.id == attacker && !m.silent) {
+                        let at = [m.position.x, m.position.y, m.position.z];
+                        self.audio
+                            .play(sound, Some(at), float("volume"), float("pitch"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     /// `Player.attack`'s extra knockback: `getKnockback` (the ATTACK_KNOCKBACK
     /// attribute, plus the weapon's knockback enchantment, halved) plus 0.5 for a
     /// sprinting full-strength hit, and whether the hit is that knockback attack.
@@ -636,8 +830,7 @@ impl Game<'_> {
                 .map(|m| canonical_entity_id(&m.kind.id).into_owned())
                 .or_else(|| {
                     self.dragon
-                        .as_ref()
-                        .filter(|d| d.id == id)
+                        .get(id)
                         .map(|_| "minecraft:ender_dragon".to_owned())
                 })
                 // An owner that no longer resolves: the direct entity is
@@ -647,13 +840,11 @@ impl Game<'_> {
             // direct entity as its own causing entity, so it is direct.
             None => Some(direct.to_owned()),
         };
-        let direct_motion = (direct == "minecraft:player")
-            .then(|| {
-                self.player
-                    .as_ref()
-                    .map(|p| (p.fall_distance, p.fall_flying || p.flying))
-            })
-            .flatten();
+        let direct_motion = self
+            .player
+            .as_ref()
+            .filter(|_| direct == "minecraft:player")
+            .map(|p| (p.fall_distance, p.fall_flying || p.flying));
         let ctx = EffectContext {
             place: Some(&place),
             direct_motion,
@@ -718,6 +909,350 @@ impl Game<'_> {
             self.post_attack_bursts(stack, &kind, origin, attacker_kind.as_deref(), direct);
         }
     }
+    /// `EnchantmentHelper.doPostAttackEffectsWithItemSource`'s attacker loop
+    /// for a projectile's hit: the firing weapon's `minecraft:post_attack`
+    /// effects with `enchanted: attacker` and `affected: victim` (a data
+    /// pack's ignite or applied effect on a bow, say). The victim-worn loop
+    /// is `mob_post_attack`'s; `affected: attacker` bursts are the melee
+    /// `post_attack`'s. A projectile is not its owner's direct hit, so
+    /// `is_direct` holds only when the direct entity is the owner itself.
+    pub(super) fn projectile_weapon_post_attack(
+        &mut self,
+        owner: Option<Who>,
+        weapon: &ItemStack,
+        victim: Who,
+        direct: &str,
+        damage_type: &str,
+    ) {
+        // Arrows use the overload without a break consumer, so they have
+        // no item loop without a living owner. A thrown trident supplies a
+        // break consumer, and with no resolved owner it is its own causing
+        // entity. The separate mob-victim trident loop already handles this.
+        let ownerless_trident_player_hit =
+            matches!(victim, Who::Player) && direct == "minecraft:trident";
+        let attacker_kind = match owner {
+            Some(Who::Player) => Some("minecraft:player".to_owned()),
+            Some(Who::Mob(id)) => self
+                .mobs
+                .iter()
+                .find(|m| m.id == id && !m.removed)
+                .map(|m| m.kind.id.clone())
+                .or_else(|| {
+                    self.dragon
+                        .as_ref()
+                        .filter(|d| ownerless_trident_player_hit && d.id == id)
+                        .map(|_| "minecraft:ender_dragon".to_owned())
+                }),
+            None => None,
+        }
+        .or_else(|| ownerless_trident_player_hit.then(|| direct.to_owned()));
+        let Some(attacker_kind) = attacker_kind else {
+            return;
+        };
+        let (victim_index, victim_kind) = match victim {
+            Who::Mob(id) => match self.mob_index.find(&self.mobs, id) {
+                Some(i) => (Some(i), Some(self.mobs[i].kind.id.clone())),
+                None => (None, None),
+            },
+            Who::Player => (None, Some("minecraft:player".to_owned())),
+        };
+        let Some(victim_kind) = victim_kind else {
+            return;
+        };
+        // `Enchantment.damageContext`: ORIGIN is the victim's position, as
+        // the melee and mob loops supply it, so a `location_check` gate
+        // evaluates where the victim stands.
+        let origin = match victim_index {
+            Some(i) => self
+                .mobs
+                .get(i)
+                .map(|m| [m.position.x, m.position.y, m.position.z]),
+            None => self
+                .player
+                .as_ref()
+                .map(|p| [p.position.x, p.position.y, p.position.z]),
+        };
+        let ctx = EffectContext {
+            this: Some(&victim_kind),
+            attacker: Some(&attacker_kind),
+            direct_attacker: Some(direct),
+            is_direct: attacker_kind == direct,
+            damage_type: Some(damage_type),
+            items: Some(world_items!(self)),
+            origin,
+            ..Default::default()
+        };
+        let mut ignite = 0.0f32;
+        let mut mob_effects = Vec::new();
+        let mut hook_calls: Vec<(String, String, std::sync::Arc<horizon_core::nbt::Tag>, u32)> =
+            Vec::new();
+        for (id, level) in weapon.all_enchantments().iter() {
+            let Some(def) = world_stations!(self).enchantments.get(id) else {
+                continue;
+            };
+            for (effect_index, effect) in def.effects["minecraft:post_attack"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                if effect["enchanted"] != "attacker" || effect["affected"] != "victim" {
+                    continue;
+                }
+                // An `all_of` holds its effects in order, under this entry's
+                // requirements: flatten it (depth-first) before filtering,
+                // so a wrapped ignite/apply_mob_effect still lands.
+                let mut leaves: Vec<Value> = Vec::new();
+                let mut pending = vec![effect["effect"].clone()];
+                while let Some(e) = pending.pop() {
+                    let is_all_of = e["type"].as_str().is_some_and(|t| {
+                        t.trim_start_matches("minecraft:") == "all_of"
+                            && (!t.contains(':') || t.starts_with("minecraft:"))
+                    });
+                    if is_all_of {
+                        let mut children: Vec<Value> = e["effects"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .cloned()
+                            .collect();
+                        children.reverse();
+                        pending.extend(children);
+                    } else {
+                        leaves.push(e);
+                    }
+                }
+                // Only the kinds this loop applies, in order; an entry with
+                // none (Channeling's summon/sound) draws no requirements.
+                let mut supported: Vec<(Value, String, bool)> = Vec::new();
+                for e in leaves {
+                    let kind_of = match e["type"].as_str() {
+                        Some(k) if k.contains(':') => k.to_owned(),
+                        Some(k) => format!("minecraft:{k}"),
+                        None => continue,
+                    };
+                    let own = !kind_of.starts_with("minecraft:");
+                    if !own
+                        && !matches!(&*kind_of, "minecraft:ignite" | "minecraft:apply_mob_effect")
+                    {
+                        continue;
+                    }
+                    supported.push((e, kind_of, own));
+                }
+                if supported.is_empty() {
+                    continue;
+                }
+                // The entry's requirements, once, against the world's
+                // enchantment tables (a world-only damage tag counts).
+                let mut random = self.world.random.clone();
+                let ok = effect.get("requirements").is_none_or(|r| {
+                    world_stations!(self)
+                        .enchantments
+                        .condition(r, *level, &ctx, &mut random)
+                });
+                self.world.random = random;
+                if !ok {
+                    continue;
+                }
+                for (e, kind_of, own) in supported {
+                    if own {
+                        if let Some(data) = def.native_post_attack.get(&effect_index) {
+                            hook_calls.push((id.to_string(), kind_of, data.clone(), *level));
+                        }
+                    } else if kind_of == "minecraft:ignite" {
+                        ignite = ignite
+                            .max(horizon_client::enchant::level_value(&e["duration"], *level));
+                    } else {
+                        mob_effects.push((e, *level));
+                    }
+                }
+            }
+        }
+        if ignite > 0.0 {
+            match (victim, victim_index) {
+                (Who::Mob(_), Some(i)) => {
+                    if !self.mobs[i].kind.flags.fire_immune {
+                        self.mobs[i].ignite_for_ticks((ignite * 20.0) as i32);
+                    }
+                }
+                (Who::Player, _) => {
+                    if let Some(p) = self.player.as_mut()
+                        && !self.creative
+                    {
+                        let _ = p.ignite_for_ticks((ignite * 20.0) as i32);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (effect, level) in &mob_effects {
+            match (victim, victim_index) {
+                (Who::Mob(_), Some(i)) => self.apply_mob_effect(i, effect, *level),
+                (Who::Player, _) => self.apply_player_mob_effect(effect, *level),
+                _ => {}
+            }
+        }
+        if let Who::Mob(victim_id) = victim {
+            for (eid, kind_of, data, level) in hook_calls {
+                self.native_enchant_effect(&eid, &kind_of, &data, level, victim_id);
+            }
+        }
+    }
+    /// `ApplyMobEffect.apply` on the host player: one of `to_apply` picked
+    /// and timed from the player's own random (`ApplyMobEffect` rolls on the
+    /// affected entity), as `apply_mob_effect` does for a mob.
+    fn apply_player_mob_effect(&mut self, effect: &Value, level: u32) {
+        use horizon_client::enchant::level_value;
+        let ids: Vec<&str> = match &effect["to_apply"] {
+            Value::String(id) => vec![id.as_str()],
+            Value::Array(list) => list.iter().filter_map(|v| v.as_str()).collect(),
+            _ => Vec::new(),
+        };
+        if ids.is_empty() || self.player.is_none() {
+            return;
+        }
+        let pick = random_source::entity()
+            .next_int_bound(ids.len() as i32)
+            .unwrap_or(0) as usize;
+        let between = |min: &str, max: &str| {
+            let (lo, hi) = (
+                level_value(&effect[min], level),
+                level_value(&effect[max], level),
+            );
+            random_source::entity().next_float() * (hi - lo) + lo
+        };
+        let ticks = (between("min_duration", "max_duration") * 20.0).round() as i32;
+        let amplifier = (between("min_amplifier", "max_amplifier").round() as i32).max(0);
+        if let Some(id) = super::potions::mob_effect_id(ids[pick]) {
+            let id = id.strip_prefix("minecraft:").unwrap_or(id);
+            self.add_player_effect_by(
+                horizon_client::effects::EffectInstance::new(id, ticks, amplifier),
+                "unknown",
+            );
+        }
+    }
+    /// `AbstractArrow.hitBlockEnchantmentEffects`: the firing weapon's
+    /// `minecraft:hit_block` effects where its projectile stuck in a block,
+    /// at the hit location clamped into that block
+    /// (`BlockPos.clampLocationWithin`, as `channel_rod_hit` clamps).
+    /// Channeling's own lightning stays the trident path's hardcoded rod
+    /// strike; its requirements (weather, a sky-seeing rod) are not ones
+    /// `condition` reads, so this loop never fires it a second time.
+    pub(super) fn hit_block_enchantment_effects(
+        &mut self,
+        weapon: &ItemStack,
+        pos: BlockPos,
+        location: Vec3,
+        projectile: &str,
+        owner: Option<Who>,
+        guest: Option<u32>,
+    ) {
+        // The hit location clamped into its block
+        // (`BlockPos.clampLocationWithin`), computed before requirements
+        // are evaluated: vanilla's block-hit context names it as ORIGIN.
+        let edge = f64::from(1.0e-5f32);
+        let clamp =
+            |v: f64, origin: i32| v.clamp(f64::from(origin) + edge, f64::from(origin) + 1.0 - edge);
+        let at = [
+            clamp(location.x, pos.x),
+            clamp(location.y, pos.y),
+            clamp(location.z, pos.z),
+        ];
+        // Vanilla's block-hit context supplies the projectile as `this`
+        // and no attacker or direct-attacker at all.
+        let ctx = EffectContext {
+            this: Some(projectile),
+            items: Some(world_items!(self)),
+            origin: Some(at),
+            ..Default::default()
+        };
+        let mut run = Vec::new();
+        for (id, level) in weapon.all_enchantments().iter() {
+            let Some(def) = world_stations!(self).enchantments.get(id) else {
+                continue;
+            };
+            for effect in def.effects["minecraft:hit_block"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let ok = effect.get("requirements").is_none_or(|r| {
+                    world_stations!(self).enchantments.condition(
+                        r,
+                        *level,
+                        &ctx,
+                        &mut self.world.random,
+                    )
+                });
+                if ok {
+                    run.push((effect["effect"].clone(), *level));
+                }
+            }
+        }
+        // `SummonEntityEffect` names the summoning player as the bolt's
+        // cause, as Channeling's strike does.
+        let cause = (owner == Some(Who::Player)).then_some(guest);
+        for (effect, level) in &run {
+            self.apply_hit_block_effect(effect, *level, at, cause);
+        }
+    }
+    /// One `minecraft:hit_block` effect at the block its projectile hit:
+    /// `AllOf`, `PlaySoundEffect` and `SummonEntityEffect` of a lightning
+    /// bolt (a data pack's own strike). The other effect kinds act on an
+    /// affected entity, which a block hit has none of.
+    fn apply_hit_block_effect(
+        &mut self,
+        effect: &Value,
+        level: u32,
+        at: [f64; 3],
+        cause: Option<Option<u32>>,
+    ) {
+        match effect["type"]
+            .as_str()
+            .map(|t| t.trim_start_matches("minecraft:"))
+        {
+            Some("all_of") => {
+                for e in effect["effects"].as_array().into_iter().flatten() {
+                    self.apply_hit_block_effect(e, level, at, cause);
+                }
+            }
+            Some("summon_entity") if effect["entity"] == "minecraft:lightning_bolt" => {
+                self.spawn_bolt(at, false);
+                if let Some(cause) = cause
+                    && let Some(bolt) = self.bolts.last_mut()
+                {
+                    bolt.cause = Some(cause);
+                }
+            }
+            Some("play_sound") => {
+                // `PlaySoundEffect`: the sound for the level (a list picks
+                // by level; an entry may be a `{sound_id, range}` event),
+                // volume and pitch sampled as `FloatProvider`s (a number
+                // is a constant provider, a missing field plays at 1.0).
+                let Some(sound) = super::projectile_spawned::level_sound(effect, level) else {
+                    return;
+                };
+                let volume = if effect["volume"].is_null() {
+                    1.0
+                } else {
+                    match super::projectile_spawned::float_provider(&effect["volume"]) {
+                        Some(provider) => provider.sample(&mut self.world.random),
+                        None => return,
+                    }
+                };
+                let pitch = if effect["pitch"].is_null() {
+                    1.0
+                } else {
+                    match super::projectile_spawned::float_provider(&effect["pitch"]) {
+                        Some(provider) => provider.sample(&mut self.world.random),
+                        None => return,
+                    }
+                };
+                self.audio.play(sound, Some(at), volume, pitch);
+            }
+            _ => {}
+        }
+    }
 
     fn hit_place(&self, origin: Option<[f64; 3]>) -> horizon_world::loot::LootPlace {
         horizon_world::loot::LootPlace {
@@ -736,7 +1271,6 @@ impl Game<'_> {
     /// Dispatches custom `minecraft:post_attack` enchantment entries on
     /// `weapon` for a landed melee hit (`attacker` -> `victim`) judged against
     /// `damage_type`.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn dispatch_weapon_post_attack(
         &mut self,
         weapon: &ItemStack,
@@ -1078,6 +1612,7 @@ impl Game<'_> {
                 owner: None,
                 guest: self.lan_acting.filter(|_| attributed),
                 exploding: false,
+                source_bounds: None,
             };
             let _ = self.wind_burst(
                 feet,
@@ -1240,10 +1775,7 @@ impl Game<'_> {
             return;
         };
         let (attacker_kind, held) = match self.mobs.iter().find(|m| m.id == attacker) {
-            Some(m) => (
-                m.kind.id.clone(),
-                f::item_stack(m, f::MAINHAND),
-            ),
+            Some(m) => (m.kind.id.clone(), f::item_stack(m, f::MAINHAND)),
             None => return,
         };
         let Some(held) = held else { return };
@@ -1343,8 +1875,7 @@ impl Game<'_> {
                 .map(|m| m.kind.id.clone())
                 .or_else(|| {
                     self.dragon
-                        .as_ref()
-                        .filter(|d| d.id == id)
+                        .get(id)
                         .map(|_| "minecraft:ender_dragon".to_owned())
                 }),
             None => None,
@@ -1506,13 +2037,14 @@ impl Game<'_> {
             return;
         }
         let damage = stack.damage + loss;
-        let max = world_items!(self)
-            .get(&stack.item)
-            .map_or(0, |i| i.max_damage);
+        // The stack's own `max_damage` component when it carries one, else
+        // its item's (`ItemStack.getMaxDamage`), as the breakage check
+        // elsewhere in the game reads it.
+        let max = horizon_client::stations::max_damage(world_items!(self), &stack);
         let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) else {
             return;
         };
-        if damage < max {
+        if max > 0 && damage < max as u32 {
             f::set_slot_damage(m, slot, damage);
             return;
         }
@@ -1647,35 +2179,25 @@ impl Game<'_> {
             PlayerSlot::Armor(i) => &mut self.armor[i],
         }
     }
-    /// Bow enchantments at release: (extra base damage, infinity keeps the arrow).
-    /// `ammo` is the item being fired: `Enchantment.itemContext` hands it to the
-    /// `ammo_use` conditions as the tool, so Infinity only frees plain arrows.
-    pub(super) fn bow_enchantments(&mut self, ammo: &str) -> (f64, bool) {
-        let Some(bow) = self.held().cloned() else {
-            return (0.0, false);
-        };
+    /// `EnchantmentHelper.processAmmoUse` for the held weapon firing `ammo`:
+    /// how many of the ammunition stack one drawn projectile uses (1, or the
+    /// weapon's enchantments' `ammo_use` over 1, as an int). `ProjectileWeaponItem.useAmmo`
+    /// reads 0 as an intangible projectile and a count over the stack as none.
+    pub(super) fn process_ammo_use(&mut self, weapon: &ItemStack, ammo: &str) -> i32 {
         let e = &world_stations!(self).enchantments;
-        // Damage is evaluated at impact, with the real victim (AbstractArrow.onHitEntity).
-        let power = 0.0;
-        let ammo_ctx = EffectContext {
-            tool: Some(ammo),
-            items: Some(world_items!(self)),
-            ..Default::default()
-        };
-        let infinity = e.has_component(&bow, "minecraft:ammo_use")
-            && e.modify_value(
-                Some(&bow),
-                "minecraft:ammo_use",
-                &ammo_ctx,
-                &mut self.world.random,
-                1.0,
-            ) == 0.0;
-        (power, infinity)
+        e.process_ammo_use(
+            weapon,
+            ammo,
+            Some(world_items!(self)),
+            &mut self.world.random,
+            1,
+        )
     }
     /// Soul Speed (`data/minecraft/enchantment/soul_speed.json`), the parts of
     /// `Enchantment.runLocationChangedEffects` and `tick` that file uses. The
     /// `location_changed` effects run when the player enters a new block, lands,
-    /// or its boots change:
+    /// its boots change, or it leaves spectator (`force`, taken once by the
+    /// caller for both location paths):
     /// - the speed and movement efficiency modifiers turn on over a soul speed
     ///   block (not flying, not riding) and stay on while airborne, then off
     ///   (`enchantment_active_check`);
@@ -1686,7 +2208,7 @@ impl Game<'_> {
     /// to the players around) and sometimes a sound. Runs for the window's own
     /// player and for each guest on the server (`guest_server_tick`); a remote
     /// client leaves it to its server.
-    pub(super) fn tick_soul_speed(&mut self) -> Option<([f64; 3], [f64; 3])> {
+    pub(super) fn tick_soul_speed(&mut self, force: bool) -> Option<([f64; 3], [f64; 3])> {
         const ID: &str = "minecraft:soul_speed";
         let player = self.player.as_mut()?;
         if player.client_side {
@@ -1709,7 +2231,7 @@ impl Game<'_> {
         let was_active = fx.applied_level;
         let mut active = was_active > 0 && !equipped;
         let mut wear = false;
-        if level > 0 && (changed_block || landed || equipped) {
+        if level > 0 && (force || changed_block || landed || equipped) {
             let riding = self.riding.is_some();
             let wanted = !riding && !flying && (on_soul || (active && !on_ground));
             active = wanted;
@@ -1752,6 +2274,10 @@ impl Game<'_> {
             &mut self.world.random,
             &mut random_source::entity(),
         );
+        // Preserve the modifier, boot wear and random draws during vanish.
+        if self.current_staff_vanished() {
+            return None;
+        }
         if let Some(pitch) = pitch {
             self.audio.play(
                 "minecraft:particle.soul_escape",
@@ -1773,11 +2299,18 @@ impl Game<'_> {
     /// `EnchantmentHelper.runLocationChangedEffects` for the player's
     /// equipment, run on the server once the player has moved:
     /// `LivingEntity.onChangedBlock` (from `baseTick`) and the landing's
-    /// `checkFallDamage` run it over every slot, and
+    /// `checkFallDamage` run it over every slot,
     /// `collectEquipmentChanges` runs a newly worn stack's effects at once,
-    /// unless it is broken. `from` and `was_on_ground` are where and how the
+    /// unless it is broken, and `ServerPlayer.setGameMode` leaving spectator
+    /// runs it at once (`force`, the same flag `tick_soul_speed` consumes
+    /// with this run). `from` and `was_on_ground` are where and how the
     /// tick began.
-    pub(super) fn location_changed_effects(&mut self, from: [f64; 3], was_on_ground: bool) {
+    pub(super) fn location_changed_effects(
+        &mut self,
+        from: [f64; 3],
+        was_on_ground: bool,
+        force: bool,
+    ) {
         let Some(p) = self.player.as_ref() else {
             return;
         };
@@ -1796,8 +2329,12 @@ impl Game<'_> {
             self.equipment.get(horizon_items::equipment::BODY),
             self.equipment.get(horizon_items::equipment::SADDLE),
         ];
+        // LivingEntity.collectEquipmentChanges: newly worn equipment runs its
+        // location_changed effects at once, even when standing still.
         let changed = equipment_changes(&mut self.location_equipment, &current);
-        let moved = cell(from) != cell(at) || (on_ground && !was_on_ground);
+        // A spectator exit since the last run owes every worn piece a run,
+        // in the same block and already on the ground included.
+        let moved = force || cell(from) != cell(at) || (on_ground && !was_on_ground);
         if !moved && !changed.iter().any(|c| *c) {
             return;
         }
@@ -2484,6 +3021,119 @@ mod tests {
         });
     }
 
+    /// `ServerPlayer.setGameMode` leaving spectator runs the worn armor's
+    /// location-changed effects at once: a player already on the ground in
+    /// the same block still gets its Frost Walker disk, with no move or
+    /// landing to run them on.
+    #[test]
+    #[ignore = "daily"]
+    fn leaving_spectator_runs_the_worn_armor_location_effects_at_once() {
+        use horizon_client::chunk::Chunk;
+        use horizon_client::command::args::GameMode;
+        use horizon_client::motion::PlayerMotion;
+        use std::sync::Arc;
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        game.block_ticks
+            .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
+            .unwrap();
+        assert!(game.run_command("fill 0 99 0 15 99 15 minecraft:water"));
+        let mut player = PlayerMotion::new(game.motion, Vec3::new(8.5, 100.0, 8.5)).unwrap();
+        player.ground.on_ground = true;
+        game.player = Some(player);
+        let mut boots = ItemStack::new("minecraft:iron_boots", 1);
+        boots.data_mut().enchantments = vec![("minecraft:frost_walker".into(), 2)];
+        game.armor[3] = Some(boots);
+        // The equipment snapshot has settled: no worn piece is newly worn.
+        game.location_equipment[horizon_items::equipment::FEET] = game.armor[3].clone();
+        game.set_mode(GameMode::Spectator);
+        game.set_mode(GameMode::Survival);
+        // Same cell, already on the ground. The flag is taken once, as the
+        // guest tick takes it for both location paths.
+        let force = std::mem::take(&mut game.force_location_effects);
+        game.location_changed_effects([8.5, 100.0, 8.5], true, force);
+        // `replace_disk` around the feet, one block down: radius 4 at level 2.
+        for (x, z) in [(8, 8), (5, 8), (8, 11)] {
+            assert!(
+                game.run_command(&format!(
+                    "execute if block {x} 99 {z} minecraft:frosted_ice"
+                )),
+                "frosted ice at {x} 99 {z}"
+            );
+        }
+        assert!(game.run_command("execute if block 2 99 8 minecraft:water"));
+    }
+
+    /// The same spectator-exit run re-applies Soul Speed's `location_changed`
+    /// attributes at once: a player already on the ground in the same cell,
+    /// over soul sand, gains the modifier with no move or landing to run the
+    /// effects on.
+    #[test]
+    #[ignore = "daily"]
+    fn leaving_spectator_applies_soul_speed_at_once() {
+        use horizon_client::chunk::Chunk;
+        use horizon_client::command::args::GameMode;
+        use horizon_client::motion::PlayerMotion;
+        use std::sync::Arc;
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        game.block_ticks
+            .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
+            .unwrap();
+        assert!(game.run_command("fill 0 99 0 15 99 15 minecraft:soul_sand"));
+        let mut player = PlayerMotion::new(game.motion, Vec3::new(8.5, 100.0, 8.5)).unwrap();
+        player.ground.on_ground = true;
+        game.player = Some(player);
+        let mut boots = ItemStack::new("minecraft:iron_boots", 1);
+        boots.data_mut().enchantments = vec![("minecraft:soul_speed".into(), 1)];
+        game.armor[3] = Some(boots);
+        // Settle the bookkeeping off soul sand: block and boots level seen,
+        // no modifier on (the motion tick finding soul sand underfoot is
+        // what the next ticks would read, and is set directly here).
+        let _ = game.tick_soul_speed(false);
+        let walking = game
+            .player
+            .as_ref()
+            .unwrap()
+            .attribute("minecraft:movement_speed")
+            .unwrap();
+        game.player
+            .as_mut()
+            .unwrap()
+            .location_effects
+            .on_soul_speed_block = true;
+        game.set_mode(GameMode::Spectator);
+        game.set_mode(GameMode::Survival);
+        // Same cell, already on the ground: only the spectator-exit run
+        // (taken once, for both location paths as the guest tick does) turns
+        // the modifier on.
+        let force = std::mem::take(&mut game.force_location_effects);
+        game.location_changed_effects([8.5, 100.0, 8.5], true, force);
+        let _ = game.tick_soul_speed(force);
+        let sped = game
+            .player
+            .as_ref()
+            .unwrap()
+            .attribute("minecraft:movement_speed")
+            .unwrap();
+        // Soul Speed I: `movement_speed` + 0.0405 (`add_value`).
+        assert!(
+            (sped - (walking + 0.0405)).abs() < 1e-9,
+            "movement speed {sped}, {} expected",
+            walking + 0.0405
+        );
+    }
+
     /// `LivingEntity.stabAttack` runs `EnchantmentHelper.doPostAttackEffects`
     /// when its damage lands: a zombie's Bane of Arthropods I spear slows
     /// the spider it stabs for 1.5 s at amplifier 3 (the enchantment's
@@ -2516,6 +3166,7 @@ mod tests {
                     MobEvent::AttackMob {
                         target,
                         amount: 1.0,
+                        motion: None,
                         source: Damage {
                             kind: DamageKind::Spear,
                             attacker: Some(Who::Mob(901)),
@@ -2544,7 +3195,10 @@ mod tests {
             assert_eq!(spider.fire_ticks, 4 * 20, "fire aspect I burns 4 s");
             game.handle_mob_events(stab(903)).unwrap();
             let cow = game.mobs.iter().find(|m| m.id == 903).unwrap();
-            assert!(!cow.has_effect("minecraft:slowness"), "a cow is no arthropod");
+            assert!(
+                !cow.has_effect("minecraft:slowness"),
+                "a cow is no arthropod"
+            );
             assert_eq!(cow.fire_ticks, 4 * 20, "fire aspect still burns the cow");
         });
     }
@@ -2596,6 +3250,40 @@ mod tests {
         assert_eq!(block_break_speed_factor(Some(2.0)), 2.0);
         assert_eq!(8.0 * block_break_speed_factor(Some(0.5)), 4.0);
         assert_eq!(8.0 * block_break_speed_factor(Some(2.0)), 16.0);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn vanished_guest_soul_speed_hides_particles_but_keeps_speed() {
+        use crate::game::lan_mobs::view_tests::game_of;
+
+        let mut resources = None;
+        let (mut game, _received) = game_of(&mut resources, &[(2, "Staff", 8.5)]);
+        game.tick_guests();
+        let node = mod_api::PermissionNode::new(
+            "staff-tools.vanish.see",
+            mod_api::PermissionValueType::Boolean,
+        );
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        assert!(hub.set_node_hidden(2, Some(node)));
+        game.as_guest(2, |game| {
+            let mut boots = ItemStack::new("minecraft:diamond_boots", 1);
+            boots.data_mut().enchantments = vec![("minecraft:soul_speed".into(), 1)];
+            game.armor[3] = Some(boots);
+            let player = game.player.as_mut().unwrap();
+            player.ground.on_ground = true;
+            player.location_effects.on_soul_speed_block = true;
+            player.health.tick_count = 5;
+            player.old_position.x = player.position.x - 0.1;
+            assert!(game.tick_soul_speed(false).is_none());
+            assert_eq!(
+                game.player.as_ref().unwrap().location_effects.applied_level,
+                1
+            );
+            assert!(game.lan.as_mut().unwrap().hub.set_node_hidden(2, None));
+            assert!(game.tick_soul_speed(false).is_some());
+        })
+        .unwrap();
     }
 
     /// #11309: `EnchantmentHelper.getRandomItemWith` picks among damaged
@@ -2787,8 +3475,10 @@ mod tests {
                 {"effect": {"type": "minecraft:multiply", "factor": 2}}
             ]}
         });
-        let enchantments =
-            Enchantments::default().with_entries([("minecraft:mending", &definition)]).unwrap().unwrap();
+        let enchantments = Enchantments::default()
+            .with_entries([("minecraft:mending", &definition)])
+            .unwrap()
+            .unwrap();
         let items = mending_items();
         let mending = |stack: &mut ItemStack| {
             stack.set_crafting_enchantments(vec![("minecraft:mending".into(), 1)]);
@@ -2798,19 +3488,31 @@ mod tests {
         mending(&mut stick);
         let mut unbreakable = ItemStack::new("minecraft:diamond_pickaxe", 1);
         unbreakable.damage = 20;
-        unbreakable.data_mut().set_other("minecraft:unbreakable", Some(horizon_core::nbt::Tag::Compound(Default::default())));
+        unbreakable.data_mut().set_other(
+            "minecraft:unbreakable",
+            Some(horizon_core::nbt::Tag::Compound(Default::default())),
+        );
         mending(&mut unbreakable);
         let mut removed_max = ItemStack::new("minecraft:diamond_pickaxe", 1);
         removed_max.damage = 20;
-        removed_max.data_mut().set_other("!minecraft:max_damage", Some(horizon_core::nbt::Tag::Compound(Default::default())));
+        removed_max.data_mut().set_other(
+            "!minecraft:max_damage",
+            Some(horizon_core::nbt::Tag::Compound(Default::default())),
+        );
         mending(&mut removed_max);
         let mut removed_damage = ItemStack::new("minecraft:diamond_pickaxe", 1);
         removed_damage.damage = 20;
-        removed_damage.data_mut().set_other("!minecraft:damage", Some(horizon_core::nbt::Tag::Compound(Default::default())));
+        removed_damage.data_mut().set_other(
+            "!minecraft:damage",
+            Some(horizon_core::nbt::Tag::Compound(Default::default())),
+        );
         mending(&mut removed_damage);
         let mut durable_stick = ItemStack::new("minecraft:stick", 1);
         durable_stick.damage = 5;
-        durable_stick.data_mut().set_other("minecraft:max_damage", Some(horizon_core::nbt::Tag::Int(20)));
+        durable_stick.data_mut().set_other(
+            "minecraft:max_damage",
+            Some(horizon_core::nbt::Tag::Int(20)),
+        );
         mending(&mut durable_stick);
         let stacks = [
             Some(stick),
@@ -2825,12 +3527,20 @@ mod tests {
             let slots = super::PLAYER_SLOTS.map(|slot| {
                 (
                     slot,
-                    if slot == PlayerSlot::Main { stack } else { &empty },
+                    if slot == PlayerSlot::Main {
+                        stack
+                    } else {
+                        &empty
+                    },
                 )
             });
             let picked = pick_mending_slot(slots, &enchantments, &items, &mut rng);
             if index == stacks.len() - 1 {
-                assert_eq!(picked, Some(PlayerSlot::Main), "the patched durable stick is a candidate");
+                assert_eq!(
+                    picked,
+                    Some(PlayerSlot::Main),
+                    "the patched durable stick is a candidate"
+                );
             } else {
                 assert_eq!(picked, None, "stack {index} is not damageable");
             }

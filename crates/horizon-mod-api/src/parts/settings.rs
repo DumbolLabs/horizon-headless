@@ -48,6 +48,75 @@ pub mod tests {
     }
 
     #[test]
+    pub(crate) fn nested_setting_keys_refuse_a_leaf_prefix_collision() {
+        let mut registrar = super::PartRegistrar::new("first");
+        let toggle = |key: &str| SettingSpec::toggle(key, "first.label", true);
+        assert_eq!(
+            registrar.register_setting(toggle("render.fog.enabled")),
+            Ok(())
+        );
+        assert_eq!(
+            registrar.register_setting(toggle("render.fog.color")),
+            Ok(())
+        );
+        assert_eq!(
+            registrar.register_setting(toggle("render")),
+            Err(SettingError::InvalidKey("render".into()))
+        );
+        assert_eq!(
+            registrar.register_setting(toggle("render.fog")),
+            Err(SettingError::InvalidKey("render.fog".into()))
+        );
+        assert_eq!(
+            registrar.register_setting(toggle("render.fog.enabled.deep")),
+            Err(SettingError::InvalidKey("render.fog.enabled.deep".into()))
+        );
+        assert_eq!(registrar.register_setting(toggle("render2.x")), Ok(()));
+        assert_eq!(
+            registrar.register_setting(toggle("render.foggy.enabled")),
+            Ok(())
+        );
+        let keys: Vec<_> = registrar
+            .parts
+            .settings
+            .iter()
+            .map(|(_, s)| s.key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "render.fog.enabled",
+                "render.fog.color",
+                "render2.x",
+                "render.foggy.enabled"
+            ]
+        );
+
+        let mut other = super::PartRegistrar::new("second");
+        assert_eq!(
+            other.register_setting(SettingSpec::toggle("render", "second.label", true)),
+            Ok(())
+        );
+        assert_eq!(
+            other.register_setting(SettingSpec::toggle("render.fog", "second.label", true)),
+            Err(SettingError::InvalidKey("render.fog".into()))
+        );
+        let keys: Vec<_> = other
+            .parts
+            .settings
+            .iter()
+            .map(|(_, s)| s.key.as_str())
+            .collect();
+        assert_eq!(keys, ["render"]);
+
+        registrar.mod_id = "second";
+        assert_eq!(
+            registrar.register_setting(SettingSpec::toggle("render.fog", "second.label", true)),
+            Ok(())
+        );
+    }
+
+    #[test]
     pub(crate) fn categories_are_owned_and_unknown_or_empty_ones_are_refused() {
         let mut registrar = super::PartRegistrar::new("first");
         registrar
@@ -78,6 +147,76 @@ pub mod tests {
             Err(CategorizeSettingError::UnknownSetting("on".into()))
         );
         assert_eq!(registrar.parts.setting_categories.len(), 1);
+    }
+
+    #[test]
+    pub(crate) fn builder_output_registers_categorizes_and_collides_like_hand_written_specs() {
+        let mut registrar = super::PartRegistrar::new("first");
+        let mut builder = SettingSpecBuilder::new("first");
+        builder.group("render", |builder| {
+            builder.group("fog", |builder| {
+                builder.toggle("enabled", true);
+            });
+            builder.range("distance", 2.0, 32.0, 1.0, 12.0);
+        });
+        builder.toggle("zoom", true);
+        for built in builder.build() {
+            let key = built.spec.key.clone();
+            assert_eq!(registrar.register_setting(built.spec), Ok(()));
+            if let Some(category) = built.category {
+                assert_eq!(registrar.categorize_setting(&key, &category), Ok(()));
+            }
+        }
+        assert_eq!(
+            registrar.parts.setting_categories,
+            [
+                (
+                    "first",
+                    "render.fog.enabled".to_owned(),
+                    "first.setting.render".to_owned()
+                ),
+                (
+                    "first",
+                    "render.distance".to_owned(),
+                    "first.setting.render".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            registrar.register_setting(SettingSpec::toggle("render.fog.enabled", "first.x", false)),
+            Err(SettingError::Duplicate("render.fog.enabled".into()))
+        );
+        assert_eq!(
+            registrar.register_setting(SettingSpec::toggle("render", "first.x", true)),
+            Err(SettingError::InvalidKey("render".into()))
+        );
+
+        let mut duplicates = super::PartRegistrar::new("first");
+        let mut builder = SettingSpecBuilder::new("first");
+        builder.toggle("same", true);
+        builder.toggle("same", false);
+        let mut built = builder.build().into_iter();
+        assert_eq!(
+            duplicates.register_setting(built.next().unwrap().spec),
+            Ok(())
+        );
+        assert_eq!(
+            duplicates.register_setting(built.next().unwrap().spec),
+            Err(SettingError::Duplicate("same".into()))
+        );
+
+        let mut clash = super::PartRegistrar::new("first");
+        let mut builder = SettingSpecBuilder::new("first");
+        builder.toggle("render", true);
+        builder.group("render", |builder| {
+            builder.toggle("fog", true);
+        });
+        let mut built = builder.build().into_iter();
+        assert_eq!(clash.register_setting(built.next().unwrap().spec), Ok(()));
+        assert_eq!(
+            clash.register_setting(built.next().unwrap().spec),
+            Err(SettingError::InvalidKey("render.fog".into()))
+        );
     }
 
     #[test]
@@ -215,6 +354,22 @@ impl SettingsRegistrar for PartRegistrar {
             .any(|(owner, prior)| *owner == self.mod_id && prior.key == setting.key)
         {
             return Err(crate::SettingError::Duplicate(setting.key));
+        }
+        let collision = self.parts.settings.iter().any(|(owner, prior)| {
+            if *owner != self.mod_id {
+                return false;
+            }
+            let prior_key = prior.key.as_str();
+            let new_key = setting.key.as_str();
+            prior_key
+                .strip_prefix(new_key)
+                .is_some_and(|rest| rest.starts_with('.'))
+                || new_key
+                    .strip_prefix(prior_key)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        });
+        if collision {
+            return Err(crate::SettingError::InvalidKey(setting.key));
         }
         self.parts.settings.push((self.mod_id, setting));
         Ok(())

@@ -404,7 +404,6 @@ impl W<'_, '_> {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     fn bx(
         &mut self,
         x0: i32,
@@ -447,7 +446,6 @@ impl W<'_, '_> {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     fn fill_only(
         &mut self,
         x0: i32,
@@ -1860,7 +1858,7 @@ mod tests {
                 "{id}"
             );
         }
-        let mut empty = tag.clone();
+        let mut empty = tag;
         *empty.get_mut("Children").unwrap() = Tag::List(Vec::new());
         assert!(read(&empty).is_none());
     }

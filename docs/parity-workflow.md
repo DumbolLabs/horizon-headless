@@ -52,7 +52,7 @@ python3 tools/parity.py --changed origin/main      # those a branch's changes ca
 python3 tools/parity.py --changed-files paths.txt  # the same for listed paths, in a copy without Git (tools/pr_ready.py)
 ```
 
-On CI, a pull request runs the parity job only when it changes a harness, an oracle, a probe or the runner; everything else is checked on main by `parity-main`, a batch of merges at a time; the merge that broke a harness is found by hand with `tools/parity_main.py bisect` ([release-flow.md](release-flow.md#parity-on-main)). Game releases wait for it.
+On CI, a pull request runs the parity job only when it changes a harness, an oracle, a probe or the runner; everything else is checked on main by hosted parity, which Nightlies wait for, and by `parity-main` every night; the merge that broke a harness is found by hand with `tools/parity_main.py bisect` ([release-flow.md](release-flow.md#parity-on-main)). Game releases wait for it.
 
 Each harness runs unmodified under a tracer that records the files it depended on: its Python modules, its Java oracle and the oracle sources javac pulled in, other repository files it read, and the Rust sources of the probes it ran (from Cargo's `.d` dep-info files). A pass stands until one of those files, the pinned vanilla artifacts, `Cargo.lock` or the Rust/Java toolchains change. State and logs are in `.local/parity-runner/`; each harness's own outputs stay in its `.local/<name>/` directory.
 
@@ -217,6 +217,17 @@ A build with `--features state-digest` and `HORIZON_STATE_DIGEST=<file>` appends
 - When the first differing field is a random state, the [RNG tape](rng-tape.md) separates RNG drift from logic: `tools/rng_tape.py run --binary …` derives a tape from the vanilla dump (per-source primitive draw counts per tick) and replays it into Horizon (`rng-tape-load`), resyncing each source at every tick boundary and naming the first divergent draw index, source and tick. `tools/rng_tape.py check TAPE DUMP` verifies a dump against a tape offline.
 - Keep the measured window free of chunk loading, generation and lighting, and of trial spawners, ominous item spawners and `/item modify` (clock-seeded UUIDs and loot random).
 
+### Vanilla repeatability
+
+`tools/parity_repeatability.py` measures vanilla against itself: the same seeded scenario run twice on vanilla, diffed. Cases that differ are non-repeatable vanilla behavior and belong in the differences registry (`tools/differences/`) as `quarantine` entries instead of being chased as Horizon bugs; the checker scores its outcome through the registry (`tools/parity_differences.py`) and names the entry covering a difference, or reports a new case to record. A quarantined case that ever repeats cleanly is reported stale.
+
+```sh
+python3 tools/parity_repeatability.py check RUN1 RUN2 [--case ID]   # two artifacts: identical, or the first differing tick/line and field
+python3 tools/parity_repeatability.py vanilla --scenario chunk_promotion [--runs N] [--prepromoted]
+```
+
+`check` takes per-tick dump JSONL (aligned by tick), any other JSON (compared recursively), or plain text (by line). The built-in `chunk_promotion` scenario is the known case: an item summoned into a fresh chunk of a frozen flat world (seed 12345) only starts ticking once the chunk's asynchronous promotion to FULL completes on background executors, so the step it first ticks at is wall-clock dependent (16-26 steps out across identical runs at server-speed stepping; converging to the first steps when stepping slowly, so the count is machine- and pacing-dependent); `--prepromoted` is the control, which waits for the promotion to settle while frozen and first ticks at the same step every run. Exit code is 0 only when the runs are identical.
+
 ### Fuzzing scenarios
 
 `tools/parity_fuzz.py` runs small generated scenarios in vanilla and Horizon and reports each divergence once, shrunk, with a reproduction (#12498). A batch of scenarios runs as one command-exec script (`test_command_exec_parity.py --groups-file`). It is a tool to run by hand, not a harness: `parity.py` never selects it.
@@ -318,7 +329,7 @@ A `known-failing` registry entry lists a harness, or a single shard
 (`datafix#2`), that fails on main until an open issue is fixed, each as `"#issue:
 what differs"`. They still run and report (a `KNOWN FAILING` line in the summary
 and the CI job's summary), but their failure doesn't fail the run, so
-parity-main, and the Nightly it gates, stop only for new failures, and
+hosted parity, the Nightly it gates and parity-main stop only for new failures, and
 parity-main's bisect leaves them out. Without the entries, one regression kept
 every later parity-main red: each run rechecked every merge since the last green
 one, and no Nightly could ship (2026-11-15 to 11-17). An entry covers any

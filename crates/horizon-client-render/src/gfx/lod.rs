@@ -424,8 +424,22 @@ pub(super) fn instance(origin: [f32; 3], fade: u32) -> [f32; 4] {
     ]
 }
 
+/// Orders the far tiles' water draws `(distance, instance, ..)`, given nearest first (instances
+/// ascending): back to front, replaced tiles' after all the others.
+pub(super) fn water_order<A, B>(
+    draws: &mut [(u64, usize, A, B)],
+    replaced: impl Fn(usize) -> bool,
+) {
+    draws.reverse();
+    if draws.iter().any(|&(_, instance, ..)| replaced(instance)) {
+        draws.sort_by_key(|&(_, instance, ..)| replaced(instance));
+    }
+}
+
 pub(super) struct Visible {
     pub key: TileKey,
+    /// Its place in `Renderer::lods`, to read it again this frame.
+    pub at: cells::At,
     pub distance: u64,
     pub origin: [f32; 3],
     pub fade: u32,
@@ -495,6 +509,7 @@ impl<M> Tile<M> {
         };
         Some(Visible {
             key,
+            at: Default::default(),
             distance,
             origin: origin.as_vec3().to_array(),
             fade,
@@ -527,6 +542,7 @@ impl<M> Tile<M> {
         }
         Some(Visible {
             key,
+            at: Default::default(),
             distance: 0,
             origin: origin.as_vec3().to_array(),
             fade,
@@ -767,6 +783,23 @@ mod tests {
     use super::*;
     use crate::mesher::TerrainVertex;
 
+    /// Far water blends back to front, and a replaced tile's after every current one's.
+    #[test]
+    fn far_water_goes_back_to_front_with_replaced_tiles_last() {
+        let order = |replaced: &[usize]| {
+            let mut draws = [
+                (10, 4, (), ()),
+                (20, 5, (), ()),
+                (20, 6, (), ()),
+                (30, 7, (), ()),
+            ];
+            water_order(&mut draws, |instance| replaced.contains(&instance));
+            draws.map(|(_, instance, ..)| instance)
+        };
+        assert_eq!(order(&[]), [7, 6, 5, 4]);
+        assert_eq!(order(&[7, 5]), [6, 4, 7, 5]);
+    }
+
     #[test]
     fn tiles_fade_in_on_their_own_grid() {
         let start = Instant::now();
@@ -841,13 +874,10 @@ mod tests {
         let bounds = Bounds::mesh(&mesh).unwrap();
         assert_eq!(bounds.min, Vec3::new(0.0, -64.0, 0.0));
         assert_eq!(bounds.max, Vec3::new(1024.0, 120.0, 1024.0));
-        let view = Frustum {
-            planes: super::super::frustum(
-                super::super::world_projection(70.0, 16.0 / 9.0, 8192.0)
-                    * crate::camera::view_matrix(0.0, 0.0),
-            ),
-            warp: None,
-        };
+        let view = Frustum::new(super::super::frustum(
+            super::super::world_projection(70.0, 16.0 / 9.0, 8192.0)
+                * crate::camera::view_matrix(0.0, 0.0),
+        ));
         // The tile origin is far behind, but its far edge reaches the camera.
         // Negative world origins therefore remain visible.
         assert!(
@@ -1080,6 +1110,9 @@ mod tests {
                 .map(|v| (v.distance, v.key, v.origin, v.fade, v.old))
                 .collect();
             assert_eq!(got, expected);
+            for v in &actual {
+                assert!(std::ptr::eq(lods.listed(v), lods.get(&v.key).unwrap()));
+            }
             actual.into_iter().map(|v| v.key).collect::<Vec<_>>()
         };
         // Exactly touching the replacement; then only the stand-in touches:

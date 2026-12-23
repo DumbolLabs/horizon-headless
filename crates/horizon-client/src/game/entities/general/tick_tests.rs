@@ -681,12 +681,12 @@ fn a_cross_level_teleport_inside_the_walk_refuses_until_after_it() {
     });
 }
 
-/// A rider a listener discarded from its vehicle's callback does not tick,
-/// and neither does the rider's own subtree: the edge is re-checked at the
-/// parent's callback (`tickPassenger`'s `getVehicle` gate).
+/// A rider a listener discarded from its vehicle's callback does not tick.
+/// Its own rider got off at the discard (`Entity.setRemoved`), so the level's
+/// walk ticks that one as a root, once, after the tree.
 #[test]
 #[ignore = "daily"]
-fn a_listener_discarded_rider_stops_its_subtree() {
+fn a_listener_discarded_rider_leaves_its_own_rider_a_root() {
     with_counter(|game, l| {
         let grandchild = record_at("mymod:robot", [8, 8, 8, 8], [0.5, 64.0, 0.5], Vec::new());
         let rider = record_at(
@@ -700,7 +700,7 @@ fn a_listener_discarded_rider_stops_its_subtree() {
         let ids = row_ids(game);
         *l.action.lock().unwrap() = OnTick::Remove(ids[1]);
         tick(game);
-        assert_eq!(*l.trace.lock().unwrap(), [root, ids[3]]);
+        assert_eq!(*l.trace.lock().unwrap(), [root, ids[3], ids[2]]);
     });
 }
 
@@ -960,7 +960,10 @@ fn a_canceled_vehicle_pre_still_ticks_its_passengers() {
         // Accepted root and rider ticks each advanced their counter once.
         let epoch = game.native_lifecycle.epoch().unwrap();
         for (id, age) in [(root, 1), (rider_id, 1)] {
-            assert_eq!(mod_api::EntityRef::new(epoch, id).tick_count(game), Some(age));
+            assert_eq!(
+                mod_api::EntityRef::new(epoch, id).tick_count(game),
+                Some(age)
+            );
         }
         l.events.lock().unwrap().clear();
         l.cancel_on
@@ -978,7 +981,10 @@ fn a_canceled_vehicle_pre_still_ticks_its_passengers() {
         // The canceled vehicle's own tick counter stood still; its passenger ticked.
         let epoch = game.native_lifecycle.epoch().unwrap();
         for (id, age) in [(root, 1), (rider_id, 2)] {
-            assert_eq!(mod_api::EntityRef::new(epoch, id).tick_count(game), Some(age));
+            assert_eq!(
+                mod_api::EntityRef::new(epoch, id).tick_count(game),
+                Some(age)
+            );
         }
         l.cancel_on.store(0, std::sync::atomic::Ordering::Relaxed);
     });
@@ -1008,7 +1014,10 @@ fn a_canceled_passenger_still_follows_and_his_passengers_tick() {
         // The accepted root tick wrapped MAX to MIN; both riders advanced once.
         let epoch = game.native_lifecycle.epoch().unwrap();
         for (id, age) in [(root, i32::MIN), (ids[1], 1), (ids[2], 1)] {
-            assert_eq!(mod_api::EntityRef::new(epoch, id).tick_count(game), Some(age));
+            assert_eq!(
+                mod_api::EntityRef::new(epoch, id).tick_count(game),
+                Some(age)
+            );
         }
         l.events.lock().unwrap().clear();
         l.cancel_on
@@ -1030,7 +1039,10 @@ fn a_canceled_passenger_still_follows_and_his_passengers_tick() {
         // only its own tick callback and Post were skipped.
         let epoch = game.native_lifecycle.epoch().unwrap();
         for (id, age) in [(root, i32::MIN + 1), (ids[1], 2), (ids[2], 2)] {
-            assert_eq!(mod_api::EntityRef::new(epoch, id).tick_count(game), Some(age));
+            assert_eq!(
+                mod_api::EntityRef::new(epoch, id).tick_count(game),
+                Some(age)
+            );
         }
         // The canceled passenger still follows its vehicle: its bookkeeping
         // ran, and only its own counter stood still.
@@ -1044,10 +1056,11 @@ fn a_canceled_passenger_still_follows_and_his_passengers_tick() {
 /// A rider removed in its own Pre — the removal the liveness re-check
 /// exists for: it neither ticks nor walks its descendants, however its Pre
 /// ended. A stack of three covers the depth: the middle rider's own Pre
-/// discards it, and the bottom row hears nothing at all.
+/// discards it, and the bottom row, off its vehicle (`Entity.setRemoved`),
+/// ticks once as a root of the level's walk.
 #[test]
 #[ignore = "daily"]
-fn a_rider_removed_in_its_own_pre_walks_no_descendants() {
+fn a_rider_removed_in_its_own_pre_leaves_its_rider_a_root() {
     with_counter(|game, l| {
         let bottom = record_at("mymod:robot", [8, 8, 8, 8], [0.5, 64.0, 0.5], Vec::new());
         let middle = record_at("mymod:robot", [9, 9, 9, 9], [0.5, 64.0, 0.5], vec![bottom]);
@@ -1067,11 +1080,14 @@ fn a_rider_removed_in_its_own_pre_walks_no_descendants() {
                 (root, "tick"),
                 (root, "post"),
                 (ids[1], "pre"),
+                (ids[2], "pre"),
+                (ids[2], "tick"),
+                (ids[2], "post"),
             ],
-            "the removed rider neither ticks nor walks its descendants"
+            "the removed rider does not tick, its rider ticks as a root"
         );
         assert_eq!(counter(game, ids[1]), 1);
-        assert_eq!(counter(game, ids[2]), 1, "the descendant did not tick");
+        assert_eq!(counter(game, ids[2]), 2, "the rider ticked once");
         assert_eq!(counter(game, root), 2);
     });
 }
@@ -1079,10 +1095,10 @@ fn a_rider_removed_in_its_own_pre_walks_no_descendants() {
 /// The same removal with the Pre also canceled: the liveness re-check runs
 /// after a canceled Pre too — the cancel skips the rider's tick and Post,
 /// not the check — so a rider that removed itself in its canceled Pre
-/// walks no descendants, and a live one keeps the ruling's follow.
+/// leaves its own rider a root, and a live one keeps the ruling's follow.
 #[test]
 #[ignore = "daily"]
-fn a_rider_removed_in_its_own_canceled_pre_walks_no_descendants() {
+fn a_rider_removed_in_its_own_canceled_pre_leaves_its_rider_a_root() {
     with_counter(|game, l| {
         let bottom = record_at("mymod:robot", [8, 8, 8, 8], [0.5, 64.0, 0.5], Vec::new());
         let middle = record_at("mymod:robot", [9, 9, 9, 9], [0.5, 64.0, 0.5], vec![bottom]);
@@ -1104,9 +1120,12 @@ fn a_rider_removed_in_its_own_canceled_pre_walks_no_descendants() {
                 (root, "tick"),
                 (root, "post"),
                 (ids[1], "pre"),
+                (ids[2], "pre"),
+                (ids[2], "tick"),
+                (ids[2], "post"),
             ]
         );
-        assert_eq!(counter(game, ids[2]), 1, "the descendant did not tick");
+        assert_eq!(counter(game, ids[2]), 2, "the rider ticked once");
         assert_eq!(counter(game, root), 2);
         l.cancel_on.store(0, std::sync::atomic::Ordering::Relaxed);
     });

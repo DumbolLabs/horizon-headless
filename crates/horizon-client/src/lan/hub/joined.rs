@@ -22,6 +22,24 @@ impl Hub {
             .extend(joined);
     }
 
+    /// Stash the after-first-tick states of falling blocks and primed TNT
+    /// that joined this tick and were paired in its tracking pass: the next
+    /// pass sends their first update from these, as vanilla's
+    /// sendEntityChanges runs after the late ordered pass that ticked them.
+    pub fn note_first_states(&mut self, entities: &[EntityState]) {
+        let dimension = self.config.dimension.clone();
+        for e in entities {
+            if (e.kind == "minecraft:falling_block" || e.kind == "minecraft:tnt")
+                && self.tracks(e.id)
+            {
+                self.deferred_first
+                    .entry(dimension.clone())
+                    .or_default()
+                    .insert(e.id, e.clone());
+            }
+        }
+    }
+
     /// `ChunkMap.addEntity` for late arrivals, before their sounds are sent.
     /// Pairing does not run another tracking pass or advance entity clocks.
     pub fn note_joined(&mut self, entities: &[EntityState]) {
@@ -51,6 +69,11 @@ impl Hub {
         );
         let level = self.entities.entry(dimension.clone()).or_default();
         level.range_percent = Some(self.entity_range_percent);
+        level.alias = if *dimension == self.config.dimension {
+            self.level_alias.clone()
+        } else {
+            Default::default()
+        };
         let (types, sync) = (&mut self.entity_types, &self.sync);
         level.pair_after_tick(entities, &self.riding, &mut viewers, |kind| {
             entity_type(types, sync, kind)

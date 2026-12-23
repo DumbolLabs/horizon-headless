@@ -39,6 +39,7 @@ pub(super) fn air() -> Info {
         blocks_flow: false,
         ice: false,
         opaque_ice: false,
+        small_plant: false,
         sturdy: 0,
         face: [0; 6],
         cover: [0.0; 6],
@@ -53,7 +54,7 @@ pub(super) fn tables(overlay: bool) -> MeshTables {
         ..air()
     };
     MeshTables {
-        info: vec![air(), water, Info { overlay, ..air() }],
+        info: vec![air(), water, Info { overlay, ..air() }].into(),
         solid: vec![],
         full_faces: vec![],
         ao_info: vec![],
@@ -68,6 +69,7 @@ pub(super) fn tables(overlay: bool) -> MeshTables {
         animated_layers: vec![],
         mod_tints: ModTints::default(),
         section_geometry: std::sync::Arc::new([]),
+        face_pickers: Default::default(),
         colormaps: Vec::new(),
         water_colormap: None,
     }

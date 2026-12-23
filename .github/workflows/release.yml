@@ -3,7 +3,7 @@ name: release
 # workflow is the batch train that decides when a new Nightly goes out, and `nightly build` (nightly-build.yml) builds,
 # signs and publishes it. After every green `checks` run on main, every 10 minutes (so a batch waiting for merges to
 # settle goes out without another merge) and by hand, tools/release_train.py decides, for a commit whose checks and
-# parity-main (the vanilla harnesses on main) both passed: a Nightly when 5 pull requests merged since the published
+# hosted parity's full run (the vanilla harnesses, tools/parity_gate.py) both passed: a Nightly when 5 pull requests merged since the published
 # Nightly changed what players run and the newest merged 5 minutes ago, or when the oldest has waited 6 hours, or at
 # once for a pull request labelled release-now. RELEASES_PAUSED=1 (repository variable) stops it; so does an open issue
 # labelled release-blocker, forced runs too (nightly-build.yml checks again before publishing). One Nightly build at a
@@ -26,7 +26,7 @@ permissions:
   contents: read
   # The open release-blocker issues (decide).
   issues: read
-  # The checks, parity-main and nightly build runs (decide).
+  # The checks, hosted parity and nightly build runs (decide).
   actions: read
 concurrency:
   # One release at a time. A hand-started dry run publishes nothing, so it can't race a real release: it gets a
@@ -58,8 +58,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
-          # The commit whose checks or parity-main just passed; a dry run builds the branch it was started on;
-          # otherwise main's newest commit with green checks and parity-main.
+          # The commit whose checks just passed; a dry run builds the branch it was started on;
+          # otherwise main's newest commit with green checks and vanilla harnesses.
           HEAD_SHA: ${{ github.event.workflow_run.head_sha || (steps.mode.outputs.dry_run == 'true' && github.sha) || '' }}
           FORCE: ${{ inputs.force && 'yes' || '' }}
         run: |

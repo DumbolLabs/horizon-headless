@@ -77,13 +77,24 @@ fn on_stack<T: Send>(stack: usize, f: impl FnOnce() -> T + Send) -> Result<T, St
 /// it already): a shader nested up to the limit parses whatever stack the caller has, and one
 /// nested deeper is refused with a diagnostic rather than overflowing it. Where the thread
 /// cannot be started, the shader is refused too.
+///
+/// GLSL's `inverse` comes out as functions of ours (`own_inverse`): Metal and DirectX 12 have
+/// none, and naga refuses to write a shader that calls it for either.
 pub fn parse_glsl(options: &Options, source: &str) -> Result<Module, ParseErrors> {
     parse_on(GLSL_PARSE_STACK, options, source)
 }
 
 fn parse_on(stack: usize, options: &Options, source: &str) -> Result<Module, ParseErrors> {
     on_stack(stack, || {
-        Frontend::default().parse_with_nesting_limit(options, source, GLSL_NESTING_LIMIT)
+        let mut module =
+            Frontend::default().parse_with_nesting_limit(options, source, GLSL_NESTING_LIMIT)?;
+        if calls_inverse(&module)
+            && let Some(own) = own_inverse(options, source)
+        {
+            module = own;
+        }
+        order_functions_for_validation(&mut module);
+        Ok(module)
     })
     .unwrap_or_else(|reason| {
         Err(ParseErrors {
@@ -95,12 +106,288 @@ fn parse_on(stack: usize, options: &Options, source: &str) -> Result<Module, Par
     })
 }
 
+/// Whether a function of `module` calls GLSL's built-in `inverse`. Read from the parsed module,
+/// not the text: a pack's own `mat4 inverse(mat4 m)` is a plain call there, and a comment or a
+/// branch the preprocessor dropped is not there at all. A function nothing calls counts, as
+/// naga's backends write those too (a pack's include often brings such helpers).
+fn calls_inverse(module: &Module) -> bool {
+    let inverts = |function: &naga::Function| {
+        function.expressions.iter().any(|(_, expression)| {
+            matches!(
+                expression,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Inverse,
+                    ..
+                }
+            )
+        })
+    };
+    module.functions.iter().any(|(_, f)| inverts(f))
+        || module.entry_points.iter().any(|e| inverts(&e.function))
+}
+
+/// `source` parsed again with `inverse` naming the functions shader packs' programs get
+/// (`translate::rewrite::INVERSE`), which are plain arithmetic and so run on every backend.
+///
+/// They are GLSL text, so the call is redirected in the text too, by a `#define` after the last
+/// `#version` or `#extension` line, which have to come first. The caller has already parsed the
+/// source as it was written: its errors name its author's own lines, not ones moved down by
+/// ours, and `None` (a source that takes ours badly, one with a `hz_inverse` of its own, say)
+/// leaves the caller that first module, which Vulkan and OpenGL can still draw with.
+fn own_inverse(options: &Options, source: &str) -> Option<Module> {
+    let mut at = 0;
+    let mut end = 0;
+    for line in source.split_inclusive('\n') {
+        end += line.len();
+        let directive = line.trim_start().strip_prefix('#').map(str::trim_start);
+        if directive.is_some_and(|d| d.starts_with("version") || d.starts_with("extension")) {
+            at = end;
+        }
+    }
+    let (head, body) = source.split_at(at);
+    let ours = format!(
+        "{head}\n{}#define inverse hz_inverse\n{body}",
+        crate::translate::rewrite::INVERSE
+    );
+    let module = Frontend::default()
+        .parse_with_nesting_limit(options, &ours, GLSL_NESTING_LIMIT)
+        .ok()?;
+    (!calls_inverse(&module)).then_some(module)
+}
+
+/// Naga's GLSL frontend appends forward-declared prototypes into `module.functions`
+/// at declaration time and later overwrites them in place when the definition is
+/// parsed. If the definition calls a helper defined after the prototype, the caller
+/// ends up at a lower handle index than its callee, which naga's validator rejects.
+/// Reorder `module.functions` topologically (callees before callers) when needed;
+/// cyclic call graphs are left untouched so validation reports them.
+fn order_functions_for_validation(module: &mut Module) {
+    let len = module.functions.len();
+    if len <= 1 {
+        return;
+    }
+    let deps: Vec<Vec<usize>> = module
+        .functions
+        .iter()
+        .map(|(_, func)| function_callees(func))
+        .collect();
+    if !deps
+        .iter()
+        .enumerate()
+        .any(|(caller, callees)| callees.iter().any(|&callee| callee >= caller))
+    {
+        return;
+    }
+    let mut state = vec![0u8; len];
+    let mut order = Vec::with_capacity(len);
+    let mut stack = Vec::new();
+    for start in 0..len {
+        if state[start] != 0 {
+            continue;
+        }
+        state[start] = 1;
+        stack.push((start, 0usize));
+        while let Some((node, next)) = stack.last_mut() {
+            let node = *node;
+            if *next < deps[node].len() {
+                let callee = deps[node][*next];
+                *next += 1;
+                match state[callee] {
+                    0 => {
+                        state[callee] = 1;
+                        stack.push((callee, 0));
+                    }
+                    // Cycle (recursive or mutually recursive function): keep original
+                    // order so naga's validator rejects it.
+                    1 => return,
+                    _ => {}
+                }
+            } else {
+                state[node] = 2;
+                order.push(node);
+                stack.pop();
+            }
+        }
+    }
+    let spans: Vec<naga::Span> = module
+        .functions
+        .iter()
+        .map(|(handle, _)| module.functions.get_span(handle))
+        .collect();
+    let mut old_arena = std::mem::take(&mut module.functions);
+    let mut old: Vec<Option<naga::Function>> = old_arena
+        .iter_mut()
+        .map(|(_, func)| Some(std::mem::take(func)))
+        .collect();
+    let mut remap: Vec<Option<naga::Handle<naga::Function>>> = vec![None; len];
+    for old_idx in order {
+        let func = old[old_idx].take().expect("every function visited once");
+        remap[old_idx] = Some(module.functions.append(func, spans[old_idx]));
+    }
+    let map_handle = |handle: &mut naga::Handle<naga::Function>| {
+        *handle = remap[handle.index()].expect("mapped function handle");
+    };
+    for (_, func) in module.functions.iter_mut() {
+        remap_function_handles(func, &map_handle);
+    }
+    for entry in &mut module.entry_points {
+        remap_function_handles(&mut entry.function, &map_handle);
+    }
+    if let Some(comments) = module.doc_comments.as_mut() {
+        let old_comments = std::mem::take(&mut comments.functions);
+        for (handle, text) in old_comments {
+            if let Some(new_handle) = remap.get(handle.index()).copied().flatten() {
+                comments.functions.insert(new_handle, text);
+            }
+        }
+    }
+}
+
+fn function_callees(func: &naga::Function) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut push = |handle: naga::Handle<naga::Function>| {
+        let idx = handle.index();
+        if !out.contains(&idx) {
+            out.push(idx);
+        }
+    };
+    for (_, expr) in func.expressions.iter() {
+        if let naga::Expression::CallResult(callee) = *expr {
+            push(callee);
+        }
+    }
+    collect_block_callees(&func.body, &mut push);
+    out
+}
+
+fn collect_block_callees(block: &naga::Block, push: &mut impl FnMut(naga::Handle<naga::Function>)) {
+    for stmt in block {
+        match stmt {
+            naga::Statement::Call { function, .. } => push(*function),
+            naga::Statement::Block(inner) => collect_block_callees(inner, push),
+            naga::Statement::If { accept, reject, .. } => {
+                collect_block_callees(accept, push);
+                collect_block_callees(reject, push);
+            }
+            naga::Statement::Switch { cases, .. } => {
+                for case in cases {
+                    collect_block_callees(&case.body, push);
+                }
+            }
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => {
+                collect_block_callees(body, push);
+                collect_block_callees(continuing, push);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn remap_function_handles(
+    func: &mut naga::Function,
+    map_handle: &impl Fn(&mut naga::Handle<naga::Function>),
+) {
+    for (_, expr) in func.expressions.iter_mut() {
+        if let naga::Expression::CallResult(callee) = expr {
+            map_handle(callee);
+        }
+    }
+    remap_block_handles(&mut func.body, map_handle);
+}
+
+fn remap_block_handles(
+    block: &mut naga::Block,
+    map_handle: &impl Fn(&mut naga::Handle<naga::Function>),
+) {
+    for stmt in block.iter_mut() {
+        match stmt {
+            naga::Statement::Call { function, .. } => map_handle(function),
+            naga::Statement::Block(inner) => remap_block_handles(inner, map_handle),
+            naga::Statement::If { accept, reject, .. } => {
+                remap_block_handles(accept, map_handle);
+                remap_block_handles(reject, map_handle);
+            }
+            naga::Statement::Switch { cases, .. } => {
+                for case in cases {
+                    remap_block_handles(&mut case.body, map_handle);
+                }
+            }
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => {
+                remap_block_handles(body, map_handle);
+                remap_block_handles(continuing, map_handle);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn fragment(body: &str) -> String {
         format!("#version 450\nlayout(location = 0) out vec4 color;\nvoid main() {{ {body} }}\n")
+    }
+
+    /// The fragment stage `source` as Metal and as DirectX 12 get it from naga.
+    fn metal_and_dx12(source: &str) -> (String, String) {
+        use naga::back::{hlsl, msl};
+        let module = parse_glsl(&Options::from(naga::ShaderStage::Fragment), source).unwrap();
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
+        let options = msl::Options {
+            fake_missing_bindings: true,
+            ..Default::default()
+        };
+        let (metal, _) = msl::write_string(&module, &info, &options, &Default::default())
+            .expect("Metal takes the shader");
+        let options = hlsl::Options {
+            fake_missing_bindings: true,
+            ..Default::default()
+        };
+        let mut dx12 = String::new();
+        hlsl::Writer::new(&mut dx12, &options, &Default::default())
+            .write(&module, &info, None)
+            .expect("DirectX 12 takes the shader");
+        (metal, dx12)
+    }
+
+    /// Every square matrix's `inverse` reaches the two backends that have none, also from a
+    /// helper nothing calls and with an `#extension` line before the code.
+    #[test]
+    fn inverse_reaches_metal_and_dx12() {
+        metal_and_dx12(
+            "#version 450\n#extension GL_ARB_gpu_shader5 : enable\n\
+             layout(location = 0) in vec4 v;\nlayout(location = 0) out vec4 color;\n\
+             mat4 unused(mat4 m) { return inverse(m); }\n\
+             void main() {\n\
+                 vec2 a = inverse(mat2(v.xy, v.zw)) * v.xy;\n\
+                 vec3 b = inverse(mat3(v.xyz, v.yzw, v.zwx)) * v.xyz;\n\
+                 color = vec4(a, b.xy) + inverse(mat4(v, v.yzwx, v.zwxy, v.wxyz)) * v;\n\
+             }\n",
+        );
+    }
+
+    /// A shader that brings its own `inverse` keeps it.
+    #[test]
+    fn a_shader_s_own_inverse_is_kept() {
+        let (metal, _) = metal_and_dx12(
+            "#version 450\nlayout(location = 0) out vec4 color;\n\
+             mat4 inverse(mat4 m) { return m * 7.0; }\n\
+             void main() { color = inverse(mat4(1.0))[0]; }\n",
+        );
+        assert!(
+            metal.contains("7.0") && !metal.contains("hz_inverse"),
+            "{metal}"
+        );
     }
 
     /// Without a thread to parse on, the shader is refused, not parsed on the caller's stack.
@@ -156,6 +443,96 @@ mod tests {
         assert_eq!(
             payload.downcast_ref::<String>().map(String::as_str),
             Some("the work failed")
+        );
+    }
+
+    /// A forward-declared function defined after a helper it calls must still validate.
+    #[test]
+    fn forward_declared_function_calling_later_helper_validates() {
+        let source = "#version 450 core\n\
+            float foo(float x);\n\
+            float bar(float x) { return x * 2.0; }\n\
+            float foo(float x) { return bar(x) + 1.0; }\n\
+            layout(location = 0) out vec4 color;\n\
+            void main() { color = vec4(foo(1.0), 0.0, 0.0, 1.0); }\n";
+        let options = Options::from(naga::ShaderStage::Fragment);
+        let module = parse_glsl(&options, source).expect("parse");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("validate");
+    }
+
+    /// A chain of forward-declared functions across nested control flow validates.
+    #[test]
+    fn forward_declared_chain_in_control_flow_validates() {
+        let source = "#version 450 core\n\
+            float a(float x);\n\
+            float b(float x);\n\
+            float c(float x) { return x + 3.0; }\n\
+            float b(float x) { if (x > 0.0) { return c(x); } else { return 0.0; } }\n\
+            float a(float x) { float s = 0.0; for (int i = 0; i < 2; i++) { s += b(x); } return s; }\n\
+            layout(location = 0) out vec4 color;\n\
+            void main() { color = vec4(a(1.0), 0.0, 0.0, 1.0); }\n";
+        let options = Options::from(naga::ShaderStage::Fragment);
+        let module = parse_glsl(&options, source).expect("parse");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("validate");
+    }
+
+    /// Direct and mutual recursion stay rejected by validation instead of looping.
+    #[test]
+    fn recursive_forward_declarations_are_still_rejected_by_validation() {
+        let direct = "#version 450 core\n\
+            int f(int n);\n\
+            int f(int n) { return f(n); }\n\
+            layout(location = 0) out vec4 color;\n\
+            void main() { color = vec4(float(f(1)), 0.0, 0.0, 1.0); }\n";
+        let mutual = "#version 450 core\n\
+            int a(int n);\n\
+            int b(int n) { return a(n); }\n\
+            int a(int n) { return b(n); }\n\
+            layout(location = 0) out vec4 color;\n\
+            void main() { color = vec4(float(a(1)), 0.0, 0.0, 1.0); }\n";
+        let options = Options::from(naga::ShaderStage::Fragment);
+        for source in [direct, mutual] {
+            let module = parse_glsl(&options, source).expect("parse");
+            assert!(
+                naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::all(),
+                )
+                .validate(&module)
+                .is_err(),
+                "expected recursion to fail validation"
+            );
+        }
+    }
+
+    /// Already-ordered functions keep their existing handle indices untouched.
+    #[test]
+    fn already_ordered_functions_keep_handle_indices() {
+        let source = "#version 450 core\n\
+            float first_fn(float x) { return x * 2.0; }\n\
+            float second_fn(float x) { return first_fn(x) + 1.0; }\n\
+            layout(location = 0) out vec4 color;\n\
+            void main() { color = vec4(second_fn(1.0), 0.0, 0.0, 1.0); }\n";
+        let options = Options::from(naga::ShaderStage::Fragment);
+        let module = parse_glsl(&options, source).expect("parse");
+        let names: Vec<_> = module
+            .functions
+            .iter()
+            .map(|(_, f)| f.name.as_deref())
+            .collect();
+        assert_eq!(
+            names,
+            vec![Some("first_fn"), Some("second_fn"), Some("main")]
         );
     }
 }

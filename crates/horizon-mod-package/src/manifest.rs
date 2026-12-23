@@ -11,9 +11,13 @@ pub use jar::{
     JarConflict, JarInputsError, JarRef, JarRequirement, MissingJar, collect_jar_requirements,
     jar_requirements_for, missing_jars,
 };
-pub use wasm::{MAX_WASM, Wasm, WasmError, sha512_of};
+pub use wasm::{
+    COMPATIBLE_CORES as WASM_COMPATIBLE_CORES, DENIED_CALLS as WASM_DENIED_CALLS, MAX_WASM, Wasm,
+    WasmError, WasmImports, inspect_imports as inspect_wasm_imports, sha512_of,
+};
 
 use mod_surface::uses::USES_FILE;
+pub use mod_surface::uses::UsedCalls;
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -254,15 +258,27 @@ pub struct Native {
     /// Whether the mod may regenerate the vanilla levels with `RuntimeLevels::reset_vanilla`; default off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub level_reset: bool,
-    /// Whether the mod may start HTTP GETs with `http_get`; default off. It is only half of the permission: the
-    /// server admin's `[mod_http.<mod id>] hosts` in `server.toml` must also name each host, and by default none does.
+    /// Whether the mod may save and close a vanilla or startup level with `RuntimeLevels::unload_world`; default off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub level_unload: bool,
+    /// Whether the mod may start HTTP GETs with `http_get`; default off. On a server it is only half of the
+    /// permission: the server admin's `[mod_http.<mod id>] hosts` in `server.toml` must also name each host, and
+    /// by default none does. On a client it reaches public hosts only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub http: bool,
+    /// Whether the mod may open WebSockets with `websocket_open` on a client; default off. Only public hosts are
+    /// reached.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub websocket: bool,
     /// Lets the mod use microphone capture (`microphone_permission`, `open_microphone_capture`);
     /// default off. Declaring it grants nothing by itself: the runtime permission state still
     /// decides, and capture refuses until a platform backend lands.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub microphone: bool,
+    /// Whether the mod may open UDP datagram sockets with `open_udp_socket`; default off. Only this mod's own
+    /// declaration grants it, so users and reviewers can see which mods talk beyond the game server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub udp_socket: bool,
 }
 
 /// One declared game internal, as listed in the pinned game's `internals.json`.
@@ -895,6 +911,32 @@ impl Package {
         Ok(bytes)
     }
 
+    /// The API's calls this package's `uses.json` lists, or `None` when it carries
+    /// no list this build reads.
+    pub fn used_calls(path: &Path) -> Option<UsedCalls> {
+        let mut bytes = Vec::new();
+        if path.is_dir() {
+            std::fs::File::open(path.join(USES_FILE))
+                .ok()?
+                .take(MAX_USES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+        } else {
+            #[cfg(target_arch = "wasm32")]
+            return None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let mut zip = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
+                zip.by_name(USES_FILE)
+                    .ok()?
+                    .take(MAX_USES + 1)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+            }
+        }
+        Some(mod_surface::uses::UsesTable::read(&bytes).ok()?.calls())
+    }
+
     /// Read a flat `.hmod` or project folder, without executing native code.
     pub fn read(path: &Path) -> Result<Self, String> {
         Self::read_with(path, Rules::Current)
@@ -902,6 +944,21 @@ impl Package {
 
     /// [`Self::read`] under `rules`.
     pub fn read_with(path: &Path, rules: Rules) -> Result<Self, String> {
+        Self::read_path(path, rules, false)
+    }
+
+    /// The project folder of a wasm mod that isn't built yet, and its files: a crate with neither
+    /// `[native]` nor the `[wasm]` table and `mod.wasm` its build writes. Everything else is
+    /// checked as [`Self::read`] and [`Self::directory_files`] do.
+    pub fn read_unbuilt(
+        root: &Path,
+    ) -> Result<(Self, std::collections::BTreeMap<String, Vec<u8>>), String> {
+        let package = Self::read_path(root, Rules::Current, true)?;
+        let files = package.files_in(root, true)?;
+        Ok((package, files))
+    }
+
+    fn read_path(path: &Path, rules: Rules, unbuilt: bool) -> Result<Self, String> {
         let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
         let mut icon = None;
         let mut has_cargo = false;
@@ -965,7 +1022,8 @@ impl Package {
                 return Self::read_zip_with(&mut zip, rules);
             }
         };
-        let mut package = Self::from_parts(&toml, rules, icon, has_cargo, has_source, has_wasm)?;
+        let mut package =
+            Self::from_parts(&toml, rules, icon, has_cargo, has_source, has_wasm, unbuilt)?;
         match std::fs::File::open(path.join(crate::layouts::FILE)) {
             Ok(file) => {
                 check_folder_file(path, crate::layouts::FILE)?;
@@ -1024,11 +1082,12 @@ impl Package {
             entries.push((name.clone(), entry.size(), entry.is_dir()));
             // Every entry, a content-only package's too: a reader that takes `\` for `/` (the
             // resource loader does) must see the same names the checks below saw.
-            if let Some(why) = path_problem(name.strip_suffix('/').unwrap_or(&name)) {
+            let path = name.strip_suffix('/').unwrap_or(&name);
+            if let Some(why) = path_problem(path) {
                 return Err(format!("invalid package path: {name:?}: {why}; rename it"));
             }
             // One file where case is ignored (Windows, macOS): staging writes one over the other.
-            if !folded.insert(name.strip_suffix('/').unwrap_or(&name).to_ascii_lowercase()) {
+            if !folded.insert(path.to_ascii_lowercase()) {
                 return Err(format!("duplicate package path, ignoring case: {name}"));
             }
             let first = name.split('/').next().unwrap_or("");
@@ -1084,7 +1143,8 @@ impl Package {
             zip.by_name(MANIFEST)
                 .map_err(|e| format!("{MANIFEST}: {e}"))?,
         )?;
-        let mut package = Self::from_parts(&toml, rules, icon, has_cargo, has_source, has_wasm)?;
+        let mut package =
+            Self::from_parts(&toml, rules, icon, has_cargo, has_source, has_wasm, false)?;
         if uses && package.manifest.native.is_none() && package.manifest.wasm.is_none() {
             return Err(format!("a content mod has no code, so no {USES_FILE}"));
         }
@@ -1167,6 +1227,7 @@ impl Package {
         has_cargo: bool,
         has_source: bool,
         has_wasm: bool,
+        unbuilt: bool,
     ) -> Result<Self, String> {
         let manifest = Manifest::parse_with(text, rules)?;
         let package = Package {
@@ -1174,7 +1235,7 @@ impl Package {
             icon,
             layouts: Default::default(),
         };
-        if has_cargo != package.has_source() || has_source != has_cargo {
+        if has_cargo != (unbuilt || package.has_source()) || has_source != has_cargo {
             return Err("inconsistent code declaration ([native] or [wasm]) and source".into());
         }
         match (has_wasm, package.manifest.wasm.is_some()) {
@@ -1204,6 +1265,14 @@ impl Package {
         &self,
         root: &Path,
     ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
+        self.files_in(root, self.has_source())
+    }
+
+    fn files_in(
+        &self,
+        root: &Path,
+        source: bool,
+    ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
         let content = crate::Content::read(root, &self.manifest)?;
         let mut files = std::collections::BTreeMap::new();
         let mut reader = content.reader()?;
@@ -1226,7 +1295,7 @@ impl Package {
             wasm.check(&bytes).map_err(|e| e.to_string())?;
             files.insert(WASM.to_owned(), bytes);
         }
-        if self.has_source() {
+        if source {
             fn walk(
                 root: &Path,
                 dir: &Path,
@@ -1464,7 +1533,8 @@ pub(crate) fn check_file<R: Read>(
     Ok(())
 }
 
-fn check_folder_file(root: &Path, name: &str) -> Result<(), String> {
+/// Refuses the project folder's file `name` unless it is a regular file a package may carry.
+pub fn check_folder_file(root: &Path, name: &str) -> Result<(), String> {
     let path = root.join(name);
     let metadata = std::fs::symlink_metadata(&path).map_err(|e| format!("{name}: {e}"))?;
     let mode = if metadata.is_file() {

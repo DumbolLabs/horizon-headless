@@ -5,14 +5,15 @@
 //! from the resource pack's palettes or the vanilla formula (`Renderer::update_lightmap`).
 
 use crate::core_shader::{CoreProgram, Glue};
+use wgpu::util::DeviceExt;
 
-/// `RenderPipelines.LIGHTMAP`'s vertex stage, `core/screenquad.vsh`: three
+/// `RenderPipelines.LIGHTMAP`'s vertex stage, `core/screentriangle.vsh`: three
 /// vertices from the vertex index alone, one triangle over the target.
 pub(crate) const GLUE: Glue = Glue {
     inputs: &[],
     prelude: "",
     setup: "",
-    // The lightmap has no depth attachment; the quad's z is irrelevant.
+    // No depth attachment, but the vertex shader's z still has to be inside clip space.
     finish: "",
     vertex_id: "int(gl_VertexIndex)",
 };
@@ -23,6 +24,8 @@ pub(super) const UNIFORM_SIZE: u64 = 96;
 /// `LightmapInfo`'s slot in the uniform buffer, past the shared blocks' zeroed ranges
 /// (256-byte aligned, as a uniform buffer binding's offset must be).
 const UNIFORM_OFFSET: u64 = 1024;
+/// `Globals`' slot, apart from the zeroed one the other shared blocks read.
+const GLOBALS_OFFSET: u64 = 256;
 
 /// `LightmapInfo`'s fields, as `Lightmap.render` builds them: the factors and colours the vanilla
 /// fragment shader mixes the lightmap from. `SkyFactor` is the sky's light factor, `BlockFactor`
@@ -101,18 +104,22 @@ impl PackLightmap {
             label: Some("Resource pack lightmap"),
             entries: &entries,
         });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        // `Globals.ScreenSize` is the target's, 16x16: a pack's fragment stage reads
+        // `gl_FragCoord` from the bottom by it (`core_shader::gl_window_space`).
+        let mut contents = vec![0u8; (UNIFORM_OFFSET + UNIFORM_SIZE) as usize];
+        let screen_size = GLOBALS_OFFSET as usize + 32;
+        contents[screen_size..screen_size + 8].copy_from_slice(bytemuck::cast_slice(&[16.0f32; 2]));
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Resource pack lightmap"),
-            size: UNIFORM_OFFSET + UNIFORM_SIZE,
+            contents: &contents,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
         });
         let mut resources: Vec<wgpu::BindGroupEntry> = (0..4)
             .map(|i| wgpu::BindGroupEntry {
                 binding: i as u32,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &uniform,
-                    offset: 0,
+                    offset: if i == 0 { GLOBALS_OFFSET } else { 0 },
                     size: None,
                 }),
             })
@@ -144,7 +151,7 @@ impl PackLightmap {
                 module: &vertex,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
-                // `core/screenquad` needs no vertices.
+                // `core/screentriangle` needs no vertices.
                 buffers: &[],
             },
             primitive: Default::default(),
@@ -262,33 +269,29 @@ mod tests {
         assert_eq!(v(20), [0.6, 0.6, 0.6]);
     }
 
-    /// A fullbright pack's lightmap shader paints the whole texture white: vanilla's lightmap.vsh
-    /// with a fragment shader that writes one. Rendered into a 16x16 texture and read back.
+    /// A fullbright pack's lightmap shader paints the whole texture white: a fragment shader that
+    /// writes one, under a vertex shader that picks its z as vanilla's `screentriangle.vsh` does.
+    /// Rendered into a 16x16 texture and read back.
     #[test]
     fn a_fullbright_lightmap_shader_paints_the_texture_white() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        let Ok(vertex) =
-            std::fs::read_to_string(root.join("assets/minecraft/shaders/core/screenquad.vsh"))
-        else {
-            eprintln!("skipping: no prepared resources at {}", root.display());
-            return;
-        };
-        let include = |id: &str| {
-            let (namespace, path) = id.split_once(':')?;
-            std::fs::read_to_string(root.join(format!("assets/{namespace}/{path}"))).ok()
-        };
+        let vertex = "#version 330\n\
+            void main() {\n\
+            vec2 position = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2) * 2.0 - 1.0;\n\
+            #ifdef RENDERPEARL_DEPTH_IS_ZERO_TO_ONE\n\
+            float z = 0.0;\n\
+            #else\n\
+            float z = -1.0;\n\
+            #endif\n\
+            gl_Position = vec4(position, z, 1.0);\n}\n";
         let fragment = "#version 330\n\
-            layout(location = 0) in vec2 texCoord;\n\
             layout(location = 0) out vec4 fragColor;\n\
             void main() {\n    fragColor = vec4(1.0);\n}\n";
         let program = crate::core_shader::translate_core_with(
-            &vertex,
+            vertex,
             fragment,
             &[],
-            &include,
+            &|_| None,
             &GLUE,
             &|name| name == "LightmapInfo",
         )

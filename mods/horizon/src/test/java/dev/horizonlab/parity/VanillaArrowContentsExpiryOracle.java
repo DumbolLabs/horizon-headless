@@ -20,7 +20,8 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.entity.EntityTypeTest;
 import net.minecraft.world.phys.*;
 
-/** Five tipped-arrow cases at ticks 599/600; only glowing/swiftness inputs.
+/** Seven tipped-arrow cases at ticks 599/600; only glowing custom effects and
+ * swiftness/strong_poison base potions.
  * No server construction or world bootstrap. */
 public final class VanillaArrowContentsExpiryOracle {
     static Object unsafe;
@@ -30,7 +31,7 @@ public final class VanillaArrowContentsExpiryOracle {
     }
     static <T> T bare(Class<T> c) throws Exception { return c.cast(allocate.invoke(unsafe, c)); }
     static final class Level extends ServerLevel {
-        Level() { super(null,null,null,null,null,null,false,0L,List.of(),false); }
+        Level() { super(null,null,null,null,null,null,List.of(),false); }
         @Override public boolean isClientSide() { return false; }
         @Override public int getNextEntityId() { return 1; }
         @Override public net.minecraft.util.RandomSource getRandom() { return net.minecraft.util.RandomSource.create(1); }
@@ -46,8 +47,14 @@ public final class VanillaArrowContentsExpiryOracle {
         @Override public boolean isInWaterOrRain() { return false; }
     }
     static PotionContents contents(JsonObject row) {
-        if (row.has("potion") && !row.get("potion").getAsString().equals("swiftness")) throw new AssertionError(row);
-        var potion = row.has("potion") ? Optional.of(Potions.SWIFTNESS) : Optional.<Holder<Potion>>empty();
+        Optional<Holder<Potion>> potion = Optional.empty();
+        if (row.has("potion")) {
+            potion = switch (row.get("potion").getAsString()) {
+                case "swiftness" -> Optional.of(Potions.SWIFTNESS);
+                case "strong_poison" -> Optional.of(Potions.STRONG_POISON);
+                default -> throw new AssertionError(row);
+            };
+        }
         var custom = new ArrayList<MobEffectInstance>();
         for (var value : row.getAsJsonArray("custom")) {
             var e = value.getAsJsonObject();

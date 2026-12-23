@@ -4,6 +4,7 @@
 //! Nothing here runs in a release build, and nothing is written to the player's data.
 use super::*;
 use build_mode::ModKind;
+use horizon_launcher::held_update;
 use horizon_launcher::native_mods::{
     self as nm,
     fit::{self, Age, Verdict},
@@ -23,7 +24,7 @@ pub(super) struct Preview {
     pub(super) left_out: Vec<nm::LeftOut>,
 }
 
-// Values: `mod-step-<key>`, `mod-error-<key>`, `mod-worlds[-many|-unbuilt]`, `mod-update-<all-fit|some|world|worlds>`,
+// Values: `mod-step-<key>`, `mod-error-<key>`, `mod-worlds[-many|-unbuilt|-startup]`, `mod-update-<all-fit|some|world|worlds>`,
 // `mod-fit`, `mod-left-out`, `mod-trust[-generic|-registry]`, `mod-log[-failed]` (keys: see `step` and `error`).
 
 /// Builds as `sdk_cache::shown` names them to players: as the Versions page does, no commit.
@@ -67,6 +68,8 @@ fn row(name: &str, kind: ModKind, error: Option<&str>) -> ModRow {
         native: None,
         internals: Vec::new(),
         kind: Some((kind, name.into())),
+        required_by: Vec::new(),
+        missing_deps: Vec::new(),
     }
 }
 
@@ -85,6 +88,7 @@ fn stake(worlds: &[&str], unbuilt: bool) -> nm::AtStake {
         } else {
             Vec::new()
         },
+        agreed: nm::BackUp::Ask,
         backups: backend::data_dir().join("backups-preview"),
         stay: "nightly-2026-11-10".into(),
         base: "nightly-2026-11-13".into(),
@@ -134,6 +138,11 @@ fn error(key: &str) -> Option<String> {
         .to_string(),
         "features" => nm::Refusal::Features {
             mod_id: "fast-ore".into(),
+        }
+        .to_string(),
+        "section" => nm::Refusal::Section {
+            mod_id: "fast-ore".into(),
+            section: "workspace",
         }
         .to_string(),
         "state-layout" => trf(
@@ -263,7 +272,7 @@ impl Launcher {
                         &instances::selected(),
                         None,
                         needs.clone(),
-                        false,
+                        nm::BackUp::Ask,
                         true,
                     ),
                     needs,
@@ -300,6 +309,11 @@ impl Launcher {
                 let stake = stake(worlds, unbuilt);
                 self.native_error = Some(stake.text.clone());
                 self.keep_stop(&stake);
+                // `mod-worlds-startup`: on the tab Home starts on, as right after startup, rather
+                // than on Installed mods (#25695).
+                if key == "startup" {
+                    self.home_tab = home_tabs::HomeTab::Overview;
+                }
             }
             ("update", key) => {
                 let to = "nightly-2026-11-13".to_owned();
@@ -308,22 +322,46 @@ impl Launcher {
                     version: "1.2.0".into(),
                     why: nm::Why::Unfit("it changes the game's own code".into()),
                 }];
+                let mod_file = |id: &str, name: &str, from: &str, to: &str| held_update::Fitting {
+                    id: id.into(),
+                    name: name.into(),
+                    from: from.into(),
+                    to: to.into(),
+                    ..Default::default()
+                };
+                let along = (key == "along").then(|| held_update::Check {
+                    on: "nightly-2026-11-10".into(),
+                    to: to.clone(),
+                    mods: held_update::Mods {
+                        total: 3,
+                        fitting: vec![
+                            mod_file("greeter", "Greeter", "1.4.0", "1.5.0"),
+                            mod_file("greeter-lib", "Greeter Library", "", "0.3.1"),
+                        ],
+                        ..Default::default()
+                    },
+                    worlds: Vec::new(),
+                });
                 let (summary, worlds) = match key {
-                    "some" => (fit::update_summary(BUILD, 3, &off), Vec::new()),
+                    "along" => (fit::update_summary(BUILD, 3, &off, &[]), Vec::new()),
+                    "some" => (fit::update_summary(BUILD, 3, &off, &[]), Vec::new()),
                     "world" => (
-                        fit::update_summary(BUILD, 3, &off),
+                        fit::update_summary(BUILD, 3, &off, &[]),
                         vec!["Survival 1".to_owned()],
                     ),
                     "worlds" => (
-                        fit::update_summary(BUILD, 3, &off),
+                        fit::update_summary(BUILD, 3, &off, &[]),
                         vec!["Survival 1".to_owned(), "Creative test".to_owned()],
                     ),
-                    _ => (fit::update_summary(BUILD, 3, &[]), Vec::new()),
+                    _ => (fit::update_summary(BUILD, 3, &[], &[]), Vec::new()),
                 };
                 self.mod_preview.update = Some(nm::UpdateCheck {
                     to,
                     summary,
                     worlds,
+                    agreed: nm::BackUp::Ask,
+                    along,
+                    notes: Vec::new(),
                 });
                 self.mod_preview.state = Some(native_status::State::UpToDate);
             }
@@ -433,11 +471,11 @@ impl Launcher {
                 let _ = self.tx.send(Msg::NativeRegistryConsent(inventory, reply));
             }
             ("trust", "generic") => {
-                self.pending_consent = Some(PendingConsent::Build(Vec::new(), self.mods.home()));
+                self.pending_consent = Some(PendingConsent::build(Vec::new(), self.mods.home()));
             }
             ("trust", _) => {
                 // Every switched-on native mod, as the real request names them.
-                self.pending_consent = Some(PendingConsent::Build(
+                self.pending_consent = Some(PendingConsent::build(
                     vec![
                         native_consent::NamedMod::new("fast-ore", "fast-ore"),
                         native_consent::NamedMod::new("greeter", "greeter"),

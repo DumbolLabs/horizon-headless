@@ -11,10 +11,10 @@ import argparse
 import json
 import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import time
 
 import anvil_dump as nbt
@@ -116,6 +116,8 @@ def program(unknown=False, packet=True, model=True, clock_file=True):
 def read_wire(path, ops):
     grouped = {op['label']: {A:[],B:[]} for op in ops if op['op']=='cmd'}
     for line in path.read_text().splitlines():
+        # The client acknowledges a sync or snapshot that failed too, and only its trace says so.
+        assert not re.match(r'\S+ step=\S+ error (sync |adv-snapshot |no reply to sync)', line), line
         if ' chat-flat ' not in line:
             continue
         who, rest = line.split(' step=',1)
@@ -156,6 +158,10 @@ def run(label, command, client_command, build, world, ops, packet=True, java_sid
                 client.tell('step '+op['label'])
                 client.tell(f'send-cmd {A} '+op['cmd'])
                 client.sync([A])
+                if model and clock_file and op['cmd'].startswith(('advancement ','gamemode ')):
+                    # B is told too: file B's copy under this command, not the next one. Only `list-syncs` work for B,
+                    # who is no operator.
+                    client.sync([B])
             elif op['op']=='world_clock':
                 client.tell('step witness_clock_'+op['key'])
                 start=len(server.lines);server.console('save-all flush');wait_new(server,start,'Saved the game')
@@ -332,6 +338,7 @@ def main():
     assert not(args.clock_command_diagnostic and not model),'clock diagnostic needs model witness'
     assert not (args.live_save_diagnostic and args.packet_diagnostic),'choose one diagnostic'
     net.PLAYERS=[A,B];net.PROPERTIES['force-gamemode']='false'
+    net.PROPERTIES['command-spam-threshold-seconds']='0'  # B is no operator: its syncs would get it kicked.
     _,build,java,native,client=net.sides('guest-advancement-selector-parity',args.binary.resolve() if args.binary else None)
     world=build/'generate/world'
     if not world.exists():world=generate(java,build)
@@ -357,6 +364,7 @@ def side(args,name,label,reference,java,native,client,build,world,ops,packet,mod
         differences=[{'label':k,'expected':reference[k],'actual':actual[k]} for k in reference if reference[k]!=actual[k]]
         report={'records':len(reference),'passed':len(reference)-len(differences),'differences':differences,'qualified_h264':model and clock_file,'scope':'authoritative model / saved-clock gate; absolute clocks retained engine-specific, only explicit relative invariants compare' if model and clock_file else 'non-authoritative prerequisite diagnostic'}
         (build/f'{label}-report.json').write_text(json.dumps(report,indent=2)+'\n');print(label,report['passed'],'/',len(reference))
+        for difference in differences[:10]:print('DIFF',json.dumps(difference)[:2000])
         if differences:raise SystemExit(1)
     else:print(label,len(actual),'canonical records captured')
 

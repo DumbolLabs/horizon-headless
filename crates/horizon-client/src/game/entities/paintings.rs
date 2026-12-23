@@ -473,8 +473,9 @@ impl Game<'_> {
         let (eye, dir) = self.aim()?;
         let reach: f64 = self.entity_interaction_range();
         let mut best: Option<(usize, f64)> = None;
+        let in_chain = self.camera_chain();
         for (i, p) in self.paintings.iter().enumerate() {
-            if self.same_camera_vehicle_chain(p.id) {
+            if in_chain(p.id) {
                 continue;
             }
             let mut canceled = false;
@@ -646,6 +647,13 @@ impl Game<'_> {
             {
                 continue;
             }
+            // `Entity.checkBelowWorld`: discarded silently every tick, before
+            // the 100-tick survival check below (no drop, no sound).
+            if (lo[1] + hi[1]) / 2.0 < self.world.below_world_y() {
+                let p = self.paintings.remove(i);
+                self.world.modified.insert((p.pos[0] >> 4, p.pos[2] >> 4));
+                continue;
+            }
             self.paintings[i].check_interval += 1;
             if self.paintings[i].check_interval >= 100 {
                 self.paintings[i].check_interval = 0;
@@ -686,6 +694,26 @@ impl Game<'_> {
             if culling.hides_entity() {
                 return;
             }
+            let light = self.world.light(p.pos[0], p.pos[1], p.pos[2]);
+            let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
+            self.mark_motion(out.len(), Self::MOTION_OBJECT | u64::from(p.id));
+            if !self.mod_entity_pre(camera, out, || {
+                let at = (lo + hi) / 2.0;
+                let yaw = (-p.step()[0] as f32).atan2(p.step()[2] as f32).to_degrees();
+                super::native_thing_draw::Thing::new(
+                    p.id,
+                    "minecraft:painting",
+                    self.frame_partial_ticks().0,
+                    at,
+                    at,
+                )
+                .turned(None, [yaw, 0.0])
+                .lit(packed)
+                .culled(culling)
+                .in_run()
+            }) {
+                return;
+            }
             let Some(v) = self.painting_variants().get(&p.variant) else {
                 return;
             };
@@ -712,9 +740,6 @@ impl Game<'_> {
                 1.0 / 32.0,
             );
             let entity_start = out.len();
-            self.mark_motion(entity_start, Self::MOTION_OBJECT | u64::from(p.id));
-            let light = self.world.light(p.pos[0], p.pos[1], p.pos[2]);
-            let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
             let mut quad =
                 |corners: [glam::DVec3; 4], normal: glam::DVec3, uv: [[f32; 2]; 4], shade: f32| {
                     // Back faces are culled, as the entity pipeline culls them: inside the
@@ -753,17 +778,34 @@ impl Game<'_> {
                 1.0,
             );
             let b = c - out_dir * d;
-            quad(
-                [
-                    b + right * hw - up * hh,
-                    b - right * hw - up * hh,
-                    b - right * hw + up * hh,
-                    b + right * hw + up * hh,
-                ],
-                -out_dir,
-                full(back),
-                0.8,
-            );
+            let back_corners = [
+                b + right * hw - up * hh,
+                b - right * hw - up * hh,
+                b - right * hw + up * hh,
+                b + right * hw + up * hh,
+            ];
+            if faces_camera(&back_corners, -out_dir) {
+                let world_b = c + camera - out_dir * (d + 0.5);
+                let ext = right.abs() * hw + up.abs() * hh;
+                let blo = world_b - ext + glam::DVec3::splat(1.0e-7);
+                let bhi = world_b + ext - glam::DVec3::splat(1.0e-7);
+                let mut backing_opaque = true;
+                'backing: for x in blo.x.floor() as i32..=bhi.x.floor() as i32 {
+                    for y in blo.y.floor() as i32..=bhi.y.floor() as i32 {
+                        for z in blo.z.floor() as i32..=bhi.z.floor() as i32 {
+                            if !horizon_client_gameplay::occlusion_culling::opaque(
+                                self.res.facts().get(self.world.block(x, y, z)),
+                            ) {
+                                backing_opaque = false;
+                                break 'backing;
+                            }
+                        }
+                    }
+                }
+                if !backing_opaque {
+                    quad(back_corners, -out_dir, full(back), 0.8);
+                }
+            }
             // Edges: a one-pixel strip of the back texture.
             let strip = [
                 [back.u0, back.v0 + (back.v1 - back.v0) / 16.0],
@@ -1061,12 +1103,7 @@ mod tests {
         let ids: Vec<&str> = loaded.all.iter().map(|v| &*v.id).collect();
         assert_eq!(
             ids,
-            vec![
-                "minecraft:alban",
-                "minecraft:x-y",
-                "minecraft:x",
-                "aaa:zzz",
-            ]
+            vec!["minecraft:alban", "minecraft:x-y", "minecraft:x", "aaa:zzz",]
         );
         let default_variant = loaded
             .saved_or_default(Some("missing:removed"))

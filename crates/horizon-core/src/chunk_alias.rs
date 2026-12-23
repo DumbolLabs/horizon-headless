@@ -4,16 +4,32 @@
 //! number of chunks: a block at any alias of a position is the block stored at the stored one.
 //! The level keeps each stored chunk once, and everything keyed by a position (chunks, blocks,
 //! block entities, scheduled ticks, block events) reads and writes it from any alias. A level
-//! whose X repeats is one alias; a torus or two linked regions are others. Vanilla levels have
-//! none, and every lookup then takes the path it always did.
+//! whose X repeats is one alias; a torus is another. An alias moves every chunk near a position
+//! with it, so code may map a place's centre and keep its neighbourhood: chunks that name the same
+//! stored chunk have neighbours that do too. Vanilla levels have none, and every lookup then takes
+//! the path it always did.
 
 use std::sync::Arc;
 
 /// Which stored chunk each chunk position of a level names.
 pub trait ChunkAlias: std::fmt::Debug + Send + Sync {
-    /// The stored chunk that chunk (`cx`, `cz`) names: itself, when it is stored. Pure, and
-    /// stored chunks name themselves (`stored(stored(c)) == stored(c)`).
+    /// The stored chunk that chunk (`cx`, `cz`) names: itself, when it is stored. Pure, stored
+    /// chunks name themselves (`stored(stored(c)) == stored(c)`), and the neighbourhood moves
+    /// along: `stored(c + d) == stored(stored(c) + d)` for every offset `d`. One chunk mapped
+    /// elsewhere on its own, or two regions linked at a seam, is not an alias.
     fn stored(&self, cx: i32, cz: i32) -> [i32; 2];
+    /// Each other position naming stored chunk (`cx`, `cz`) within `reach` chunks (Chebyshev)
+    /// of a stored chunk: where the stored chunks meet their aliases. Code that keeps what is near
+    /// a place at stored positions asks a stored chunk's nearness at these as well (streaming
+    /// keeps a chunk across an aliased edge from the player).
+    fn aliases_near(&self, cx: i32, cz: i32, reach: i32, out: &mut dyn FnMut([i32; 2]));
+    /// The alias of stored chunk (`cx`, `cz`) nearest block point `near` (x, z): the copy meant
+    /// when a thing kept at a stored position (a block tick, a piston, a lodestone) acts on
+    /// entities, which stay wherever they walked. Itself, by default.
+    fn nearest(&self, cx: i32, cz: i32, near: [f64; 2]) -> [i32; 2] {
+        let _ = near;
+        [cx, cz]
+    }
 }
 
 /// A level's chunk alias, or none: what storage keys by. Cheap to clone.
@@ -21,6 +37,8 @@ pub trait ChunkAlias: std::fmt::Debug + Send + Sync {
 pub struct LevelAlias(Option<Arc<dyn ChunkAlias>>);
 
 impl LevelAlias {
+    /// No alias.
+    pub const NONE: Self = Self(None);
     pub fn new(alias: Option<Arc<dyn ChunkAlias>>) -> Self {
         #[cfg(debug_assertions)]
         if let Some(alias) = &alias {
@@ -52,6 +70,41 @@ impl LevelAlias {
             }
         }
     }
+    /// [`ChunkAlias::aliases_near`]: none, without an alias.
+    #[inline]
+    pub fn aliases_near(&self, cx: i32, cz: i32, reach: i32, mut out: impl FnMut((i32, i32))) {
+        if let Some(alias) = &self.0 {
+            alias.aliases_near(cx, cz, reach, &mut |[x, z]| out((x, z)));
+        }
+    }
+    /// Block column (`x`, `z`) at its alias nearest the nearest of `near` (block points, such as
+    /// the players): where something kept at a stored position acts on entities. Itself without
+    /// an alias or points.
+    pub fn nearest_block(&self, x: i32, z: i32, near: &[[f64; 2]]) -> (i32, i32) {
+        let Some(alias) = &self.0 else {
+            return (x, z);
+        };
+        let (cx, cz) = (x >> 4, z >> 4);
+        let [sx, sz] = alias.stored(cx, cz);
+        let mut best: Option<(f64, i32, i32)> = None;
+        // The chunk whose centre is nearest the point moved by the block's place in its chunk is
+        // the one whose copy of the block is nearest the point.
+        let local = |b: i32| f64::from(b & 15) + 0.5 - 8.0;
+        let (ox, oz) = (local(x), local(z));
+        for &point in near {
+            let [ix, iz] = alias.nearest(sx, sz, [point[0] - ox, point[1] - oz]);
+            let (bx, bz) = (x + ((ix - cx) << 4), z + ((iz - cz) << 4));
+            let (dx, dz) = (
+                f64::from(bx) + 0.5 - point[0],
+                f64::from(bz) + 0.5 - point[1],
+            );
+            let d = dx * dx + dz * dz;
+            if best.is_none_or(|(b, ..)| d < b) {
+                best = Some((d, bx, bz));
+            }
+        }
+        best.map_or((x, z), |(_, bx, bz)| (bx, bz))
+    }
     /// The stored block column block column (`x`, `z`) names: moved by its chunk's offset.
     #[inline(always)]
     pub fn block(&self, x: i32, z: i32) -> (i32, i32) {
@@ -64,6 +117,38 @@ impl LevelAlias {
                 (sx.wrapping_shl(4) | (x & 15), sz.wrapping_shl(4) | (z & 15))
             }
         }
+    }
+}
+
+/// The simplest alias: X repeats every `.0` chunks, stored at `0..period`. A ring's inside, say.
+/// The period must be positive.
+#[derive(Debug)]
+pub struct RepeatX(pub i32);
+
+impl ChunkAlias for RepeatX {
+    fn stored(&self, cx: i32, cz: i32) -> [i32; 2] {
+        [cx.rem_euclid(self.0), cz]
+    }
+    fn aliases_near(&self, cx: i32, cz: i32, reach: i32, out: &mut dyn FnMut([i32; 2])) {
+        // Every x = cx + k·period in [-reach, period + reach), however many periods that spans.
+        let (period, low, high) = (self.0, -reach, self.0 + reach);
+        let mut x = cx + (low - cx).div_euclid(period) * period;
+        if x < low {
+            x += period;
+        }
+        while x < high {
+            if x != cx {
+                out([x, cz]);
+            }
+            x += period;
+        }
+    }
+    fn nearest(&self, cx: i32, cz: i32, near: [f64; 2]) -> [i32; 2] {
+        let (period, middle) = (f64::from(self.0 * 16), f64::from(cx * 16) + 8.0);
+        [
+            cx + ((near[0] - middle) / period).round() as i32 * self.0,
+            cz,
+        ]
     }
 }
 
@@ -90,15 +175,6 @@ fn probe_idempotent(alias: &dyn ChunkAlias) {
 mod tests {
     use super::*;
 
-    /// A stand-in: X repeats every `.0` chunks.
-    #[derive(Debug)]
-    struct RepeatX(i32);
-    impl ChunkAlias for RepeatX {
-        fn stored(&self, cx: i32, cz: i32) -> [i32; 2] {
-            [cx.rem_euclid(self.0), cz]
-        }
-    }
-
     /// An alias that maps a stored chunk on again breaks the contract, and a debug build refuses
     /// it at level open.
     #[cfg(debug_assertions)]
@@ -111,6 +187,7 @@ mod tests {
             fn stored(&self, cx: i32, cz: i32) -> [i32; 2] {
                 [cx.wrapping_add(1), cz]
             }
+            fn aliases_near(&self, _: i32, _: i32, _: i32, _: &mut dyn FnMut([i32; 2])) {}
         }
         LevelAlias::new(Some(std::sync::Arc::new(Shift)));
     }
@@ -136,5 +213,37 @@ mod tests {
         assert_eq!(ring.block(-1, -20), (63, -20));
         assert_eq!(ring.block(64 + 17, 3), (17, 3));
         assert_eq!(ring.block(17, 3), (17, 3));
+        let mut near = Vec::new();
+        ring.aliases_near(0, 5, 2, |at| near.push(at));
+        ring.aliases_near(2, 5, 2, |at| near.push(at));
+        assert_eq!(near, [(4, 5), (-2, 5)]);
+        // A reach past a whole period reaches more than one alias each way.
+        near.clear();
+        ring.aliases_near(0, 5, 5, |at| near.push(at));
+        assert_eq!(near, [(-4, 5), (4, 5), (8, 5)]);
+    }
+
+    /// A stored block is meant at its alias nearest the nearest player; without an alias, or with
+    /// no player, where it is.
+    #[test]
+    fn a_stored_block_is_meant_at_its_alias_nearest_the_nearest_player() {
+        // X repeats every 64 chunks (1024 blocks).
+        let ring = LevelAlias::new(Some(Arc::new(RepeatX(64))));
+        assert_eq!(ring.nearest_block(100, 7, &[[1124.5, 0.0]]), (1124, 7));
+        assert_eq!(ring.nearest_block(100, 7, &[[-1000.0, 0.0]]), (-924, 7));
+        assert_eq!(ring.nearest_block(1000, 7, &[[10.0, 0.0]]), (-24, 7));
+        // The nearest of two players: the one 300 blocks off, not the one 600 off.
+        assert_eq!(
+            ring.nearest_block(100, 7, &[[-500.0, 0.0], [400.0, 0.0]]),
+            (100, 7)
+        );
+        assert_eq!(ring.nearest_block(100, 7, &[]), (100, 7));
+        // By the block, not its chunk's centre: block 64 is nearer 35 than block 0 is.
+        let small = LevelAlias::new(Some(Arc::new(RepeatX(4))));
+        assert_eq!(small.nearest_block(0, 0, &[[35.0, 0.5]]), (64, 0));
+        assert_eq!(
+            LevelAlias::NONE.nearest_block(100, 7, &[[1124.5, 0.0]]),
+            (100, 7)
+        );
     }
 }

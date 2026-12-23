@@ -104,6 +104,7 @@ mod tests {
     fn place_feature_places_tree_and_leaves_stone_untouched_when_no_room() {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
+            game.install_live_features();
             load_ring(game, [0, 0]);
             let registry = game.pack.assets.registry;
             let grass = registry.default_state("minecraft:grass_block").unwrap();
@@ -191,6 +192,7 @@ mod tests {
     fn place_placed_feature_places_without_biome_filter_and_refuses_biome_filter() {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
+            game.install_live_features();
             load_ring(game, [0, 0]);
             let registry = game.pack.assets.registry;
             let grass = registry.default_state("minecraft:grass_block").unwrap();

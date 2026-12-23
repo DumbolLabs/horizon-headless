@@ -22,11 +22,14 @@ use horizon_core::{
 };
 use horizon_mod_package::content::{
     Block, BlockEntityType, BlockShapes, Content, CreativeTab, EntityType, FluidLook, MenuType,
-    MobEffect, Rarity, StateProperty, StateValues, VanillaBlockShapes, VanillaShape,
+    MobEffect, Potion, Rarity, StateProperty, StateValues, VanillaBlockShapes, VanillaShape,
     sort_creative_tabs,
 };
 use horizon_mod_package::manifest::{
     JarInputsError, JarRef, collect_jar_requirements, missing_jars,
+};
+use horizon_world::worldgen::overrides::{
+    DIMENSION_TYPES, DIMENSIONS, MULTI_NOISE_PARAMETER_LISTS, mod_layer_file,
 };
 use serde::{Deserialize, Serialize, de};
 use std::{
@@ -100,6 +103,13 @@ pub fn mob_effects_with_owners(mods: &[ContentMod]) -> Vec<(&str, &MobEffect)> {
         .collect();
     effects.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
     effects
+}
+
+/// The mods' potions in registry order, by id as effects are.
+pub fn potions(mods: &[ContentMod]) -> Vec<&Potion> {
+    let mut potions: Vec<&Potion> = mods.iter().flat_map(|m| &m.content.potions).collect();
+    potions.sort_by(|a, b| a.id.cmp(&b.id));
+    potions
 }
 
 /// The mods' fluids in registry order, by id as effects are. Each takes two
@@ -1066,6 +1076,7 @@ struct NewItem {
     crafting_remainder: Option<String>,
     block: Option<String>,
     arm_pose: Option<horizon_mod_package::content::ArmPose>,
+    shrink_after_ticks: Option<std::num::NonZeroU16>,
     /// Explicit standing/wall placement: wall block, attachment direction, hanging sign.
     wall_pair: Option<(String, &'static str, bool)>,
     /// Own mod block id for a generated `BlockItem`, so `block-behaviours.json`
@@ -1084,6 +1095,7 @@ struct Plan<'a> {
     /// Every vanilla item id, including items omitted from the search tab.
     vanilla_items: BTreeSet<String>,
     effects: Vec<&'a MobEffect>,
+    potions: Vec<&'a Potion>,
     fluids: Vec<&'a FluidLook>,
     entity_types: Vec<&'a EntityType>,
     block_entity_types: Vec<&'a BlockEntityType>,
@@ -1091,7 +1103,7 @@ struct Plan<'a> {
     menu_types: Vec<&'a MenuType>,
     /// The mods' entity-context shapes for vanilla states (`vanilla_block_shapes`).
     vanilla_contexts: VanillaContexts,
-    /// The mods' vanilla block shapes left out, one line each.
+    /// The mods' vanilla block shapes and creative tab stacks left out, one line each.
     warnings: Vec<String>,
     /// Vanilla's state count (the tables' length before).
     states: usize,
@@ -1099,13 +1111,27 @@ struct Plan<'a> {
     defaults: BTreeMap<String, u32>,
     /// The gameplay rows' sound objects, by block, for `sounds` overrides.
     sounds: BTreeMap<String, J>,
-    /// The mods' creative tabs, in display order.
-    tabs: Vec<&'a CreativeTab>,
+    /// The mods' creative tabs, in display order, without the stacks that cannot be shown.
+    tabs: Vec<CreativeTab>,
     /// The mods' English names of their items and blocks (`item.<ns>.<path>`,
     /// `block.<ns>.<path>`), for the search tab.
     names: BTreeMap<String, String>,
     /// Resolved `suspicious_stew_effects` declared by mod blocks, keyed by block id.
     stew_effects: BTreeMap<String, Vec<(String, i32)>>,
+}
+
+/// Freeze the component types native mods register, from network id `first`, for the wire
+/// codec and for the item patch decoder alike. Recipes decode component patches as their
+/// content loads, so both must know the names before any content is read.
+pub fn install_components(
+    first: i32,
+    names: Vec<String>,
+) -> std::result::Result<(), horizon_protocol::item::custom::InstallError> {
+    horizon_protocol::item::custom::install(first, names)?;
+    horizon_items::item_data::component_values::register_native_component_types(
+        horizon_protocol::item::custom::entries().map(|(_, name)| name),
+    );
+    Ok(())
 }
 
 /// Component types present in the vanilla item table.
@@ -1286,6 +1312,43 @@ fn validate_components(
             .map_err(|e| format!("{id}: {e}"))?;
     }
     Ok(())
+}
+
+/// The components `Item.use` starts another use for, which an item with `shrink_after_ticks`
+/// cannot also have.
+const USE_COMPONENTS: [&str; 4] = [
+    "minecraft:consumable",
+    "minecraft:equippable",
+    "minecraft:blocks_attacks",
+    "minecraft:kinetic_weapon",
+];
+
+/// Why a creative tab cannot show a stack with `components`; `timed` when its item has
+/// `shrink_after_ticks`. A stack may carry any type the game has, more than an item's own entry.
+fn tab_stack_error(components: Option<&Tag>, timed: bool) -> Option<String> {
+    let Some(Tag::Compound(components)) = components else {
+        return None;
+    };
+    components.iter().find_map(|(key, value)| {
+        let key = key.to_string_lossy();
+        let kind = key.strip_prefix('!').unwrap_or(&key);
+        let custom = horizon_protocol::item::custom::id(kind).is_some();
+        if !custom && !horizon_client_core::DATA_COMPONENT_TYPES.contains(&kind) {
+            return Some(format!("{kind} is not a known component type"));
+        }
+        if kind != key {
+            return None;
+        }
+        if custom {
+            return horizon_core::nbt::validate_component_value(value)
+                .err()
+                .map(|e| format!("component {key}: {e}"));
+        }
+        let worn_only =
+            kind == "minecraft:equippable" && value.get("swappable") == Some(&Tag::Byte(0));
+        (timed && USE_COMPONENTS.contains(&kind) && !worn_only)
+            .then(|| format!("{kind} is a second use beside the item's shrink_after_ticks"))
+    })
 }
 
 /// An item's component patch on its entry; `known` holds every type a vanilla item has, so typos fail.
@@ -1815,6 +1878,7 @@ impl<'a> Plan<'a> {
                     crafting_remainder: None,
                     block: None,
                     arm_pose: None,
+                    shrink_after_ticks: None,
                     wall_pair: b.decl.wall_block.as_ref().map(|wall| {
                         let hanging_sign = b.decl.template.ends_with("_hanging_sign");
                         let attachment = if hanging_sign
@@ -1849,6 +1913,7 @@ impl<'a> Plan<'a> {
                     crafting_remainder: i.crafting_remainder.clone(),
                     block: i.block.clone(),
                     arm_pose: i.arm_pose,
+                    shrink_after_ticks: i.shrink_after_ticks,
                     wall_pair: None,
                     generated_block: None,
                     template: i.block.is_none().then(|| i.template.clone()),
@@ -1864,6 +1929,37 @@ impl<'a> Plan<'a> {
             .flat_map(|m| &m.content.creative_tabs)
             .collect();
         sort_creative_tabs(&mut tabs)?;
+        let mut tabs: Vec<CreativeTab> = tabs.into_iter().cloned().collect();
+        let mut tab_warnings = Vec::new();
+        for tab in &mut tabs {
+            let owner = (sorted.iter())
+                .find(|m| m.content.creative_tabs.iter().any(|t| t.id == tab.id))
+                .map_or("", |m| m.id.as_str());
+            let error = |id: &str, components: &Option<Tag>| {
+                let timed =
+                    (items.iter()).any(|i| i.rename.to == id && i.shrink_after_ticks.is_some());
+                tab_stack_error(components.as_ref(), timed)
+            };
+            if let Some(e) = error(&tab.icon, &tab.icon_components) {
+                tab_warnings.push(format!(
+                    "mod {owner}: creative tab {}: icon {} shown without its components: {e}",
+                    tab.id, tab.icon
+                ));
+                tab.icon_components = None;
+            }
+            let mut index = 0;
+            tab.items.retain(|item| {
+                let e = error(&item.id, &item.components);
+                if let Some(e) = &e {
+                    tab_warnings.push(format!(
+                        "mod {owner}: creative tab {}: items[{index}] {} left out: {e}",
+                        tab.id, item.id
+                    ));
+                }
+                index += 1;
+                e.is_none()
+            });
+        }
         let effects = mob_effects(mods);
         let mut stew_effects = BTreeMap::new();
         if blocks
@@ -1905,12 +2001,14 @@ impl<'a> Plan<'a> {
             }
         }
         let lang = lang_names::for_mods(&sorted);
-        let (vanilla_contexts, warnings) = vanilla_contexts(base, &sorted, &facts, &range)?;
+        let (vanilla_contexts, mut warnings) = vanilla_contexts(base, &sorted, &facts, &range)?;
+        warnings.extend(tab_warnings);
         Ok(Plan {
             blocks,
             items,
             vanilla_items,
             effects,
+            potions: potions(mods),
             fluids: fluids(mods),
             entity_types: entity_types(mods),
             block_entity_types: block_entity_types
@@ -2030,7 +2128,7 @@ impl<'a> Plan<'a> {
                         row.set("outline", J::Arr(boxes));
                         row.set("outline_edges", J::Arr(shape_edges(shape)));
                     }
-                    if b.decl.scaffolding_collision {
+                    if b.decl.collides_as_scaffolding() {
                         row.set("full_collision", J::Bool(false));
                     } else if let Some(shapes) = b.collision_shapes.as_ref().or(b.shapes.as_ref()) {
                         let shape = &shapes[state_index];
@@ -2514,6 +2612,10 @@ impl<'a> Plan<'a> {
                     let new_effects = self.effects.iter().map(|e| e.id.clone());
                     registries.push(("minecraft:mob_effect", new_effects.collect()));
                 }
+                if !self.potions.is_empty() {
+                    let new_potions = self.potions.iter().map(|p| p.id.clone());
+                    registries.push(("minecraft:potion", new_potions.collect()));
+                }
                 // Fluid tags go by these ids: a mod fluid's source, then its flowing form.
                 if !self.fluids.is_empty() {
                     let new_fluids = self
@@ -2576,6 +2678,10 @@ impl<'a> Plan<'a> {
                 }
                 if let Some(J::Arr(ids)) = doc.at("by_registry/minecraft:mob_effect/ids") {
                     ids.extend(new_effects());
+                }
+                // `potion_contents` in commands, and potion tags.
+                if let Some(J::Arr(ids)) = doc.at("by_registry/minecraft:potion/ids") {
+                    ids.extend(self.potions.iter().map(|p| J::Str(p.id.clone())));
                 }
                 // Fluid tag files and fluid arguments.
                 if let Some(J::Arr(ids)) = doc.at("by_registry/minecraft:fluid/ids") {
@@ -2688,7 +2794,7 @@ impl<'a> Plan<'a> {
         if collision {
             let mut scaffolding = Vec::new();
             for block in &self.blocks {
-                if block.decl.scaffolding_collision {
+                if block.decl.collides_as_scaffolding() {
                     for offset in 0..block.order.len() {
                         scaffolding.push((block.rename.first as usize + offset) as i32);
                     }
@@ -2727,6 +2833,13 @@ impl<'a> Plan<'a> {
             return Err("no tabs".into());
         };
         let stack = |id: &str| J::Str(format!("{{count:1,id:\"{id}\"}}"));
+        let stack_entry = |id: &str, components: Option<&Tag>| match components {
+            None => stack(id),
+            Some(components) => J::Str(format!(
+                "{{count:1,id:\"{id}\",components:{}}}",
+                horizon_world::snbt_text::to_snbt(components)
+            )),
+        };
         // Blocks' items are among `items` already.
         let new: Vec<&str> = self.items.iter().map(|i| i.rename.to.as_str()).collect();
         let search = tabs
@@ -2745,23 +2858,13 @@ impl<'a> Plan<'a> {
             row.set("column", J::Num((slot % 5).into()));
             row.set("page", J::Num((1 + i / 10).into()));
             row.set("title", J::Str(tab.title.clone()));
-            let icon = tab.icon_components.as_ref().map_or_else(
-                || stack(&tab.icon),
-                |components| {
-                    J::Str(format!(
-                        "{{count:1,id:\"{}\",components:{}}}",
-                        tab.icon,
-                        horizon_world::snbt_text::to_snbt(components)
-                    ))
-                },
-            );
-            row.set("icon", icon);
+            row.set("icon", stack_entry(&tab.icon, tab.icon_components.as_ref()));
             row.set("visible", J::Bool(true));
             let items = tab
                 .items
                 .iter()
-                .filter(|id| known(id))
-                .map(|id| stack(id))
+                .filter(|item| known(&item.id))
+                .map(|item| stack_entry(&item.id, item.components.as_ref()))
                 .collect();
             row.set("items", J::Arr(items));
             tabs.push(row);
@@ -2909,10 +3012,11 @@ const TAG_BUNDLES: [&str; 2] = ["block-tags.json", "worldgen/block_tags.json"];
 const BIOME_TAGS: &str = "worldgen/biome_tags.json";
 /// Worldgen registries a content mod may add to, and the bundle the
 /// worldgen loader reads each from (id → the file's text): what structure
-/// mods hold, and a mod's own biomes (never vanilla's: `worldgen_entry`) and
-/// the carvers they name. Noise and density functions change the terrain and
-/// are not read from mods.
-const WORLDGEN_BUNDLES: [(&str, &str); 8] = [
+/// mods hold, a mod's own biomes and the carvers they name, and its own
+/// terrain (`TERRAIN_KINDS`). A mod's files sit over vanilla's and below a
+/// world's data packs. Vanilla's biomes and terrain are never read from mods
+/// (`worldgen_entry`): they would change ordinary worlds.
+const WORLDGEN_BUNDLES: [(&str, &str); 12] = [
     ("biome", BIOMES),
     ("carver", CARVERS),
     ("structure", "worldgen/structures.json"),
@@ -2921,7 +3025,20 @@ const WORLDGEN_BUNDLES: [(&str, &str); 8] = [
     ("processor_list", "worldgen/processor_lists.json"),
     ("feature", "worldgen/features.json"),
     ("placed_feature", "worldgen/placed_features.json"),
+    ("noise", NOISES),
+    ("density_function", DENSITIES),
+    ("noise_settings", "worldgen/settings.json"),
+    ("world_preset", "worldgen/world_presets.json"),
 ];
+/// The kinds that shape terrain: read from a mod's own namespaces only.
+const TERRAIN_KINDS: [&str; 4] = [
+    "noise",
+    "density_function",
+    "noise_settings",
+    "world_preset",
+];
+const NOISES: &str = "worldgen/noises.json";
+const DENSITIES: &str = "worldgen/densities.json";
 
 /// The registry of `command-registries.json` that each bundle's ids join,
 /// for the commands that suggest them (`/locate`, `/place`).
@@ -2954,11 +3071,183 @@ fn worldgen_entry(file: &str) -> Option<(&'static str, String)> {
     let (ns, rest) = file.strip_prefix("data/")?.split_once('/')?;
     let rest = rest.strip_prefix("worldgen/")?;
     let (kind, path) = rest.split_once('/')?;
-    if kind == "biome" && ns == "minecraft" {
+    if ns == "minecraft" && (kind == "biome" || TERRAIN_KINDS.contains(&kind)) {
         return None;
     }
     let (_, bundle) = WORLDGEN_BUNDLES.iter().find(|(k, _)| *k == kind)?;
     Some((bundle, format!("{ns}:{}", path.strip_suffix(".json")?)))
+}
+
+/// A mod's own level stem, dimension type or multi-noise parameter list:
+/// (registry, id). No prepared bundle holds these, so the content root keeps
+/// them in `mod_layer_file`, which `worldgen_overrides_in` reads.
+fn mod_layer_entry(file: &str) -> Option<(&'static str, String)> {
+    let (ns, rest) = file.strip_prefix("data/")?.split_once('/')?;
+    if ns == "minecraft" {
+        return None;
+    }
+    let (bundle, path) = [
+        ("dimension/", DIMENSIONS),
+        ("dimension_type/", DIMENSION_TYPES),
+        (
+            "worldgen/multi_noise_biome_source_parameter_list/",
+            MULTI_NOISE_PARAMETER_LISTS,
+        ),
+    ]
+    .into_iter()
+    .find_map(|(folder, bundle)| Some((bundle, rest.strip_prefix(folder)?)))?;
+    let id = format!("{ns}:{}", path.strip_suffix(".json")?);
+    // A level's id is a folder of the world.
+    horizon_core::level_id::valid_level_id(&id).then_some((bundle, id))
+}
+
+/// Why a mod's worldgen file that neither `worldgen_entry` nor
+/// `mod_layer_entry` takes is not read; None for any other file.
+fn ignored_worldgen(file: &str) -> Option<&'static str> {
+    let (ns, rest) = file.strip_prefix("data/")?.split_once('/')?;
+    let worldgen = ["worldgen/", "dimension/", "dimension_type/"];
+    if !rest.ends_with(".json") || !worldgen.iter().any(|folder| rest.starts_with(folder)) {
+        return None;
+    }
+    Some(if ns == "minecraft" {
+        "a mod may not change vanilla's terrain; a world's data pack may"
+    } else {
+        "the world generator does not read this file from mods"
+    })
+}
+
+/// The text of a mod's terrain file, or why it can't be used. The world reads
+/// these registries whole, so one bad file would stop every world.
+fn readable_terrain(bundle: &str, bytes: Vec<u8>) -> std::result::Result<String, String> {
+    let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let preset = value["preset"].as_str().unwrap_or_default();
+    let preset = horizon_core::identifier::parse_or_keep(preset);
+    let known = ["minecraft:overworld", "minecraft:nether"].contains(&preset.as_str());
+    if bundle == MULTI_NOISE_PARAMETER_LISTS && !known {
+        return Err(format!("unknown preset {preset:?}"));
+    }
+    Ok(text)
+}
+
+/// A mod's noises and density functions: (bundle, id, text).
+type Terrain = Vec<(&'static str, String, String)>;
+
+/// The other mod that owns the namespace of `m`'s terrain `file`. A package's own files are held
+/// to its namespaces, but a jar it carries may hold any.
+fn terrain_owner<'a>(mods: &'a [ContentMod], m: &ContentMod, file: &str) -> Option<&'a str> {
+    let namespace = file.split('/').nth(1)?;
+    let owns = |m: &ContentMod| m.content.namespaces.iter().any(|n| n == namespace);
+    if owns(m) {
+        return None;
+    }
+    mods.iter().find(|other| owns(other)).map(|m| m.id.as_str())
+}
+
+/// The noises and density functions of each mod (`mods`, lowest first) that
+/// decode over vanilla's. The world decodes all of them when it starts, so a
+/// mod with one it can't read is left out of both. One mod may name another's.
+/// Of a mod's entries with the same id, the last is its own (`load_layers`).
+fn decodable_densities(
+    base: &Path,
+    mods: Vec<(String, Terrain)>,
+    warnings: &mut Vec<String>,
+) -> Result<Terrain> {
+    if !base.join(NOISES).exists() || !base.join(DENSITIES).exists() {
+        return Ok(Vec::new());
+    }
+    let bundle = |name: &str| -> Result<BTreeMap<String, String>> {
+        Ok(serde_json::from_slice(&fs::read(base.join(name))?)?)
+    };
+    let vanilla = (bundle(NOISES)?, bundle(DENSITIES)?);
+    let mods: Vec<(String, Terrain)> = mods
+        .into_iter()
+        .map(|(id, entries)| {
+            let last: BTreeMap<_, _> = entries.into_iter().map(|(b, i, t)| ((b, i), t)).collect();
+            (id, last.into_iter().map(|((b, i), t)| (b, i, t)).collect())
+        })
+        .collect();
+    // What vanilla's and the mods `taken` marks fail to decode with.
+    let refusal = |taken: &[bool]| {
+        let (mut noises, mut densities) = vanilla.clone();
+        for ((_, entries), _) in mods.iter().zip(taken).filter(|(_, taken)| **taken) {
+            for (bundle, id, text) in entries {
+                // Another mod's entry of the same id must not hide it.
+                if text.is_empty() {
+                    return Some(format!("{id} can't be read"));
+                }
+                let into = if *bundle == NOISES {
+                    &mut noises
+                } else {
+                    &mut densities
+                };
+                into.insert(id.clone(), text.clone());
+            }
+        }
+        horizon_world::worldgen::density::DensityRegistry::from_json(&noises, &densities)
+            .err()
+            .map(|e| e.to_string())
+    };
+    let mut taken = vec![true; mods.len()];
+    if refusal(&taken).is_some() {
+        taken.fill(false);
+        // `taken` with mod `i` and the mods whose files the decoder asks for by name, and what
+        // that still fails to decode with. Only the decoder knows which strings are references.
+        let joined = |taken: &[bool], i: usize| {
+            let mut with = taken.to_vec();
+            with[i] = true;
+            loop {
+                let Some(error) = refusal(&with) else {
+                    return (with, None);
+                };
+                let mut grew = false;
+                if let Some((kind, missing)) = error.rsplit_once(" reference: ") {
+                    // A noise and a density function may share an id.
+                    let wanted = if kind.ends_with("noise") {
+                        NOISES
+                    } else {
+                        DENSITIES
+                    };
+                    for (with, (_, entries)) in with.iter_mut().zip(&mods) {
+                        let has =
+                            |(b, id, _): &(&str, String, String)| *b == wanted && id == missing;
+                        if !*with && entries.iter().any(has) {
+                            (*with, grew) = (true, true);
+                        }
+                    }
+                }
+                if !grew {
+                    return (with, Some(error));
+                }
+            }
+        };
+        loop {
+            let before = taken.clone();
+            for i in 0..mods.len() {
+                if let (with, None) = joined(&taken, i) {
+                    taken = with;
+                }
+            }
+            if taken == before {
+                break;
+            }
+        }
+        for i in 0..mods.len() {
+            if !taken[i] {
+                warnings.push(format!(
+                    "mod {}: its noises and density functions are left out: {}",
+                    mods[i].0,
+                    joined(&taken, i).1.unwrap_or_default()
+                ));
+            }
+        }
+    }
+    Ok(mods
+        .into_iter()
+        .zip(taken)
+        .filter(|(_, taken)| *taken)
+        .flat_map(|((_, entries), _)| entries)
+        .collect())
 }
 
 /// The key of a mod's structure set, template pool or processor list file
@@ -3274,8 +3563,16 @@ pub fn biome_modifiers_over_packs(
     };
     let mut warnings = Vec::new();
     let mut modifiers = Vec::new();
-    for [m, file, text] in saved.modifiers.iter().chain(declared) {
+    for [m, file, text] in &saved.modifiers {
         modifiers.extend(biomes::Modifier::read(m, file, text, &mut warnings)?);
+    }
+    for [m, file, text] in declared {
+        modifiers.extend(biomes::Modifier::read_declared(
+            m,
+            file,
+            text,
+            &mut warnings,
+        )?);
     }
     // What the generator reads without the modifiers over the packs.
     let packed = packs.apply("biomes", read(BIOMES)?);
@@ -3375,7 +3672,8 @@ impl Overlay<'_> {
             if rel == Path::new(horizon_core::prepared_files::FILE_NAME) {
                 continue;
             }
-            link(&self.base.join(&rel), &self.out.join(&rel))?;
+            let target = self.base.join(&rel);
+            link(target.as_path(), self.out.join(rel).as_path())?;
         }
         Ok(())
     }
@@ -3427,9 +3725,7 @@ fn out_path(overlay: &Overlay<'_>, rel: &str) -> PathBuf {
     overlay.out.join(rel)
 }
 #[cfg(unix)]
-fn link(target: &Path, at: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, at)
-}
+use std::os::unix::fs::symlink as link;
 #[cfg(not(unix))]
 fn link(target: &Path, at: &Path) -> std::io::Result<()> {
     if target.is_dir() {
@@ -3928,6 +4224,7 @@ pub fn live_switch(content: &Content) -> std::result::Result<(), &'static str> {
     if !content.blocks.is_empty()
         || !content.items.is_empty()
         || !content.effects.is_empty()
+        || !content.potions.is_empty()
         || !content.fluids.is_empty()
         || !content.entity_types.is_empty()
         || !content.menu_types.is_empty()
@@ -4019,10 +4316,21 @@ fn stamp(
         ))
     };
     let mut parts = vec![
-        "horizon mod content 7".to_owned(),
+        "horizon mod content 8".to_owned(),
         serde_json::to_string(inventory)?,
     ];
     parts.push(meta(&std::env::current_exe()?)?);
+    // Which mods' density functions decode depends on the registered types.
+    let types = mod_api::__private::density_function_type_declarations();
+    parts.extend(
+        types
+            .into_iter()
+            .map(|(id, ..)| format!("density type {id}")),
+    );
+    // As which creative tab stacks are shown does on the mods' component types.
+    parts.extend(
+        horizon_protocol::item::custom::entries().map(|(_, name)| format!("component {name}")),
+    );
     let base = std::path::absolute(base)?;
     parts.push(
         String::from_utf8_lossy(&fs::read(base.join("horizon-resources.json"))?).into_owned(),

@@ -140,12 +140,12 @@ mod tests {
             with_guests(|game| {
                 assert_eq!(
                     ping(game, 774, "rewrite.example").unwrap(),
-                    r#"{"description":"Hello 774 from 203.0.113.9","players":{"max":100,"online":42,"sample":[{"id":"00000000-0000-0000-0000-000000000005","name":"Zed"}]},"version":{"name":"26.3","protocol":775}}"#
+                    r#"{"description":"Hello 774 from 203.0.113.9","players":{"max":100,"online":42,"sample":[{"id":"00000000-0000-0000-0000-000000000005","name":"Zed"}]},"version":{"name":"26.4.1","protocol":775}}"#
                 );
                 assert_eq!(ping(game, 774, "silent.example"), None);
                 let plain = ping(game, 774, "other.example").unwrap();
                 assert!(
-                    plain.contains(r#""version":{"name":"26.3","protocol":775}"#),
+                    plain.contains(r#""version":{"name":"26.4.1","protocol":775}"#),
                     "{plain}"
                 );
                 assert!(!plain.contains("Hello"), "{plain}");

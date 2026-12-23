@@ -104,7 +104,7 @@ horizon-client game::block_use_completion_tests::resource_gated_block_use_order_
 horizon-client game::block_use_completion_tests::resource_gated_map_on_banner_fires_once_and_toggles_the_real_marker lib daily resources
 horizon-client game::boarding::tests::retained_passengers_occupy_seats_in_boarding_order lib daily resources
 horizon-client game::boat_leads::tests::command_view_uses_live_and_pending_boat_leashes_not_raw_tags lib daily resources
-horizon-client game::boat_leads::tests::non_guest_holder_branches_keep_their_existing_velocity_sources lib daily resources
+horizon-client game::boat_leads::tests::non_guest_holder_branches_use_their_known_movement_sources lib daily resources
 horizon-client game::boat_passengers::boat_callback_review_tests::boat_ejection_does_not_snap_a_rider_discarded_by_its_callback lib daily resources
 horizon-client game::boat_passengers::boat_callback_review_tests::boat_ejection_preserves_a_later_passengers_callback_reparenting lib daily resources
 horizon-client game::boat_passengers::off_level_tests::retained_boat_passenger_occupies_a_seat_without_being_positioned lib daily resources
@@ -268,6 +268,7 @@ horizon-client game::commands::global_selector_order_tests::actual_registered_gl
 horizon-client game::commands::item_count_predicate_tests::command_and_entity_stacks_are_built_against_the_world_prototypes lib daily resources
 horizon-client game::commands::item_count_predicate_tests::component_equality_reads_the_effective_value lib daily resources
 horizon-client game::commands::item_count_predicate_tests::count_equality_uses_live_stack_bounds_and_command_flow lib daily resources
+horizon-client game::commands::item_count_predicate_tests::overstacked_contained_stacks_are_malformed_on_the_command_path lib daily resources
 horizon-client game::commands::item_count_predicate_tests::saved_player_stacks_load_against_the_world_prototypes lib daily resources
 horizon-client game::commands::item_damage_range_tests::actual_chest_damage_range_uses_live_damage_and_effective_presence lib daily resources
 horizon-client game::commands::items::builtin_component_delivery_tests::h283_actual_command_inventory_bridge_encodes_four_builtin_components lib daily resources
@@ -531,10 +532,10 @@ horizon-client game::dragon::dragon_fireball_spawn_tests::the_dragons_fireball_d
 horizon-client game::dragon::dragon_fireball_spawn_tests::the_dragons_fireball_first_world_tick lib daily resources
 horizon-client game::dragon::dragon_fireball_spawn_tests::the_dragons_fireball_starts_at_its_start_with_a_tenth_of_its_direction lib daily resources
 horizon-client game::dragon::egg_tests::every_win_asks_dragon_fight_won_and_dragon_egg_form_keeps_to_the_first lib daily resources
-horizon-client game::dragon::residency_tests::singleton_client_dragon_install_explicitly_replaces_network_owner lib daily resources
+horizon-client game::dragon::residency_tests::client_dragons_append_and_remove_independently lib daily resources
+horizon-client game::dragon::residency_tests::dragon_load_appends_state_and_reserves_nine_ids_each lib daily resources
+horizon-client game::dragon::residency_tests::dragon_spawn_appends_and_kill_targets_one_owner lib daily resources
 horizon-client game::dragon::residency_tests::singleton_death_fight_scan_and_resets_discard_owners lib daily resources
-horizon-client game::dragon::residency_tests::singleton_dragon_load_keeps_state_and_reserves_nine_ids lib daily resources
-horizon-client game::dragon::residency_tests::singleton_dragon_spawn_install_refusal_and_kill lib daily resources
 horizon-client game::dragon::residency_tests::singleton_fight_dragon_install_reserves_nine_ids lib daily resources
 horizon-client game::dragon::residency_tests::singleton_join_rejection_discards_the_installed_dragon lib daily resources
 horizon-client game::dragon::residency_tests::singleton_late_dragon_id_reserves_all_eight_parts_once lib daily resources
@@ -542,7 +543,7 @@ horizon-client game::dragon::residency_tests::singleton_lifecycle_commands_unloa
 horizon-client game::dragon::residency_tests::singleton_live_owner_is_not_reported_as_departed lib daily resources
 horizon-client game::dragon::tests::a_hit_that_would_make_the_dragon_take_off_asks_mods_but_dying_is_never_offered lib daily resources
 horizon-client game::dragon::tests::a_phase_asked_while_the_hook_runs_is_applied_without_asking_again lib daily resources
-horizon-client game::dragon::tests::a_spawn_egg_dragon_joins_once_and_a_canceled_spawn_fails lib daily resources
+horizon-client game::dragon::tests::spawn_egg_dragons_join_independently_and_canceled_spawn_fails lib daily resources
 horizon-client game::dragon::tests::carry_dragon_dispatches_only_after_phase_and_source_guards lib daily resources
 horizon-client game::dragon::tests::dragon_finalization_preserves_the_site_and_both_cancels lib daily resources
 horizon-client game::dragon::tests::dragon_summon_command_finalizes_only_without_nbt lib daily resources
@@ -714,11 +715,11 @@ horizon-client game::general::save_load_tests::quarantine_record_limit_skips_one
 horizon-client game::general::save_load_tests::refused_dimension_transfer_returns_the_whole_tree lib daily resources
 horizon-client game::general::save_load_tests::structural_refusal_publishes_nothing lib daily resources
 horizon-client game::general::save_load_tests::transferred_general_tree_loads_as_the_same_logical_entity lib daily resources
-horizon-client game::general::save_load_tests::unknown_minecraft_kind_keeps_its_existing_path lib daily resources
+horizon-client game::general::save_load_tests::unknown_minecraft_kind_loads_nothing lib daily resources
 horizon-client game::general::save_load_tests::unknown_rider_type_hands_the_tree_back lib daily resources
 horizon-client game::general::tick_tests::a_canceled_passenger_still_follows_and_his_passengers_tick lib daily resources
 horizon-client game::general::tick_tests::a_canceled_vehicle_pre_still_ticks_its_passengers lib daily resources
-horizon-client game::general::tick_tests::a_listener_discarded_rider_stops_its_subtree lib daily resources
+horizon-client game::general::tick_tests::a_listener_discarded_rider_leaves_its_own_rider_a_root lib daily resources
 horizon-client game::general::tick_tests::a_listener_discarded_row_gets_no_callback lib daily resources
 horizon-client game::general::tick_tests::a_listener_dismounted_rider_walks_as_a_root_after lib daily resources
 horizon-client game::general::tick_tests::a_panicking_row_rolls_back_and_the_next_tick_proceeds lib daily resources
@@ -727,8 +728,8 @@ horizon-client game::general::tick_tests::a_reloaded_row_reenters_ticking_behind
 horizon-client game::general::tick_tests::a_reloaded_row_resumes_the_counter_and_refuses_its_old_handle lib daily resources
 horizon-client game::general::tick_tests::a_removed_last_rider_leaves_no_stale_index_link lib daily resources
 horizon-client game::general::tick_tests::a_removed_only_rider_leaves_no_stale_index_link lib daily resources
-horizon-client game::general::tick_tests::a_rider_removed_in_its_own_canceled_pre_walks_no_descendants lib daily resources
-horizon-client game::general::tick_tests::a_rider_removed_in_its_own_pre_walks_no_descendants lib daily resources
+horizon-client game::general::tick_tests::a_rider_removed_in_its_own_canceled_pre_leaves_its_rider_a_root lib daily resources
+horizon-client game::general::tick_tests::a_rider_removed_in_its_own_pre_leaves_its_rider_a_root lib daily resources
 horizon-client game::general::tick_tests::a_row_discarded_from_an_earlier_pre_ticks_nothing lib daily resources
 horizon-client game::general::tick_tests::a_row_joined_during_the_tick_span_ticks_the_next_phase lib daily resources
 horizon-client game::general::tick_tests::counter_advances_one_per_tick lib daily resources
@@ -1119,6 +1120,7 @@ horizon-client game::native_block_entity_refs::tests::a_level_hook_set_block_rep
 horizon-client game::native_block_entity_refs::tests::an_abort_puts_back_the_lock_and_the_loot_table_roll lib daily resources
 horizon-client game::native_block_entity_refs::tests::block_entities_in_a_box_are_listed_by_position lib daily resources
 horizon-client game::native_block_entity_refs::tests::player_opens_provider_and_refuses_non_provider lib daily resources
+horizon-client game::native_block_entity_refs::tests::reads_a_loaded_block_entity_by_position_from_level_views lib daily resources
 horizon-client game::native_block_entity_refs::tests::removing_a_block_entity_keeps_its_block lib daily resources
 horizon-client game::native_block_entity_refs::tests::retained_handles_reject_replacements_and_rollback_restores_identity lib daily resources
 horizon-client game::native_block_entity_refs::tests::viewers_follow_open_menus_per_level_and_leave_out_fake_players lib daily resources
@@ -1725,6 +1727,7 @@ horizon-client game::native_level_refs::tests::block_transform_preview_preserves
 horizon-client game::native_level_refs::tests::bounds_reads_follow_the_level_without_loading_chunks lib daily resources
 horizon-client game::native_level_refs::tests::check_light_queues_the_cell_with_the_light_edits lib daily resources
 horizon-client game::native_level_refs::tests::chunk_ticket_diagnostics_distinguish_direct_sources_and_propagated_status lib daily resources
+horizon-client game::native_level_refs::tests::compact_ticket_footprints_control_exact_ticking_area lib daily resources
 horizon-client game::native_level_refs::tests::fluid_flow_reads_the_current_that_pushes_entities lib daily resources
 horizon-client game::native_level_refs::tests::fluid_queries_answer_vanilla_values_at_a_position lib daily resources
 horizon-client game::native_level_refs::tests::forced_chunk_changes_the_ticket_sources_and_the_saved_set lib daily resources
@@ -2505,6 +2508,8 @@ horizon-client game::shield::durability_tests::a_damage_item_part_changes_the_we
 horizon-client game::shield::durability_tests::shield_break_clears_the_active_use lib daily resources
 horizon-client game::shield::ram_tests::a_shield_halves_the_push_of_a_ram lib daily resources
 horizon-client game::shoulders::mod_parrot_tests::a_mod_parrot_type_rides_a_shoulder_as_itself lib daily resources
+horizon-client game::shoulders::mod_parrot_tests::switching_to_spectator_puts_the_shoulder_parrot_back_in_the_world lib daily resources
+horizon-client game::shoulders::mod_parrot_tests::switching_to_spectator_within_twenty_ticks_keeps_the_shoulder_parrot lib daily resources
 horizon-client game::sign_edit::sign_edit_tests::a_dye_is_refused_while_another_player_edits_the_sign lib daily resources
 horizon-client game::sign_edit::sign_edit_tests::a_placed_sign_with_a_translated_line_opens_no_editor lib daily resources
 horizon-client game::sign_edit::sign_edit_tests::a_sign_lets_its_editor_go_when_they_walk_away_or_leave lib daily resources
@@ -2594,6 +2599,8 @@ horizon-client game::storage::lock_tests::a_lock_on_either_half_refuses_a_double
 horizon-client game::storage::lock_tests::a_locked_container_refuses_the_local_players_open lib daily resources
 horizon-client game::storage::reach_tests::breaking_the_other_half_closes_the_open_double_chest lib daily resources
 horizon-client game::storage::tests::a_player_opens_and_closes_a_chest_with_its_own_hinge_sound lib daily resources
+horizon-client game::storage::tests::a_shulker_box_with_a_blocked_lid_opens_nothing lib daily resources
+horizon-client game::storage::tests::a_spectators_containers_are_named_by_their_vanilla_template lib daily resources
 horizon-client game::storage_alias_tests::a_rejected_wildcard_set_keeps_the_storage_s_cleared_array lib daily resources
 horizon-client game::storage_alias_tests::the_failure_keeps_the_save_state_and_stores_nothing_new lib daily resources
 horizon-client game::sulfur_bucket_tests::an_empty_bucket_picks_up_an_adult_sulfur_cube lib daily resources
@@ -2601,6 +2608,7 @@ horizon-client game::sulfur_bucket_tests::no_pickup_without_an_empty_bucket_or_o
 horizon-client game::sulfur_bucket_tests::the_sulfur_bucket_carries_the_live_cube_s_age_lock_and_body lib daily resources
 horizon-client game::sulfur_cubes::off_level_tests::power_does_not_prime_a_frozen_sulfur_cube lib daily resources
 horizon-client game::sulfur_prime_phase_tests::a_cube_loaded_with_a_tnt_body_on_power_primes_on_its_second_tick lib daily resources
+horizon-client game::sulfur_prime_phase_tests::a_fuse_discarded_cube_drops_its_lead_and_spawns_its_oozing_slimes lib daily resources
 horizon-client game::sulfur_prime_phase_tests::a_tnt_body_taken_off_this_tick_still_primes_with_its_cached_fuse lib daily resources
 horizon-client game::sulfur_prime_phase_tests::a_warmed_cube_primes_on_the_first_powered_tick lib daily resources
 horizon-client game::sulfur_prime_phase_tests::control_a_primed_cube_on_power_is_not_primed_again lib daily resources

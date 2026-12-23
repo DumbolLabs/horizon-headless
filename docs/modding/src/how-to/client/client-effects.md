@@ -226,6 +226,25 @@ vanilla's step volume factor applied), and the `muffled`, `sneaking` and `swimmi
 drop the vanilla step and play your own with `ClientHost::play_local_sound`, or leave it alone and play an
 extra layer. The amethyst chime and the swim and splash sounds are not affected. NeoForge has no counterpart.
 
+## Adding effects to a vanilla level event
+
+`client_level_event` fires once for each level event the client plays (`LevelEventHandler.levelEvent`), before the
+game's own sound and particles for it, which still play. The event names vanilla's numeric `LevelEvent` id (2001 a
+block destroyed, with `data` the block state id; 2002 splash and 2007 instant-effect splash potions; 2004 a spawner's burst;
+1500 a composter filling; 1501 lava fizzing; 2009 a sponge's steam; 1505 bone meal), the block `pos` and the event's
+`data`. Add particles with `ClientHost::add_particle` or sounds with `ClientHost::play_local_sound`. It covers the
+events in single player (the integrated server sends them like any server) and on a remote server; global
+events (the end portal opening) and block events (a chest lid's open count) are not covered. NeoForge has no
+counterpart.
+
+## Fading or hiding the camera overlays
+
+`camera_overlay_pre` is asked before each overlay `Hud.extractCameraOverlays` draws: `Vignette`, `Equipment` (a worn
+item's `camera_overlay`, such as the carved pumpkin's blur), `PowderSnow`, `Portal` and `Spyglass`. `texture` says what
+it draws. Change `alpha` (0 to 1) to fade it, or cancel the hook to leave it out. To draw your own in its place, use a
+HUD layer registered below `minecraft:crosshair`. The block, water and fire overlays are
+`extract_block_screen_effect`'s, and the nausea swirl is not asked about.
+
 ## Pausing and stopping sounds by source
 
 `ClientHost::sound_source_pause(source, paused)` pauses every sound of one `SoundSource` (`true`) or resumes them (`false`), for example to pause the game's music while a mod's own player runs:

@@ -8,9 +8,16 @@ use horizon_client::{
     text::Text,
 };
 use horizon_core::random::RandomSource;
+use horizon_world::{level::Behaviours, registry::BlockStateId};
 
-pub(super) fn is_shulker_box(name: &str) -> bool {
+pub(super) fn is_shulker_box_name(name: &str) -> bool {
     is_shulker_block(name)
+}
+
+/// Java's `state.getBlock() instanceof ShulkerBoxBlock`: the block's class,
+/// which a content block answers with its template's.
+pub(super) fn is_shulker_box(behaviours: &Behaviours, state: BlockStateId) -> bool {
+    behaviours.is_shulker_box(state)
 }
 
 fn shulker_sound(open: bool) -> &'static str {
@@ -36,7 +43,7 @@ pub(super) fn open_stat(name: &str) -> Option<&'static str> {
         "minecraft:dropper" => Some("inspect_dropper"),
         "minecraft:dispenser" => Some("inspect_dispenser"),
         n if is_chest_block(n) => Some("open_chest"),
-        n if is_shulker_box(n) => Some("open_shulker_box"),
+        n if is_shulker_box_name(n) => Some("open_shulker_box"),
         _ => None,
     }
 }
@@ -107,6 +114,28 @@ impl Game<'_> {
                 self.world.block_entities.get_or_insert_with(key, || {
                     BlockEntity::for_block(&name).unwrap_or(BlockEntity::Chest(Vec::new()))
                 });
+            } else if self.mod_menu_at(key).is_some() {
+                // A content block's mod menu opens like the use's: the slots
+                // grown to the menu's, no statistic. As the stock containers
+                // below, a spectator opens none that still has a loot table
+                // to unpack.
+                let pending = self
+                    .world
+                    .chunks
+                    .get(&(key.0 >> 4, key.2 >> 4))
+                    .and_then(|c| c.saved.as_ref())
+                    .is_some_and(|s| s.pending_loot.contains_key(&key));
+                if pending {
+                    self.send_overlay_message(
+                        Text::translate("container.spectatorCantOpen", &[])
+                            .with_color(horizon_client::text::RED),
+                    );
+                    return;
+                }
+                if !self.open_mod_menu(key) {
+                    return;
+                }
+                self.container = Some(key);
             } else if !self.open_station(pos, &name, false) {
                 return;
             }
@@ -123,7 +152,10 @@ impl Game<'_> {
                 .chunks
                 .get(&(k.0 >> 4, k.2 >> 4))
                 .and_then(|c| c.saved.as_ref())
-                .is_some_and(|s| s.pending_loot.contains_key(&k))
+                .is_some_and(|s| {
+                    s.pending_loot
+                        .contains_key(&self.world.block_entities.stored(k))
+                })
         };
         let partner = self.chest_partner(key).map(|(other, _)| other);
         if has_pending_loot(key) || partner.is_some_and(has_pending_loot) {
@@ -210,12 +242,19 @@ impl Game<'_> {
             .play("minecraft:block.chest.locked", Some(at), 1.0, 1.0);
         Some(ContainerRefusal::Locked)
     }
-    /// ShulkerBoxSlot.mayPlace: no shulker box inside a shulker box.
+    /// ShulkerBoxSlot.mayPlace: no shulker box inside a shulker box
+    /// (`ItemStack.canFitInsideContainerItems`, whose vanilla answer is
+    /// `!(block instanceof ShulkerBoxBlock)`).
     pub(super) fn refuses(&self, slot: usize, stack: &ItemStack) -> bool {
         (300..400).contains(&slot)
-            && is_shulker_box(&stack.item)
+            && !horizon_client::menu::fits_inside_container_items(
+                &self.loop_context,
+                self.res.items(),
+                stack,
+            )
             && self.container.is_some_and(|k| {
-                is_shulker_box(&self.res.facts().get(self.world.block(k.0, k.1, k.2)).name)
+                let state = self.world.block(k.0, k.1, k.2);
+                is_shulker_box(self.res.behaviours(), state)
             })
     }
     /// Opening an ender chest shows the player's ender inventory in its place.
@@ -242,17 +281,21 @@ impl Game<'_> {
     /// `EnderChestBlock.useWithoutItem`: a blocked chest, or a double chest
     /// with either half blocked, opens no menu.
     pub(super) fn chest_menu_blocked(&self, key: (i32, i32, i32), name: &str) -> bool {
-        match name {
-            n if is_chest_block(n) => {
-                self.chest_blocked_at(key)
-                    || self
-                        .chest_partner(key)
-                        .is_some_and(|(other, _)| self.chest_blocked_at(other))
-            }
-            // The ender chest only looks at the block above (no cat check).
-            "minecraft:ender_chest" => self.conductor_above(key),
-            _ => false,
+        if self
+            .res
+            .behaviours()
+            .is_chest_block(self.world.block(key.0, key.1, key.2))
+        {
+            return self.chest_blocked_at(key)
+                || self
+                    .chest_partner(key)
+                    .is_some_and(|(other, _)| self.chest_blocked_at(other));
         }
+        // The ender chest only looks at the block above (no cat check).
+        if name == "minecraft:ender_chest" {
+            return self.conductor_above(key);
+        }
+        false
     }
     /// Closing it copies the items back and keeps the block entity, as vanilla's
     /// `EnderChestBlockEntity` persists across open/close (`close_ender_chest`
@@ -322,12 +365,16 @@ fn facing_step(facing: &str) -> (i32, i32) {
 }
 
 /// `ChestBlock.getConnectedBlockPos` for a chest whose `type` is not single:
-/// where its other half belongs, whatever stands there now.
+/// where its other half belongs, whatever stands there now. `state` is the
+/// block there now and `id` its state, which `behaviours` answers for: vanilla
+/// asks the block's class, never its name.
 pub(super) fn chest_connected_pos(
+    behaviours: &Behaviours,
     state: &horizon_world::chunk::BlockState,
+    id: BlockStateId,
     pos: [i32; 3],
 ) -> Option<[i32; 3]> {
-    if !is_chest_block(&state.name) {
+    if !behaviours.is_chest_block(id) {
         return None;
     }
     let (dx, dz) = chest_half(state)?.connected_step()?;
@@ -337,10 +384,14 @@ pub(super) fn chest_connected_pos(
 impl Game<'_> {
     /// The other half of the open double chest and whether the open one is
     /// the right half (`ChestBlock.getConnectedDirection`).
-    pub(super) fn chest_partner(&self, key: (i32, i32, i32)) -> Option<((i32, i32, i32), bool)> {
+    pub(in crate::game) fn chest_partner(
+        &self,
+        key: (i32, i32, i32),
+    ) -> Option<((i32, i32, i32), bool)> {
         let registry = self.pack.assets.registry;
-        let state = registry.state(self.world.block(key.0, key.1, key.2))?;
-        if !is_chest_block(&state.name) {
+        let id = self.world.block(key.0, key.1, key.2);
+        let state = registry.state(id)?;
+        if !self.res.behaviours().is_chest_block(id) {
             return None;
         }
         let own = chest_half(state)?;
@@ -392,13 +443,15 @@ impl Game<'_> {
     /// `ContainerOpenersCounter.onOpen` / `onClose`: resolve the hinge
     /// from the current block while it is still the one that changed.
     pub(super) fn container_edge_sound(&mut self, key: (i32, i32, i32), open: bool) {
-        let name = self
-            .res
-            .facts()
-            .get(self.world.block(key.0, key.1, key.2))
-            .name
-            .clone();
-        if let Some(sound) = horizon_gameplay::storage::edge_sound(&name, open) {
+        use horizon_world::level::classes::Class;
+        let id = self.world.block(key.0, key.1, key.2);
+        let name = self.res.facts().get(id).name.clone();
+        let data = self.res.behaviours().data(id);
+        let is_ender_chest = data.is(Class::EnderChest);
+        let is_chest = data.is(Class::Chest);
+        if let Some(sound) =
+            horizon_gameplay::storage::edge_sound(&name, is_ender_chest, is_chest, open)
+        {
             self.container_sound(sound, key, &name);
         }
     }
@@ -408,7 +461,7 @@ impl Game<'_> {
     /// sound afterwards, still at the original box even if a listener replaced it.
     pub(super) fn container_edge(&mut self, key: (i32, i32, i32), open: bool, guest: Option<u32>) {
         let state = self.world.block(key.0, key.1, key.2);
-        let pending = if is_shulker_box(&self.res.facts().get(state).name) {
+        let pending = if is_shulker_box(self.res.behaviours(), state) {
             let at = [key.0, key.1, key.2].map(|n| f64::from(n) + 0.5);
             Some((shulker_sound(open), at))
         } else {
@@ -493,7 +546,7 @@ impl Game<'_> {
             self.container == Some(open) && self.open_container_size() < slots
         }) {
             self.close_container();
-            self.screen = super::Screen::Playing;
+            self.set_screen(super::Screen::Playing);
             self.capture(true);
             return;
         }
@@ -598,9 +651,13 @@ impl Game<'_> {
         }
     }
     pub(super) fn container_block_is_shulker(&self) -> bool {
-        self.container_block()
-            .as_deref()
-            .is_some_and(is_shulker_box)
+        self.container_state()
+            .is_some_and(|id| is_shulker_box(self.res.behaviours(), id))
+    }
+    /// The state of the open container's block.
+    fn container_state(&self) -> Option<BlockStateId> {
+        let k = self.container?;
+        Some(self.world.block(k.0, k.1, k.2))
     }
     fn container_block(&self) -> Option<std::sync::Arc<str>> {
         let k = self.container?;
@@ -623,7 +680,14 @@ impl Game<'_> {
         }
         let generic = match self.container_block().as_deref() {
             Some("minecraft:barrel" | "minecraft:ender_chest") => true,
-            Some(n) if is_chest_block(n) => true,
+            _ if self.container.is_some_and(|k| {
+                self.res
+                    .behaviours()
+                    .is_chest_block(self.world.block(k.0, k.1, k.2))
+            }) =>
+            {
+                true
+            }
             _ => self.open_cart_kind() == Some(super::minecarts::CartKind::Chest),
         };
         generic.then(|| self.open_container_size() / 9)
@@ -657,9 +721,8 @@ impl Game<'_> {
         let atlas = &self.gui.atlas;
         let grey = rgba(64, 64, 64, 255);
         if self
-            .container_block()
-            .as_deref()
-            .is_some_and(is_shulker_box)
+            .container_state()
+            .is_some_and(|id| is_shulker_box(self.res.behaviours(), id))
         {
             // `ShulkerBoxScreen.extractBackground`.
             batch.texture_blit(
@@ -817,7 +880,8 @@ mod tests {
         assert_eq!(game.craft_size, 3);
         assert_eq!(game.craft_table, Some([1, 64, 1]));
         assert_eq!(
-            game.stats.get("custom", "minecraft:interact_with_crafting_table"),
+            game.stats
+                .get("custom", "minecraft:interact_with_crafting_table"),
             0
         );
         game.craft_size = 2;
@@ -862,9 +926,7 @@ mod tests {
             .default_state("minecraft:lectern")
             .unwrap();
         let mut lectern = game.pack.assets.registry.state(state).unwrap().clone();
-        lectern
-            .properties
-            .insert("has_book".into(), "true".into());
+        lectern.properties.insert("has_book".into(), "true".into());
         let state = game.pack.assets.registry.resolve(&lectern).unwrap();
         game.world
             .set(lectern_pos.0, lectern_pos.1, lectern_pos.2, state)
@@ -893,6 +955,59 @@ mod tests {
         assert!(nothing_open(&game), "stone opened");
     }
 
+    /// #21584: a content block declaring a mod menu on a non-container
+    /// template opens it on use, and the spectator's prompt agrees.
+    #[test]
+    #[ignore = "daily"]
+    fn a_content_block_menu_opens_on_use_and_matches_the_spectator_prompt() {
+        let mut resources = None;
+        let mut game = super::super::game_tests::tests::server_game(&mut resources);
+        game.build_registries();
+        let state = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        let pos = (8, 64, 8);
+        game.world.set(pos.0, pos.1, pos.2, state).unwrap();
+        game.world.block_entities.set_mod_containers(
+            [(
+                state.0,
+                std::sync::Arc::new(horizon_client::containers::ModContainer {
+                    slots: 27,
+                    menu: Some("minecraft:generic_9x3".to_owned()),
+                    ..Default::default()
+                }),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(game.mod_menu_at(pos), Some("minecraft:generic_9x3"));
+
+        // The ordinary right-click: the use path opens the menu, not a
+        // direct open call.
+        let hit = crate::game::Hit {
+            pos: [pos.0, pos.1, pos.2],
+            inside: false,
+            face: [0, 1, 0],
+            point: [
+                f64::from(pos.0) + 0.5,
+                f64::from(pos.1) + 1.0,
+                f64::from(pos.2) + 0.5,
+            ],
+        };
+        game.forced_hit = Some(hit);
+        assert!(game.use_hand(Some(&hit)).unwrap(), "the click was used");
+        game.forced_hit = None;
+        assert_eq!(game.container, Some(pos), "the mod menu opened on use");
+
+        // The spectator's prompt agrees: the same block opens for a spectator.
+        game.container = None;
+        game.spectator_open_menu([pos.0, pos.1, pos.2]);
+        assert_eq!(game.container, Some(pos), "the spectator opened it too");
+    }
+
     #[test]
     fn double_chest_halves_connect_around_the_facing() {
         let half = |kind, facing| ChestHalf {
@@ -907,8 +1022,36 @@ mod tests {
         assert_eq!(half("right", "east").connected_step(), Some((0, -1)));
         assert_eq!(half("single", "east").connected_step(), None);
     }
+    /// `BlockState.getMenuProvider`: a copper chest (a `ChestBlock`) opens for a
+    /// spectator, an ender chest's `EnderChestBlock` does not, and a block of
+    /// another class whose id ends in `chest` does not either.
     #[test]
-    fn copper_chests_join_like_chests() {
+    #[ignore = "daily"]
+    fn a_spectators_containers_are_named_by_their_vanilla_template() {
+        for (block, opens) in [
+            ("minecraft:chest", true),
+            ("minecraft:trapped_chest", true),
+            ("minecraft:copper_chest", true),
+            ("minecraft:waxed_exposed_copper_chest", true),
+            ("minecraft:barrel", true),
+            ("minecraft:hopper", true),
+            ("minecraft:furnace", true),
+            ("minecraft:blast_furnace", true),
+            ("minecraft:smoker", true),
+            ("minecraft:dispenser", true),
+            ("minecraft:dropper", true),
+            ("minecraft:brewing_stand", true),
+            ("minecraft:crafter", true),
+            ("minecraft:shulker_box", true),
+            ("minecraft:ender_chest", false),
+            ("minecraft:crafting_table", false),
+        ] {
+            assert_eq!(default_name_key(block).is_some(), opens, "{block}");
+        }
+    }
+
+    #[test]
+    fn chest_halves_join_only_with_the_same_block() {
         let half = |block, kind| ChestHalf {
             block,
             kind,
@@ -920,19 +1063,44 @@ mod tests {
             "minecraft:copper_chest",
             "minecraft:waxed_weathered_copper_chest",
         ] {
-            assert!(is_chest_block(block));
             assert!(half(block, "left").pairs_with(&half(block, "right")));
         }
         // ChestBlock.combine needs the same block on both halves.
         let copper = half("minecraft:copper_chest", "left");
         assert!(!copper.pairs_with(&half("minecraft:exposed_copper_chest", "right")));
-        assert!(!is_chest_block("minecraft:ender_chest"));
+        // A single half never joins.
+        let single = half("minecraft:chest", "single");
+        assert!(!single.pairs_with(&half("minecraft:chest", "left")));
     }
+    /// `ShulkerBoxBlock.canOpen`: a box whose lid has no room opens neither its
+    /// menu nor anything else (`useWithoutItem` returns before the screen).
+    #[test]
+    #[ignore = "daily"]
+    fn a_shulker_box_with_a_blocked_lid_opens_nothing() {
+        let mut resources = None;
+        let mut game = super::super::game_tests::tests::server_game(&mut resources);
+        let registry = game.pack.assets.registry;
+        let shulker = registry.default_state("minecraft:shulker_box").unwrap();
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        let key = (8, 64, 8);
+        game.world.set(key.0, key.1, key.2, shulker).unwrap();
+        game.world.set(key.0, key.1 + 1, key.2, stone).unwrap();
+        game.open_block_effect_menu([8, 64, 8]);
+        assert_eq!(
+            game.container, None,
+            "a blocked shulker box opened its menu"
+        );
+        assert!(
+            !matches!(game.screen, crate::game::Screen::Inventory),
+            "a blocked shulker box opened a screen"
+        );
+    }
+
     #[test]
     fn shulker_boxes_are_recognised_by_name() {
-        assert!(is_shulker_box("minecraft:red_shulker_box"));
-        assert!(is_shulker_box("minecraft:shulker_box"));
-        assert!(!is_shulker_box("minecraft:chest"));
+        assert!(is_shulker_box_name("minecraft:red_shulker_box"));
+        assert!(is_shulker_box_name("minecraft:shulker_box"));
+        assert!(!is_shulker_box_name("minecraft:chest"));
     }
 }
 

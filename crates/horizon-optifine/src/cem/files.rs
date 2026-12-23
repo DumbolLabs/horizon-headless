@@ -4,7 +4,7 @@
 //! outside `textures/`, which the atlas wouldn't walk). Shared by the mobs' and the block
 //! entities' models.
 
-use super::model::{EntityModel, MAX_BYTES, parse_jem};
+use super::model::{EntityModel, MAX_BYTES, PartFile, parse_jem};
 use horizon_assets::resource_source::ResourceSource;
 use std::collections::BTreeMap;
 #[cfg(test)]
@@ -65,7 +65,7 @@ pub fn load_jem(root: &ResourceSource, path: &str) -> Option<EntityModel> {
         log::warn!("Horizon: custom entity model {path}: unreadable or over {MAX_BYTES} bytes");
         return None;
     };
-    let jem = match parse_jem(path, &text, &mut |p: &str| read_small(root, p)) {
+    let jem = match parse_jem(path, &text, &mut |p: &str| read_part(root, p)) {
         Ok(jem) => jem,
         Err(e) => {
             log::warn!("Horizon: custom entity model {e}");
@@ -91,6 +91,22 @@ pub fn load_jem(root: &ResourceSource, path: &str) -> Option<EntityModel> {
 /// A pack file's text, bounded while reading and inflating archive entries.
 fn read_small(root: &ResourceSource, path: &str) -> Option<String> {
     String::from_utf8(root.read_limited(path, MAX_BYTES as u64).ok()?).ok()
+}
+
+/// A `.jpm` file's text; over-limit files are distinct from missing or unreadable ones.
+fn read_part(root: &ResourceSource, path: &str) -> PartFile {
+    match root.read_limited(path, MAX_BYTES as u64) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(PartFile::Text)
+            .unwrap_or(PartFile::Missing),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::InvalidData
+                && e.to_string().contains("exceeds the size limit") =>
+        {
+            PartFile::TooLarge
+        }
+        Err(_) => PartFile::Missing,
+    }
 }
 
 /// The atlas name of a texture resource path, the same one the entity atlas packs it under:

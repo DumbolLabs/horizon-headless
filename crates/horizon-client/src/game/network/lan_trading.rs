@@ -260,7 +260,7 @@ impl Game<'_> {
             items.extend((9..36).chain(0..9).map(|i| g.inventory[i].clone()));
             let carried = g.carried.clone();
             let net: Vec<_> = items.iter().map(|s| host.hub.stack(s)).collect();
-            let carried = host.hub.stack(&carried);
+            let carried_net = host.hub.stack(&carried);
             gm.state = (gm.state + 1) & 0x7FFF;
             host.hub.send_to(
                 conn,
@@ -268,9 +268,10 @@ impl Game<'_> {
                     container: gm.window,
                     state: gm.state,
                     items: net,
-                    carried,
+                    carried: carried_net,
                 }),
             );
+            host.hub.note_carried_sent(conn, &carried);
         }
     }
     /// Runs `op` on the guest's merchant menu (their inventory copied in and
@@ -656,7 +657,11 @@ impl Game<'_> {
         // `retained_inputs`, a held cursor restored below. Only what remains
         // in the slots and on the cursor drops.
         let dead = self.lan.as_mut().and_then(|host| {
-            let gi = host.hub.guests.iter().position(|g| g.conn == conn && g.dead)?;
+            let gi = host
+                .hub
+                .guests
+                .iter()
+                .position(|g| g.conn == conn && g.dead)?;
             let gm = host
                 .play
                 .get_mut(&conn)?
@@ -1561,10 +1566,14 @@ mod tests {
                 count: wheat.count,
                 actor: Actor::Server,
                 source: MintSource::Command,
-                at: Location::PlayerSlot { player: 12, slot: 0 },
+                at: Location::PlayerSlot {
+                    player: 12,
+                    slot: 0,
+                },
             });
             assert!(
-                sink.query_as(0, &Query::Quarantine(wheat.stack_id), 1, Actor::Server).lines[0]
+                sink.query_as(0, &Query::Quarantine(wheat.stack_id), 1, Actor::Server)
+                    .lines[0]
                     .ends_with("held.")
             );
             let wheat_id = wheat.stack_id.raw();

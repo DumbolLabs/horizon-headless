@@ -30,6 +30,7 @@ horizon-client game::autosave::autosave_retry_tests::an_autosave_that_finds_a_pa
 horizon-client game::region_teleport_tests::an_autosave_brings_no_region_home_and_each_region_writes_its_own_chunks_and_entities lib daily resources
 horizon-client game::region_teleport_tests::two_players_walk_together_until_their_regions_merge_and_apart_until_they_split_and_the_world_reopens_whole lib daily resources
 # Each region on its own schedule: a slow region falls behind alone; one that panics or hangs is let go alone.
+horizon-client game::region_teleport_tests::a_region_loads_a_chunk_between_its_ticks lib daily resources
 horizon-client game::region_teleport_tests::a_slow_region_falls_behind_alone_and_the_others_tick_twenty_times_a_second lib daily resources
 horizon-client game::region_teleport_tests::a_region_that_panics_or_hangs_is_let_go_alone_and_its_chunks_are_read_again_from_disk lib daily resources
 horizon-client game::region_teleport_tests::a_region_whose_tick_never_returns_is_let_go_after_the_limit_and_its_chunks_come_from_disk lib daily resources
@@ -57,6 +58,7 @@ horizon-client game::region_teleport_tests::the_dragon_fight_goes_on_from_its_la
 horizon-client game::region_teleport_tests::the_dragon_fight_runs_in_the_region_that_holds_the_island_with_no_landing lib daily resources
 horizon-client game::region_teleport_tests::four_regions_make_the_level_wide_spawners_attempts_no_more_often_than_one_level lib daily resources
 horizon-client game::region_teleport_tests::a_map_and_locate_used_from_two_regions_at_once_lose_nothing_and_land_nothing lib daily resources
+horizon-client game::region_teleport_tests::block_entities::a_potion_cloud_in_a_region_expires lib daily resources
 horizon-client game::region_teleport_tests::block_entities::furnaces_set_by_commands_in_regions_smelt_before_and_after_a_restart lib daily resources
 # What a region used to come home for and now does itself (region_landing_tests.rs).
 horizon-client game::region_landing_tests::commands_and_quiet_lines_left_at_a_regions_tick_end_run_in_its_next_ticks_with_no_landing lib daily resources
@@ -70,6 +72,7 @@ horizon-client game::region_teleport_tests::region_pearls::a_players_pearls_leav
 horizon-client game::region_teleport_tests::region_pearls::a_pearl_that_lands_takes_its_thrower_whichever_region_it_lands_in lib daily resources
 # Lighting at a region's edge, saves with an entity crossing, selectors and the console's stop across regions.
 horizon-client-render streaming::tests::a_region_lights_the_chunks_at_its_edge lib daily resources
+horizon-client-render streaming::tests::passes_between_ticks_do_not_bring_the_unload_sweep_forward lib daily resources
 horizon-client game::region_entities_tests::an_entity_crossing_regions_during_a_save_round_is_saved_exactly_once lib daily resources
 horizon-client game::region_teleport_tests::commands::selectors_that_pick_a_few_or_filter_find_entities_and_players_in_every_region_with_no_landing lib daily resources
 horizon-client game::region_teleport_tests::commands::the_consoles_stop_brings_no_region_home_and_each_region_saves_its_players_and_ground lib daily resources
@@ -82,6 +85,7 @@ horizon-client game::regions::tests::a_disconnected_last_sleeper_and_stop_region
 horizon-client game::regions::tests::region_split_merge_and_take_back_preserve_player_beds_with_their_chunk lib daily resources
 horizon-client game::regions::tests::stop_regions_adopts_born_drains_transfers_and_takes_returned_raids lib daily resources
 horizon-client game::regions::tests::persist_unknown_unsaved_and_spent_entity_families lib daily resources
+horizon-client game::regions::tests::an_overworld_region_return_cannot_reopen_a_won_dragon_fight lib daily resources
 horizon-client game::regions::tests::fight_move_preserves_pending_gateways lib daily resources
 horizon-client game::regions::tests::nether_worker_respawn_without_bed_hands_off_to_overworld_and_routes_trip lib daily resources
 horizon-client game::regions::tests::night_skip_across_worker_regions_advances_one_morning_and_reaches_overworld_only lib daily resources
@@ -90,4 +94,10 @@ horizon-client game::regions::tests::carve_into_skips_sections_taken_by_another_
 horizon-client game::regions::tests::console_ban_ip_reaches_away_worker_players lib daily resources
 horizon-client game::regions::tests::guest_combat_survives_region_handoff_split_merge_and_clears_on_spare_give lib daily resources
 horizon-client game::regions::tests::take_region_back_reregisters_tick_and_sculk_while_preserving_live_state lib daily resources
+horizon-client game::regions::tests::pending_chunk_ticks_unpack_after_region_lend_and_take_back lib daily resources
 horizon-client game::region_entities_tests::standing_pets_follow_a_remote_owner_only_to_safe_ground lib daily resources
+horizon-client game::regions::tests::performance_capture_keeps_the_far_players_chunks_and_cow_after_a_split lib daily resources
+horizon-client game::region_teleport_tests::entities_of_a_chunk_the_server_held_are_neither_doubled_nor_lost_when_a_region_claims_it lib daily resources
+horizon-client game::region_teleport_tests::a_player_on_claimed_ground_keeps_their_place_while_the_server_stands_still lib daily resources
+horizon-client game::regions::ownership_tests::entities_of_a_chunk_claimed_while_it_unloads_are_saved_with_it lib daily resources
+horizon-client game::regions::ownership_tests::a_read_from_before_the_level_landed_is_not_used_after_it_split_again lib daily resources

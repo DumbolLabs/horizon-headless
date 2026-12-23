@@ -224,14 +224,14 @@ fn with_overlays(
         .ok()
 }
 /// `Pack.readPackMetadata`: even its fallback codec requires a pack section
-/// and description. Keep this folder gate separate from format compatibility
-/// and the existing interpretation of the description component. The parsed
-/// metadata rides along to `with_overlays`, which does not read it again.
+/// whose description decodes with the Component codec. Keep this folder gate
+/// separate from format compatibility. The parsed metadata rides along to
+/// `with_overlays`, which does not read it again.
 fn folder_metadata(path: &Path) -> Option<serde_json::Value> {
     let meta = std::fs::read(path.join("pack.mcmeta"))
         .ok()
         .and_then(|bytes| crate::packs::parse_meta(&bytes))?;
-    metadata_present(&meta).then_some(meta)
+    metadata_admissible(&meta).then_some(meta)
 }
 /// The zip branch's [`folder_metadata`]: `Pack.readPackMetadata` reads a zip
 /// pack's metadata the same way, so a `pack.mcmeta` that does not parse (or
@@ -250,19 +250,32 @@ fn zip_metadata(zip: &Zip, id: &str) -> Option<serde_json::Value> {
         log::warn!("Failed to read pack {id} metadata: pack.mcmeta does not parse");
         return None;
     };
-    if metadata_present(&meta) {
+    if metadata_admissible(&meta) {
         Some(meta)
     } else {
-        log::warn!("Failed to read pack {id} metadata: pack.mcmeta has no pack description");
+        log::warn!(
+            "Failed to read pack {id} metadata: pack.mcmeta has no admissible pack description"
+        );
         None
     }
 }
+/// The pre-codec gate, kept for resource packs: a pack section with a
+/// non-null description. The Component codec gate is data-pack scope.
 pub(crate) fn metadata_present(meta: &serde_json::Value) -> bool {
     meta.as_object()
         .and_then(|root| root.get("pack"))
         .and_then(serde_json::Value::as_object)
         .and_then(|pack| pack.get("description"))
         .is_some_and(|description| !description.is_null())
+}
+pub(crate) fn metadata_admissible(meta: &serde_json::Value) -> bool {
+    meta.as_object()
+        .and_then(|root| root.get("pack"))
+        .and_then(serde_json::Value::as_object)
+        .and_then(|pack| pack.get("description"))
+        .is_some_and(|description| {
+            !description.is_null() && horizon_command::component::decode_json(description).is_ok()
+        })
 }
 /// The resources root's built-in feature packs (`ServerPacksSource`
 /// scanning the game's `data/minecraft/datapacks`): every folder with a
@@ -276,9 +289,19 @@ pub fn feature_packs(resources: &Path) -> Vec<DataPack> {
     let mut packs = Vec::new();
     for e in entries.flatten() {
         let path = e.path();
-        if path.join("pack.mcmeta").exists() {
+        let Some(meta) = std::fs::read(path.join("pack.mcmeta"))
+            .ok()
+            .and_then(|bytes| crate::packs::parse_meta(&bytes))
+        else {
+            continue;
+        };
+        if !metadata_admissible(&meta) {
+            continue;
+        }
+        {
             let id = e.file_name().to_string_lossy().into_owned();
-            let Some(source) = with_overlays(&id, ResourceSource::directory(path), None) else {
+            let Some(source) = with_overlays(&id, ResourceSource::directory(path), Some(&meta))
+            else {
                 continue;
             };
             let mut pack = DataPack {
@@ -286,7 +309,6 @@ pub fn feature_packs(resources: &Path) -> Vec<DataPack> {
                 source,
                 selection: None,
             };
-            let meta = pack.mcmeta();
             let (description, description_style) =
                 crate::packs::component_root(&meta["pack"]["description"]);
             let name = format!("dataPack.{}.name", pack.id);
@@ -696,6 +718,9 @@ fn macro_parameters(line: &str) -> Result<Vec<String>, String> {
     }
     Ok(out)
 }
+/// `CommandFunction.checkCommandLineLength`: the longest line (in UTF-16
+/// units, as Java's `String.length` counts) a function may carry.
+const MAX_FUNCTION_LINE_LENGTH: usize = 2_000_000;
 /// `CommandFunction.fromLines`: comments, blank lines, `\` continuation and
 /// `$` macro lines. Command syntax is checked by the caller.
 pub fn parse_function(id: &str, text: &str) -> Result<Function, String> {
@@ -720,7 +745,21 @@ pub fn parse_function(id: &str, text: &str) -> Result<Function, String> {
             }
         }
         i += 1;
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
+            continue;
+        }
+        // `checkCommandLineLength`, on the trimmed, continuation-joined
+        // line before the comment skip: an over-long line fails the whole
+        // function (the caller keeps none of it), not just that line. The
+        // byte length bounds the UTF-16 count, so short lines never count.
+        if line.len() > MAX_FUNCTION_LINE_LENGTH
+            && line.encode_utf16().count() > MAX_FUNCTION_LINE_LENGTH
+        {
+            return Err(format!(
+                "Command line too long on line {number} (>{MAX_FUNCTION_LINE_LENGTH} characters)"
+            ));
+        }
+        if line.starts_with('#') {
             continue;
         }
         if let Some(rest) = line.strip_prefix('/') {
@@ -1157,6 +1196,13 @@ impl DataStore {
             .into_iter()
             .map(str::to_owned)
             .collect()
+    }
+    /// Whether `TagLoader.tryBuildTag` refused this function tag: a required
+    /// member (or a required child tag, transitively) is missing or invalid.
+    /// `FunctionArgument`'s runtime lookup reports such a tag, and an unknown
+    /// one, as `arguments.function.tag.unknown`.
+    pub fn function_tag_invalid(&self, id: &str) -> bool {
+        self.invalid_function_tags(id).contains(id)
     }
     /// `TagLoader.tryBuildTag`: missing required members invalidate their tag and
     /// required parents. Optional invalid children contribute nothing.
@@ -1736,7 +1782,7 @@ pub fn selected_split<'a>(
 /// The files of `packs` under `kinds`, lowest priority first, with each pack's
 /// `filter` section hiding matching files from every pack below it (and never
 /// its own), matching [`DataStore::load`].
-fn layered_pack_files<'a>(
+pub fn layered_pack_files<'a>(
     packs: &[&'a DataPack],
     kinds: &[&str],
 ) -> (Vec<(&'a DataPack, String)>, Vec<PackFilter>) {
@@ -1810,12 +1856,78 @@ pub fn worldgen_overrides_over(
     packs: &[&DataPack],
     biomes: impl Fn(&str) -> bool,
 ) -> (WorldgenOverrides, Vec<String>) {
+    layered_worldgen(mods, &[], packs, biomes)
+}
+
+/// [`worldgen_overrides`] with what the content mods of the content root
+/// `resources` give that no prepared bundle holds (`mod_layer_file`): below the
+/// levels mods registered in code and every pack. Their other worldgen files are
+/// already in the root's bundles.
+pub fn worldgen_overrides_in(
+    resources: &Path,
+    packs: &[&DataPack],
+    biomes: impl Fn(&str) -> bool,
+) -> (WorldgenOverrides, Vec<String>) {
+    let mut content = Vec::new();
+    let mut unread = Vec::new();
+    for bundle in [
+        overrides::DIMENSIONS,
+        overrides::DIMENSION_TYPES,
+        overrides::MULTI_NOISE_PARAMETER_LISTS,
+    ] {
+        let path = resources.join(overrides::mod_layer_file(bundle));
+        let entries = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<BTreeMap<String, String>>(&bytes)
+                .map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => Err(e.to_string()),
+        };
+        match entries {
+            Ok(entries) => content.extend(entries.into_iter().map(|(id, json)| (bundle, id, json))),
+            Err(e) => unread.push(format!("{}: {e}", path.display())),
+        }
+    }
+    let (mut out, mut warnings) =
+        layered_worldgen(overrides::mod_dimensions(), &content, packs, biomes);
+    let filters: Vec<PackFilter> = packs.iter().filter_map(|pack| pack.filter()).collect();
+    if !filters.is_empty() {
+        for bundle in overrides::MOD_TERRAIN {
+            // The generator reports a bundle it can't read.
+            let entries: BTreeMap<String, String> =
+                std::fs::read(resources.join(format!("worldgen/{bundle}.json")))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .unwrap_or_default();
+            for filter in &filters {
+                out.hide_mod_terrain(filter, bundle, entries.keys());
+            }
+        }
+    }
+    warnings.extend(unread);
+    (out, warnings)
+}
+
+fn layered_worldgen(
+    mods: &[overrides::ModDimension],
+    content: &[(&str, String, String)],
+    packs: &[&DataPack],
+    biomes: impl Fn(&str) -> bool,
+) -> (WorldgenOverrides, Vec<String>) {
     let mut out = WorldgenOverrides::default();
+    for (bundle, id, json) in content {
+        if *bundle == overrides::DIMENSIONS {
+            out.set_content_level(id, json.clone());
+        } else {
+            out.set(bundle, id, json.clone());
+        }
+    }
+    // A level that a mod registers in code keeps its generator when the mod also carries a file
+    // for it: the file was never read before, and worlds were saved with the code's terrain.
     for dimension in mods {
         out.add_mod_dimension(dimension);
     }
     let (files, filters) = layered_pack_files(packs, &overrides::PACK_KINDS);
-    // Mod dimensions sit below every pack, so any pack's filter can hide them.
+    // The mods' entries sit below every pack, so any pack's filter can hide them.
     for filter in &filters {
         out.hide_lower(filter);
     }
@@ -2297,7 +2409,7 @@ mod tests {
             (
                 "full",
                 Some(
-                    r#"{"pack":{"description":"full","pack_format":121,"min_format":[121,0],"max_format":[121,0]}}"#,
+                    r#"{"pack":{"description":"full","pack_format":129,"min_format":[129,0],"max_format":[129,0]}}"#,
                 ),
             ),
             (
@@ -2326,13 +2438,7 @@ mod tests {
         let packs = discover_folder(&root);
         assert_eq!(
             packs.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
-            [
-                "file/bom",
-                "file/comment",
-                "file/description",
-                "file/full",
-                "file/numeric"
-            ]
+            ["file/bom", "file/comment", "file/description", "file/full"]
         );
         let store = DataStore::load(&packs.iter().collect::<Vec<_>>());
         assert_eq!(
@@ -2341,18 +2447,8 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            [
-                "h146:bom",
-                "h146:comment",
-                "h146:description",
-                "h146:full",
-                "h146:numeric"
-            ]
+            ["h146:bom", "h146:comment", "h146:description", "h146:full"]
         );
-        let numeric = packs.iter().find(|p| p.id == "file/numeric").unwrap();
-        let raw: serde_json::Value =
-            serde_json::from_slice(&numeric.read("pack.mcmeta").unwrap()).unwrap();
-        assert_eq!(raw["pack"]["description"], 42);
         // Builtin and feature construction still have their independent paths.
         let resources = root.join("resources");
         let feature = resources.join("data/minecraft/datapacks/feature");
@@ -2370,6 +2466,91 @@ mod tests {
             ["feature"]
         );
         assert_eq!(DataPack::builtin(&resources).id, "vanilla");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A description the Component codec rejects drops the pack before its
+    /// functions load, in a folder, a zip, and the feature-pack source;
+    /// valid rich descriptions still load.
+    #[test]
+    fn a_pack_whose_description_fails_the_component_codec_is_dropped() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-rich-description-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cases: &[(&str, &str, bool)] = &[
+            ("empty_object", "{}", false),
+            ("empty_list", "[]", false),
+            ("number", "42", false),
+            ("bool", "true", false),
+            ("bad_text", r#"{"text":42}"#, false),
+            ("numeric_flag", r#"{"text":"x","bold":1}"#, false),
+            ("bad_color", r#"{"text":"x","color":"notacolor"}"#, false),
+            ("nested_bad", r#"["ok",{}]"#, false),
+            ("bad_arg", r#"{"translate":"k","with":[{}]}"#, false),
+            ("plain", r#""plain""#, true),
+            ("styled", r#"{"text":"x","bold":true}"#, true),
+            ("list", r#"["a",{"text":"b"}]"#, true),
+            ("args", r#"{"translate":"k","with":[1,true,"s"]}"#, true),
+            ("extra", r#"{"text":"x","extra":[{"text":"y"}]}"#, true),
+        ];
+        for (name, description, _) in cases {
+            let dir = root.join(name);
+            std::fs::create_dir_all(dir.join("data/rich/function")).unwrap();
+            std::fs::write(
+                dir.join(format!("data/rich/function/{name}.mcfunction")),
+                "say hi\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("pack.mcmeta"),
+                format!(r#"{{"pack":{{"description":{description}}}}}"#),
+            )
+            .unwrap();
+        }
+        let packs = discover_folder(&root);
+        let mut admitted: Vec<&str> = cases
+            .iter()
+            .filter(|(_, _, ok)| *ok)
+            .map(|(name, _, _)| *name)
+            .collect();
+        admitted.sort_unstable();
+        assert_eq!(
+            packs.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            admitted
+                .iter()
+                .map(|name| format!("file/{name}"))
+                .collect::<Vec<_>>()
+        );
+        let store = DataStore::load(&packs.iter().collect::<Vec<_>>());
+        assert_eq!(
+            store
+                .functions
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            admitted
+                .iter()
+                .map(|name| format!("rich:{name}"))
+                .collect::<Vec<_>>()
+        );
+        // The feature-pack source applies the same gate.
+        let resources = root.join("resources");
+        for (name, description) in [("good", r#""feature""#), ("bad", "{}")] {
+            let feature = resources.join(format!("data/minecraft/datapacks/{name}"));
+            std::fs::create_dir_all(&feature).unwrap();
+            std::fs::write(
+                feature.join("pack.mcmeta"),
+                format!(r#"{{"pack":{{"description":{description}}}}}"#),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            feature_packs(&resources)
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["good"]
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2544,6 +2725,24 @@ mod tests {
         assert!(parse_function("a:b", "$say $(bad name)").is_err());
     }
 
+    /// `CommandFunction.checkCommandLineLength`: a line over 2,000,000
+    /// (UTF-16 units) refuses the whole function, however good the lines
+    /// around it are; at the limit it still loads.
+    #[test]
+    fn a_line_over_the_limit_fails_the_whole_function() {
+        let at_limit = "a".repeat(2_000_000);
+        assert!(parse_function("a:b", &at_limit).is_ok());
+        let over = "a".repeat(2_000_001);
+        assert!(parse_function("a:b", &format!("say ok\n{over}")).is_err());
+        // A continuation joins into one line before the check.
+        let joined = format!("{} \\\n{}", "a".repeat(1_500_000), "a".repeat(600_000));
+        assert!(parse_function("a:b", &joined).is_err());
+        // An astral character counts as the two UTF-16 units Java counts.
+        assert!(parse_function("a:b", &"😀".repeat(1_000_001)).is_err());
+        // The check precedes the comment skip.
+        assert!(parse_function("a:b", &format!("#{}", "a".repeat(2_000_000))).is_err());
+    }
+
     #[test]
     fn macros_substitute_vanilla_text() {
         let f = parse_function("a:b", "$say $(s) $(i) $(d) $(l) $(b) $(c)\nsay plain").unwrap();
@@ -2633,7 +2832,7 @@ mod tests {
                 "overlays":{"entries":[
                     {"min_format":[94,0],"max_format":[200,0],"directory":"new"},
                     {"min_format":[95,0],"max_format":[100,0],"directory":"old"},
-                    {"min_format":121,"max_format":121,"directory":"newer"}]}}"#,
+                    {"min_format":129,"max_format":129,"directory":"newer"}]}}"#,
         );
         write("ov/data/ov/function/hello.mcfunction", "say base");
         write("ov/data/ov/function/kept.mcfunction", "say kept");
@@ -3294,13 +3493,13 @@ mod tests {
         write(
             "fns",
             "pack.mcmeta",
-            r#"{"pack":{"description":"fixture","min_format":121,"max_format":121}}"#,
+            r#"{"pack":{"description":"fixture","min_format":129,"max_format":129}}"#,
         );
         write("fns", "data/x/function/f.mcfunction", "say hi");
         write(
             "off",
             "pack.mcmeta",
-            r#"{"pack":{"description":"fixture","min_format":121,"max_format":121}}"#,
+            r#"{"pack":{"description":"fixture","min_format":129,"max_format":129}}"#,
         );
         std::fs::create_dir_all(&dir).unwrap();
         let mut zip = zip::ZipWriter::new(std::fs::File::create(dir.join("old.zip")).unwrap());
@@ -3355,6 +3554,10 @@ mod tests {
         zip_pack("corrupt.zip", b"{");
         zip_pack("nodescription.zip", br#"{"pack":{"pack_format":48}}"#);
         zip_pack(
+            "baddescription.zip",
+            br#"{"pack":{"description":{},"pack_format":48}}"#,
+        );
+        zip_pack(
             "sound.zip",
             br#"{"pack":{"description":"fixture","pack_format":48}}"#,
         );
@@ -3382,6 +3585,10 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&world);
         install(&root, &world).unwrap();
+        assert!(
+            !world.join("datapacks").join("baddescription.zip").exists(),
+            "install must not copy a pack whose description the codec rejects"
+        );
         let installed: Vec<String> = discover(&world).into_iter().map(|p| p.id).collect();
         assert_eq!(installed, ["file/folderpack", "file/sound.zip"]);
         let _ = std::fs::remove_dir_all(&world);

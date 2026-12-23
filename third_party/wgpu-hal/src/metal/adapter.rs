@@ -773,7 +773,8 @@ impl super::CapabilitiesQuery {
         let os_type = super::OsType::new(version, device);
 
         let family_check = available!(macos = 10.15, ios = 13.0, tvos = 13.0, visionos = 1.0);
-        let metal3 = family_check && device.supportsFamily(MTLGPUFamily::Metal3);
+        let metal3_api = available!(macos = 13.0, ios = 16.0, tvos = 16.0, visionos = 1.0);
+        let metal3 = family_check && metal3_api && device.supportsFamily(MTLGPUFamily::Metal3);
         let metal4 = family_check && device.supportsFamily(MTLGPUFamily::Metal4);
         let mut sample_count_mask = crate::TextureFormatCapabilities::MULTISAMPLE_X4; // 1 and 4 samples are supported on all devices
         if device.supportsTextureSampleCount(2) {
@@ -911,14 +912,36 @@ impl super::CapabilitiesQuery {
         let indirect_command_buffers_optimize =
             !(family_check && device.supportsFamily(MTLGPUFamily::Apple4));
 
-        let mesh_shaders = family_check
-                && (device.supportsFamily(MTLGPUFamily::Metal3)
-                    || device.supportsFamily(MTLGPUFamily::Apple7)
-                    || device.supportsFamily(MTLGPUFamily::Mac2))
-                    // Mesh shaders don't work on virtual devices even if they should be supported. CI thing
-                && !is_virtual;
+        // Mesh shaders need Metal 3 (macOS 13 / iOS 16): older OSes lack
+        // the mesh encoder selectors even when the GPU reports a newer family
+        // (Mac2 on macOS 12 sent `setMeshBuffer:offset:atIndex:`, #26623).
+        // Mesh shaders don't work on virtual devices even where the family claims them.
+        let mesh_shaders = metal3 && !is_virtual;
 
-        let msl_version = cap_msl_version(msl_version, legacy_intel);
+        let msl_version = if should_probe_msl_version(os_type, metal3, is_virtual) {
+            let selected = select_supported_msl_version(msl_version, legacy_intel, |candidate| {
+                autoreleasepool(|_| {
+                    super::device::compile_msl_library(
+                        device,
+                        candidate,
+                        false,
+                        "kernel void _wgpu_msl_probe() {}",
+                    )
+                    .is_ok()
+                })
+            });
+            if selected != msl_version {
+                log::info!(
+                    "Capping MSL version for non-Metal-3 device {:?} from {:?} to {:?}",
+                    device_name,
+                    msl_version,
+                    selected
+                );
+            }
+            selected
+        } else {
+            cap_msl_version(msl_version, legacy_intel)
+        };
 
         Self {
             msl_version,
@@ -1841,14 +1864,59 @@ fn cap_msl_version(version: MTLLanguageVersion, legacy_intel: bool) -> MTLLangua
     }
 }
 
+const MSL_VERSION_FALLBACKS: &[MTLLanguageVersion] = &[
+    MTLLanguageVersion::Version4_0,
+    MTLLanguageVersion::Version3_2,
+    MTLLanguageVersion::Version3_1,
+    MTLLanguageVersion::Version3_0,
+    MTLLanguageVersion::Version2_4,
+    MTLLanguageVersion::Version2_3,
+    MTLLanguageVersion::Version2_2,
+    MTLLanguageVersion::Version2_1,
+    MTLLanguageVersion::Version2_0,
+    MTLLanguageVersion::Version1_2,
+    MTLLanguageVersion::Version1_1,
+    MTLLanguageVersion::Version1_0,
+];
+
+fn should_probe_msl_version(
+    os_type: super::OsType,
+    supports_metal3: bool,
+    is_virtual: bool,
+) -> bool {
+    os_type == super::OsType::Macos && !supports_metal3 && !is_virtual
+}
+
+fn select_supported_msl_version(
+    version: MTLLanguageVersion,
+    legacy_intel: bool,
+    mut accepts: impl FnMut(MTLLanguageVersion) -> bool,
+) -> MTLLanguageVersion {
+    let capped = cap_msl_version(version, legacy_intel);
+    if accepts(capped) {
+        return capped;
+    }
+    for &candidate in MSL_VERSION_FALLBACKS {
+        if candidate < capped && accepts(candidate) {
+            return candidate;
+        }
+    }
+    capped
+}
+
 #[cfg(test)]
 mod compatibility_tests {
-    use super::{cap_msl_version, is_legacy_intel, MTLLanguageVersion};
+    use super::super::OsType;
+    use super::{
+        cap_msl_version, is_legacy_intel, select_supported_msl_version, should_probe_msl_version,
+        MTLLanguageVersion,
+    };
 
     #[test]
     fn only_intel_without_metal3_uses_legacy_compatibility() {
         assert!(is_legacy_intel("Intel Iris Pro", false));
         assert!(!is_legacy_intel("Intel Iris Xe", true));
+        assert!(!is_legacy_intel("AMD Radeon R9 M370X", false));
         assert!(!is_legacy_intel("Apple M2", false));
     }
 
@@ -1866,6 +1934,46 @@ mod compatibility_tests {
             cap_msl_version(MTLLanguageVersion::Version3_2, false),
             MTLLanguageVersion::Version3_2
         );
+    }
+
+    #[test]
+    fn non_metal3_amd_steps_down_to_highest_accepted_msl_version() {
+        let selected = select_supported_msl_version(MTLLanguageVersion::Version3_2, false, |v| {
+            v <= MTLLanguageVersion::Version3_1
+        });
+        assert_eq!(selected, MTLLanguageVersion::Version3_1);
+
+        let selected_26 =
+            select_supported_msl_version(MTLLanguageVersion::Version4_0, false, |v| {
+                v <= MTLLanguageVersion::Version2_4
+            });
+        assert_eq!(selected_26, MTLLanguageVersion::Version2_4);
+    }
+
+    #[test]
+    fn legacy_intel_remains_capped_even_if_compiler_accepts_newer_msl() {
+        let selected = select_supported_msl_version(MTLLanguageVersion::Version3_2, true, |v| {
+            v <= MTLLanguageVersion::Version3_1
+        });
+        assert_eq!(selected, MTLLanguageVersion::Version2_0);
+    }
+
+    #[test]
+    fn msl_probe_preserves_capped_when_all_fail_and_skips_downgrade_when_accepted() {
+        let accepted =
+            select_supported_msl_version(MTLLanguageVersion::Version3_2, false, |_| true);
+        assert_eq!(accepted, MTLLanguageVersion::Version3_2);
+
+        let failed = select_supported_msl_version(MTLLanguageVersion::Version3_2, false, |_| false);
+        assert_eq!(failed, MTLLanguageVersion::Version3_2);
+    }
+
+    #[test]
+    fn msl_probe_runs_only_on_non_metal3_physical_macos_devices() {
+        assert!(should_probe_msl_version(OsType::Macos, false, false));
+        assert!(!should_probe_msl_version(OsType::Macos, true, false));
+        assert!(!should_probe_msl_version(OsType::Macos, false, true));
+        assert!(!should_probe_msl_version(OsType::Ios, false, false));
     }
 }
 

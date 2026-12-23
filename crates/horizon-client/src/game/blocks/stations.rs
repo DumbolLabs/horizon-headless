@@ -318,6 +318,8 @@ pub(super) struct Station {
     /// Stonecutter: the menu's recipe list (horizon_client::menu), its
     /// `selectedRecipeIndex` and the screen's first shown index.
     pub(super) stone: horizon_client::menu::Stonecutter,
+    /// `SmithingMenu.hasRecipeError`, from the server's data slot 0.
+    pub(super) smithing_error: bool,
     pub(super) selected: Option<usize>,
     start: usize,
     /// Stonecutter: the screen's `scrollOffs` (0 to 1) and `scrolling`, the
@@ -358,6 +360,7 @@ impl Station {
             name: String::new(),
             rename: anvil::rename_box(),
             stone: Default::default(),
+            smithing_error: false,
             selected: None,
             start: 0,
             scroll: 0.0,
@@ -521,7 +524,7 @@ fn rgb_of(rgba: u32) -> u32 {
 /// `openMenu`: `AbstractFurnaceBlock.openContainer` and
 /// `BrewingStandBlock.useWithoutItem` award it even when `createMenu` refused
 /// a lock, so the refused open calls this too.
-pub(super) fn station_open_stat(name: &str) -> Option<&'static str> {
+pub(super) fn station_open_stat(name: &str, is_anvil: bool) -> Option<&'static str> {
     Some(match name {
         "minecraft:crafting_table" => "interact_with_crafting_table",
         "minecraft:furnace" => "interact_with_furnace",
@@ -534,7 +537,7 @@ pub(super) fn station_open_stat(name: &str) -> Option<&'static str> {
         "minecraft:stonecutter" => "interact_with_stonecutter",
         "minecraft:loom" => "interact_with_loom",
         "minecraft:cartography_table" => "interact_with_cartography_table",
-        n if n.ends_with("anvil") => "interact_with_anvil",
+        _ if is_anvil => "interact_with_anvil",
         _ => return None,
     })
 }
@@ -566,7 +569,14 @@ impl Game<'_> {
         self.station_changed();
         self.beacon_opened();
         // The block's interaction statistic.
-        if award_stat && let Some(stat) = station_open_stat(name) {
+        if award_stat
+            && let Some(stat) = station_open_stat(
+                name,
+                self.res
+                    .behaviours()
+                    .is_anvil(self.world.block(pos[0], pos[1], pos[2])),
+            )
+        {
             self.award_custom_stat(stat, 1);
         }
         true
@@ -705,6 +715,7 @@ impl Game<'_> {
         let (player, name) = (self.own_uuid(), self.own_profile_name());
         let mut result = s.result.clone();
         self.native_prepare_smithing(player, &name, s.pos, &mut result);
+        self.native_prepare_smithing_result(player, &name, s.pos, &s.inputs, &mut result);
         s.result = result;
     }
     /// `slotsChanged` / `createResult` for the open station.
@@ -774,6 +785,9 @@ impl Game<'_> {
                     s.inputs[1].as_ref(),
                 );
             }
+            // A server's result slot survives the refresh after each menu
+            // event. The client menu itself clears it when an input changes.
+            Kind::Smithing if self.remote.is_some() => {}
             Kind::Smithing => {
                 s.result = data.recipes.smithing_result(
                     &self.loop_context,
@@ -792,6 +806,7 @@ impl Game<'_> {
         }
         if s.kind == Kind::Smithing && self.remote.is_none() {
             self.prepare_smithing_answer(&mut s);
+            s.smithing_error = s.inputs.iter().all(Option::is_some) && s.result.is_none();
         }
         self.station = Some(s);
     }
@@ -826,8 +841,141 @@ impl Game<'_> {
         }
         (s.kind != Kind::Loom, 64)
     }
+    /// `tryItemClickBehaviourOverride` on a filtered (mount) slot: the
+    /// carried stack's `BundleItem.overrideStackedOnOther`, then the
+    /// clicked one's `overrideOtherStackedOnMe`, as the menu engine's
+    /// PICKUP does. True when a bundle took the click. Every stack here
+    /// is worked on as an owned copy first, so the `Items` borrow of the
+    /// contents ops never crosses a `&mut self` write-back.
+    fn bundle_click_filtered(&mut self, slot: usize, right: bool) -> bool {
+        use horizon_client::bundle::{Contents, INSERT, INSERT_FAIL, REMOVE_ONE};
+        use horizon_client::menu::container_items::{
+            can_be_in_bundle, fits_inside_container_items,
+        };
+        let other = self.slot_mut(slot).clone();
+        let carried = self.carried.clone();
+        let items = self.items();
+        // `BundleItem.overrideStackedOnOther`: the carried bundle.
+        if let Some(mut bundle) = carried.clone()
+            && let Some(mut contents) = Contents::of(items, &bundle)
+            && other.is_some() != right
+        {
+            let sound = match &other {
+                // tryTransfer: what fits, taken from the slot.
+                Some(other) => {
+                    let mut moved = 0;
+                    let mut slot_after = Some(other.clone());
+                    if can_be_in_bundle(&self.loop_context, items, other) {
+                        let take = other.count.min(contents.room_for(items, other));
+                        if take > 0 {
+                            let mut taken = other.clone();
+                            taken.count = take;
+                            moved = contents.try_insert(items, &mut taken, true);
+                            let left = other.count - take + taken.count;
+                            slot_after = (left > 0).then(|| ItemStack {
+                                count: left,
+                                ..other.clone()
+                            });
+                        }
+                    }
+                    contents.store(&mut bundle);
+                    *self.slot_mut(slot) = slot_after;
+                    self.carried = Some(bundle);
+                    if moved > 0 { INSERT } else { INSERT_FAIL }
+                }
+                // removeOne into the empty slot; the rest goes back inside.
+                None => {
+                    let mut slot_after = None;
+                    let mut sound = None;
+                    let mut restore = false;
+                    if let Some(mut stack) = contents.remove_one(items) {
+                        let (ok, cap) = self.slot_rules(slot, &stack);
+                        if ok {
+                            let amount = stack.count.min(cap.min(self.max_stack(&stack)));
+                            slot_after = Some(ItemStack {
+                                count: amount,
+                                ..stack.clone()
+                            });
+                            stack.count -= amount;
+                        }
+                        if stack.count > 0 {
+                            let fits = fits_inside_container_items(&self.loop_context, items, &stack);
+                            contents.try_insert(items, &mut stack, fits);
+                            if stack.count > 0 {
+                                // The rest refused to go back inside (a mod
+                                // part now refuses this kind inside container
+                                // items): keep the bundle as it was, and the
+                                // slot empty, instead of losing the rest.
+                                restore = true;
+                                slot_after = None;
+                            }
+                        } else {
+                            sound = Some(REMOVE_ONE);
+                        }
+                    }
+                    if !restore {
+                        contents.store(&mut bundle);
+                    }
+                    *self.slot_mut(slot) = slot_after;
+                    self.carried = Some(bundle);
+                    sound.unwrap_or("")
+                }
+            };
+            if !sound.is_empty() {
+                self.player_menu_sound(sound);
+            }
+            return true;
+        }
+        // `BundleItem.overrideOtherStackedOnMe`: a click on a bundle in
+        // the slot. `allowModification` is the slot's rules for a mount
+        // slot (`mayPlace`); `mayPickup` always holds here.
+        let Some(mut bundle) = other.clone() else {
+            return false;
+        };
+        let Some(mut contents) = Contents::of(items, &bundle) else {
+            return false;
+        };
+        let allowed = self.slot_rules(slot, &bundle).0;
+        match (carried, right) {
+            (Some(mut held), false) => {
+                let moved = if allowed {
+                    let fits = fits_inside_container_items(&self.loop_context, items, &held);
+                    contents.try_insert(items, &mut held, fits)
+                } else {
+                    0
+                };
+                let sound = if moved > 0 { INSERT } else { INSERT_FAIL };
+                contents.store(&mut bundle);
+                *self.slot_mut(slot) = Some(bundle);
+                self.carried = (held.count > 0).then_some(held);
+                self.player_menu_sound(sound);
+                true
+            }
+            (None, true) => {
+                let removed = allowed.then(|| contents.remove_one(items)).flatten();
+                contents.store(&mut bundle);
+                *self.slot_mut(slot) = Some(bundle);
+                if let Some(removed) = removed {
+                    self.carried = Some(removed);
+                    self.player_menu_sound(REMOVE_ONE);
+                }
+                true
+            }
+            (held, _) => {
+                // toggleSelectedItem(-1), then the click goes on.
+                horizon_client::bundle::toggle_selected(&mut bundle, -1);
+                *self.slot_mut(slot) = Some(bundle);
+                self.carried = held;
+                false
+            }
+        }
+    }
+
     /// `AbstractContainerMenu.doClick` PICKUP on a filtered slot.
     pub(super) fn click_filtered(&mut self, slot: usize, right: bool) {
+        if self.bundle_click_filtered(slot, right) {
+            return;
+        }
         let carried = self.carried.take();
         let current = self.slot_mut(slot).take();
         let (new_slot, new_carried) = match (carried, current) {
@@ -1650,7 +1798,6 @@ impl Game<'_> {
         )
     }
 
-    #[allow(clippy::needless_question_mark)] // TODO(arismoko/horizon#2273)
     pub(in crate::game) fn item_resource_tooltip(
         &self,
         stack: &ItemStack,
@@ -1659,16 +1806,14 @@ impl Game<'_> {
     ) -> Option<Vec<mod_api::TooltipElement>> {
         self.items().get(&stack.item)?;
         let mod_callbacks = IN_TOOLTIP_CALLBACK.with(|depth| depth.get() == 0);
-        Some(
-            self.build_stack_tooltip_lines(stack, false, creative, advanced, mod_callbacks)
-                .into_iter()
-                .map(|(text, color)| {
-                    text.try_into_api()
-                        .map(|text| mod_api::TooltipElement::Text(text, color))
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .ok()?,
-        )
+        self.build_stack_tooltip_lines(stack, false, creative, advanced, mod_callbacks)
+            .into_iter()
+            .map(|(text, color)| {
+                text.try_into_api()
+                    .map(|text| mod_api::TooltipElement::Text(text, color))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
     }
 
     fn build_stack_tooltip_lines(

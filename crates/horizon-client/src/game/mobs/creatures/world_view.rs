@@ -47,7 +47,7 @@ impl Game<'_> {
             player_selection: None,
             others,
             live_mobs: None,
-            dragon: self.dragon_target(),
+            dragons: self.dragon_targets(),
             armor_stands: &self.stand_targets,
             leash_boats: &self.leash_boats,
             others_grid: None,
@@ -124,6 +124,7 @@ impl Game<'_> {
             .then_some(self as &dyn horizon_client::mobs::MobHooks),
             goal_host: (self.native_authoritative()
                 && (mod_api::__private::has_entity_parts()
+                    || mod_api::__private::listened(mod_api::HookId::ApplyEffectTick)
                     || mod_api::__private::listened(mod_api::HookId::LivingChangeTarget)))
             .then_some(self as &dyn horizon_client::mobs::part_goals::GoalHost),
             asks_animal_tame: self.remote.is_none()
@@ -142,6 +143,9 @@ impl Game<'_> {
                 None
             },
             border: Some(self.border.geometry()),
+            compact_tickets: (!self.streaming.compact_forced.is_empty()
+                && self.is_dedicated_server())
+            .then_some(&self.streaming.compact_forced),
             // The first player in the level: a server has no player of its own.
             difficulty: self.local_difficulty(
                 self.level_players_iter()

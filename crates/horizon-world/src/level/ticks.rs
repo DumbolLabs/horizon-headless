@@ -54,6 +54,10 @@ pub struct Ticks {
     /// The level's chunk alias: a tick or block event at any alias of a position is kept at the
     /// stored position, with that chunk's ticks.
     alias: horizon_core::chunk_alias::LevelAlias,
+    /// Where the level's players stand (x, z), with an alias: a due tick runs at the alias of its
+    /// position nearest them, so what it looks for around itself (an entity on a pressure plate)
+    /// is where they are, not at the stored position (`in_view`).
+    viewers: Vec<[f64; 2]>,
     /// How deep the level is in code vanilla runs with no entity (`onPlace`,
     /// `affectNeighborsAfterRemoval`, `Level.destroyBlock(pos, drop)`,
     /// `TntBlock.prime(level, pos)`): a game event posted there has no source
@@ -97,6 +101,7 @@ impl Ticks {
             handling_tick: 0,
             capture: None,
             alias: Default::default(),
+            viewers: Vec::new(),
             sourceless: 0,
             last_mods_switched: 0,
         }
@@ -270,6 +275,16 @@ impl Ticks {
             self.queue_block_event(event);
         }
     }
+    /// Where the level's players stand (`viewers`).
+    pub fn set_viewers(&mut self, at: impl IntoIterator<Item = [f64; 2]>) {
+        self.viewers.clear();
+        self.viewers.extend(at);
+    }
+    /// `pos` at its alias nearest the nearest player: itself, without an alias.
+    pub fn in_view(&self, mut pos: BlockPos) -> BlockPos {
+        (pos.x, pos.z) = self.alias.nearest_block(pos.x, pos.z, &self.viewers);
+        pos
+    }
     /// The stored position `pos` names: itself, without an alias. Every alias of a position
     /// shares its ticks, block events, moving pistons and comparator output.
     #[inline(always)]
@@ -408,14 +423,14 @@ impl Ticks {
         if let Some(captured) = &mut self.capture {
             captured.push(CapturedTick {
                 fluid: true,
-                kind: fluid.tick_id(),
+                kind: fluid.tick_type_id(),
                 pos,
                 delay,
             });
             return ScheduleResult::Added;
         }
         let tick = ScheduledTick {
-            kind: TickTypeId(fluid.tick_id()),
+            kind: TickTypeId(fluid.tick_type_id()),
             pos,
             trigger_tick: game_time.wrapping_add(i64::from(delay)),
             priority: TickPriority::Normal,
@@ -427,6 +442,10 @@ impl Ticks {
         let pos = self.stored(pos);
         self.blocks
             .has_scheduled(pos, TickTypeId(u32::from(block.0)))
+    }
+    /// Whether the stored chunk `pos` still holds unpacked saved block or fluid ticks.
+    pub fn has_pending(&self, pos: ChunkPos) -> bool {
+        self.blocks.has_pending(pos) || self.fluids.has_pending(pos)
     }
     pub fn will_block_tick_this_tick(&mut self, pos: BlockPos, block: BlockId) -> bool {
         let pos = self.stored(pos);
@@ -614,14 +633,7 @@ mod tests {
         }
     }
 
-    /// A stand-in alias: X repeats every `.0` chunks.
-    #[derive(Debug)]
-    struct RepeatX(i32);
-    impl horizon_core::chunk_alias::ChunkAlias for RepeatX {
-        fn stored(&self, cx: i32, cz: i32) -> [i32; 2] {
-            [cx.rem_euclid(self.0), cz]
-        }
-    }
+    use horizon_core::chunk_alias::RepeatX;
 
     /// On an aliased level a moving piston added at one alias of a position is found and removed
     /// at another: added at x 3 on a 64-block repeat, taken at x 67.
@@ -688,6 +700,22 @@ mod tests {
         assert!(ticks.has_block_tick(BlockPos::new(3, 5, 1), block));
         assert!(ticks.has_block_tick(BlockPos::new(-61, 5, 1), block));
         assert!(!ticks.has_block_tick(BlockPos::new(4, 5, 1), block));
+    }
+
+    /// A due tick runs at the alias of its position nearest the nearest player: a pressure plate
+    /// stored at x 70 checks for entities at x 1094 while its player stands at x 1100.
+    #[test]
+    fn a_due_tick_runs_at_the_alias_nearest_the_players() {
+        let mut ticks = Ticks::new(0);
+        let plate = BlockPos::new(70, 5, 1);
+        ticks.set_viewers([[1100.0, 0.0]]);
+        assert_eq!(ticks.in_view(plate), plate, "no alias: where it is");
+        ticks.set_alias(horizon_core::chunk_alias::LevelAlias::new(Some(
+            std::sync::Arc::new(RepeatX(64)),
+        )));
+        assert_eq!(ticks.in_view(plate), BlockPos::new(1094, 5, 1));
+        ticks.set_viewers([[-900.0, 0.0], [90.0, 0.0]]);
+        assert_eq!(ticks.in_view(plate), plate);
     }
 
     #[test]
@@ -804,5 +832,69 @@ mod region_tests {
                 .blocks
                 .has_scheduled(BlockPos::new(642, 64, 2), TickTypeId(6))
         );
+    }
+
+    #[test]
+    fn has_pending_tracks_block_and_fluid_ticks_across_lend_and_unpack() {
+        use crate::fluid::FluidKind;
+        use horizon_core::{
+            position::ChunkPos,
+            ticks::{ChunkTicks, SavedTick, TickTypeId},
+        };
+        let block_chunk = ChunkPos::new(1, 0);
+        let fluid_chunk = ChunkPos::new(2, 0);
+        let empty_chunk = ChunkPos::new(3, 0);
+        let saved_block = SavedTick {
+            kind: TickTypeId(4),
+            pos: BlockPos::new(17, 64, 2),
+            delay: 1,
+            priority: TickPriority::Normal,
+        };
+        let saved_fluid = SavedTick {
+            kind: TickTypeId(FluidKind::Water.tick_type_id()),
+            pos: BlockPos::new(34, 64, 2),
+            delay: 2,
+            priority: TickPriority::Normal,
+        };
+
+        let mut ticks = Ticks::new(0);
+        ticks
+            .add_chunk(
+                block_chunk,
+                ChunkTicks::from_saved(vec![saved_block]),
+                ChunkTicks::default(),
+            )
+            .unwrap();
+        ticks
+            .add_chunk(
+                fluid_chunk,
+                ChunkTicks::default(),
+                ChunkTicks::from_saved(vec![saved_fluid]),
+            )
+            .unwrap();
+        ticks.add_empty_chunk(empty_chunk).unwrap();
+
+        assert!(ticks.has_pending(block_chunk));
+        assert!(ticks.has_pending(fluid_chunk));
+        assert!(!ticks.has_pending(empty_chunk));
+
+        let region_chunks = vec![vec![block_chunk, fluid_chunk, empty_chunk]];
+        let mut lent = ticks.lend(&region_chunks, &[1], 0);
+        assert!(!ticks.has_pending(block_chunk));
+        assert!(!ticks.has_pending(fluid_chunk));
+        assert!(lent[0].has_pending(block_chunk));
+        assert!(lent[0].has_pending(fluid_chunk));
+        assert!(!lent[0].has_pending(empty_chunk));
+
+        lent[0].blocks.unpack_chunk(block_chunk, 10);
+        assert!(!lent[0].has_pending(block_chunk));
+        assert!(lent[0].has_pending(fluid_chunk));
+
+        ticks.take_back(lent.remove(0), &region_chunks[0]);
+        assert!(!ticks.has_pending(block_chunk));
+        assert!(ticks.has_pending(fluid_chunk));
+
+        ticks.fluids.unpack_chunk(fluid_chunk, 20);
+        assert!(!ticks.has_pending(fluid_chunk));
     }
 }

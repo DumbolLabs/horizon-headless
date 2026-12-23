@@ -1,7 +1,7 @@
 # Host a server
 
-`horizon-server` hosts a Minecraft Java Edition 26.3 server with Horizon's own game as the engine: one native
-program, no Java, one settings file, a command line, and a web panel. Vanilla 26.3 clients and Horizon clients
+`horizon-server` hosts a Minecraft Java Edition 26.4.1 server with Horizon's own game as the engine: one native
+program, no Java, one settings file, a command line, and a web panel. Vanilla 26.4.1 clients and Horizon clients
 can join it. This page covers what works on `main` today and says plainly what doesn't yet. The design and the
 plan are in [server.md](server.md).
 
@@ -36,7 +36,7 @@ plan are in [server.md](server.md).
 - **No Docker image is published.** You build it yourself from the repository (below). Publishing an image
   needs the project owner.
 - Nothing of Mojang's is downloaded or shipped. The server reads the game files you prepare from your own copy
-  of Minecraft 26.3.
+  of Minecraft 26.4.
 
 ## 1. Install
 
@@ -63,9 +63,48 @@ without it. It never asks for sudo or administrator rights. It installs:
 - `horizon-server` and `horizon-prepare` in `~/.local/bin` (Windows: added to your PATH);
 - a `game-files` folder for the files you prepare, kept across updates.
 
-Options: `--version vX.Y.Z`, `--dir FOLDER`, `--bin FOLDER` (Windows: `-Version`, `-Dir`). Other systems,
-such as Linux on ARM, build from source: `cargo build --release -p horizon-game --bin horizon-client -p
-horizon-server` and keep both programs in one folder.
+Options: `--version vX.Y.Z`, `--dir FOLDER`, `--bin FOLDER` (Windows: `-Version`, `-Dir`).
+
+On a Linux host without a release archive (for example, ARM64), build from a Git checkout.
+Run these commands at the repository root with Rust installed. The headless engine skips audio
+and controller support, so you don't need the ALSA or udev development packages.
+
+```sh
+cargo build --release --locked -p horizon-server -p horizon-prepare
+cargo build --release --locked -p horizon-game --no-default-features --bin horizon-client
+mkdir -p server-bin
+cp target/release/horizon-server target/release/horizon-prepare server-bin/
+cp target/release/horizon-client server-bin/horizon-engine
+./server-bin/horizon-server version
+./server-bin/horizon-engine --help
+```
+
+Keep these three programs together. If you unpacked a source archive without Git metadata,
+set `HORIZON_GAME_BUILD_ID` to the full commit hash of that archive before building.
+You still need the prepared game files in step 2.
+
+**On a board with 8 GB or less** (a Raspberry Pi, for example), the second command can run out of memory. The release
+profile builds `horizon-client-lib` and `horizon-client` with thin LTO and one codegen unit, and one `rustc` for them
+took up to about 7 GB. With several jobs and the default 2 GB of swap, the kernel kills it (`signal: 9`,
+`Out of memory: Killed process ... (rustc)` in `dmesg`). Build the engine with one job and a temporary swap file:
+
+```sh
+swap=$(sudo mktemp /var/tmp/build.XXXXXX.swap)
+export RUSTFLAGS="-C target-cpu=cortex-a76"   # the Pi 5's cores; replaces .cargo/config.toml's -Zthreads=8
+sudo fallocate -l 8G "$swap" && sudo mkswap "$swap" && sudo swapon "$swap" &&
+  cargo build --release --locked -j3 -p horizon-server -p horizon-prepare &&
+  cargo build --release --locked -j1 -p horizon-game --no-default-features --bin horizon-client &&
+  mkdir -p server-bin &&
+  cp target/release/horizon-server target/release/horizon-prepare server-bin/ &&
+  cp target/release/horizon-client server-bin/horizon-engine
+sudo swapoff "$swap"; sudo rm "$swap"   # run this even if a step above failed
+```
+
+The copy only happens if both builds succeed; then run the two `./server-bin` checks above.
+
+Setting `RUSTFLAGS` replaces the repository's `-Zthreads=8`, whose eight front-end threads also cost memory; use
+`-C target-cpu=native` or leave it empty on other boards. On a Raspberry Pi 5 (8 GB, Raspberry Pi OS 64-bit, Debian
+13) at commit `4c15bb324a`, the first command took 10 minutes and the engine about 66 minutes.
 
 On Nix and NixOS, the repository's flake builds `horizon-server` from source and has a
 `services.horizon-server` module: [nix.md](nix.md).
@@ -75,9 +114,9 @@ from there too.
 
 ## 2. Prepare the game files
 
-Horizon reads Minecraft's data from your own copy of the game. You need Minecraft Java Edition 26.3, played
-once from the official launcher on this computer, a Java 25 runtime, and the 26.3 `server.jar`: it's the
-`downloads.server.url` in your launcher's `versions/26.3/26.3.json`. Then:
+Horizon reads Minecraft's data from your own copy of the game. You need Minecraft Java Edition 26.4.1, played
+once from the official launcher on this computer, a Java 25 runtime, and the 26.4 `server.jar`: it's the
+`downloads.server.url` in your launcher's `versions/26.4.1/26.4.1.json`. Then:
 
 ```sh
 horizon-prepare --prepare --server-jar /path/to/server.jar
@@ -103,7 +142,7 @@ horizon-launcher servers run "My server" -- start
 
 `account sign-in` prints a link and a code to enter in a browser (a device-code flow), so the host needs no
 display; use a Microsoft account that owns Minecraft: Java Edition. `prepare --download` checks that ownership
-again and, for an owner, downloads the pinned 26.3 files from Mojang itself — the version file, client jar,
+again and, for an owner, downloads the pinned 26.4.1 files from Mojang itself — the version file, client jar,
 libraries and assets, each checked against Mojang's size and SHA-1. It downloads the server jar too (the
 `downloads.server` entry of that same version file, SHA-1 checked), and it runs on a Java 25 it finds on the
 host or on Mojang's own runtime, which it downloads when none is installed; on Linux x86-64 that Java download
@@ -115,9 +154,9 @@ writes the server folder (a new survival world, normal difficulty, 10 players, w
 first player and operator — say a name of your own for `Alex`), and `servers run … -- start` starts it in the
 background, as `horizon-server start` does in section 3.
 
-If you would rather prepare on your own computer instead, copy the prepared `26.3` folder to the server with
+If you would rather prepare on your own computer instead, copy the prepared `26.4.1` folder to the server with
 `horizon-server import-resources DIR` (it checks the folder and its version first), or by hand: into
-`~/.local/share/horizon/game-files/horizon-client/26.3`, or into `resources/` in the server folder, or anywhere
+`~/.local/share/horizon/game-files/horizon-client/26.4.1`, or into `resources/` in the server folder, or anywhere
 `[engine] resources` in `server.toml` names. A folder copied this way needs release v2026.10.17.07 or
 newer: older ones don't keep `registries.json` and `commands.json` with the prepared files, and the
 server then stops with "registries.json not found next to the resources". Prepare again with a newer release.
@@ -202,7 +241,7 @@ max_viewed_ticking_chunks = 441
 max_viewed_loaded_chunks_per_level = 16384
 max_viewed_ticking_chunks_per_level = 3528
 admin_feedback_to_ops = true # operators see each other's commands ([name: ...]); false: only the log
-accept_older_clients = false # true: 26.2 clients join too (see below; work in progress)
+accept_older_clients = false # true: older clients can join (see below; work in progress)
 
 [world]
 name = "world"
@@ -239,12 +278,15 @@ bind = "127.0.0.1:8130"      # this computer only, or a tailnet address (100.x);
 allow_public = false         # legacy, ignored (plain HTTP: bind stays loopback/tailnet)
 
 [api]
-bind = ""                    # the control API: a free port on 127.0.0.1, or a fixed one like 127.0.0.1:8131
+bind = ""                    # the control API: a free port on 127.0.0.1, or a fixed one like 127.0.0.1:8131 (any address with tls = true)
 token = ""                   # 16 characters or more; "" a new random one at every start
-allow_public = false         # legacy, ignored (plain HTTP: bind stays loopback/tailnet)
+tls = false                  # true: serve HTTPS (PKCS12 keystore below, or a self-signed certificate in .horizon/)
+tls_keystore = ""            # PKCS12 keystore file, relative to the server folder; "" generates a self-signed one
+tls_keystore_password = ""   # its password (HORIZON_API_TLS_KEYSTORE_PASSWORD overrides it)
+allow_public = false         # legacy, ignored (plain HTTP keeps bind on loopback/tailnet)
 ```
 
-The defaults are vanilla 26.3's. Unknown keys and values vanilla would refuse are errors, so a typo stops the
+The defaults are vanilla 26.4.1's. Unknown keys and values vanilla would refuse are errors, so a typo stops the
 start instead of being ignored. When the game changes a setting itself (`/whitelist on`), the change is copied
 back into `server.toml` when it stops, and your comments are kept. Changes to the file apply at the next
 restart: there is no live reload yet.
@@ -264,15 +306,17 @@ while each operator still reads their own command's answer.
 
 ### Older clients: `accept_older_clients`
 
-Off by default, a Horizon setting with no vanilla equivalent: a vanilla server, and Horizon's, turn away a client of
-any other release. With `accept_older_clients = true` a 26.2 client may join too. Horizon renumbers its packets and
-the blocks, items, entities, particles and sounds in them both ways, with no proxy in between; what 26.3 added and
-26.2 lacks is shown as the nearest thing 26.2 has (a poplar log as a birch log, a wool slab as a stone slab), and
-what has no such thing (a cushion) isn't shown. The server list shows the server as joinable for 26.2.
+By default, the server accepts only 26.4.1 clients. Set `accept_older_clients = true` to let clients from
+1.20.5 through 26.4 join a dedicated server. The server list then shows a compatible version to each of those
+clients. Horizon translates packet layouts and registry IDs for each connection.
 
-This is work in progress (#10404): the packets whose layout changed between 26.2 and 26.3 aren't translated yet,
-so for now a 26.2 player gets through the login and is then told that 26.2 can't be translated yet, before the
-server sends anything it would misread. 26.3 clients are served exactly as before, whatever the setting.
+Compatibility is still in progress (#10404). Older clients may show a substitute for content their version
+lacks, or omit it altogether. Test your world's content with the client versions you plan to support.
+
+26.4's winter content reaches them as the closest older thing: snow bricks as snow and quartz, calcite as
+diorite and quartz, packed ice bricks as prismarine bricks, icicles as pointed dripstone, ice crystals as
+amethyst clusters and frostbites as husks. A stand-in item keeps its real English name, and stays the real
+item when a creative player moves it.
 
 ### Seeing further: `max_view_distance`
 
@@ -288,8 +332,15 @@ the player's screen. To fill the ring, generate the world ahead of the players w
 The far ring goes after everything else: its chunks wait behind the ones inside `view_distance`, are paced
 by how fast each player's game takes them, and aren't read while the world's saves are behind. When the
 average tick goes over 50 ms, the ring pulls in by two chunks a second, never inside `view_distance`; after
-30 s of ticks under 45 ms, it grows back by one chunk every 5 s. What it sent is kept in memory for 5
-minutes (96 MB at most), so a player walking back isn't sent the save again.
+30 s of ticks under 45 ms, it grows back by one chunk every 5 s.
+
+No fixed number of chunks a second limits it. The server reads ahead what each player's next batches
+need, the players taking turns, on up to one thread for every two CPU cores (16 at most), shared by every
+region. While ticks run long or no CPU is idle, those threads are halved each second, down to two, and they
+come back one at a time after 30 calm seconds. A vanilla client is sent at most 64 chunks a tick, as in
+vanilla; with `max_view_distance` on, a Horizon client is sent as many as it asks for, up to 512, while the
+server has that time to spare. What was read is kept in memory for up to 5 minutes, so a
+player walking back isn't sent the save again: 256 MB at most for the whole server.
 
 ### Other levels a mod shows a player: `max_viewed_*`
 
@@ -524,8 +575,8 @@ with each dimension's share of the tick (`level_*`) and the 16 slowest ticks wit
 the chunks, entities and block entities of each dimension at the start and at the end, and gives what each mob type
 costs per dimension (one tick in four times every mob: ms a tick, mobs, µs a mob), the chunk workers' CPU by job
 (load, generate, decorate, finish, light), the bytes each player sends and receives in each block, and what recording
-cost the tick (measured, usually well under 1 % of MSPT). It holds no names, UUIDs or addresses (players are
-numbered in the order they joined), no seed and no world name, so you can attach it to an issue as it is. Past 30
+cost the tick (measured, usually well under 1 % of MSPT). It holds no UUIDs, addresses, seed or world name. It does
+hold the names of the connected players (`horizon-perf query net`), so remove them or ask before you attach it in public. Past 30
 files or 1 GiB the oldest `profile-*.hzperf` is deleted; a file you renamed is never touched. On Linux the tick thread is also sampled 250 times a second (about 0.05 % of the tick thread), and the capture
 holds where the CPU time went, by function and by what the server was doing (step, entity type, block, dimension,
 chunk); `--no-samples` leaves that out. Finishing the file after the window can take a few seconds and does not stall
@@ -549,7 +600,7 @@ Between reports, the server keeps its last 256 slow ticks in memory, each with i
 counts as slow from 250 ms (`HORIZON_SPIKES=MS` in the engine's environment sets another threshold), and every
 capture carries the ring as it stood at its start and adds the slow ticks of its own window. The log no longer has a
 line for them: `horizon-perf query spans --slow` says which steps they spent their time in, and `query ticks --worst 5`
-lists the five worst with their step trees (the newest capture, or name a file last). When a slow tick spent 10 ms or more on one player's packets or one event, the log says so in a `Horizon: … ms tick was busy with:` line with the player's name; the capture never holds names. A server more than two seconds behind still says `Can't keep up!` as
+lists the five worst with their step trees (the newest capture, or name a file last). When a slow tick spent 10 ms or more on one player's packets or one event, the log says so in a `Horizon: … ms tick was busy with:` line with the player's name; the capture's slow ticks hold none. A server more than two seconds behind still says `Can't keep up!` as
 vanilla's does, at most every 15 seconds.
 
 `config set` changes `server.toml` without opening it: `horizon-server config set world.difficulty=hard
@@ -559,8 +610,20 @@ A running server takes the difficulty, the default game mode, the whitelist, the
 player limit and the backup settings at once; the rest applies at its next start, and `config set` says which. `--json` prints that as `saved`, `applied`
 and `restart`.
 
-**`/restart`** saves and stops the game as `/stop` does, and the server starts it again: from in game, the console,
-RCON and `horizon-server cmd restart`, for owners (the permission `/stop` needs). The command exists only on a
+**`/restart [reason]`** starts a one-minute countdown. An optional reason appears in the first
+warning only, e.g. `/restart to fix mob targeting`. Players get chat and action bar warnings at 60, 30 and 10
+seconds, then a title and sound each second for the last five seconds. Repeating the command keeps the
+original deadline. The server saves and restarts the game when the countdown ends. With nobody to warn (no
+player online or logging in, and none a proxy announced with `[transfer]`), it restarts at once, and so does a
+countdown whose last player leaves.
+
+Players online at the handoff who return within the first minute of the new session get 15 seconds of
+damage protection. Their first movement or action starts a final one-second grace period. Reconnecting
+shares the original timer. The server consumes the world’s `horizon-restart-players` file once on startup
+and ignores entries older than three minutes.
+
+Owners (the permission `/stop` needs) can use `/restart` in game, on the console, through RCON or via
+`horizon-server cmd restart`. The command exists only on a
 server `horizon-server` runs, so vanilla's command tree is unchanged elsewhere; a game started by hand answers on its
 console that nothing would start it again, and does nothing. The game program is looked up again at every start, so a
 new engine put in place beforehand (`engine.path`, or the release `current` points at) runs after the restart. Put it
@@ -666,16 +729,44 @@ or keeps its settings, fix both in `server.toml`:
 ```toml
 [api]
 bind = "127.0.0.1:8131"      # or your tailnet address, 100.x.y.z:8131
-token = "b0t-0nly-2f9c41a7d8e35b60"   # 16 characters or more, no spaces
+token = "<generate-a-unique-random-token>"   # 16 characters or more, no spaces; keep it secret
 ```
 
-The same rules as the panel's hold: only a tailnet or loopback address — the token travels over plain
-HTTP, so no setting (`allow_public` is legacy and ignored) opens the API to a LAN or the internet; use
-Tailscale, SSH forwarding, or a TLS reverse proxy in front of a loopback/tailnet bind. A proxy there
-must likewise forward the backend `Host` as the listener's address and port (`127.0.0.1:8131` here), or
-the API answers `403 wrong Host` even with a valid token; validate the public hostname at the proxy
-and rewrite `Host` to the upstream's. The API can't change `[engine]`, `[panel]`, `[api]` or
-`[discord]`, nor turn on RCON or another remote console.
+The same rules as the panel's hold when TLS is off: only a tailnet or loopback address, because the token
+would otherwise travel over plain HTTP (`allow_public` is legacy and ignored); use Tailscale, SSH
+forwarding, or a TLS reverse proxy in front of a loopback/tailnet bind. A proxy there must likewise forward
+the backend `Host` as the listener's address and port (`127.0.0.1:8131` here), or the API answers
+`403 wrong Host` even with a valid token; validate the public hostname at the proxy and rewrite `Host` to
+the upstream's.
+
+To let a container host or panel backend reach the API without a reverse proxy, turn on TLS:
+
+```toml
+[api]
+bind = "0.0.0.0:8131"
+# Generate a unique random secret before exposing the listener.
+token = "<generate-a-unique-random-token>"
+tls = true
+# Optional PKCS12 keystore (relative to the server folder). Leave empty to generate
+# and reuse a self-signed certificate in .horizon/api-keystore.p12.
+tls_keystore = ""
+tls_keystore_password = ""   # HORIZON_API_TLS_KEYSTORE_PASSWORD overrides this
+```
+
+With `tls = true`, `api.bind` accepts any address (`0.0.0.0` included), the SHA-256 certificate fingerprint
+is logged and written to `.horizon/api.json` beside `address` and `token` (with `"tls": true`) so clients
+can pin it, and plain HTTP requests receive no HTTP reply. When calling the API with TLS enabled, use
+`https://` instead of `http://` and verify the server certificate against your CA or pin the SHA-256
+`fingerprint` from `.horizon/api.json` (`horizon-server` CLI commands do this automatically). `api.bind`
+takes an IP address and port, not a hostname. A wildcard bind such as `0.0.0.0:8131` is not a certificate
+name: locally, dial `127.0.0.1:8131` instead; for a remote call, bind the reachable IP so the generated
+certificate includes it and use that IP in the URL. The certificate is generated once on the first start:
+changing `api.bind` later keeps the old certificate, so delete `.horizon/api-keystore.p12` and
+`.horizon/api-keystore-password` to regenerate it, or configure `api.tls_keystore`. The
+token and `Host` rules stay the same, except that a token of your own must be 32 characters or more on an address
+that isn't loopback or tailnet, and after 10 wrong tokens in a minute further wrong ones get `429`; a
+`0.0.0.0` bind already accepts any `IP:port` `Host` matching the bind's port. The API can't change
+`[engine]`, `[panel]`, `[api]` or `[discord]`, nor turn on RCON or another remote console.
 
 ### Chat in a Discord channel
 
@@ -700,7 +791,7 @@ the API and the panel show the webhook as `(set)`. The letters are Pixelify Sans
 
 ### Tools written for vanilla's management protocol
 
-Vanilla 26.3 has its own management protocol, JSON-RPC over a WebSocket, and Horizon's server speaks it too, so a
+Vanilla 26.4.1 has its own management protocol, JSON-RPC over a WebSocket, and Horizon's server speaks it too, so a
 tool written for a vanilla server manages a Horizon one. It's off by default; turn it on in `server.toml`:
 
 ```toml
@@ -841,7 +932,7 @@ filesystem corruption or storage hardware that ignores flushes.
 
 ### 1.8 combat: `[combat]`
 
-Fights follow 26.3's rules. For 1.8.9's (no attack cooldown or sweep, 1.8 weapon damage, Strength and
+Fights follow 26.4's rules. For 1.8.9's (no attack cooldown or sweep, 1.8 weapon damage, Strength and
 Sharpness; the list is in [pvp.md](pvp.md#18-combat-in-worlds-you-host-combatrules-default-off)), add to
 `server.toml`, then restart:
 
@@ -850,7 +941,7 @@ Sharpness; the list is in [pvp.md](pvp.md#18-combat-in-worlds-you-host-combatrul
 legacy = true
 ```
 
-Players join with any vanilla 26.3 client: only the server decides the damage.
+Players join with any vanilla 26.4.1 client: only the server decides the damage.
 
 ### Mods' biome regions: `[biome_regions]`
 
@@ -910,7 +1001,7 @@ folder alone.
 The egg installs the server build of the current Nightly (nothing of Mojang's) and runs `horizon-server`
 through `packaging/server/panel-start.sh`: the first start writes `server.toml` from the panel's settings, and the
 port always follows the panel's allocation. Prepare the game files on your own computer (section 2) and upload the
-prepared `26.3` folder's contents to `resources/` in the server's files. Set the EULA setting to true before the
+prepared `26.4.1` folder's contents to `resources/` in the server's files. Set the EULA setting to true before the
 first start: until then the server stops and says why. The settings (world, seed, whitelist, players, operator,
 online mode) are read on the first start; afterwards edit `server.toml`. The panel's Stop sends `stop`, which saves
 the world first.
@@ -937,7 +1028,7 @@ docker build -f packaging/server/Dockerfile -t horizon-server .
 
 docker run -d --name horizon -p 25565:25565 --stop-timeout 180 \
   -v horizon-data:/data \
-  -v /path/to/26.3:/opt/horizon/.local/horizon-client/26.3:ro \
+  -v /path/to/26.4.1:/opt/horizon/.local/horizon-client/26.4.1:ro \
   -e HORIZON_EULA=true -e HORIZON_WHITELIST=true -e HORIZON_PLAYERS=Alex,Steve -e HORIZON_OP=Alex \
   horizon-server
 ```
@@ -956,7 +1047,7 @@ docker run -d --name horizon -p 25565:25565 --stop-timeout 180 \
 
 ## 10. How fast is it
 
-The latest bot benchmark compares Horizon with vanilla 26.3, Paper, Fabric + Lithium and Pumpkin:
+The latest bot benchmark compares Horizon with vanilla 26.4.1, Paper, Fabric + Lithium and Pumpkin:
 [performance/server-benchmarks.md](performance/server-benchmarks.md). It ran main on 2026-12-07 on 4 cores of
 a Ryzen 5 5600X, with 0 to 100 players walking, exploring and standing around spawn. In short:
 
@@ -1042,6 +1133,11 @@ never waits for one. A region whose ticks take longer falls behind alone, as a w
 can't keep up (more than two seconds behind, it skips the ticks it missed), and the other regions and the server
 thread keep their 20 ticks a second. `/tps` shows each region's own ticks a second. `deadline_ms`, how long a tick
 waited for its regions, is gone: a `server.toml` that still sets it loads and ignores it.
+
+For a CPU investigation, start the server with `HORIZON_REGION_PROFILE=1`. The 200-tick region log then
+includes elapsed time alongside worker CPU, missed deadlines, start lag and topology counters.
+See [Profiling region ticks](performance/server-benchmarks.md#profiling-region-ticks) for the measurements
+and how to compare runs with the same players.
 
 A watchdog looks after each region alone. A region whose tick panics, or runs for longer than a minute
 (`HORIZON_REGION_WATCHDOG_MS`), is let go: its players are disconnected (their files stay as the last save left
@@ -1243,6 +1339,13 @@ light that an edit at its edge sends toward another region's chunk is worked out
 tick before they do. A region lights the chunks at the edge of its ground with empty stand-in columns for neighbours
 it doesn't own, and lights them again once that ground arrives. If the neighbouring ground stays another region's,
 the edge keeps that approximate light: a known limitation, by design.
+
+**Joins.** A player is placed once the ground round their place is loaded. The part a region holds is loaded by that
+region, which the server thread asks between its ticks. A new player's spawn search reads the blocks itself: where it
+reaches a region's ground, that region goes on with it at the same moment. No region comes home for a join.
+
+**`/tick freeze`.** A frozen level ticks nothing, so its regions come home for a frozen tick and stay until it runs again;
+`/tick step` ticks the whole level on the server thread.
 
 **Level data.**
 

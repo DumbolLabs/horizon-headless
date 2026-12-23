@@ -263,10 +263,8 @@ fn production_login_and_local_body_constructor_admit_profile_and_real_loan() {
             spawn: play::SpawnInfo {
                 dimension_type: 0,
                 dimension: "minecraft:overworld".into(),
-                seed: 1,
                 game_type: 0,
                 previous_game_type: None,
-                debug: false,
                 flat: true,
                 last_death: None,
                 portal_cooldown: 0,
@@ -504,7 +502,13 @@ fn dragon_part_registrations_retire_on_replacement_command_and_chunk_unload() {
             // Keeping the maps and snapshot alive must not keep registrations alive.
             let maps = game.entity_attachments.clone();
             match operation {
-                0 => game.spawn_remote_dragon(840, [1.0, 80.0, 1.0], 0.0),
+                0 => {
+                    // Sent again under its own id; another id is another dragon.
+                    game.spawn_remote_dragon(420, [1.0, 80.0, 1.0], 0.0);
+                    assert!(index.lock().unwrap().snapshot(&key).is_empty());
+                    game.dragon.discard();
+                    game.spawn_remote_dragon(840, [1.0, 80.0, 1.0], 0.0);
+                }
                 1 => {
                     game.kill_target(Target::Dragon(420));
                 }

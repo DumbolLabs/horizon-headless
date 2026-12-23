@@ -100,6 +100,7 @@ impl Game<'_> {
     /// which a refused or zeroed hit leaves at zero.
     pub(super) fn handle_shoulder_entities(&mut self) {
         self.remove_pending_shoulder_entities();
+        self.wake_hurt_sleeper();
         for key in KEYS {
             self.play_shoulder_entity_ambient_sound(key);
         }
@@ -182,7 +183,15 @@ impl Game<'_> {
         let (uuid, now) = (self.acting_uuid(), self.world.game_time);
         // Vanilla skips while `timeEntitySatOnShoulder + 20 >= gameTime`;
         // the field defaults to 0 for a parrot loaded with the player.
-        if self.creatures.shoulder_time.get(&uuid).copied().unwrap_or_default() + 20 >= now {
+        if self
+            .creatures
+            .shoulder_time
+            .get(&uuid)
+            .copied()
+            .unwrap_or_default()
+            + 20
+            >= now
+        {
             return;
         }
         let Some(p) = self.player.as_ref().map(|p| p.position) else {
@@ -307,6 +316,107 @@ mod mod_parrot_tests {
         });
     }
 
+    /// `ServerPlayer.setGameMode(SPECTATOR)`: the local player switching to
+    /// spectator puts its shoulder parrot back in the world at once, as the
+    /// guest tick's `handle_shoulder_entities` does for a guest.
+    #[test]
+    #[ignore = "daily"]
+    fn switching_to_spectator_puts_the_shoulder_parrot_back_in_the_world() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            let owner = [1, 2, 3, 4];
+            game.level.player_uuid = Some(owner);
+            let mut player = PlayerMotion::new(game.motion, Vec3::new(0.5, 100.0, 0.5)).unwrap();
+            player.ground.on_ground = true;
+            game.player = Some(player);
+            let parrot = game
+                .res
+                .mob_types()
+                .get("minecraft:parrot")
+                .cloned()
+                .unwrap();
+            let mut bird = Mob::new(9, parrot, Vec3::new(0.5, 100.0, 0.5), 0.0);
+            bird.extra.tame = true;
+            bird.extra.owner = Some(owner);
+            game.mobs.push(bird);
+            game.parrot_to_shoulder(9);
+            assert!(
+                game.level
+                    .player_extra
+                    .as_ref()
+                    .is_some_and(|e| occupied(e, "ShoulderEntityLeft")),
+                "the parrot rides the shoulder"
+            );
+            // Past the second `removeEntitiesOnShoulder` waits after a landing.
+            game.world.game_time += 40;
+            game.set_mode(horizon_client::command::args::GameMode::Spectator);
+            assert!(
+                !game
+                    .level
+                    .player_extra
+                    .as_ref()
+                    .is_some_and(|e| occupied(e, "ShoulderEntityLeft")),
+                "the shoulder slot is empty"
+            );
+            let back = game
+                .mobs
+                .iter()
+                .find(|m| !m.removed && m.kind.id == "minecraft:parrot")
+                .expect("the parrot is back in the world");
+            assert_eq!(
+                (back.species(), back.extra.owner),
+                (Species::Parrot, Some(owner))
+            );
+        });
+    }
+
+    /// `ServerPlayer.removeEntitiesOnShoulder`: within 20 ticks of the
+    /// landing the switch to spectator leaves the shoulder slot untouched
+    /// and no parrot reappears in the world.
+    #[test]
+    #[ignore = "daily"]
+    fn switching_to_spectator_within_twenty_ticks_keeps_the_shoulder_parrot() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            let owner = [1, 2, 3, 4];
+            game.level.player_uuid = Some(owner);
+            let mut player = PlayerMotion::new(game.motion, Vec3::new(0.5, 100.0, 0.5)).unwrap();
+            player.ground.on_ground = true;
+            game.player = Some(player);
+            let parrot = game
+                .res
+                .mob_types()
+                .get("minecraft:parrot")
+                .cloned()
+                .unwrap();
+            let mut bird = Mob::new(9, parrot, Vec3::new(0.5, 100.0, 0.5), 0.0);
+            bird.extra.tame = true;
+            bird.extra.owner = Some(owner);
+            game.mobs.push(bird);
+            game.parrot_to_shoulder(9);
+            assert!(
+                game.level
+                    .player_extra
+                    .as_ref()
+                    .is_some_and(|e| occupied(e, "ShoulderEntityLeft")),
+                "the parrot rides the shoulder"
+            );
+            game.set_mode(horizon_client::command::args::GameMode::Spectator);
+            assert!(
+                game.level
+                    .player_extra
+                    .as_ref()
+                    .is_some_and(|e| occupied(e, "ShoulderEntityLeft")),
+                "the shoulder slot still holds the parrot"
+            );
+            assert!(
+                !game
+                    .mobs
+                    .iter()
+                    .any(|m| !m.removed && m.kind.id == "minecraft:parrot"),
+                "no parrot is back in the world"
+            );
+        });
+    }
+
     /// `Parrot.imitateNearbyMobs` reads the player's own `Silent` flag: a
     /// Silent-flagged owner hears only the ambient chirp, never an imitation,
     /// from the parrot on their shoulder.
@@ -329,7 +439,8 @@ mod mod_parrot_tests {
                 .get("minecraft:zombie")
                 .cloned()
                 .expect("the zombie type");
-            game.mobs.push(Mob::new(41, zombie, Vec3::new(0.5, 100.0, 0.5), 0.0));
+            game.mobs
+                .push(Mob::new(41, zombie, Vec3::new(0.5, 100.0, 0.5), 0.0));
             let parrot = Tag::compound([("id", Tag::String("minecraft:parrot".into()))]);
             for (silent, expected) in [
                 (false, "minecraft:entity.parrot.imitate.zombie"),
@@ -390,10 +501,17 @@ mod mod_parrot_tests {
         crate::game::native_entity_refs::tests::with_game(|game| {
             let owner = hurt_setup(game, 0);
             assert!(game.hurt_player_from(2.0, None, "minecraft:generic", Some(None), false));
-            assert!(!parrot_on_shoulder(game), "the slot is cleared inside the hit");
+            assert!(
+                !parrot_on_shoulder(game),
+                "the slot is cleared inside the hit"
+            );
             let back = parrot_mobs(game);
             assert_eq!(back.len(), 1, "the parrot is back in the world at once");
-            assert_eq!(back[0].extra.owner, Some(owner), "still owned by the player");
+            assert_eq!(
+                back[0].extra.owner,
+                Some(owner),
+                "still owned by the player"
+            );
         });
     }
 
@@ -422,8 +540,15 @@ mod mod_parrot_tests {
                 false
             ));
             assert_eq!(game.player.as_ref().unwrap().health.health(), 20.0);
-            assert!(!parrot_on_shoulder(game), "the slot is cleared inside the hit");
-            assert_eq!(parrot_mobs(game).len(), 1, "the parrot is back in the world");
+            assert!(
+                !parrot_on_shoulder(game),
+                "the slot is cleared inside the hit"
+            );
+            assert_eq!(
+                parrot_mobs(game).len(),
+                1,
+                "the parrot is back in the world"
+            );
         });
     }
 
@@ -442,7 +567,10 @@ mod mod_parrot_tests {
             let health = game.player.as_ref().unwrap().health.health();
             assert!(!game.hurt_player_from(1.0, None, "minecraft:generic", Some(None), false));
             assert_eq!(game.player.as_ref().unwrap().health.health(), health);
-            assert!(!parrot_on_shoulder(game), "the slot is cleared inside the hit");
+            assert!(
+                !parrot_on_shoulder(game),
+                "the slot is cleared inside the hit"
+            );
             assert_eq!(parrot_mobs(game).len(), 2, "the second parrot is back too");
         });
     }
@@ -455,7 +583,10 @@ mod mod_parrot_tests {
         crate::game::native_entity_refs::tests::with_game(|game| {
             hurt_setup(game, 100);
             assert!(game.hurt_player_from(2.0, None, "minecraft:generic", Some(None), false));
-            assert!(parrot_on_shoulder(game), "the parrot stays within the grace");
+            assert!(
+                parrot_on_shoulder(game),
+                "the parrot stays within the grace"
+            );
             assert!(parrot_mobs(game).is_empty(), "nothing respawned");
         });
     }
@@ -465,7 +596,11 @@ mod mod_parrot_tests {
     /// for tests.
     fn motion_hurt(game: &mut Game<'_>, amount: f32) -> bool {
         let rules = game.world.health_rules;
-        let id = game.health_resources.damage.id("minecraft:generic").unwrap();
+        let id = game
+            .health_resources
+            .damage
+            .id("minecraft:generic")
+            .unwrap();
         let level = crate::game::entity::damage_level_of!(game);
         game.player
             .as_mut()
@@ -507,9 +642,17 @@ mod mod_parrot_tests {
             assert!(!parrot_on_shoulder(game), "off the same tick, no lag");
             let back = parrot_mobs(game);
             assert_eq!(back.len(), 1, "the parrot is back in the world");
-            assert_eq!(back[0].extra.owner, Some(owner), "still owned by the player");
+            assert_eq!(
+                back[0].extra.owner,
+                Some(owner),
+                "still owned by the player"
+            );
             game.remove_pending_shoulder_entities();
-            assert_eq!(parrot_mobs(game).len(), 1, "a second drain respawns nothing");
+            assert_eq!(
+                parrot_mobs(game).len(),
+                1,
+                "a second drain respawns nothing"
+            );
         });
     }
 

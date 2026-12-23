@@ -47,8 +47,10 @@ Existing codec constraints remain with their owners:
 | `horizon:recipe_book_settings` (configuration) | exact private capability version byte `[1]` |
 | `horizon:mod_list` | `mod_list`, 128 entries, 64-character id and version fields on decode |
 | `horizon:attachment_sync` | `attachment_sync`, 1,048,576 body bytes |
+| `horizon:head_rotation_sync` | `head_rotation_sync`, at most 65,536 heads, each a varint entity id and a finite f32 yaw, no trailing bytes |
 | `horizon:menu_extra` | `menu_extra`, 32,768 extra-data bytes plus window/position/framing |
 | `horizon:anvil_cost` | `anvil_cost`, one VarInt window and one fixed i32 cost, no trailing bytes |
+| `horizon:menu_data` | `menu_data`, one VarInt window and at most 256 slots, each a VarInt id under 256 and a fixed i32 value, no trailing bytes; at most 2,314 body bytes, checked by the packet codec before the body is copied |
 | `horizon:lod` | `lod_net`, fixed offer/request fields; replies at most 524,288 bytes |
 | `horizon:block_registry` | `content_identity`, an empty digest query or exactly 32 digest bytes |
 | `horizon:recipe_content` | `lan::recipes`, content parts at most 1,047,552 bytes |
@@ -62,9 +64,9 @@ phase/direction matrix follows the engine's receiving handlers: mod lists are
 received only in serverbound configuration, identity digests in configuration
 both ways, LOD offers in clientbound configuration and LOD traffic in play,
 recipe-book settings and recipe transfers in play both ways, and attachment,
-menu, anvil and recipe-content bodies only in clientbound play. Quiet commands
-are serverbound play; mod messages are bidirectional play. The brand codec is
-common to both phases and directions.
+head-rotation, menu, anvil and recipe-content bodies only in clientbound play.
+Quiet commands are serverbound play; mod messages are bidirectional play. The
+brand codec is common to both phases and directions.
 
 Unknown bodies are bounded before their owned `Vec` is created. Protocol errors
 retain structured `PayloadTooLarge` details (id, size and limit), so the public

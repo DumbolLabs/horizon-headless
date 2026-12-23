@@ -366,6 +366,12 @@ impl Game<'_> {
             };
             attack.player_uuid = self.player_uuid_of(guest);
         }
+        // A projectile named as the direct entity lends its compound as a shot one does.
+        if let Some(shot @ (Target::Projectile(_) | Target::Trident(_))) = by {
+            attack.direct_nbt = self
+                .predicate_nbt(|g| g.command_target_nbt(shot))
+                .map(std::sync::Arc::new);
+        }
         self.with_attack(attack, |g| {
             g.hurt_target_from_source(target, amount, ty, by, cause, from)
         })
@@ -431,6 +437,18 @@ impl Game<'_> {
         attack
     }
 
+    /// `DamageSource.getDirectEntity` of `/damage ... by`: the type of the `by`
+    /// entity (`Some(None)`: no direct entity). `None` when it has no type.
+    fn command_direct_type(&self, by: Option<Target>) -> Option<Option<String>> {
+        match by {
+            None => Some(None),
+            Some(t) => {
+                let ty = self.target_type(t);
+                (!ty.is_empty()).then_some(Some(ty))
+            }
+        }
+    }
+
     fn hurt_target_from_source(
         &mut self,
         target: Target,
@@ -471,11 +489,6 @@ impl Game<'_> {
                 let attack = self.current_attack();
                 self.for_player(target, |g| {
                     g.with_attack(attack, |g| {
-                        // Player.hurtServer's `abilities.invulnerable`, which
-                        // `#bypasses_invulnerability` passes.
-                        if g.spectator() && !g.bypasses_invulnerability(ty) {
-                            return false;
-                        }
                         if let Some(name) = named {
                             g.note_direct_entity(ty, name);
                         }
@@ -525,13 +538,7 @@ impl Game<'_> {
                 };
                 // `DamageSource.getDirectEntity`: the command's `by` entity, which the
                 // damage type cannot name (`/damage ... trident by @s` has a player direct).
-                let direct_type = match by {
-                    None => Some(None),
-                    Some(t) => {
-                        let ty = self.target_type(t);
-                        (!ty.is_empty()).then_some(Some(ty))
-                    }
-                };
+                let direct_type = self.command_direct_type(by);
                 // Keep the source in scope across the replaceable mob damage call.
                 let previous_bullet_damage =
                     std::mem::replace(&mut self.command_damage_by_shulker_bullet, bullet);
@@ -573,17 +580,27 @@ impl Game<'_> {
             Target::Boat(_) | Target::Cart(_) => {
                 self.command_damage_vehicle(target, amount, ty, by, cause.or(by), from)
             }
-            Target::Dragon(id) => self.command_damage_dragon(
-                id,
-                amount,
-                ty,
-                Self::damage_kind(&self.health_resources.damage, ty),
-                (
-                    by,
-                    cause.or(by),
-                    from.map(|[x, y, z]| horizon_core::geometry::Vec3::new(x, y, z)),
-                ),
-            ),
+            Target::Dragon(id) => {
+                // `DamageSource.getDirectEntity`: the command's `by` entity.
+                let direct_type = self.command_direct_type(by);
+                let previous = std::mem::replace(
+                    &mut self.fight.command_direct,
+                    direct_type.map(|ty| (ty, from)),
+                );
+                let hurt = self.command_damage_dragon(
+                    id,
+                    amount,
+                    ty,
+                    Self::damage_kind(&self.health_resources.damage, ty),
+                    (
+                        by,
+                        cause.or(by),
+                        from.map(|[x, y, z]| horizon_core::geometry::Vec3::new(x, y, z)),
+                    ),
+                );
+                self.fight.command_direct = previous;
+                hurt
+            }
             Target::Crystal(id) => self.command_damage_crystal(
                 id,
                 ty,
@@ -966,10 +983,7 @@ impl Game<'_> {
         let Ok(namespaces) = std::fs::read_dir(&data) else {
             return out;
         };
-        let mut namespaces: Vec<_> = namespaces
-            .flatten()
-            .filter(|e| e.path().is_dir())
-            .collect();
+        let mut namespaces: Vec<_> = namespaces.flatten().filter(|e| e.path().is_dir()).collect();
         namespaces.sort_by_key(|e| e.file_name());
         for ns in namespaces {
             let ns = ns.file_name().to_string_lossy().into_owned();
@@ -1901,23 +1915,24 @@ impl Game<'_> {
         match target {
             Target::Mob(id) => {
                 let m = self.mobs.iter().find(|m| m.id == id && !m.removed)?;
-                m.extra.live.read(
-                    &catalog,
-                    &m.kind.id,
-                    attribute,
-                    ValueKind::Base,
-                    || {
+                m.extra
+                    .live
+                    .read(&catalog, &m.kind.id, attribute, ValueKind::Base, || {
                         crate::entity_nbt::attribute_entries(m)
                             .into_iter()
                             .map(|(_, entry)| entry)
                             .collect()
-                    },
-                )
+                    })
             }
             Target::Stand(id) => {
                 let a = self.armor_stands.iter().find(|a| a.id == id)?;
-                a.live
-                    .read(&catalog, "minecraft:armor_stand", attribute, ValueKind::Base, Vec::new)
+                a.live.read(
+                    &catalog,
+                    "minecraft:armor_stand",
+                    attribute,
+                    ValueKind::Base,
+                    Vec::new,
+                )
             }
             _ => None,
         }
@@ -1965,6 +1980,50 @@ impl Game<'_> {
             }),
             _ => None,
         };
+        // `AttributeCommand.getAttributeInstance` (the base-set and modifier
+        // add/remove arms) creates the instance before the write is even
+        // tried, so a stand's save packs it (`AttributeMap.pack`) from then
+        // on — a failed modifier remove included. The get arms and base
+        // reset create none (the map's cached reads; `resetBaseValue` on an
+        // absent instance is a no-op). A stand's live map is the one the
+        // save packs, so it is the one that registers the instance here.
+        if let Target::Stand(stand_id) = target
+            && matches!(
+                id,
+                "attribute.base.set" | "attribute.modifier.add" | "attribute.modifier.remove"
+            )
+            && catalog.default_base("minecraft:armor_stand", key).is_some()
+            && let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == stand_id)
+        {
+            a.live
+                .ensure_instance(&catalog, "minecraft:armor_stand", attribute, Vec::new);
+        }
+        // A stand's effects put their modifiers on its live map only, so reads
+        // and modifier admission take that one.
+        let stand = match target {
+            Target::Stand(stand_id) => self.armor_stands.iter().find(|a| a.id == stand_id),
+            _ => None,
+        };
+        let live_read = |kind| {
+            stand.and_then(|a| {
+                a.live
+                    .read(&catalog, "minecraft:armor_stand", attribute, kind, Vec::new)
+            })
+        };
+        let live_value = live_read(ValueKind::Computed);
+        let live_base = live_read(ValueKind::Base);
+        let full_id = if modifier_id.contains(':') {
+            modifier_id.to_owned()
+        } else {
+            format!("minecraft:{modifier_id}")
+        };
+        let live_modifier = stand
+            .and_then(|a| {
+                a.live
+                    .modifiers(&catalog, "minecraft:armor_stand", attribute, Vec::new)
+            })
+            .and_then(|list| list.into_iter().find(|m| m.id() == full_id))
+            .map(|m| m.amount());
         let map = self
             .generic_attributes(target, attribute)
             .ok_or_else(no_attribute)?;
@@ -1981,6 +2040,12 @@ impl Game<'_> {
                 {
                     horizon_client::mobs::armor::max_absorption_of(&*seen, 0.0, bonus)
                         .ok_or_else(no_attribute)?
+                } else if let Some(v) = if id == "attribute.get" {
+                    live_value
+                } else {
+                    live_base
+                } {
+                    v
                 } else if id == "attribute.get" {
                     seen.value(key).map_err(|_| no_attribute())?
                 } else {
@@ -2032,6 +2097,7 @@ impl Game<'_> {
                     AttributeWrite::add(modifier_id, value_arg, operation_named(op), true, false)
                         .ok_or_else(no_attribute)?;
                 if taken_by_gear
+                    || live_modifier.is_some()
                     || !self
                         .write_attribute(target, attribute, write)
                         .ok_or_else(no_attribute)?
@@ -2064,11 +2130,15 @@ impl Game<'_> {
                     .live_attribute_base(target, attribute)
                     .unwrap_or(cmd_base);
                 let write = AttributeWrite::Remove(modifier_id.to_owned());
-                let removed = self.write_attribute(target, attribute, write);
+                let mut removed = self.write_attribute(target, attribute, write.clone());
+                // An effect's modifier, on the stand's live map alone.
+                if removed == Some(false) && live_modifier.is_some() {
+                    self.write_live_attributes(target, attribute, write, 0.0);
+                    removed = Some(true);
+                }
                 if removed != Some(true) {
                     if removed == Some(false) {
-                        let _ =
-                            self.write_attribute(target, attribute, AttributeWrite::Base(base));
+                        let _ = self.write_attribute(target, attribute, AttributeWrite::Base(base));
                     }
                     return Err(no_modifier());
                 }
@@ -2083,11 +2153,14 @@ impl Game<'_> {
                 )
             }
             _ => {
-                let v = worn
-                    .as_ref()
-                    .unwrap_or(map)
-                    .modifier_value(key, modifier_id)
-                    .map_err(|_| no_modifier())?;
+                let v = match live_modifier {
+                    Some(v) => v,
+                    None => worn
+                        .as_ref()
+                        .unwrap_or(map)
+                        .modifier_value(key, modifier_id)
+                        .map_err(|_| no_modifier())?,
+                };
                 (
                     "commands.attribute.modifier.value.get.success",
                     vec![
@@ -2835,6 +2908,10 @@ fn command_operation(ctx: &Context) -> horizon_world::attributes::Operation {
 #[cfg(test)]
 #[path = "attribute_missing_tests.rs"]
 mod attribute_missing_tests;
+
+#[cfg(test)]
+#[path = "stand_effect_tests.rs"]
+mod stand_effect_tests;
 
 #[cfg(test)]
 #[path = "swing_command_tests.rs"]

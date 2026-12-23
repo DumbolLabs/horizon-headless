@@ -144,15 +144,12 @@ impl GameLevel<'_> {
 
     /// An authoritative server is about to deliver `neighborChanged`.
     /// State and block IDs are valid in this level's registries for this call.
-    /// The host is the mutable level with its ticks (`&mut dyn LevelWriteHost`), as
-    /// vanilla's `neighborChanged` gets the level: a part may read its inputs
-    /// (`signal`, `has_neighbor_signal`), schedule its tick, or write blocks
-    /// immediately (`set_block`, `remove_block`, `set_block_property`). Follow-up
-    /// neighbour updates queue on the active `NeighborUpdater` and stay bounded by
-    /// `maxChainedNeighborUpdates`.
+    /// The host is the level with its ticks, as vanilla's `neighborChanged` gets the
+    /// level: a part may read its inputs (`signal`, `has_neighbor_signal`) and
+    /// schedule its tick here, as a diode does (`DiodeBlock.checkTickOnNeighbor`).
     #[inline(always)]
     pub(in crate::game) fn native_neighbor_changed(
-        &mut self,
+        &self,
         ticks: &mut Ticks,
         dimension: LevelDimension,
         pos: BlockPos,
@@ -405,6 +402,17 @@ impl GameLevel<'_> {
         handled: &mut bool,
     ) {
         self.fire_tick_block(ticks, dimension, pos, state, handled);
+    }
+
+    /// An item may choose the source before resolving the clicked block.
+    #[inline(always)]
+    pub(in crate::game) fn native_placement_context(
+        &self,
+        dimension: LevelDimension,
+        context: &PlacementContext,
+        answer: &mut Option<mod_api::PlacementSource>,
+    ) {
+        self.fire_placement_context(dimension, context, answer);
     }
 
     /// A block nothing in Horizon knows a `BonemealableBlock` for is about to
@@ -714,10 +722,10 @@ impl Game<'_> {
     /// draw here to put something below the layer, or set `canceled` to hide
     /// it. `layer` is the layer's id, in the order Horizon draws them:
     /// `minecraft:crosshair`, `hotbar`, `effects`, `boss_overlay`,
-    /// `vehicle_health` (only riding a mount), `contextual_info_bar` (the
+    /// `vehicle_health` (only riding a mount), `player_health` (the health,
+    /// armor, food and air rows, drawn in one pass), `contextual_info_bar` (the
     /// mount's jump bar, the locator bar or the experience bar, with the level
-    /// number when the shared HUD status layout permits it), `player_health` (the
-    /// health, armor, food and air rows, drawn in one pass), `selected_item_name` or, for
+    /// number when the shared HUD status layout permits it), `selected_item_name` or, for
     /// a spectator, `spectator_tooltip`
     /// (the spectator menu's prompt or selected entry), `sleep_overlay`,
     /// `overlay_message` (the action bar), `title`, `scoreboard_sidebar`,
@@ -2849,7 +2857,7 @@ impl Game<'_> {
     ) {
         self.fire_anvil_craft_post(player, name, pos, craft);
     }
-    /// A smithing result was prepared for a server player at `pos`. Change it before it is sent.
+    /// Supply a result when no smithing recipe matched. To change or clear an existing result, use `prepare_smithing_result`.
     pub(in crate::game) fn native_prepare_smithing(
         &mut self,
         player: u128,
@@ -2859,7 +2867,7 @@ impl Game<'_> {
     ) {
         self.fire_prepare_smithing(player, name, pos, result);
     }
-    /// A crafting-grid result was prepared for a server player; `pos` is the crafting table, or None for the inventory grid. Change `result` before it is sent.
+    /// Supply a result when no crafting recipe matched. To change or clear an existing result, use `prepare_item_craft_result`.
     pub(in crate::game) fn native_prepare_item_craft(
         &mut self,
         player: u128,
@@ -4046,17 +4054,23 @@ impl Game<'_> {
     /// a level closing with nobody in it included. Not for the entities still
     /// loaded when the server stops, as in vanilla. `entity` is its ID and
     /// `kind` its type (`minecraft:item`); it is no longer in the level's lists.
-    /// It only hears. 53 told item entities, experience orbs and mobs; it now
-    /// tells every kind `native_entity_join_level` does (`kind` is the type), each
-    /// once, when the game next notices it gone (the tick or action that removed
-    /// it). Check `kind`. Server-side.
+    /// `reason` is why it left (vanilla's `Entity.RemovalReason`): `Killed` or
+    /// `Discarded` for a removal that ends it, `UnloadedToChunk` when its chunk
+    /// unloaded and it was saved, `UnloadedWithPlayer` for one that went with a
+    /// leaving player, and `ChangedDimension` for one that moved to another
+    /// level. `stack` is the stack an item entity was carrying, when it was
+    /// not empty. It only hears. It tells every kind `native_entity_join_level`
+    /// does (`kind` is the type), each once, when the game next notices it gone
+    /// (the tick or action that removed it). Check `kind`. Server-side.
     pub(in crate::game) fn native_entity_leave_level(
         &mut self,
         dimension: &str,
         entity: u32,
         kind: &str,
+        reason: mod_api::LeaveReason,
+        stack: Option<&ItemStack>,
     ) {
-        self.fire_entity_leave_level(dimension, entity, kind);
+        self.fire_entity_leave_level(dimension, entity, kind, reason, stack);
     }
     /// An entity joins the server level `dimension` (NeoForge's
     /// `EntityJoinLevelEvent`): vanilla's `PersistentEntitySectionManager.addEntity`.
@@ -4448,7 +4462,7 @@ impl LevelView<'_> {
     /// ignored) — or refuse the placement with `Some(None)`: the block goes
     /// nowhere and the stack is kept, as vanilla's `null`. Left empty, the
     /// block's own placement runs. `context` is
-    /// vanilla's `BlockPlaceContext` (the clicked face, the placer's rotation,
+    /// vanilla's `BlockPlaceContext` (the clicked face, player view or directional source,
     /// the clicked position, whether the clicked block is being replaced, the
     /// item in hand) and `fluid` the fluid in the position the block would go
     /// in, which a waterlogged block reads. Build the state from `state` with
@@ -4924,13 +4938,21 @@ impl Game<'_> {
     /// loads, and anywhere but the window's own client (the server thread, a dedicated server). A
     /// gamepad's clicks, wheel and drags reach the mouse hooks as the mouse's do, B and Start ask
     /// the Escape hook first, and the on-screen keyboard types into a focused `widget_text_field`.
+    /// Controller activation also reaches `screen_action_pre`.
     pub(in crate::game) fn mod_screen_open(&mut self, mod_id: &str) -> bool {
         if Self::another_mods(mod_id) {
             return false;
         }
         // What `screen_hooks_open` would refuse: the mod's
         // screen would be up with no hook to draw or click it.
-        let blocked = self.renderer.is_none() || self.mod_screen_blocked();
+        if self.renderer.is_none() {
+            return self.mod_screen() == Some(mod_id);
+        }
+        self.open_mod_screen(mod_id)
+    }
+    /// [`Self::mod_screen_open`] once a window is known to draw the screen.
+    fn open_mod_screen(&mut self, mod_id: &str) -> bool {
+        let blocked = self.mod_screen_blocked();
         let owner = self.mod_screen();
         if let Some(open) = mod_screen_opens(self.screen, blocked, owner, mod_id) {
             return open;
@@ -5025,7 +5047,7 @@ impl Game<'_> {
         }
         self.apply_screen_with_mod_book(Screen::Mod, Some(owner));
         if !replacing_sub && self.mod_screen().is_some() {
-            self.native_replaced_screen = Some(Screen::Inventory);
+            self.native_replaced_screen = Some(ReplacedScreen::Stock(Screen::Inventory));
         }
         self.mod_screen() == Some(mod_id)
     }
@@ -5091,7 +5113,11 @@ impl Game<'_> {
         }
         self.list_native_mods();
         let Some(index) = self.settings.mods.installed.iter().position(|row| {
-            row.id == mod_id && row.native.as_ref().is_some_and(|page| !page.settings.is_empty())
+            row.id == mod_id
+                && row
+                    .native
+                    .as_ref()
+                    .is_some_and(|page| !page.settings.is_empty())
         }) else {
             return false;
         };
@@ -5122,8 +5148,18 @@ impl Game<'_> {
     pub(in crate::game) fn screen_title(&self) -> Option<String> {
         self.remote_menu_title().map(|t| t.plain())
     }
-    /// Where the mouse is, in GUI pixels.
+    /// Where the mouse is, in GUI pixels: where a mod moves it (`set_pointer`) from the call on.
     pub(in crate::game) fn cursor(&self) -> [f32; 2] {
+        let (x, y) = self
+            .pointer_request
+            .get()
+            .unwrap_or_else(|| self.cursor.input());
+        [x, y]
+    }
+    /// Where the screens hear the mouse, in GUI pixels (`MouseHandler.xpos`, `ypos`): a mod's
+    /// `set_pointer` moves it when the move is made, as the cursor callback moves vanilla's, so a
+    /// press and the slot it lands on agree.
+    pub(in crate::game) fn screen_mouse(&self) -> [f32; 2] {
         self.cursor.input().into()
     }
     /// A line of text at `(x, y)` in GUI pixels, in `argb` as vanilla's `GuiGraphics` takes it
@@ -5347,6 +5383,27 @@ impl Game<'_> {
             .collect();
         Ok((ingredient.items.is_empty() || !known.is_empty()).then(|| Ingredient::of(known)))
     }
+    /// A fluid ingredient from recipe-file JSON text: a fluid, a `#tag`, a list
+    /// of them, or the standard shapes (`neoforge:compound`,
+    /// `neoforge:intersection`, `neoforge:difference`), resolved against the
+    /// current fluid registry and published fluid tags (including after
+    /// reload). Invalid JSON is refused with `RecipeJsonError::InvalidJson`;
+    /// unsupported or empty shapes, missing tags, unknown fluids, and calls
+    /// outside a world return `Ok(None)`.
+    pub(in crate::game) fn recipe_fluid_ingredient(
+        &self,
+        json: &str,
+    ) -> Result<Option<mod_api::FluidIngredient>, mod_api::RecipeJsonError> {
+        if self.outside_world() {
+            return Ok(None);
+        }
+        // The server's tags on a client; none published yet leaves every tag missing.
+        let none = Default::default();
+        let tags = self
+            .native_tag_items()
+            .map_or(&none, |items| &items.fluid_tag_order);
+        parse_recipe_fluid_ingredient(json, tags)
+    }
     /// A stack as a recipe's `result` names it: `id` (a bare one as
     /// `minecraft:`), `count` (1 by default, up to 99) and `components`. None
     /// without an `id`, for an item the game doesn't know or a count outside
@@ -5430,6 +5487,22 @@ const OPTIONS_PAGE_NAMES: &[(horizon_client::options_ui::Page, &str)] = {
     ]
 };
 
+/// Parse a fluid recipe ingredient JSON string against the current fluid
+/// registry and published fluid tags.
+pub(in crate::game) fn parse_recipe_fluid_ingredient(
+    json: &str,
+    fluid_tag_order: &std::collections::HashMap<String, Vec<String>>,
+) -> Result<Option<mod_api::FluidIngredient>, mod_api::RecipeJsonError> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|_| mod_api::RecipeJsonError::InvalidJson)?;
+    Ok(mod_api::__private::parse_fluid_ingredient(
+        &value,
+        fluid_tag_order,
+        &mod_api::__private::fluid_key,
+    )
+    .ok())
+}
+
 fn options_page_name(screen: Screen, page: horizon_client::options_ui::Page) -> Option<String> {
     if screen != Screen::Options {
         return None;
@@ -5503,7 +5576,7 @@ mod held_break_slot_tests {
     #[test]
     #[ignore = "daily"]
     fn held_durability_retains_the_stack_hand_and_explicit_break_slot() {
-        use crate::game::{load_resources, Audio, Game, Hand, Options, Progress, Settings};
+        use crate::game::{Audio, Game, Hand, Options, Progress, Settings, load_resources};
         use horizon_client::{items::ItemStack, motion::PlayerMotion};
         use horizon_core::equipment_slot::EquipmentSlot;
         use horizon_core::geometry::Vec3;

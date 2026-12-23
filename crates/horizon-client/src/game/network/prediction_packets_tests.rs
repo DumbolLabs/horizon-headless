@@ -204,14 +204,14 @@ pub(super) fn live(log: &std::path::Path) -> horizon_anticheat::Config {
         log: log.to_str().unwrap().to_owned(),
         ..Default::default()
     };
-    c.strikes.clear();
     c.alerts = false;
     // The timer measures the wall clock: a test ticks as fast as it can.
     c.timer.enabled = false;
-    c.prediction.enabled = true;
-    (c.prediction.setback, c.prediction.alert, c.prediction.kick) = (1.0e9, 1.0e9, 1.0e9);
-    c.blatant.enabled = true;
-    (c.blatant.setback, c.blatant.alert, c.blatant.kick) = (12.0, 12.0, 28.0);
+    c.prediction.mode = horizon_anticheat::CheckMode::LogOnly;
+    (c.prediction.restrict, c.prediction.alert) = (1.0e9, 1.0e9);
+    c.blatant.mode = horizon_anticheat::CheckMode::FlagAndTemporaryRestriction;
+    (c.blatant.restrict, c.blatant.alert) = (12.0, 12.0);
+    c.blatant.min_samples = 1;
     c.blatant.decay = 0.3;
     c.blatant.speed = 0.25;
     c
@@ -536,6 +536,9 @@ impl Bench {
 
     /// One server tick, and what it sent the client put on its way.
     pub(super) fn server_tick(&mut self, game: &mut Game<'_>) {
+        let anticheat = game.lan.as_mut().unwrap().hub.anticheat.as_mut().unwrap();
+        let now = self.server_ticks as f64 * 50.0;
+        anticheat.set_test_clock_ms(now);
         game.tick_lan(false);
         self.server_ticks += 1;
         let bodies: Vec<Vec<u8>> = self
@@ -568,12 +571,11 @@ impl Bench {
                 .as_deref()
                 .is_some_and(|m| m.auto_spin_attack_ticks > 0),
         );
-        let tick = host.hub.ticks;
         let vl = (
             g.anticheat
-                .vl(&self.config, horizon_anticheat::Check::Prediction, tick),
+                .vl_at(&self.config, horizon_anticheat::Check::Prediction, now),
             g.anticheat
-                .vl(&self.config, horizon_anticheat::Check::Blatant, tick),
+                .vl_at(&self.config, horizon_anticheat::Check::Blatant, now),
         );
         if vl.0 > self.vl.0 + 1.0e-4 {
             self.prediction_ticks.push(self.server_ticks);
@@ -741,7 +743,7 @@ impl Bench {
                 Self::send(
                     game,
                     S::PlayerAction(play::PlayerAction {
-                        action: 7,
+                        action: 8,
                         pos: [0; 3],
                         direction: 0,
                         sequence: 0,
@@ -1395,10 +1397,8 @@ pub(super) fn charge(
     move |i, _| {
         let act = if i == at {
             Some(Act::Use(Hand::Main))
-        } else if i == at + held {
-            Some(Act::Release)
         } else {
-            None
+            (i == at + held).then_some(Act::Release)
         };
         (0, 20.0, -80.0, act, None, !together.contains(&i))
     }
@@ -1557,4 +1557,85 @@ fn a_false_ground_claim_is_still_the_ground_checks() {
     );
     assert!(ground >= 5, "{}", claims.lines.join("\n"));
     assert!(prediction >= 5, "{}", claims.lines.join("\n"));
+}
+
+/// A carrot clicked on stone can't be planted and is eaten: the server ties the meal to the tick of
+/// the block packet, with either hand. A click that starts none leaves its tick alone.
+#[test]
+fn a_meal_started_on_a_block_marks_the_tick_of_its_packet() {
+    if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+        return;
+    }
+    for (item, off_hand) in [("carrot", false), ("carrot", true), ("stick", false)] {
+        mod_platform::testing::with_mods(Vec::new().into(), || {
+            with_game(|game| {
+                let at = Vec3::new(8.5, f64::from(FLOOR), 8.5);
+                let mut floor = |put: &mut dyn FnMut(i32, i32, i32, &str)| {
+                    blocks(Terrain::Ice, &mut Rng::new(1), put);
+                };
+                let mut bench = Bench::new(game, &mut floor, at);
+                let stack = ItemStack::new(&format!("minecraft:{item}"), 8);
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.update_guest(CONN, |g| {
+                    if off_hand {
+                        g.offhand = Some(stack);
+                    } else {
+                        g.inventory[g.selected] = Some(stack);
+                    }
+                    g.food = 10;
+                })
+                .unwrap();
+                Bench::send(
+                    game,
+                    S::UseItemOn(play::UseItemOn {
+                        hand: i32::from(off_hand),
+                        pos: [8, FLOOR - 1, 9],
+                        face: 1,
+                        cursor: [0.5, 1.0, 0.5],
+                        inside: false,
+                        world_border: false,
+                        sequence: 9000,
+                    }),
+                );
+                bench.client_tick(game, 0, 0.0, 0.0, None, None);
+                bench.server_tick(game);
+                let g = game.lan.as_ref().unwrap().hub.guest(CONN).unwrap();
+                let record = g.record.as_deref().unwrap();
+                let used: Vec<_> = record.ticks().filter(|t| t.used == Some(true)).collect();
+                if item == "carrot" {
+                    assert_eq!(used.len(), 1, "off hand {off_hand}");
+                    assert_eq!(used[0].slowed, Some((0.2, true)));
+                    assert_eq!(g.heard_use, Some(off_hand));
+                } else {
+                    assert!(used.is_empty() && g.heard_use.is_none());
+                }
+                assert_eq!(record.awaiting_judgement(), 0);
+                // A dead player's click is dropped before anything judges it.
+                game.lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(CONN, |g| {
+                        g.record.as_mut().unwrap().block_used(9001);
+                        g.dead = true;
+                    })
+                    .unwrap();
+                game.lan_guest_packet(
+                    CONN,
+                    S::UseItemOn(play::UseItemOn {
+                        hand: 0,
+                        pos: [8, FLOOR - 1, 9],
+                        face: 1,
+                        cursor: [0.5, 1.0, 0.5],
+                        inside: false,
+                        world_border: false,
+                        sequence: 9001,
+                    }),
+                );
+                let g = game.lan.as_ref().unwrap().hub.guest(CONN).unwrap();
+                assert_eq!(g.record.as_ref().unwrap().awaiting_judgement(), 0);
+                bench.finish(game);
+            });
+        });
+    }
 }

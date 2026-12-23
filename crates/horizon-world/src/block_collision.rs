@@ -146,13 +146,19 @@ impl<'r> BlockCollisionRegistry<'r> {
                 && !declared_nonempty
                 && !contextual.contains_key(&id)
                 && cached.cached_shape(id)?.is_some_and(VoxelShape::is_empty);
+            // The unit cube under every context: a movement scan builds it without asking.
+            let full_cube = !published
+                && !declared_collision
+                && !contextual.contains_key(&id)
+                && cached.cached_shape(id)?.is_some_and(VoxelShape::is_block);
             scan_flags.push(
                 u8::from(large)
                     | (u8::from(state.name == "minecraft:moving_piston") << 1)
                     | (u8::from(empty) << 2)
                     | (u8::from(contextual.contains_key(&id) || declared_collision || published)
                         << 3)
-                    | (u8::from(published) << 4),
+                    | (u8::from(published) << 4)
+                    | (u8::from(full_cube) << 5),
             );
             if cached.cached_shape(id)?.is_none()
                 && let Some(rule) =
@@ -254,6 +260,13 @@ impl<'r> BlockCollisionRegistry<'r> {
         }
         Ok(self.cached.cached_shape(state)?.cloned())
     }
+    /// Whether `state`'s collision shape is the unit cube under every context.
+    /// States outside the registry are not.
+    pub fn is_full_cube(&self, state: BlockStateId) -> bool {
+        self.scan_flags
+            .get(state.0 as usize)
+            .is_some_and(|flags| flags & 32 != 0)
+    }
     /// Whether a scan keeps `state` in the cells around its box: a large
     /// collision shape or a moving piston. States outside the registry count.
     pub fn reaches_out(&self, state: BlockStateId) -> bool {
@@ -326,6 +339,81 @@ impl<'r> BlockCollisionRegistry<'r> {
                     .map_err(CollisionQueryError::Context)
             }
             None => self.collision_shape(world, state, [position.x, position.y, position.z]),
+        }
+    }
+
+    /// Visits the no-context collision shape for `state` by reference, avoiding `Arc::clone`
+    /// whenever the shape is cached in this registry.
+    pub fn with_collision_shape<W: DynamicCollisionWorld, R>(
+        &self,
+        world: &mut W,
+        state: BlockStateId,
+        position: [i32; 3],
+        visit: impl FnOnce(&VoxelShape) -> R,
+    ) -> Result<R, CollisionQueryError<W::Error>> {
+        if let Some(shape) = self.published_shape(world, state, position)? {
+            return Ok(visit(&shape));
+        }
+        if let Some(shape) = self
+            .cached
+            .cached_shape(state)
+            .map_err(CollisionQueryError::Data)?
+        {
+            return Ok(visit(shape));
+        }
+        let shape = self
+            .dynamic
+            .get(&state)
+            .ok_or(CollisionQueryError::Unsupported(state))?
+            .collision_shape(world, position)
+            .map_err(CollisionQueryError::Dynamic)?;
+        Ok(visit(&shape))
+    }
+
+    /// Visits the contextual collision shape for `state` by reference, avoiding `Arc::clone`
+    /// for cached registry shapes.
+    pub fn with_collision_shape_with_context<W, E, R>(
+        &self,
+        world: &mut W,
+        state: BlockStateId,
+        position: horizon_core::position::BlockPos,
+        context: &CollisionContext<'_>,
+        visit: impl FnOnce(&VoxelShape) -> R,
+    ) -> Result<R, CollisionQueryError<E>>
+    where
+        W: DynamicCollisionWorld<Error = E>
+            + LiquidCollisionWorld<Error = E>
+            + PowderSnowWorld<Error = E>,
+    {
+        let at = [position.x, position.y, position.z];
+        if let Some(shape) = self.published_shape(world, state, at)? {
+            return Ok(visit(&shape));
+        }
+        let contextual = self
+            .scan_flags
+            .get(state.0 as usize)
+            .is_none_or(|flags| flags & 8 != 0);
+        if contextual
+            && let Some(shape) = self
+                .cached
+                .context_collision_shape(state, context.entity_kind())
+        {
+            return Ok(visit(shape));
+        }
+        match contextual.then(|| self.contextual.get(&state)).flatten() {
+            Some(ContextualRule::Scaffolding(rule)) => Ok(visit(&rule.shape(context, position))),
+            Some(ContextualRule::Liquid(rule)) => {
+                let shape = rule
+                    .shape(world, position, context)
+                    .map_err(CollisionQueryError::Context)?;
+                Ok(visit(&shape))
+            }
+            Some(ContextualRule::PowderSnow) => {
+                let shape = powder_snow_collision_shape(world, position, context)
+                    .map_err(CollisionQueryError::Context)?;
+                Ok(visit(&shape))
+            }
+            None => self.with_collision_shape(world, state, at, visit),
         }
     }
 }

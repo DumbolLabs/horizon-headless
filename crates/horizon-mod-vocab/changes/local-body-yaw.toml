@@ -1,0 +1,10 @@
+ids = [
+    "method:prelude::ClientViewClientHost::set_local_rotation_previous",
+    "method:prelude::ClientViewClientHost::local_body_yaw",
+    "method:prelude::PlayersClientHost::set_local_head_yaw",
+    "method:prelude::PlayersClientHost::set_local_head_yaw_previous",
+    "method:prelude::PlayersClientHost::set_local_body_yaw",
+    "method:prelude::PlayersClientHost::set_local_body_yaw_previous",
+]
+why = "Reads the local player's body yaw and sets its head and body yaw, each with the previous tick's value, as a client mod does before it draws the player."
+migrate = "Additive. No change needed."

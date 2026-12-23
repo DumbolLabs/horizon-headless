@@ -457,6 +457,8 @@ pub struct Font {
     region: (u32, u32),
     metrics_only: bool,
     cache: RefCell<Cache>,
+    /// A metrics font that nothing has measured with yet: its sets are still to be read.
+    unread: std::cell::Cell<bool>,
     pages: RefCell<Option<Box<PageFonts>>>,
     /// Set anew for each font and each `reset_cache` (see `epoch`).
     generation: std::cell::Cell<u64>,
@@ -903,7 +905,6 @@ fn load_bitmap(
         }
         return out;
     }
-    let rows: Vec<Vec<char>> = row_strs.iter().map(|r| r.chars().collect()).collect();
     let scale = height / cell_h as f32;
     let origin = in_atlas.map_or((0, 0), |rect| {
         (
@@ -916,7 +917,8 @@ fn load_bitmap(
         .saturating_mul(4);
     let chunk_cols = (SHEET_CHUNK_RAW_BYTES / cell_bytes.max(1)).clamp(1, SHEET_CHUNK_MAX_CELLS);
     let mut sheet_info: Option<Arc<SheetInfo>> = None;
-    for (r, row) in rows.iter().enumerate() {
+    for (r, text) in row_strs.into_iter().enumerate() {
+        let row: Vec<_> = text.chars().collect();
         // Horizontal cell chunks per row: large cells stay single-cell strips so
         // cold lookups never decompress a whole row, while smaller cells batch up
         // to `SHEET_CHUNK_MAX_CELLS` (<= `SHEET_CHUNK_RAW_BYTES`) for LZ4 ratio.
@@ -972,26 +974,15 @@ fn load_bitmap(
                         let chunk_end_col = (chunk_start_col + chunk_cols).min(row.len());
                         let chunk_x = chunk_start_col as u32 * cell_w;
                         let chunk_stride = (chunk_end_col - chunk_start_col) as u32 * cell_w;
-                        let raw = if chunk_start_col == 0 && chunk_stride == *stride {
-                            let start = (y as usize) * (*stride as usize) * 4;
-                            let end = ((y + cell_h) as usize) * (*stride as usize) * 4;
-                            Cow::Borrowed(rgba.get(start..end).unwrap_or_default())
-                        } else {
-                            let row_bytes = chunk_stride as usize * 4;
-                            let mut buf = Vec::with_capacity(row_bytes * cell_h as usize);
-                            for dy in 0..cell_h {
-                                let src = (((y + dy) as usize) * (*stride as usize)
-                                    + chunk_x as usize)
-                                    * 4;
-                                if let Some(line) = src
-                                    .checked_add(row_bytes)
-                                    .and_then(|end| rgba.get(src..end))
-                                {
-                                    buf.extend_from_slice(line);
-                                }
-                            }
-                            Cow::Owned(buf)
-                        };
+                        let raw = strip_pixels(
+                            rgba,
+                            *stride,
+                            chunk_x,
+                            y,
+                            chunk_stride,
+                            cell_h,
+                            chunk_start_col == 0 && chunk_stride == *stride,
+                        );
                         let active_cells = row[chunk_start_col..chunk_end_col]
                             .iter()
                             .filter(|&&cell_ch| cell_ch != '\0')
@@ -1018,6 +1009,64 @@ fn load_bitmap(
         }
     }
     out
+}
+/// Extract a horizontal strip of bitmap-font cells without overflowing offsets or sizing a buffer
+/// larger than `rgba` can back.
+fn strip_pixels(
+    rgba: &[u8],
+    stride: u32,
+    chunk_x: u32,
+    y: u32,
+    chunk_stride: u32,
+    cell_h: u32,
+    full_row: bool,
+) -> Cow<'_, [u8]> {
+    if full_row {
+        let start = (y as usize)
+            .checked_mul(stride as usize)
+            .and_then(|n| n.checked_mul(4));
+        let end = y
+            .checked_add(cell_h)
+            .and_then(|row_end| (row_end as usize).checked_mul(stride as usize))
+            .and_then(|n| n.checked_mul(4));
+        let slice = match (start, end) {
+            (Some(start), Some(end)) => rgba.get(start..end).unwrap_or_default(),
+            _ => &[],
+        };
+        return Cow::Borrowed(slice);
+    }
+    let Some(row_stride) = (stride as usize).checked_mul(4).filter(|&n| n > 0) else {
+        return Cow::Owned(Vec::new());
+    };
+    let Some(row_bytes) = (chunk_stride as usize).checked_mul(4) else {
+        return Cow::Owned(Vec::new());
+    };
+    let total_rows = rgba.len() / row_stride;
+    if chunk_x
+        .checked_add(chunk_stride)
+        .is_none_or(|end| end > stride)
+        || y.checked_add(cell_h)
+            .is_none_or(|end| (end as usize) > total_rows)
+    {
+        return Cow::Owned(Vec::new());
+    }
+    let capacity = row_bytes
+        .checked_mul(cell_h as usize)
+        .map_or(0, |bytes| bytes.min(rgba.len()));
+    let mut buf = Vec::with_capacity(capacity);
+    for dy in 0..cell_h {
+        if let Some(src) = (y as usize)
+            .checked_add(dy as usize)
+            .and_then(|row| row.checked_mul(row_stride))
+            .and_then(|off| off.checked_add((chunk_x as usize).checked_mul(4)?))
+            && let Some(line) = src
+                .checked_add(row_bytes)
+                .and_then(|end| rgba.get(src..end))
+        {
+            buf.extend_from_slice(line);
+        }
+    }
+    Cow::Owned(buf)
 }
 /// `TrueTypeGlyphProviderDefinition.load`: a TrueType file (not CFF) under
 /// `font/`, its Unicode characters but the `skip` ones.
@@ -1409,7 +1458,6 @@ impl Font {
     }
     /// Resolve provider files against the game's resources when an overlay lacks them.
     /// Definitions remain the overlay's so pack filters still hide lower definitions.
-    #[allow(clippy::too_many_arguments)]
     pub fn load_over(
         source: &ResourceSource,
         defaults: &ResourceSource,
@@ -1457,7 +1505,6 @@ impl Font {
         };
         Self::load_with(source, &HashMap::new(), &[], (1, 1), (0, 0), white, true)
     }
-    #[allow(clippy::too_many_arguments)]
     fn load_with(
         source: &ResourceSource,
         sprites: &HashMap<String, Rect>,
@@ -1497,23 +1544,38 @@ impl Font {
                 // `Font.random`: `RandomSource.create()`.
                 random: crate::random_source::create(),
             }),
+            unread: std::cell::Cell::new(metrics_only),
             pages: RefCell::new(None),
             generation: std::cell::Cell::new(next_generation()),
             uniform: false,
             japanese: false,
         };
-        // FontManager.prepare: every font definition of the resources.
-        let mut ids = font_ids(source);
+        // A server's region games each have a metrics font, and most never measure
+        // any text: theirs is read on first use.
+        if !metrics_only {
+            font.load_sets(pixels);
+        }
+        font
+    }
+    /// `FontManager.prepare`: every font definition of the resources.
+    fn load_sets(&self, pixels: &[u8]) {
+        let mut ids = font_ids(&self.source);
         ids.sort_by_key(|id| id != DEFAULT);
         let sets = ids
             .into_iter()
             .map(|id| {
-                let set = font.load_set(&id, pixels);
+                let set = self.load_set(&id, pixels);
                 (id, set)
             })
             .collect();
-        font.cache.borrow_mut().sets = sets;
-        font
+        self.cache.borrow_mut().sets = sets;
+    }
+    /// The cache with the font's sets in it.
+    fn loaded(&self) -> std::cell::RefMut<'_, Cache> {
+        if self.unread.replace(false) {
+            self.load_sets(&[]);
+        }
+        self.cache.borrow_mut()
     }
     /// `FontManager`: a font's providers with references expanded.
     fn load_set(&self, id: &str, pixels: &[u8]) -> FontSet {
@@ -1614,6 +1676,16 @@ impl Font {
     pub fn epoch(&self) -> u64 {
         self.generation.get() << 2 | u64::from(self.uniform) << 1 | u64::from(self.japanese)
     }
+    /// Whether the resources define the default font with any provider: a pack's font to draw
+    /// in, whatever characters it covers. None before a pack loads (the boot atlas) or where the
+    /// resources are missing.
+    pub fn has_default(&self) -> bool {
+        self.cache
+            .borrow()
+            .sets
+            .iter()
+            .any(|(id, set)| id == DEFAULT && !set.providers.is_empty())
+    }
     /// The glyph for a character in the default font (FontSet.getGlyph).
     pub fn glyph(&self, c: char) -> Glyph {
         self.glyph_of(DEFAULT, c)
@@ -1660,7 +1732,7 @@ impl Font {
     ) -> Option<T> {
         let mut pages = self.pages.borrow_mut();
         let pages = pages.as_mut()?;
-        let mut cache = self.cache.borrow_mut();
+        let mut cache = self.loaded();
         if !pages.sets.contains_key(id) && cache.sets.iter().any(|(key, _)| key == id) {
             // The shared HUD atlas may hold a cropped or animated sprite.
             // Read the original provider image on first use.
@@ -1726,7 +1798,7 @@ impl Font {
     }
     /// The first active provider's glyph, else the missing glyph.
     fn glyph_of(&self, id: &str, c: char) -> Glyph {
-        let mut cache = self.cache.borrow_mut();
+        let mut cache = self.loaded();
         let Cache {
             sets,
             region,
@@ -1763,7 +1835,7 @@ impl Font {
         if !fishy_advance(any.advance) {
             return any;
         }
-        let mut cache = self.cache.borrow_mut();
+        let mut cache = self.loaded();
         let Cache {
             sets,
             region,
@@ -1936,7 +2008,7 @@ impl Font {
     fn pick_obfuscated(&self, id: &str, advance: f32) -> Option<char> {
         use horizon_core::random::RandomSource;
         let width = advance.ceil() as i32;
-        let mut cache = self.cache.borrow_mut();
+        let mut cache = self.loaded();
         let Cache {
             sets,
             unihex,

@@ -530,8 +530,6 @@ impl Book {
             entries,
             placements,
             order,
-            server_requirements: HashMap::new(),
-            server_groups: HashMap::new(),
             ..Default::default()
         }
     }
@@ -908,12 +906,8 @@ impl PacketNames<'_> {
                 let mut base = Vec::new();
                 self.stacks(source, &mut base);
                 for stack in base {
-                    for potion in crate::brewing::POTIONS {
-                        out.push(
-                            stack
-                                .clone()
-                                .with_potion(&format!("minecraft:{}", potion.id)),
-                        );
+                    for potion in crate::brewing::all_potions() {
+                        out.push(stack.clone().with_potion(&potion.namespaced_id()));
                     }
                 }
             }

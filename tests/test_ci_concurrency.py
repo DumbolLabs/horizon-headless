@@ -14,7 +14,8 @@ class ConcurrencyTests(unittest.TestCase):
         workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
         self.assertEqual(workflow["concurrency"], {
             "group": "checks-${{ github.event.pull_request.number || "
-                     "(github.event_name == 'push' && 'main') || github.sha }}",
+                     "(github.event_name == 'push' && (github.run_attempt == 1 && 'main' || "
+                     "format('main-rerun-{0}', github.sha))) || github.sha }}",
             "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
         })
 

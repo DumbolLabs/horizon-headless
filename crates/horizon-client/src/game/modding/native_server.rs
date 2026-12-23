@@ -498,7 +498,8 @@ impl Game<'_> {
         true
     }
 
-    /// Drop the fake players belonging to a level as it closes.
+    /// Drop the fake players belonging to a level as it closes, and move any virtual operator
+    /// parked in that level back to the overworld so its dimension stays valid.
     pub(super) fn remove_level_fake_players(&mut self, dimension: &str) {
         self.with_lan_lifted(|game, host| {
             let mut i = 0;
@@ -507,6 +508,14 @@ impl Game<'_> {
                 if g.is_fake() && g.dimension == dimension {
                     let guest = host.hub.guests.remove(i);
                     game.cleanup_fake_player(host, &guest);
+                } else if g.is_virtual_operator()
+                    && g.dimension == dimension
+                    && dimension != "minecraft:overworld"
+                {
+                    host.hub
+                        .guests
+                        .update(i, |g| g.dimension = "minecraft:overworld".into());
+                    i += 1;
                 } else {
                     i += 1;
                 }
@@ -538,6 +547,19 @@ impl Game<'_> {
             ));
         }
         let Some((_, id)) = self.player_lookup(uuid) else {
+            // Spawn-location listeners can hide the newcomer before the first roster packet.
+            // Keep them out of online enumeration and normal player-state lookups until placed.
+            if let Some(host) = &self.lan
+                && let Some(conn) = host.placing
+                && let Some(guest) = host.hub.guest(conn)
+                && guest.uuid == uuid
+                && guest.participates_online()
+            {
+                return Some(mod_api::__private::game::player_ref(
+                    mod_api::EntityRef::new(epoch, guest.entity_id as u32),
+                    uuid,
+                ));
+            }
             // A player another region holds (native_far_players.rs).
             return self.far_player_ref(&self.far_player(uuid)?);
         };
@@ -631,12 +653,20 @@ impl Game<'_> {
         // prefer an online guest to the integrated host; never find a fake by UUID.
         if (self.lan_acting_uuid != Some(uuid) || self.lan_acting_fake)
             && let Some(guest) = self.lan.as_ref().and_then(|host| {
-                host.hub.guests.simulation_iter().find(|guest| {
-                    guest.placed
-                        && guest.participates_online()
-                        && guest.uuid == uuid
-                        && !self.lan_guest_swaps.contains(&guest.conn)
-                })
+                host.hub
+                    .guests
+                    .simulation_iter()
+                    .find(|guest| {
+                        guest.placed
+                            && guest.participates_online()
+                            && guest.uuid == uuid
+                            && !self.lan_guest_swaps.contains(&guest.conn)
+                    })
+                    .or_else(|| {
+                        host.hub.virtual_operator().filter(|guest| {
+                            guest.uuid == uuid && !self.lan_guest_swaps.contains(&guest.conn)
+                        })
+                    })
             })
         {
             return Some((PlayerRead::Guest(guest), guest.entity_id as u32));
@@ -730,7 +760,10 @@ impl Game<'_> {
         let guests = &self.lan.as_ref()?.hub.guests;
         let guest = guests
             .get(guests.identity_index(player.fields().uuid, player.fields().entity.id())?)?;
-        if !guest.placed || !guest.is_fake() || self.lan_guest_swaps.contains(&guest.conn) {
+        if !guest.placed
+            || !(guest.is_fake() || guest.is_virtual_operator())
+            || self.lan_guest_swaps.contains(&guest.conn)
+        {
             return None;
         }
         Some(PlayerRead::Guest(guest))
@@ -926,7 +959,8 @@ impl Game<'_> {
         };
         // Construct from the online records, not the live-body resolver: outer
         // players remain connected while their bodies are displaced by a turn.
-        host.hub
+        let mut players: Vec<PlayerRef> = host
+            .hub
             .online_players()
             .map(|g| {
                 mod_api::__private::game::player_ref(
@@ -934,14 +968,15 @@ impl Game<'_> {
                     g.uuid,
                 )
             })
-            // The players other regions hold, and with regions on the server's own when this is a region.
-            .chain(host.hub.far_players().into_iter().map(|player| {
-                mod_api::__private::game::player_ref(
-                    mod_api::EntityRef::new(epoch, player.entity_id),
-                    player.uuid,
-                )
-            }))
-            .collect()
+            .collect();
+        // The players other regions hold, and with regions on the server's own when this is a region.
+        host.hub.for_each_far_player_id(|entity_id, uuid| {
+            players.push(mod_api::__private::game::player_ref(
+                mod_api::EntityRef::new(epoch, entity_id),
+                uuid,
+            ));
+        });
+        players
     }
 
     /// Find a connected player by their account name, case-insensitively.
@@ -970,13 +1005,26 @@ impl Game<'_> {
             .find(|g| g.uuid == player.uuid() && g.entity_id as u32 == player.entity().id())
     }
 
+    /// The active virtual operator's record when `player` names it.
+    pub(super) fn virtual_operator_record(&self, player: PlayerRef) -> Option<&Guest> {
+        (self.native_lifecycle.epoch()? == player.entity().epoch()).then_some(())?;
+        self.lan
+            .as_ref()?
+            .hub
+            .virtual_operator()
+            .filter(|g| g.uuid == player.uuid() && g.entity_id as u32 == player.entity().id())
+    }
+
     /// The stable name of a connected or acting player. None for a stale or
     /// unavailable player; displaced online players retain their identity.
     pub(super) fn player_name(&self, player: PlayerRef) -> Option<String> {
         if self.native_acting_player() == Some(player) {
             return self.lan_acting_name.clone();
         }
-        match self.online_player_record(player) {
+        match self
+            .online_player_record(player)
+            .or_else(|| self.virtual_operator_record(player))
+        {
             Some(guest) => Some(guest.name.clone()),
             None => Some(self.far_of(player)?.name),
         }
@@ -1002,7 +1050,10 @@ impl Game<'_> {
             };
             return Some(dim);
         }
-        if let Some(guest) = self.online_player_record(player) {
+        if let Some(guest) = self
+            .online_player_record(player)
+            .or_else(|| self.virtual_operator_record(player))
+        {
             return Some(Dim::from_name(guest.dimension).key());
         }
         if let Some(far) = self.far_of(player) {
@@ -1082,6 +1133,7 @@ impl Game<'_> {
     pub(super) fn message_player_uuid(&self, player: PlayerRef) -> Option<u128> {
         (self.native_acting_player() == Some(player)
             || self.online_player_record(player).is_some()
+            || self.virtual_operator_record(player).is_some()
             || self.far_of(player).is_some())
         .then_some(player.uuid())
     }
@@ -1167,7 +1219,7 @@ impl Game<'_> {
         let Some(host) = &self.lan else {
             return false;
         };
-        let Some(g) = host.hub.online_players().find(|g| g.uuid == uuid) else {
+        let Some(g) = host.hub.packet_recipient(uuid) else {
             if self.away_server_players().any(|p| p.uuid == uuid) {
                 for packet in packets {
                     self.queue_for_away(uuid, packet, false);
@@ -1179,9 +1231,10 @@ impl Game<'_> {
                 game.native_send_all(uuid, packets);
             });
         };
-        for packet in &packets {
-            host.hub.send_to(g.conn, packet);
-        }
+        // One ordered list, not packet by packet: a protected removal in it
+        // holds the whole list for the sound batch, so later packets in the
+        // list cannot overtake it on the wire.
+        host.hub.send_list_to(g.conn, packets);
         true
     }
     /// Shows `sidebar` on that player's screen, in place of the one shown
@@ -2533,7 +2586,10 @@ impl Game<'_> {
         let Some(host) = &self.lan else {
             return false;
         };
-        if host.hub.provenance_on() && line.split_whitespace().next() == Some("antidupe") {
+        let root = line.split_whitespace().next();
+        if (host.hub.provenance_on() && root == Some("antidupe"))
+            || (host.hub.anticheat_command_level().is_some() && root == Some("anticheat"))
+        {
             return false;
         }
         if self
@@ -2581,6 +2637,11 @@ impl Game<'_> {
         if self.lan.is_none()
             || self.native_commands.level(line).is_none()
             || (self.provenance_on() && line.split_whitespace().next() == Some("antidupe"))
+            || (self
+                .lan
+                .as_ref()
+                .is_some_and(|h| h.hub.anticheat_command_level().is_some())
+                && line.split_whitespace().next() == Some("anticheat"))
         {
             return false;
         }
@@ -2859,6 +2920,7 @@ mod tests {
             air: 300,
             no_gravity: true,
             following: None,
+            first_tick: false,
             size_answer: None,
         });
         let dimension = game.dim.id().to_owned();
@@ -3175,13 +3237,7 @@ mod tests {
     }
 
     fn stack(item: &str, count: u32) -> Option<ItemStack> {
-        Some(ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: item.into(),
-            count,
-            damage: 0,
-            extra: None,
-        })
+        Some(ItemStack::new(item, count))
     }
 
     #[test]
@@ -6169,7 +6225,6 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn a_viewer_keeps_the_vehicle_menu_a_fake_player_used() {
-        use super::super::minecarts::{CART_KEY_Y, CartKind, Minecart};
         use horizon_client::containers::BlockEntity;
         use horizon_client::lan::menu::Slots;
         super::super::native_entity_refs::tests::with_game(|game| {
@@ -8120,7 +8175,10 @@ mod network_settings_tests {
         let loop_ctx = Arc::new(
             LoadContext::new(
                 DataLoadOrigin::ServerDataLoad,
-                Arc::new(LoadInputs::new(Default::default(), std::path::PathBuf::new())),
+                Arc::new(LoadInputs::new(
+                    Default::default(),
+                    std::path::PathBuf::new(),
+                )),
                 [],
             )
             .loop_context(LoopSide::Server, []),
@@ -8213,13 +8271,8 @@ mod network_settings_tests {
 
         // Unbounded `@a` (parsed through the real selector parser, which populates
         // `types: [("minecraft:player", false)]`) includes Bob while skipping local Alice (UUID 11).
-        let at_a = match_far_players_for_selector(
-            &region_a,
-            epoch,
-            &parse_selector("@a"),
-            true,
-            &[11],
-        );
+        let at_a =
+            match_far_players_for_selector(&region_a, epoch, &parse_selector("@a"), true, &[11]);
         assert_eq!(at_a.len(), 1);
         assert_eq!(at_a[0].uuid(), 22);
 

@@ -35,8 +35,8 @@ The opening, then Play ([clip](docs/opening.webm)):
   absolute pointer file for portable installations. Nonempty `HORIZON_LAUNCHER_HOME` and `HORIZON_HOME`
   still override their respective roots; remove these overrides before using Move. A missing destination
   fails explicitly instead of silently creating empty data in the default location.
-- **Play**: prepares resources as `PLAY.txt` describes (your launcher's 26.3 install, the
-  26.3 server jar from that version's own json, and Java 25) and copies its sounds from your
+- **Play**: prepares resources as `PLAY.txt` describes (your launcher's Minecraft install, the
+  server jar from that version's own json, and Java 25) and copies its sounds from your
   launcher's asset store (`horizon-prepare sounds`; a launcher install without them only
   leaves the game silent), then starts the client. Cancel or close the launcher to stop
   preparation, including its Java processes. A version with matching preparer sources uses
@@ -381,12 +381,15 @@ a `feature` label lists the change under "New" rather than bumping the minor ver
 
 Windows also publishes `horizon-launcher-setup.exe` (x64) and `horizon-launcher-setup-arm64.exe`: the launcher's own
 binary under another name, which opens
-a per-user setup instead of the window (no administrator). It copies itself to
-`%LOCALAPPDATA%\Programs\Horizon Launcher\horizon-launcher.exe`, makes the Start menu shortcut (and the
-desktop one if asked) and an entry in *Apps & features*, then starts the copy. `horizon-launcher-setup.exe
-setup --quiet [--dir <folder>] [--desktop-shortcut]` does the same without a window, and
-`horizon-launcher.exe uninstall` (or `... uninstall --quiet [--remove-data]`) takes it all away again: the
-shortcuts, the registry entries and the install folder. The game's folders are never touched, and the
+a per-user setup instead of the window (no administrator). By default it copies itself to
+`%LOCALAPPDATA%\Programs\Horizon Launcher\horizon-launcher.exe`. Choose **Change** to install directly in
+the folder you select. Setup makes the Start menu shortcut (and the desktop one if asked) and an entry in
+*Apps & features*, then starts the copy. For scripts, `horizon-launcher-setup.exe setup --quiet
+[--dir <folder>] [--desktop-shortcut]` uses the `Horizon Launcher` subfolder unless `--dir` already names it or is where
+the launcher is installed. Without `--dir` it updates the install there is, or uses the default folder when that
+install's `horizon-launcher.exe` is gone (name its folder with `--dir` to put it back there).
+`horizon-launcher.exe uninstall` (or `... uninstall --quiet [--remove-data]`) removes the launcher's files,
+shortcuts and registry entries. A folder with a custom name and any unrelated files stay. The game's folders are never touched, and the
 launcher's data folder only with `--remove-data`. An installed launcher keeps updating itself, so the
 uninstaller at that path is always the newest one.
 

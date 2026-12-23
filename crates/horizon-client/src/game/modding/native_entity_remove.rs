@@ -31,11 +31,16 @@ impl Game<'_> {
     /// handle.
     pub(super) fn entity_remove(&mut self, entity: EntityRef, reason: RemovalReason) -> bool {
         let killed = reason == RemovalReason::Killed;
+        let leave = if killed {
+            mod_api::LeaveReason::Killed
+        } else {
+            mod_api::LeaveReason::Discarded
+        };
         match self.native_entity_target(entity) {
             // A part leaves the level with its dragon, never alone.
             None | Some(Target::Player | Target::Guest(_) | Target::DragonPart(_)) => false,
             Some(Target::Item(id)) if self.block_entity_tick_key.is_some() => {
-                self.stage_tick_item(id, None).unwrap_or(false)
+                self.stage_tick_item_removal(id, leave).unwrap_or(false)
             }
             Some(t) if self.journal_removal(entity, t, killed) => true,
             Some(Target::Mob(id)) => {
@@ -43,13 +48,19 @@ impl Game<'_> {
                 true
             }
             Some(t) => {
-                self.remove_target_now(entity, t);
+                self.remove_target_now(entity, t, leave);
                 true
             }
         }
     }
-    /// `Entity.setRemoved` of `t`, which `entity` names and is no mob, player or dragon part.
-    pub(in crate::game) fn remove_target_now(&mut self, entity: EntityRef, t: Target) {
+    /// `Entity.setRemoved` of `t`, which `entity` names and is no mob, player or dragon part,
+    /// for `reason`.
+    pub(in crate::game) fn remove_target_now(
+        &mut self,
+        entity: EntityRef,
+        t: Target,
+        reason: mod_api::LeaveReason,
+    ) {
         // Read before the entity counts as removed: its handle stops resolving.
         let vehicle_y = match t {
             Target::Boat(id) => self.boats.iter().find(|b| b.id == id).map(|b| b.position.y),
@@ -71,7 +82,7 @@ impl Game<'_> {
         if vehicle_y.is_some() {
             self.score_destroyed_vehicle_once(entity.id());
         }
-        self.native_entity_left(entity.id());
+        self.native_entity_left(entity.id(), reason);
     }
     /// `Entity.setRemoved` on a loaded general tree: the indexed siblings
     /// are already in passenger order. Snapshot their ids, not their slots,
@@ -139,7 +150,12 @@ impl Game<'_> {
             m.removed = true;
         }
         self.dismount_removed_passengers(id, None);
-        self.native_entity_left(id);
+        let reason = if killed {
+            mod_api::LeaveReason::Killed
+        } else {
+            mod_api::LeaveReason::Discarded
+        };
+        self.native_entity_left(id, reason);
     }
     /// What a killed mob's effects do on removal (Oozing's slimes, Weaving's cobwebs, Wind
     /// Charged's burst).
@@ -202,6 +218,19 @@ impl Game<'_> {
         self.with_level(|_, level, _| level.drop_lost_contents(at, items));
         self.flush_spill();
     }
+    /// Sweeps before a save or an unload, which must not write an entity a mod removed. A mod may
+    /// remove more while it hears the sweep. A general row can stay queued, still in the level:
+    /// its rider may not be let off, or the rows are being walked.
+    pub(in crate::game) fn sweep_removals_before_save(&mut self) {
+        // Mods that always remove one more don't hold up the save.
+        for _ in 0..16 {
+            let before = self.persist.removals.clone();
+            self.native_removals_flush();
+            if self.persist.removals.is_empty() || self.persist.removals == before {
+                break;
+            }
+        }
+    }
     /// Takes out the entities mods removed since the last sweep.
     pub(super) fn native_removals_flush(&mut self) {
         if self.persist.removals.is_empty() {
@@ -222,9 +251,7 @@ impl Game<'_> {
             match t {
                 Target::Crystal(id) => self.crystals.retain(|c| c.id != id),
                 Target::Dragon(id) => {
-                    if self.dragon.as_ref().is_some_and(|d| d.id == id) {
-                        self.discard_resident_dragon();
-                    }
+                    self.remove_resident_dragon(id);
                 }
                 Target::Boat(id) | Target::Cart(id) => {
                     let marked = !already_marked.contains(&t);
@@ -239,7 +266,7 @@ impl Game<'_> {
                     if marked {
                         self.persist.destroying_vehicles.remove(&t);
                     }
-                    self.native_entity_left(id);
+                    self.native_entity_left(id, mod_api::LeaveReason::Discarded);
                 }
                 // A sweep from inside the rows' own tick walk would shift the
                 // places the walk reads: the row stays queued until a later one.
@@ -474,6 +501,78 @@ mod tests {
         });
     }
 
+    /// A save between a mod's removal and the sweep writes none of the removed entities, of
+    /// any kind, and keeps what a removed vehicle held.
+    #[test]
+    #[ignore = "daily"]
+    fn a_save_before_the_sweep_leaves_removed_entities_out() {
+        use super::super::native_entity_refs::tests::with_game;
+        use horizon_client::{chunk::Chunk, save::SaveDir};
+        use horizon_core::nbt::Tag;
+        use std::sync::Arc;
+
+        with_game(|game| {
+            let root = tempfile::tempdir().unwrap();
+            let shape = game.save.shape;
+            game.save = Arc::new(SaveDir::new(root.path().into(), shape));
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            game.options.dedicated = Some(Vec::new());
+            game.build_registries();
+            game.set_allow_commands(true);
+            let summons = [
+                "trident",
+                "arrow",
+                "firework_rocket",
+                "item ~ ~ ~ {Item:{id:\"minecraft:stick\"}}",
+                "experience_orb",
+                "armor_stand",
+                "oak_boat",
+                "chest_minecart ~ ~ ~ {Items:[{Slot:0b,id:\"minecraft:diamond\",count:5}]}",
+                "tnt",
+                "falling_block",
+                "item_frame",
+                "painting",
+                "end_crystal",
+                "evoker_fangs",
+                "marker",
+                "pig",
+            ];
+            for summon in summons {
+                let run = format!("execute positioned 8 70 8 run summon {summon}");
+                assert!(game.run_command(&run), "{summon}");
+            }
+            let saved = |game: &mut super::Game<'_>| {
+                game.save_entities(true).unwrap();
+                SaveDir::new(root.path().into(), shape).load_entities(0, 0)
+            };
+            assert_eq!(saved(game).len(), summons.len());
+            for id in game.live_entity_ids() {
+                assert!(game.entity(id).unwrap().discard(game));
+            }
+            // Only the cart's diamonds are left, spilled once.
+            let diamonds = |tags: Vec<Tag>| {
+                let count = |tag: &Tag| match tag.get("Item").and_then(|i| i.get("count")) {
+                    Some(Tag::Int(n)) => *n,
+                    _ => panic!("a removed entity was saved: {tag:?}"),
+                };
+                tags.iter().map(count).sum::<i32>()
+            };
+            assert_eq!(diamonds(saved(game)), 5);
+            assert_eq!(diamonds(saved(game)), 5);
+
+            // The same as its chunk unloads.
+            let run = format!("execute positioned 8 70 8 run summon {}", summons[7]);
+            assert!(game.run_command(&run));
+            let cart = game.carts[0].id;
+            assert!(game.entity(cart).unwrap().discard(game));
+            let chunk = game.world.chunks.remove(&(0, 0)).unwrap();
+            game.unload_entities(&[chunk]);
+            assert_eq!(diamonds(game.save.load_entities(0, 0)), 10);
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn discard_mob_and_refuse_players_and_stale_handles() {
@@ -646,6 +745,285 @@ mod tests {
             assert!(game.run_command("kill @e[type=minecraft:marker]"));
             assert!(game.others.is_empty());
             assert!(!game.persist.raw.contains_key(&12));
+        });
+    }
+
+    /// The leave tells why the entity left, and an item entity's stack.
+    #[test]
+    #[ignore = "daily"]
+    fn the_leave_reason_and_an_items_stack_reach_mods() {
+        use super::super::native_entity_refs::tests::with_game;
+        use horizon_client::{items::ItemStack, mobs::Mob};
+        use horizon_core::geometry::Vec3;
+        use mod_api::{EntityLeaveLevelEvent, Hooks, LeaveReason, RemovalReason, ServerHost};
+        use std::sync::{Arc, Mutex};
+
+        let heard: Arc<Mutex<Vec<(u32, LeaveReason, Option<u32>)>>> = Arc::default();
+        struct Observer(Arc<Mutex<Vec<(u32, LeaveReason, Option<u32>)>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Observer {
+            fn entity_leave_level(
+                &self,
+                _: &mut dyn ServerHost,
+                event: &mut EntityLeaveLevelEvent<'_>,
+            ) {
+                self.0.lock().unwrap().push((
+                    event.entity,
+                    event.reason,
+                    event.stack.map(|stack| stack.count()),
+                ));
+            }
+        }
+        let observer = Observer(heard.clone());
+        let mods: mod_api::Mods =
+            vec![mod_api::ModEntry::new("leave-observer", Box::new(observer))].into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                game.native_joins_skip();
+                let cow = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+                let killed = game.take_entity_id();
+                game.mobs
+                    .push(Mob::new(killed, cow.clone(), Vec3::ZERO, 0.0));
+                let discarded = game.take_entity_id();
+                game.mobs.push(Mob::new(discarded, cow, Vec3::ZERO, 0.0));
+                let item = game
+                    .spawn_item(
+                        ItemStack::new("minecraft:stone", 3),
+                        [0.5, 70.0, 0.5],
+                        [0.0; 3],
+                        0,
+                    )
+                    .unwrap();
+                game.native_joins_flush(false, 0);
+                heard.lock().unwrap().clear();
+
+                assert!(game.entity_remove(game.entity(killed).unwrap(), RemovalReason::Killed));
+                assert!(
+                    game.entity_remove(game.entity(discarded).unwrap(), RemovalReason::Discarded)
+                );
+                assert!(game.entity_remove(game.entity(item).unwrap(), RemovalReason::Discarded));
+                assert_eq!(
+                    *heard.lock().unwrap(),
+                    vec![
+                        (killed, LeaveReason::Killed, None),
+                        (discarded, LeaveReason::Discarded, None),
+                        (item, LeaveReason::Discarded, Some(3)),
+                    ]
+                );
+            });
+        });
+    }
+
+    /// A tick's staged replacement then killed removal leaves as killed with the staged stack.
+    #[test]
+    #[ignore = "daily"]
+    fn staged_tick_item_removal_keeps_its_reason_and_effective_stack() {
+        use super::super::api_values::TryIntoApi;
+        use super::super::block_entity_tick_items::Key;
+        use super::super::native_entity_refs::tests::with_game;
+        use horizon_client::{
+            chunk::Chunk,
+            containers::{BlockEntity, ModBlockEntity, ModContainer},
+            items::ItemStack,
+        };
+        use mod_api::{EntityLeaveLevelEvent, Hooks, LeaveReason, RemovalReason, ServerHost};
+        use std::sync::{Arc, Mutex};
+
+        let heard: Arc<Mutex<Vec<(u32, LeaveReason, Option<u32>)>>> = Arc::default();
+        struct Observer(Arc<Mutex<Vec<(u32, LeaveReason, Option<u32>)>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Observer {
+            fn entity_leave_level(
+                &self,
+                _: &mut dyn ServerHost,
+                event: &mut EntityLeaveLevelEvent<'_>,
+            ) {
+                self.0.lock().unwrap().push((
+                    event.entity,
+                    event.reason,
+                    event.stack.map(|stack| stack.count()),
+                ));
+            }
+        }
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "leave-observer",
+            Box::new(Observer(heard.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                game.options.dedicated = Some(Vec::new());
+                game.native_joins_skip();
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let pos = (1, 64, 1);
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                game.world.set(pos.0, pos.1, pos.2, stone).unwrap();
+                let state = game.world.block(pos.0, pos.1, pos.2).0;
+                game.world.block_entities.set_mod_containers(
+                    [(
+                        state,
+                        Arc::new(ModContainer {
+                            slots: 1,
+                            ..Default::default()
+                        }),
+                    )]
+                    .into_iter()
+                    .collect(),
+                );
+                game.world.block_entities.insert(
+                    pos,
+                    BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                        "leave:ticker".into(),
+                        Default::default(),
+                    ))),
+                );
+                let item = game
+                    .spawn_item(
+                        ItemStack::new("minecraft:stone", 5),
+                        [0.5, 70.0, 0.5],
+                        [0.0; 3],
+                        0,
+                    )
+                    .unwrap();
+                game.native_joins_flush(false, 0);
+                heard.lock().unwrap().clear();
+                let Some(BlockEntity::Mod(holder)) = game.world.block_entities.get_mut(&pos) else {
+                    panic!("holder missing")
+                };
+                let taken = std::mem::take(&mut **holder);
+                let placeholder_identity = holder.revision().identity();
+                let original_items = taken.items.clone();
+                game.block_entity_tick_key = Some(Key {
+                    pos,
+                    placeholder_identity,
+                    failure_generation: game.wasm_dispatch_failures.get(),
+                    transaction_depth: 0,
+                    unbalanced: false,
+                    keeps_contents: false,
+                });
+                assert_eq!(
+                    game.stage_tick_item(item, Some(ItemStack::new("minecraft:stone", 2))),
+                    Some(true)
+                );
+                assert!(game.entity_remove(game.entity(item).unwrap(), RemovalReason::Killed));
+                let mut snapshot = taken.try_into_api().unwrap();
+                let before = snapshot.revision();
+                snapshot.data.push(6);
+                snapshot.items = vec![Some(
+                    ItemStack::new("minecraft:stone", 6).try_into_api().unwrap(),
+                )];
+                game.block_entity_tick_items.as_mut().unwrap().snapshot =
+                    Some(Box::new((snapshot, before)));
+                game.finish_tick_item_writeback(pos, taken, &original_items, (None, None), true);
+                assert_eq!(
+                    *heard.lock().unwrap(),
+                    vec![(item, LeaveReason::Killed, Some(2))]
+                );
+            });
+        });
+    }
+
+    /// A cleanup that repeats a held leave does not replace its reason.
+    #[test]
+    #[ignore = "daily"]
+    fn repeated_cleanup_keeps_the_first_leave_reason() {
+        use super::super::native_entity_refs::tests::with_game;
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+        use mod_api::{EntityLeaveLevelEvent, Hooks, LeaveReason, ServerHost};
+        use std::sync::{Arc, Mutex};
+
+        let heard: Arc<Mutex<Vec<(u32, LeaveReason)>>> = Arc::default();
+        struct Observer(Arc<Mutex<Vec<(u32, LeaveReason)>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Observer {
+            fn entity_leave_level(
+                &self,
+                _: &mut dyn ServerHost,
+                event: &mut EntityLeaveLevelEvent<'_>,
+            ) {
+                self.0.lock().unwrap().push((event.entity, event.reason));
+            }
+        }
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "leave-observer",
+            Box::new(Observer(heard.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                game.native_joins_skip();
+                let cow = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+                let id = game.take_entity_id();
+                game.mobs.push(Mob::new(id, cow, Vec3::ZERO, 0.0));
+                game.native_joins_flush(false, 0);
+                heard.lock().unwrap().clear();
+                let seal = game.transaction_open();
+                game.native_entity_left(id, LeaveReason::Killed);
+                game.native_entity_left(id, LeaveReason::Discarded);
+                game.transaction_close(&seal, true);
+                assert_eq!(*heard.lock().unwrap(), vec![(id, LeaveReason::Killed)]);
+            });
+        });
+    }
+
+    /// Direct item damage remembers the stack for the leave it causes.
+    #[test]
+    #[ignore = "daily"]
+    fn direct_damage_records_an_items_stack_for_its_leave() {
+        use super::super::native_entity_refs::tests::with_game;
+        use horizon_client::items::ItemStack;
+        use mod_api::{EntityLeaveLevelEvent, Hooks, LeaveReason, ServerHost};
+        use std::sync::{Arc, Mutex};
+
+        let heard: Arc<Mutex<Vec<(u32, LeaveReason, Option<u32>)>>> = Arc::default();
+        struct Observer(Arc<Mutex<Vec<(u32, LeaveReason, Option<u32>)>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Observer {
+            fn entity_leave_level(
+                &self,
+                _: &mut dyn ServerHost,
+                event: &mut EntityLeaveLevelEvent<'_>,
+            ) {
+                self.0.lock().unwrap().push((
+                    event.entity,
+                    event.reason,
+                    event.stack.map(|stack| stack.count()),
+                ));
+            }
+        }
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "leave-observer",
+            Box::new(Observer(heard.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                game.native_joins_skip();
+                let item = game
+                    .spawn_item(
+                        ItemStack::new("minecraft:stone", 3),
+                        [0.5, 70.0, 0.5],
+                        [0.0; 3],
+                        0,
+                    )
+                    .unwrap();
+                game.native_joins_flush(false, 0);
+                heard.lock().unwrap().clear();
+                assert!(game.hurt_item_entity(item, 6.0, "minecraft:generic", None, None, None));
+                game.native_leaves_flush();
+                assert_eq!(
+                    *heard.lock().unwrap(),
+                    vec![(item, LeaveReason::Discarded, Some(3))]
+                );
+            });
         });
     }
 }

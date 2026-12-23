@@ -102,6 +102,33 @@ fn read_bundle(
         fs::read_to_string(&path).map_err(|e| resource(format!("{}: {e}", path.display())))?;
     Ok(overrides.apply(name, serde_json::from_str(&text)?))
 }
+/// Leaves out the content mods' density functions that the data packs broke, by hiding or replacing
+/// what they refer to. Every noise level decodes the whole registry, so one of them would stop a
+/// world that uses none. A pack's own broken file still stops it, as in vanilla.
+fn drop_broken_mod_densities(
+    overrides: &WorldgenOverrides,
+    noises: &Bundle,
+    densities: &mut Bundle,
+    warnings: &mut Vec<String>,
+) {
+    if !["noises", "densities"]
+        .iter()
+        .any(|bundle| overrides.changes(bundle))
+    {
+        return;
+    }
+    let packs: BTreeSet<&str> = overrides.entries("densities").map(|(id, _)| id).collect();
+    let mods = densities
+        .keys()
+        .map(String::as_str)
+        .filter(|id| !id.starts_with("minecraft:") && !packs.contains(id));
+    for (id, error) in DensityRegistry::undecodable(noises, densities, mods) {
+        densities.remove(&id);
+        warnings.push(format!(
+            "density function {id} is left out: a data pack changes what it needs: {error}"
+        ));
+    }
+}
 fn read_optional_bundle(
     dir: &Path,
     overrides: &WorldgenOverrides,
@@ -348,6 +375,7 @@ impl GeneratorData {
                     .or_insert(quantize_parameter_report(&fs::read_to_string(&path)?)?);
             }
         }
+        apply_multi_noise_parameter_lists(&mut presets, ov)?;
         let source_catalog =
             BiomeSourceCatalog::new(&biome_set, &biome_tags, &presets.keys().cloned().collect())?;
         let carvers = CarverCatalog::from_json(&read_bundle(dir, ov, "carvers")?)?;
@@ -409,6 +437,9 @@ impl GeneratorData {
             _ => None,
         };
         let behaviours = joined(behaviours);
+        let noises = read_bundle(dir, ov, "noises")?;
+        let mut densities = read_bundle(dir, ov, "densities")?;
+        drop_broken_mod_densities(ov, &noises, &mut densities, &mut warnings);
         Ok(Arc::new(Self {
             behaviours,
             structure_resources,
@@ -416,8 +447,8 @@ impl GeneratorData {
             registry,
             states: GenBlockStates(states.into()),
             integers,
-            noises: read_bundle(dir, ov, "noises")?,
-            densities: read_bundle(dir, ov, "densities")?,
+            noises,
+            densities,
             rules: read_bundle(dir, ov, "rules")?,
             settings: read_bundle(dir, ov, "settings")?,
             world_presets: read_bundle(dir, ov, overrides::WORLD_PRESETS)?,
@@ -897,5 +928,162 @@ impl GeneratorData {
             return None;
         }
         self.biome_tags.get(tag).map(Vec::as_slice)
+    }
+}
+
+/// Apply `data/<ns>/worldgen/multi_noise_biome_source_parameter_list/<path>.json`
+/// records from selected packs (`MultiNoiseBiomeSourceParameterList.DIRECT_CODEC`),
+/// refusing unknown preset names.
+fn apply_multi_noise_parameter_lists(
+    presets: &mut BTreeMap<String, String>,
+    ov: &WorldgenOverrides,
+) -> Result<(), GeneratorError> {
+    let mut entries = ov
+        .entries(overrides::MULTI_NOISE_PARAMETER_LISTS)
+        .peekable();
+    if entries.peek().is_none() {
+        return Ok(());
+    }
+    let builtin_overworld = presets.get("minecraft:overworld").cloned();
+    let builtin_nether = presets.get("minecraft:nether").cloned();
+    for (id, json) in entries {
+        let value: Value = serde_json::from_str(json)
+            .map_err(|e| resource(format!("multi_noise_biome_source_parameter_list {id}: {e}")))?;
+        let raw_preset = value.get("preset").and_then(Value::as_str).ok_or_else(|| {
+            resource(format!(
+                "multi_noise_biome_source_parameter_list {id}: missing preset"
+            ))
+        })?;
+        let preset_id = super::super::density::identifier(raw_preset).map_err(|e| {
+            resource(format!(
+                "multi_noise_biome_source_parameter_list {id}: invalid preset {raw_preset}: {e}"
+            ))
+        })?;
+        let table = match preset_id.as_str() {
+            "minecraft:overworld" => builtin_overworld.as_deref(),
+            "minecraft:nether" => builtin_nether.as_deref(),
+            _ => {
+                return Err(resource(format!(
+                    "multi_noise_biome_source_parameter_list {id}: unknown preset: {preset_id}"
+                )));
+            }
+        }
+        .ok_or_else(|| {
+            resource(format!(
+                "multi_noise_biome_source_parameter_list {id}: missing built-in preset {preset_id}"
+            ))
+        })?;
+        presets.insert(id.to_owned(), table.to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod multi_noise_parameter_list_tests {
+    use super::*;
+
+    #[test]
+    fn pack_multi_noise_parameter_lists_resolve_and_swap_builtins() {
+        let mut presets = BTreeMap::from([
+            (
+                "minecraft:overworld".to_owned(),
+                "overworld-table".to_owned(),
+            ),
+            ("minecraft:nether".to_owned(), "nether-table".to_owned()),
+        ]);
+        let mut ov = WorldgenOverrides::default();
+        ov.set(
+            overrides::MULTI_NOISE_PARAMETER_LISTS,
+            "pack:custom",
+            r#"{"preset":"overworld"}"#.to_owned(),
+        );
+        ov.set(
+            overrides::MULTI_NOISE_PARAMETER_LISTS,
+            "minecraft:overworld",
+            r#"{"preset":"minecraft:nether"}"#.to_owned(),
+        );
+        ov.set(
+            overrides::MULTI_NOISE_PARAMETER_LISTS,
+            "minecraft:nether",
+            r#"{"preset":"minecraft:overworld"}"#.to_owned(),
+        );
+        apply_multi_noise_parameter_lists(&mut presets, &ov).unwrap();
+        assert_eq!(presets["pack:custom"], "overworld-table");
+        assert_eq!(presets["minecraft:overworld"], "nether-table");
+        assert_eq!(presets["minecraft:nether"], "overworld-table");
+    }
+
+    #[test]
+    fn unknown_multi_noise_parameter_list_preset_refuses_load() {
+        let mut presets = BTreeMap::from([
+            (
+                "minecraft:overworld".to_owned(),
+                "overworld-table".to_owned(),
+            ),
+            ("minecraft:nether".to_owned(), "nether-table".to_owned()),
+        ]);
+        let mut ov = WorldgenOverrides::default();
+        ov.set(
+            overrides::MULTI_NOISE_PARAMETER_LISTS,
+            "pack:bad",
+            r#"{"preset":"pack:unknown"}"#.to_owned(),
+        );
+        let err = apply_multi_noise_parameter_lists(&mut presets, &ov).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown preset: pack:unknown"),
+            "{err}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod broken_mod_density_tests {
+    use super::*;
+
+    /// A pack's filter takes a function that a mod's other functions need: those go too, so a world
+    /// that uses none of them still opens. The mod's other functions and a pack's own stay.
+    #[test]
+    fn a_filter_takes_the_mod_functions_that_need_what_it_hides() {
+        let bundle = |entries: &[(&str, &str)]| -> Bundle {
+            let entry = |(id, json): &(&str, &str)| ((*id).to_owned(), (*json).to_owned());
+            entries.iter().map(entry).collect()
+        };
+        let prepared = bundle(&[
+            ("minecraft:zero", "0.0"),
+            ("litho:a", "0.5"),
+            ("litho:b", r#"{"type":"minecraft:abs","input":"litho:a"}"#),
+            ("litho:c", r#"{"type":"minecraft:abs","input":"litho:b"}"#),
+            (
+                "litho:own",
+                r#"{"type":"minecraft:abs","input":"minecraft:zero"}"#,
+            ),
+        ]);
+        let filter = crate::pack_filter::PackFilter::from_meta(
+            "file/pack",
+            &serde_json::json!({"filter": {"block": [
+                {"namespace": "litho", "path": "worldgen/density_function/a\\.json"}
+            ]}}),
+        )
+        .unwrap();
+        let mut overrides = WorldgenOverrides::default();
+        overrides.hide_mod_terrain(&filter, "densities", prepared.keys());
+        let noises = Bundle::new();
+        let mut densities = overrides.apply("densities", prepared.clone());
+        assert!(DensityRegistry::from_json(&noises, &densities).is_err());
+
+        let mut warnings = Vec::new();
+        drop_broken_mod_densities(&overrides, &noises, &mut densities, &mut warnings);
+        assert_eq!(
+            densities.keys().collect::<Vec<_>>(),
+            ["litho:own", "minecraft:zero"]
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(DensityRegistry::from_json(&noises, &densities).is_ok());
+
+        // A pack's own function that names the hidden one is the pack's fault: the world says so.
+        overrides.set("densities", "pack:broken", r#""litho:a""#.into());
+        let mut densities = overrides.apply("densities", prepared);
+        drop_broken_mod_densities(&overrides, &noises, &mut densities, &mut Vec::new());
+        assert!(densities.contains_key("pack:broken"));
     }
 }

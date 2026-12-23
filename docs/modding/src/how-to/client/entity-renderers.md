@@ -41,6 +41,18 @@ impl EntityRenderer for Bolt {
 | `yaw`, `pitch` | The way it faces, in degrees, interpolated to the frame (0 is south, positive pitch looks down). |
 | `living` | A living entity's own frame (`LivingRenderState`, below); none for any other entity. |
 
+`draw.entity_transform()` gives the entity's pose beside the state while an entity is drawn
+(`None` in a block entity's own draw): its current and previous `position` (its feet, or an item
+frame's centre), `rotation` (`[yaw, pitch]` in degrees), and `previous_rotation` (`None` for a kind
+that stores no previous rotation, such as an experience orb or primed TNT). `position_at(partial)`
+and `rotation_at(partial)` resample it at any partial tick (yaw takes the short way round); at
+`draw.partial()` they are where the pose stack starts and the state's `yaw`/`pitch`. Poses are
+stored per server tick and interpolated between them by the partial tick, so a custom entity
+moving at the server tick rate renders smoothly at the frame rate with no pose history of your
+own -- read it to place passengers, mounted blocks or a camera. There is no client prediction or
+reconciliation for custom entities: the server's pose is authoritative. Vanilla display entities
+keep their own per-entity interpolation duration (`DisplayRef`); other entities have none.
+
 The pose stack starts at the entity's interpolated position, in blocks, and is not turned. `draw`
 also has the partial tick, the game time and the entity's light. What `submit` draws replaces the
 type's own drawing; the glowing outline draws around it. Every entity of the type shares the
@@ -115,3 +127,38 @@ To draw over a living renderer instead of replacing it, add a layer
 ([entity layers](entity-layers.md)).
 
 To draw an entity of any type in a screen, through its renderer, see [entities in screens](entities-in-screens.md).
+
+## Hiding an entity, or drawing beside it
+
+To leave the game's drawing alone and only hide an entity or add to it, listen to the pair of hooks around it
+instead of registering a renderer. Mobs and players have `render_living_pre` and `render_living_post`.
+Everything that isn't living (dropped items, experience orbs, projectiles, boats, minecarts, item frames,
+paintings, displays, falling blocks, lightning bolts, leash knots, a mod's own general entity types and the rest) has
+`render_non_living_pre` and `render_non_living_post`. Armour stands and the ender dragon have neither pair yet. Area
+effect clouds, interactions and markers draw nothing, so they aren't asked about.
+
+```rust,ignore
+fn render_non_living_pre(&self, _: &dyn ClientHost, event: &mut RenderNonLivingPreEvent<'_>) -> Flow {
+    match event.kind {
+        // Hidden this frame, from this player only: it still ticks, collides and can be picked up.
+        "minecraft:item" if self.hide_drops() => Flow::Cancel,
+        _ => Flow::Continue,
+    }
+}
+
+fn render_non_living_post(&self, _: &dyn ClientHost, event: &mut RenderNonLivingPostEvent<'_>) {
+    if event.kind == "minecraft:oak_boat" {
+        // The pose starts at the boat, not turned: face the way it does.
+        event.draw.rotate_about([0.0, 1.0, 0.0], -event.entity.yaw, [0.0; 3]);
+        let face = Some(CubeFace::new("example:entity/flag"));
+        event.draw.cube([-1.0, 8.0, -1.0], [1.0, 24.0, 1.0], [face; 6], 0xFFFFFF);
+    }
+}
+```
+
+`event.entity` is the `EntityRenderState` above, and `event.draw` the same draw context a renderer has.
+Canceling hides all of the entity: also a renderer registered for the type, its flames, shadow, name tag and
+leash, and `render_non_living_post` isn't asked. (A mob or player canceled in `render_living_pre` keeps its
+flames and shadow.) What you draw glows, is hidden behind blocks and is ray traced as
+the entity is. The hooks are asked for each entity the frame draws, thousands of dropped items
+included, so compare `event.kind` first. With no listener the game does no work for them.

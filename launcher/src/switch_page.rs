@@ -82,8 +82,6 @@ impl Launcher {
             .right_0()
             .w(px(280.))
             .p(px(6.))
-            .border_2()
-            .border_color(t.outline)
             .bg(t.surface)
             .flex()
             .flex_col()
@@ -111,7 +109,7 @@ impl Launcher {
                     .hover(move |s| s.bg(t.plate_soft))
                     .child(
                         self.profile_heads
-                            .draw(Some(who.as_str()), 24., self.scale, &t),
+                            .draw(Some(who.as_str()), 24., 0., self.scale, &t),
                     )
                     .child(
                         div()

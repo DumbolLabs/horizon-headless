@@ -3,6 +3,7 @@
 //! at all (`ServerLevel.explode`'s `playSound`), and vehicles left alone by a
 //! mob's blast with mob griefing off (`VehicleEntity.ignoreExplosion`).
 use crate::game::commands::Target;
+use crate::game::explosion::BlockInteraction;
 use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
 use horizon_client::chunk::Chunk;
 use horizon_world::food::Difficulty;
@@ -265,14 +266,41 @@ fn a_breeze_killed_by_its_deflected_charge_records_the_charge_as_direct() {
             Vec3::new(at.x, at.y + 1.0, at.z),
             Some(Who::Player),
         );
-        game.wind_charge_hit(&charge, Hit::Entity { who: Who::Mob(id), at })
-            .unwrap();
+        game.wind_charge_hit(
+            &charge,
+            Hit::Entity {
+                who: Who::Mob(id),
+                at,
+            },
+        )
+        .unwrap();
         let dead = game.mobs.iter().find(|m| m.id == id).unwrap();
         assert_eq!(dead.health, 0.0, "the charge's point killed the breeze");
         assert_eq!(
             dead.last_direct.as_ref().and_then(|d| d.as_deref()),
             Some("minecraft:breeze_wind_charge")
         );
+    })
+    .expect("prepared resources (HORIZON_TEST_RESOURCES)");
+}
+
+/// `ServerLevel.explode` draws nothing: a server with no window queues no
+/// particles for its blast, where a game with one does.
+#[test]
+#[ignore = "daily"]
+fn a_server_with_no_window_makes_no_blast_particles() {
+    with_game(|game| {
+        game.particles.camera = [4.5, 66.0, 4.5];
+        let blast = |game: &mut Game<'_>| {
+            game.server_explode([4.5, 66.0, 4.5], 4.0, BlockInteraction::Destroy, false)
+                .unwrap();
+            game.tick_particles();
+            game.tick_particles();
+            !game.particles.is_empty()
+        };
+        assert!(!blast(game));
+        game.options.dedicated = None;
+        assert!(blast(game));
     })
     .expect("prepared resources (HORIZON_TEST_RESOURCES)");
 }

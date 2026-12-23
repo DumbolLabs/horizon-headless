@@ -219,11 +219,20 @@ pub struct Version {
     pub capabilities: Capabilities,
     /// The Minecraft version it is for.
     pub game: String,
-    /// A modpack's mods, as its manifest lists them.
+    /// A modpack's mods, as its manifest lists them (exact version and SHA-256 pins).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<Requirement>,
+    /// A mod or native mod's required manifest dependencies (unpinned, carrying the manifest's
+    /// semver requirement). Stored separately from `requires` so older launchers that ignore
+    /// unknown fields do not reject mods whose dependencies are backfilled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<Requirement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_binaries: Vec<NativeBinary>,
+    /// Wasm compatibility metadata inspected from `mod.wasm` and optional `uses.json`; absent for
+    /// content mods, non-mod projects, and older index entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm: Option<Wasm>,
     pub file: File,
 }
 
@@ -239,7 +248,39 @@ pub struct NativeBinary {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeBinaryAbsent;
 
+/// The game this build is pinned to: what a new mod or release targets by default.
+pub const PINNED_GAME: &str = horizon_core::version::VERSION_ID;
+
+/// The (source, target) pairs where a package built for one game is offered on another. Two
+/// explicit pairs, never "anything older": 26.4 is the release just before 26.4.1 and uses the same
+/// registries; 26.3 also carries over because 26.4 never shipped as a nightly, so 26.3 players move
+/// straight to 26.4.1. Never infer compatibility from numeric ordering.
+pub const PREVIOUS_GAMES: [(&str, &str); 2] = [("26.4", "26.4.1"), ("26.3", "26.4.1")];
+
+pub fn previous_game(source: &str, target: &str) -> bool {
+    PREVIOUS_GAMES
+        .iter()
+        .any(|&(from, to)| source == from && target == to)
+}
+
 impl Version {
+    /// Candidate before revocation, capability and shader-line checks. Native source
+    /// still needs the target SDK's fit verdict. The index lacks wasm internals,
+    /// so the installer checks those in the verified manifest.
+    pub fn targets(&self, kind: &Kind, game: &str) -> bool {
+        self.game == game
+            || previous_game(&self.game, game)
+                && match kind {
+                    Kind::Mod => self.api == crate::manifest::API,
+                    Kind::NativeMod
+                    | Kind::Shader
+                    | Kind::ShaderPack
+                    | Kind::ResourcePack
+                    | Kind::DataPack => true,
+                    Kind::Modpack | Kind::Other(_) => false,
+                }
+    }
+
     /// Exact lookup only. Absence lets the caller prepare from source.
     pub fn native_binary(
         &self,
@@ -250,6 +291,21 @@ impl Version {
             .iter()
             .find(|b| b.build == build && b.target == target)
             .ok_or(NativeBinaryAbsent)
+    }
+
+    /// Required dependencies for this version: `dependencies` for mods/native mods when present,
+    /// otherwise `requires` (pinned modpack mods or legacy entries).
+    pub fn requirements(&self) -> &[Requirement] {
+        if !self.dependencies.is_empty() {
+            &self.dependencies
+        } else {
+            &self.requires
+        }
+    }
+
+    /// Why this Wasm mod version is known incompatible with this Horizon, if it is.
+    pub fn wasm_incompatible(&self) -> Option<WasmIncompatible> {
+        self.wasm.as_ref().and_then(Wasm::incompatible)
     }
 }
 
@@ -318,6 +374,10 @@ impl From<Capabilities> for Vec<String> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Requirement {
     pub id: String,
+    /// The exact version named, with its file's hash. A mod or native mod's own
+    /// requirement instead carries the manifest's version requirement here
+    /// (empty for any version) and leaves `sha256` empty: it asks for a version
+    /// satisfying it, not one particular file.
     pub version: String,
     pub sha256: String,
 }
@@ -353,6 +413,32 @@ pub enum Trust {
     Verified,
     /// The project has no key: only the hash pins it.
     Unsigned,
+}
+
+/// How long a dependency chain, and how many builds, one [`Index::missing_dependency`] follows.
+const MAX_WALK_DEPTH: usize = 32;
+const MAX_WALK_STEPS: usize = 4096;
+
+#[derive(Default)]
+struct Walk<'a> {
+    /// The builds chosen on the current path: project id, version and SHA-256.
+    active: Vec<(&'a str, String, String)>,
+    /// Answers that hold on any path.
+    done: std::collections::HashMap<(&'a str, String), Option<MissingDependency>>,
+    /// Counts the cycles met and the bounds reached.
+    partial: usize,
+    steps: usize,
+}
+
+/// Why a version's required dependencies cannot all be satisfied for a game/shader-API profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingDependency {
+    /// Project id of the missing or unbuildable required dependency.
+    pub id: String,
+    /// Display name of the dependency when present in the index.
+    pub name: Option<String>,
+    /// Required version range (or exact version), empty when any version suffices.
+    pub version: String,
 }
 
 impl Index {
@@ -518,7 +604,7 @@ impl Index {
         self.left_out = left_out;
     }
 
-    /// Each mod a modpack version names is in the index, with the same file.
+    /// Each mod a modpack or mod version names is in the index, with the same file when pinned.
     fn check_requires(&self, p: &Project, v: &Version) -> Result<(), String> {
         let at = |e: String| format!("{} {}: {e}", p.id, v.version);
         for r in &v.requires {
@@ -541,11 +627,181 @@ impl Index {
                 }
             }
         }
+        for r in &v.dependencies {
+            let Some(q) = self.project(&r.id).filter(|q| !q.versions.is_empty()) else {
+                return Err(at(format!("{}: not in the index", r.id)));
+            };
+            if !r.version.is_empty() {
+                let req = semver::VersionReq::parse(&r.version).map_err(|_| {
+                    at(format!("{}: bad version requirement {:?}", r.id, r.version))
+                })?;
+                if req != semver::VersionReq::STAR
+                    && !q.versions.iter().any(|w| {
+                        crate::dependencies::parse_version(&w.version)
+                            .is_ok_and(|ver| req.matches(&ver))
+                    })
+                {
+                    return Err(at(format!(
+                        "needs {} {}, which no version in the index satisfies",
+                        r.id, r.version
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
-    /// A project's newest version for Minecraft `game` that wasn't taken down and asks for no
-    /// capability this build doesn't know; a shader pack's, for this build's shader API.
+    /// Whether `v` of `project` itself passes game, capability, Wasm, shader-API, and revocation
+    /// checks for `(game, served)`, ignoring its dependencies.
+    fn version_own_installable_for(
+        &self,
+        project: &Project,
+        v: &Version,
+        game: &str,
+        served: &[impl AsRef<str>],
+    ) -> bool {
+        v.targets(&project.kind, game)
+            && v.capabilities.unknown().is_empty()
+            && v.wasm_incompatible().is_none()
+            && !needs_other_shader_api(project, v, served)
+            && self.revoked(&project.id, &v.file.sha256).is_none()
+    }
+
+    /// The first required dependency of `v` that has no installable build for `game` (and this
+    /// build's shader API), or `None` when every required dependency can be satisfied.
+    pub fn missing_dependency(
+        &self,
+        project: &Project,
+        v: &Version,
+        game: &str,
+    ) -> Option<MissingDependency> {
+        self.missing_dependency_for(project, v, game, &[horizon_shader_api::API])
+    }
+
+    /// [`Index::missing_dependency`] for a game that serves the shader API lines `served`.
+    pub fn missing_dependency_for(
+        &self,
+        project: &Project,
+        v: &Version,
+        game: &str,
+        served: &[impl AsRef<str>],
+    ) -> Option<MissingDependency> {
+        self.missing_dependency_by(project, v, &|p, v| {
+            self.version_own_installable_for(p, v, game, served)
+        })
+    }
+
+    /// [`Index::missing_dependency`] where `fits` says whether a build itself can be installed,
+    /// its dependencies aside: an installer passes the check it installs by, so that a listing
+    /// never promises what it then refuses.
+    pub fn missing_dependency_by(
+        &self,
+        project: &Project,
+        v: &Version,
+        fits: &dyn Fn(&Project, &Version) -> bool,
+    ) -> Option<MissingDependency> {
+        let mut walk = Walk::default();
+        self.missing_dependency_inner(project, v, fits, &mut walk)
+    }
+
+    fn missing_dependency_inner<'a>(
+        &'a self,
+        project: &'a Project,
+        v: &Version,
+        fits: &dyn Fn(&Project, &Version) -> bool,
+        walk: &mut Walk<'a>,
+    ) -> Option<MissingDependency> {
+        if !matches!(project.kind, Kind::Mod | Kind::NativeMod) {
+            return None;
+        }
+        let reqs = v.requirements();
+        if reqs.is_empty() {
+            return None;
+        }
+        let key = (project.id.as_str(), v.file.sha256.clone());
+        if let Some(done) = walk.done.get(&key) {
+            return done.clone();
+        }
+        // Past these bounds the check gives up and leaves the answer to the install planner.
+        if walk.active.len() >= MAX_WALK_DEPTH || walk.steps >= MAX_WALK_STEPS {
+            walk.partial += 1;
+            return None;
+        }
+        walk.steps += 1;
+        let partial = walk.partial;
+        walk.active
+            .push((project.id.as_str(), v.version.clone(), key.1.clone()));
+        let mut missing = None;
+        for r in reqs {
+            let Some(dep) = self.project(&r.id) else {
+                missing = Some(MissingDependency {
+                    id: r.id.clone(),
+                    name: None,
+                    version: r.version.clone(),
+                });
+                break;
+            };
+            let selected = walk.active.iter().find(|(id, ..)| *id == dep.id);
+            let satisfied = if let Some((_, version, sha256)) = selected {
+                // A cycle: the build already chosen must be the one asked for.
+                let fits = if r.sha256.is_empty() {
+                    r.version.is_empty()
+                        || semver::VersionReq::parse(&r.version).is_ok_and(|req| {
+                            req == semver::VersionReq::STAR
+                                || crate::dependencies::parse_version(version)
+                                    .is_ok_and(|ver| req.matches(&ver))
+                        })
+                } else {
+                    r.version == *version && r.sha256 == *sha256
+                };
+                walk.partial += 1;
+                fits
+            } else if !r.sha256.is_empty() {
+                dep.versions.iter().any(|w| {
+                    w.version == r.version
+                        && w.file.sha256 == r.sha256
+                        && fits(dep, w)
+                        && self.missing_dependency_inner(dep, w, fits, walk).is_none()
+                })
+            } else {
+                let want = if r.version.is_empty() {
+                    Ok(None)
+                } else {
+                    semver::VersionReq::parse(&r.version)
+                        .map(|req| (req != semver::VersionReq::STAR).then_some(req))
+                };
+                match want {
+                    Err(_) => false,
+                    Ok(want) => dep.versions.iter().any(|w| {
+                        fits(dep, w)
+                            && want.as_ref().is_none_or(|req| {
+                                crate::dependencies::parse_version(&w.version)
+                                    .is_ok_and(|ver| req.matches(&ver))
+                            })
+                            && self.missing_dependency_inner(dep, w, fits, walk).is_none()
+                    }),
+                }
+            };
+            if !satisfied {
+                missing = Some(MissingDependency {
+                    id: r.id.clone(),
+                    name: Some(dep.name.clone()),
+                    version: r.version.clone(),
+                });
+                break;
+            }
+        }
+        walk.active.pop();
+        // An answer that leaned on the path above it holds only for that path.
+        if walk.partial == partial {
+            walk.done.insert(key, missing.clone());
+        }
+        missing
+    }
+
+    /// A project's newest version for Minecraft `game` that wasn't taken down, asks for no
+    /// capability this build doesn't know, and has installable required dependencies; a shader
+    /// pack's, for this build's shader API.
     pub fn installable<'a>(&self, project: &'a Project, game: &str) -> Option<&'a Version> {
         self.installable_for(project, game, &[horizon_shader_api::API])
     }
@@ -559,10 +815,10 @@ impl Index {
         served: &[impl AsRef<str>],
     ) -> Option<&'a Version> {
         project.versions.iter().find(|v| {
-            v.game == game
-                && v.capabilities.unknown().is_empty()
-                && !needs_other_shader_api(project, v, served)
-                && self.revoked(&project.id, &v.file.sha256).is_none()
+            self.version_own_installable_for(project, v, game, served)
+                && self
+                    .missing_dependency_for(project, v, game, served)
+                    .is_none()
         })
     }
     pub fn project(&self, id: &str) -> Option<&Project> {
@@ -723,6 +979,9 @@ fn check_version(p: &Project, v: &Version, local_files: bool) -> Result<(), Stri
             .ok_or_else(|| at("native binary needs a signature".into()))?;
         minisign_verify::Signature::decode(signature)
             .map_err(|e| at(format!("native signature: {e}")))?;
+    }
+    if let Some(wasm) = &v.wasm {
+        wasm::check(wasm).map_err(at)?;
     }
     let f = &v.file;
     let extension_ok = p
@@ -946,12 +1205,17 @@ pub struct Facts {
     /// The Minecraft version, when the file names one (a modpack does).
     pub game: Option<String>,
     pub requires: Vec<Requirement>,
+    /// Required (non-optional) dependencies from a mod's `horizon-mod.toml`.
+    pub dependencies: Vec<Requirement>,
     /// The licence the bundle's own manifest declares; empty when it declares none (a
     /// modpack or a zip pack declares none, so there the registry entry's licence is the
     /// declared one: [`license_notice_warning`] takes whichever the caller has).
     pub license: String,
     /// Original Java jars the mod layers, in manifest order.
     pub jars: Vec<crate::manifest::JarRef>,
+    /// Wasm compatibility metadata inspected from `mod.wasm` (and `uses.json` when present);
+    /// `None` for non-Wasm packages.
+    pub wasm: Option<Wasm>,
 }
 
 impl Facts {
@@ -963,6 +1227,23 @@ impl Facts {
         );
         caps.sort();
         listed.sort();
+        let deps_differ = if matches!(project.kind, Kind::Mod | Kind::NativeMod) {
+            // Legacy index entries published before `dependencies` existed leave it empty;
+            // tolerate those so already-published mods still pass `check_file`.
+            if version.dependencies.is_empty() {
+                false
+            } else {
+                let mut manifest_ids: Vec<&str> =
+                    self.dependencies.iter().map(|r| r.id.as_str()).collect();
+                let mut index_ids: Vec<&str> =
+                    version.dependencies.iter().map(|r| r.id.as_str()).collect();
+                manifest_ids.sort_unstable();
+                index_ids.sort_unstable();
+                manifest_ids != index_ids
+            }
+        } else {
+            self.requires != version.requires
+        };
         let differs = self.id.as_ref().is_some_and(|id| *id != project.id)
             || self.version.as_ref().is_some_and(|v| *v != version.version)
             || self.api != version.api
@@ -970,7 +1251,8 @@ impl Facts {
             || caps != listed
             || !version.capabilities.unknown().is_empty()
             || self.game.as_ref().is_some_and(|g| *g != version.game)
-            || self.requires != version.requires;
+            || deps_differ
+            || !wasm::matches(self.wasm.as_ref(), version.wasm.as_ref());
         if !differs {
             return Ok(());
         }
@@ -996,6 +1278,21 @@ impl Facts {
     }
 }
 
+/// Required (non-optional) dependencies from a mod's `horizon-mod.toml`, in sorted key order:
+/// each one's declared version requirement, unpinned (no file hash).
+pub(crate) fn manifest_requirements(manifest: &crate::manifest::Manifest) -> Vec<Requirement> {
+    manifest
+        .dependencies
+        .iter()
+        .filter(|(_, dep)| !dep.details().optional)
+        .map(|(id, dep)| Requirement {
+            id: id.clone(),
+            version: dep.details().version.to_string(),
+            sha256: String::new(),
+        })
+        .collect()
+}
+
 /// Reads and checks a file as its kind: a mod's manifest and content, a
 /// modpack's manifest and overrides, a resource pack's `pack.mcmeta` and
 /// paths, a shader pack's `horizon_shader_api::check` (the game's own). Kinds
@@ -1014,8 +1311,10 @@ pub fn inspect(kind: &Kind, path: &Path) -> Result<Facts, String> {
             if package.is_native() {
                 return Err("it has native code: it is a native-mod".into());
             }
+            let wasm = wasm::inspect(&package, path)?;
             let m = package.manifest;
             crate::Content::read(path, &m)?;
+            let dependencies = manifest_requirements(&m);
             Ok(Facts {
                 capabilities: m.capabilities,
                 id: Some(m.id),
@@ -1023,7 +1322,9 @@ pub fn inspect(kind: &Kind, path: &Path) -> Result<Facts, String> {
                 api: m.api,
                 side: Some(m.side),
                 license: m.license,
+                dependencies,
                 jars: m.jar,
+                wasm,
                 ..Facts::default()
             })
         }
@@ -1364,5 +1665,7 @@ pub mod native;
 pub mod page;
 pub mod record;
 pub mod registry;
+mod wasm;
+pub use wasm::{Wasm, WasmIncompatible};
 #[cfg(test)]
 mod tests;

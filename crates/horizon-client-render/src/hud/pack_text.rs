@@ -133,7 +133,6 @@ fn load_oit(
             "OIT_WAVELET_RANK 2",
             "OIT_COEFF_COUNT 8",
             "OIT_COEFF_ATTACHMENT_COUNT 2",
-            "RENDERPEARL_DEPTH_IS_ZERO_TO_ONE",
         ];
         if grayscale {
             defines.push("IS_GRAYSCALE");
@@ -256,6 +255,16 @@ pub(super) fn load_shaders(
         &[],
         &crate::gfx::core_sky::SUNRISE_GLUE,
     );
+    // `RenderPipelines.BLOCK_SCREEN_EFFECT`: the underwater overlay, in GL's window space.
+    atlas.water_shader = crate::gfx::core_models::load(
+        root,
+        defaults,
+        "position_tex_color",
+        &[],
+        &crate::gfx::core_water::GLUE,
+        Some(&crate::gfx::core_water::OUTPUT),
+    )
+    .map(Arc::new);
     atlas.text_shaders.world = text(&[], &crate::gfx::core_text::WORLD_GLUE);
     atlas.text_shaders.see_through = text(
         &["IS_SEE_THROUGH"],
@@ -299,9 +308,9 @@ impl super::HudRenderer {
 }
 
 /// The packs' `core/lightmap` shader, when a pack replaces either stage. The pipeline's vertex
-/// stage is `core/screenquad.vsh` (`RenderPipelines.LIGHTMAP`): there is no `lightmap.vsh` for
+/// stage is `core/screentriangle.vsh` (`RenderPipelines.LIGHTMAP`): there is no `lightmap.vsh` for
 /// the defaults to fall back to, so a pack that ships only the fragment stage — how fullbright
-/// packs work — still loads, over the game's own screenquad vertex shader.
+/// packs work — still loads, over the game's own screentriangle vertex shader.
 fn load_lightmap(root: &ResourceSource, defaults: &ResourceSource) -> Option<Arc<CoreProgram>> {
     // The game passes the packs' resolved source as both: a shader is the pack's own when it
     // differs from the layer the packs were resolved over.
@@ -319,10 +328,11 @@ fn load_lightmap(root: &ResourceSource, defaults: &ResourceSource) -> Option<Arc
     if own_vertex.is_none() && own_fragment.is_none() {
         return None;
     }
-    let screenquad = "assets/minecraft/shaders/core/screenquad.vsh";
+    let screen_triangle = "assets/minecraft/shaders/core/screentriangle.vsh";
     let vertex = own_vertex
         .or_else(|| read(defaults, vertex_path))
-        .or_else(|| read(defaults, screenquad))?;
+        .or_else(|| read(defaults, screen_triangle))
+        .or_else(|| read(defaults, "assets/minecraft/shaders/core/screenquad.vsh"))?;
     let fragment = own_fragment.or_else(|| read(defaults, fragment_path))?;
     let include = |id: &str| {
         let (namespace, path) = id.split_once(':')?;

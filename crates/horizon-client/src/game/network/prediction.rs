@@ -26,6 +26,34 @@ impl Game<'_> {
     fn lan_recorder_windows(&mut self, stopping: bool) {
         // The stop's time runs from here: hearing the levels' blocks is part of it.
         let began = std::time::Instant::now();
+        if !stopping && self.lan.as_ref().is_some_and(|h| h.hub.recorder_active()) {
+            let crystals: Vec<horizon_client::lan::prediction::window::CrystalState> = self
+                .crystals
+                .iter()
+                .filter(|c| c.id != 0)
+                .map(|c| horizon_client::lan::prediction::window::CrystalState {
+                    entity_id: c.id,
+                    pos: [c.position.x, c.position.y, c.position.z],
+                })
+                .collect();
+            if let Some(host) = self.lan.as_mut() {
+                let conns: Vec<u32> = host
+                    .hub
+                    .guests
+                    .iter()
+                    .filter(|g| g.placed && g.dimension == host.hub.config.dimension)
+                    .map(|g| g.conn)
+                    .collect();
+                for conn in conns {
+                    host.hub.record_guest_equip(
+                        conn,
+                        horizon_client::lan::prediction::window::EquipSwapCause::Other,
+                    );
+                    host.hub.record_guest_vitals(conn);
+                }
+                host.hub.record_nearby_combatants(&crystals);
+            }
+        }
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -83,38 +111,40 @@ impl Game<'_> {
         if !host.hub.recording() {
             return;
         }
-        let (tolerance, blatant_speed) =
+        if !host.hub.anticheat_has_budget() {
+            host.hub.anticheat_note_budget_skip();
+            return;
+        }
+        let jitter_ms = host.hub.guest(conn).map_or(0, |g| g.jitter_ms);
+        let (tolerance, blatant_speed, skip_jitter) =
             host.hub
                 .anticheat
                 .as_deref()
-                .map_or((f64::INFINITY, f64::INFINITY), |ac| {
+                .map_or((f64::INFINITY, f64::INFINITY, false), |ac| {
+                    let skip = ac.config.jitter.should_skip(jitter_ms);
                     let tol = if ac.config.runs(horizon_anticheat::Check::Prediction) {
-                        ac.config.prediction.tolerance
+                        let base = ac.config.prediction.tolerance
+                            + (f64::from(jitter_ms) / 100.0)
+                                * ac.config.prediction.jitter_tolerance_blocks;
+                        base * ac.config.jitter.tolerance_scale(jitter_ms)
                     } else {
                         f64::INFINITY
                     };
                     let speed = if ac.config.runs(horizon_anticheat::Check::Blatant) {
-                        ac.config.blatant.speed
+                        ac.config.blatant.speed * ac.config.jitter.tolerance_scale(jitter_ms)
                     } else {
                         f64::INFINITY
                     };
-                    (tol, speed)
+                    (tol, speed, skip)
                 });
-        // What the log says of it: the item and the server's ticks of the use.
-        let mut using = host
-            .play
-            .get(&conn)
-            .and_then(|play| play.using())
-            .and_then(|(slot, ticks)| {
-                let g = host.hub.guest(conn)?;
-                let stack = if slot == super::shield::OFFHAND_SLOT {
-                    g.offhand.as_ref()
-                } else {
-                    g.inventory.get(slot)?.as_ref()
-                }?;
-                Some(format!("{} {ticks}", stack.item))
-            })
-            .unwrap_or_else(|| "none".to_owned());
+        let (tolerance, blatant_speed) = if skip_jitter {
+            if let Some(ac) = host.hub.anticheat.as_deref_mut() {
+                ac.skips.unstable_jitter = ac.skips.unstable_jitter.saturating_add(1);
+            }
+            (f64::INFINITY, f64::INFINITY)
+        } else {
+            (tolerance, blatant_speed)
+        };
         // A charge whose hand no longer holds a trident is over on the client: the stack taken,
         // or another put in its place.
         let _ = host.hub.update_guest(conn, |g| {
@@ -128,12 +158,6 @@ impl Game<'_> {
         let Some(host) = self.lan.as_mut() else {
             return;
         };
-        if item_use.is_some()
-            && host.play.get(&conn).and_then(|play| play.using()).is_none()
-            && let Some(charge) = host.hub.guest(conn).and_then(|g| g.riptide_charge)
-        {
-            using = format!("minecraft:trident (the client's, riptide {})", charge.level);
-        }
         let tick = host.hub.ticks;
         let dim = self.dim.id();
         // The anticheat's recorder keeps the turn; it is back before anything can flag.
@@ -145,6 +169,11 @@ impl Game<'_> {
         if let Some(recorder) = recorder.as_deref_mut() {
             recorder.heard_blocks(dim, &mut self.world);
         }
+        // `mob_suffocation`, from the fields themselves: the host is borrowed.
+        let suffocation = self
+            .world_tables
+            .as_ref()
+            .map_or_else(|| self.res.suffocation(), |t| &t.suffocation);
         let over = host
             .hub
             .update_guest(conn, |g| {
@@ -181,7 +210,7 @@ impl Game<'_> {
                 }
                 let run = |body: &mut PlayerMotion, keys, sprinting| {
                     // Game.sync_player_body's part that depends on the blocks.
-                    body.nudge = super::closest_space_nudge(body, &self.world, self.res.facts(), self.res.collision());
+                    body.nudge = super::closest_space_nudge(body, &self.world, suffocation);
                     MotionWorld {
                         entities: &[],
                         player: body,
@@ -255,6 +284,7 @@ impl Game<'_> {
         let Some(over) = over else {
             return;
         };
+        host.hub.anticheat_record_replay_ticks(over.ticks.max(1));
         if excused {
             let _ = host.hub.update_guest(conn, |g| {
                 if let Some(replay) = g.replay.as_deref_mut() {
@@ -266,11 +296,76 @@ impl Game<'_> {
         let g = host.hub.guest(conn).expect("found above");
         let replay = g.replay.as_deref().expect("played above");
         let (agreed, boundary) = (replay.agreed(), replay.blatant_boundary());
+        let dimensions = g.dimensions();
+        let border = self.border.geometry();
+        let agreed = horizon_client::lan::prediction::setback::safe_setback_position(
+            &self.world,
+            self.collision,
+            Some(border),
+            dimensions,
+            &g.collision_exclusions,
+            agreed,
+        );
+        let mut over = over;
+        if let Some(from) = over.gross_from {
+            over.gross_from = Some(
+                horizon_client::lan::prediction::setback::safe_setback_position(
+                    &self.world,
+                    self.collision,
+                    Some(border),
+                    dimensions,
+                    &g.collision_exclusions,
+                    from,
+                ),
+            );
+        }
+        // What the log says of it: the item and the server's ticks of the use. Only a replay that went
+        // over gets here, so the ticks of a clean one build no text.
+        let using = match host.play.get(&conn).and_then(|play| play.using()) {
+            Some((slot, ticks)) => {
+                let stack = if slot == super::shield::OFFHAND_SLOT {
+                    g.offhand.as_ref()
+                } else {
+                    g.inventory.get(slot).and_then(Option::as_ref)
+                };
+                stack.map(|stack| format!("{} {ticks}", stack.item))
+            }
+            None => g
+                .riptide_charge
+                .filter(|_| item_use.is_some())
+                .map(|charge| {
+                    format!("minecraft:trident (the client's, riptide {})", charge.level)
+                }),
+        }
+        .unwrap_or_else(|| "none".to_owned());
         let events = host
             .hub
             .anticheat_prediction(conn, &over, agreed, boundary, dim, &using);
         for event in events {
             self.lan_log_event(event);
+        }
+    }
+
+    /// Records a dynamic block-entity collision shape change (such as a shulker lid opening or
+    /// closing) for nearby guests' prediction records so the RTT gap before the client receives
+    /// the block event is excused cleanly without broadening static excuses.
+    pub(in crate::game) fn note_dynamic_collision_change(&mut self, pos: [i32; 3]) {
+        let Some(host) = self.lan.as_mut() else {
+            return;
+        };
+        if !host.hub.recording() {
+            return;
+        }
+        let tick = host.hub.ticks;
+        let dim = self.dim.id();
+        let positions = [(pos[0], pos[1], pos[2])];
+        let bounds = (pos, pos);
+        for i in 0..host.hub.guests.len() {
+            if host.hub.guests[i].dimension == dim {
+                host.hub.guests.update(i, |g| {
+                    horizon_client::lan::prediction::note_changes(g, tick, bounds, &positions);
+                });
+            }
         }
     }
 
@@ -378,6 +473,40 @@ impl Game<'_> {
         }
     }
 
+    /// The inventory slot of the item guest `conn` uses on the server, if it uses one.
+    pub(super) fn guest_using(&self, conn: u32) -> Option<usize> {
+        let play = self.lan.as_ref()?.play.get(&conn)?;
+        play.using().map(|(slot, _)| slot)
+    }
+
+    /// What the server made of guest `conn`'s use-on-block packet `sequence` for `hand`, `before`
+    /// being what it used when the packet came: the record's tick of the packet is a use's where
+    /// the packet started one with that hand, and its release is then listened for.
+    pub(super) fn guest_block_use_judged(
+        &mut self,
+        conn: u32,
+        sequence: i32,
+        hand: horizon_client::first_person::Hand,
+        before: Option<usize>,
+    ) {
+        let off_hand = hand == horizon_client::first_person::Hand::Off;
+        let started = before.is_none()
+            && self
+                .guest_using(conn)
+                .is_some_and(|slot| (slot == super::shield::OFFHAND_SLOT) == off_hand);
+        let slowed = started.then(|| self.guest_use_slowdown(conn)).flatten();
+        if let Some(host) = self.lan.as_mut() {
+            let _ = host.hub.update_guest(conn, |g| {
+                if started {
+                    g.heard_use = Some(off_hand);
+                }
+                if let Some(record) = g.record.as_deref_mut() {
+                    record.judged(sequence, slowed);
+                }
+            });
+        }
+    }
+
     /// ServerboundUseItemPacket from guest `conn` for `off_hand` or the main hand, before the
     /// server's own use: a Riptide trident there, not one use from breaking (`TridentItem.use`),
     /// is a charge the client may have started. Any other use ends one (a client that charges
@@ -396,8 +525,7 @@ impl Game<'_> {
                 }
             })
             .filter(|stack| {
-                &*stack.item == "minecraft:trident"
-                    && stack.damage < self.trident_max_damage(stack).saturating_sub(1)
+                &*stack.item == "minecraft:trident" && !self.trident_next_damage_will_break(stack)
             })
             .map_or(0, |stack| stack.enchantment_level("minecraft:riptide"));
         let wet = level > 0 && self.guest_may_be_wet(conn);
@@ -437,7 +565,7 @@ impl Game<'_> {
             .and_then(|host| host.hub.guest(conn))
             .filter(|g| charge.wet && g.vehicle.is_none())
             .and_then(|g| Self::charged_trident(g, &charge))
-            .filter(|stack| stack.damage < self.trident_max_damage(stack).saturating_sub(1))
+            .filter(|stack| !self.trident_next_damage_will_break(stack))
             .map_or(0, |stack| stack.enchantment_level("minecraft:riptide"));
         if level == 0 || !self.guest_may_be_wet(conn) {
             return;

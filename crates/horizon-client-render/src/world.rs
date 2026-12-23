@@ -187,6 +187,8 @@ pub struct World {
     /// States (by id) whose writes are recorded in `watched_writes` (sculk
     /// blocks, which need a block entity).
     pub watched: Vec<bool>,
+    /// The mesher reads blocks two above a face ([`crate::connected::ConnectedTextures::reads_two_above`]).
+    pub mesh_reads_two_above: bool,
     /// Writes of watched states: position, previous and new state.
     pub watched_writes: Vec<((i32, i32, i32), u32, u32)>,
     /// `ChunkAccess.inhabitedTime` of resident chunks: ticks a player spent
@@ -204,14 +206,20 @@ pub struct World {
     /// Writes of this tick's block events and block entities, held out of
     /// the log while it is sent: they go out with the next tick's.
     pub block_log_held: Vec<(i32, i32, i32)>,
+    /// A state to send guests in the next block-change broadcast of its position
+    /// instead of the authoritative one (`ServerLevel.sendBlockUpdated(pos, old,
+    /// old, 3)` after a block entity load: the packet carries the pre-load state
+    /// while the world keeps the loaded one). The hub clears each entry once it
+    /// has broadcast that position.
+    pub block_packet_states: FxHashMap<(i32, i32, i32), BlockStateId>,
     /// The state each position had before its first write since the hub last took it, for the
     /// projections of the players whose view of the terrain differs (`lan::terrain_view`); kept
     /// only while that hub asks for it.
     pub block_previous: Option<FxHashMap<(i32, i32, i32), u32>>,
-    /// Every write since the mobs last ticked (position, old and new state),
+    /// Every write since the mobs last ticked (position, old and new state, game time),
     /// for `ServerLevel.sendBlockUpdated`'s path recomputing; kept only while
     /// the mobs of this world tick (`game/mobs/creatures/mod.rs`).
-    pub path_writes: Option<Vec<((i32, i32, i32), u32, u32)>>,
+    pub path_writes: Option<Vec<((i32, i32, i32), u32, u32, i64)>>,
     /// Every write since the anticheat's recorder last took them (position, old and new state,
     /// [`recorder_order`]), at most [`RECORDER_WRITES_KEPT`]; kept only while it runs
     /// (`lan::recorder`).
@@ -433,6 +441,7 @@ impl World {
             chest_openers: FxHashMap::default(),
             block_names: FxHashMap::default(),
             watched: Vec::new(),
+            mesh_reads_two_above: false,
             watched_writes: Vec::new(),
             inhabited: FxHashMap::default(),
             game_time: 0,
@@ -441,6 +450,7 @@ impl World {
             weather: Weather::default(),
             block_log: None,
             block_log_held: Vec::new(),
+            block_packet_states: FxHashMap::default(),
             block_previous: None,
             path_writes: None,
             recorder_writes: None,
@@ -664,8 +674,8 @@ impl World {
         // The region's maps replace the server's copies for its chunks: a chest closed or a container name
         // dropped by the region's ticks must not stay on the server (an "open" chest forever, a name that passes
         // to the next block placed there).
-        let lent: FxHashSet<(i32, i32)> = chunks.keys().copied().collect();
-        let in_region = |p: &(i32, i32, i32)| lent.contains(&(p.0 >> 4, p.2 >> 4));
+        let lent: &FxHashMap<_, _> = &chunks; // Skip alias lookup.
+        let in_region = |p: &(i32, i32, i32)| lent.contains_key(&(p.0 >> 4, p.2 >> 4));
         self.chest_openers.retain(|p, _| !in_region(p));
         self.block_names.retain(|p, _| !in_region(p));
         self.chunks.take_back(chunks);
@@ -777,6 +787,57 @@ impl World {
     pub fn noise_biome(&self, x: i32, y: i32, z: i32) -> Option<u16> {
         let y = y.clamp(self.shape.min_y, self.shape.max_y() - 1);
         Some(self.chunks.get_chunk(x >> 4, z >> 4)?.biome(x, y, z))
+    }
+    /// A block in one of the eight noise cells `BiomeManager.getBiome`'s zoom picks from for
+    /// this block, when all eight hold the same biome: the biome there is then the zoom's
+    /// answer whichever cell it picks. `None` where they differ or a chunk isn't loaded.
+    pub fn agreed_zoom_cell(&self, x: i32, y: i32, z: i32) -> Option<[i32; 3]> {
+        let base = [x, y, z].map(|v| v.wrapping_sub(2) >> 2);
+        // Each cell's block on both sides of an axis, as `noise_biome` is asked for it.
+        let [xs, ys, zs] = base.map(|q| [q << 2, q.wrapping_add(1) << 2]);
+        let ys = ys.map(|y| y.clamp(self.shape.min_y, self.shape.max_y() - 1));
+        let cell = Some(base.map(|q| q << 2));
+        // Most often each section reached holds one biome, and one look at each
+        // answers for its cells.
+        let mut first = None;
+        let [cxs, czs] = [xs, zs].map(|pair| pair.map(|v| v >> 4));
+        'sections: {
+            for (i, &cx) in cxs.iter().enumerate() {
+                for (k, &cz) in czs.iter().enumerate() {
+                    if (i == 1 && cx == cxs[0]) || (k == 1 && cz == czs[0]) {
+                        continue;
+                    }
+                    let chunk = self.chunks.get_chunk(cx, cz)?;
+                    let (low, biome) = chunk.section_single_biome(ys[0]);
+                    let Some(biome) = biome else { break 'sections };
+                    if *first.get_or_insert(biome) != biome {
+                        return None;
+                    }
+                    let (high, biome) = chunk.section_single_biome(ys[1]);
+                    if high != low {
+                        let Some(biome) = biome else { break 'sections };
+                        if first != Some(biome) {
+                            return None;
+                        }
+                    }
+                }
+            }
+            return cell;
+        }
+        // A section with several biomes: read the eight cells themselves.
+        let mut first = None;
+        for x in xs {
+            for z in zs {
+                let chunk = self.chunks.get_chunk(x >> 4, z >> 4)?;
+                for y in ys {
+                    let biome = chunk.biome(x, y, z);
+                    if *first.get_or_insert(biome) != biome {
+                        return None;
+                    }
+                }
+            }
+        }
+        cell
     }
     /// One above the highest block Y the level's chunks hold.
     pub fn top_y(&self) -> i32 {
@@ -913,11 +974,16 @@ impl World {
         // The mesher reads a 3x3x3 neighbourhood for AO, so a write marks
         // the sections it can reach: this section, the one above/below
         // only on a section face, and a neighbour column only on a chunk
-        // border (the diagonal only where both borders meet).
+        // border (the diagonal only where both borders meet). Some connected
+        // textures also read two above, reaching the section below from Y 1.
         let sy = (y - min_y) >> 4;
         let local_y = y & 15;
         let record_immediate = self.player_edit_depth > 0;
+        // A neighbour across an aliased edge is marked at its stored chunk, where its mesh is.
+        let alias = self.chunks.alias().clone();
+        let below = i32::from(self.mesh_reads_two_above);
         let mark = |dirty: &mut DirtySections, immediate: &mut DirtySections, bx: i32, bz: i32| {
+            let (bx, bz) = alias.block(bx, bz);
             let mut insert = |section: (i32, i32, i32)| {
                 dirty.insert(section);
                 if record_immediate {
@@ -925,7 +991,7 @@ impl World {
                 }
             };
             insert((bx >> 4, sy, bz >> 4));
-            if local_y == 0 && sy > 0 {
+            if local_y <= below && sy > 0 {
                 insert((bx >> 4, sy - 1, bz >> 4));
             }
             if local_y == 15 && sy + 1 < sections {
@@ -1014,7 +1080,7 @@ impl World {
                 log.push((x, y, z));
             }
             if let Some(writes) = &mut self.path_writes {
-                writes.push(((x, y, z), previous, state.0));
+                writes.push(((x, y, z), previous, state.0, self.game_time));
             }
             if let Some(writes) = &mut self.recorder_writes
                 && writes.len() < RECORDER_WRITES_KEPT
@@ -1026,9 +1092,12 @@ impl World {
             if lit {
                 self.light_edits.push(((x, y, z), previous, state.0));
             } else {
+                // A neighbour across an aliased edge relights at its stored chunk.
+                let alias = self.chunks.alias().clone();
                 for dz in -1..=1 {
                     for dx in -1..=1 {
-                        self.dirty_light.insert(((x >> 4) + dx, (z >> 4) + dz));
+                        self.dirty_light
+                            .insert(alias.chunk((x >> 4) + dx, (z >> 4) + dz));
                     }
                 }
             }
@@ -1065,6 +1134,14 @@ impl World {
             Some(chunk) => chunk.block(x & 15, y, z & 15),
             None => self.air,
         }
+    }
+    /// The state a block-change broadcast sends for `pos`: the packet override
+    /// ([`World::block_packet_states`]) when one is pending, else the authoritative one.
+    pub fn packet_block(&self, pos: (i32, i32, i32)) -> BlockStateId {
+        self.block_packet_states
+            .get(&pos)
+            .copied()
+            .unwrap_or_else(|| self.block(pos.0, pos.1, pos.2))
     }
     /// The six cardinal neighbours of `(x, y, z)` in [`horizon_core::geometry::Direction::ALL`]
     /// order (`Down, Up, North, South, West, East`). Interior cells resolve with a single chunk
@@ -1205,6 +1282,43 @@ impl World {
             }
         }
         false
+    }
+    /// [`Self::may_hold`] as bits: the OR of what `section` answers for the block
+    /// container of each section the box `lo..=hi` reaches, and of what `state`
+    /// answers for a state the box reads outside every section (air in a missing
+    /// column, state 0 above and below the sections). A bit the answer lacks is
+    /// in none of the box's cells, when `section` sets every bit of a state its
+    /// palette may hold. Stops early once every bit is set.
+    pub fn palette_bits(
+        &self,
+        lo: [i32; 3],
+        hi: [i32; 3],
+        mut section: impl FnMut(&horizon_core::paletted::PalettedContainer) -> u16,
+        mut state: impl FnMut(BlockStateId) -> u16,
+    ) -> u16 {
+        let layout = self.layout();
+        let (bottom, top) = (layout.min_y(), layout.max_y() - 1);
+        let mut bits = 0;
+        // Heights outside the sections read as state 0.
+        if lo[1] < bottom || hi[1] > top {
+            bits |= state(BlockStateId(0));
+        }
+        let sections = (lo[1].max(bottom) - bottom) >> 4..=(hi[1].min(top) - bottom) >> 4;
+        for cx in lo[0] >> 4..=hi[0] >> 4 {
+            for cz in lo[2] >> 4..=hi[2] >> 4 {
+                if bits == u16::MAX {
+                    return bits;
+                }
+                let Some(chunk) = self.chunks.get_chunk(cx, cz) else {
+                    bits |= state(self.air);
+                    continue;
+                };
+                for s in sections.clone() {
+                    bits |= section(&chunk.sections[s as usize].blocks);
+                }
+            }
+        }
+        bits
     }
     /// The block entities to tick this tick, in order (`BlockEntities::tickers`).
     pub fn block_entity_tickers(
@@ -1773,6 +1887,11 @@ mod tests {
                 assert_eq!(world.dirty_sections.len(), 8);
             }
         }
+        // A face at the top of section 0 reads two above it, at Y 1 of section 1.
+        world.mesh_reads_two_above = true;
+        world.dirty_sections.clear();
+        world.set(3, MIN_Y + 17, 3, BlockStateId(1)).unwrap();
+        assert!(world.dirty_sections.contains(&(0, 0, 0)));
     }
 
     #[test]
@@ -1834,6 +1953,49 @@ mod tests {
             assert_eq!(world.noise_biome(9, y, 9), Some(biome), "y {y}");
         }
         assert_eq!(world.noise_biome(16, 0, 0), None);
+    }
+
+    /// Wherever the eight candidate cells agree, the zoom's own choice holds
+    /// that same biome, across chunk, section and level edges.
+    #[test]
+    fn agreed_zoom_cell_reads_the_zoomed_biome() {
+        use horizon_core::{biome::BiomeZoom, position::BlockPos};
+        let mut world = World::new(BlockStateId(0), 0);
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                let mut chunk = Chunk::empty(cx, cz);
+                // The lower sections keep their single-value palettes.
+                for qy in 8..SECTIONS as i32 * 4 {
+                    for qz in 0..4 {
+                        for qx in 0..4 {
+                            // Patches a few cells wide, so both outcomes occur.
+                            let patch = ((cx * 4 + qx) >> 2) + (qy >> 3) + ((cz * 4 + qz) >> 1);
+                            chunk.set_biome_cell(qx, qy, qz, patch.rem_euclid(3) as u16);
+                        }
+                    }
+                }
+                world.chunks.insert((cx, cz), Arc::new(chunk));
+            }
+        }
+        let zoom = BiomeZoom::new(0x0123_4567_89ab_cdef);
+        let (mut agreed, mut differed) = (0, 0);
+        for x in -13..29 {
+            for z in -13..29 {
+                for y in (MIN_Y - 3..MIN_Y + 48).chain(316..324) {
+                    let chosen = zoom.quart_at_block(BlockPos::new(x, y, z)).map(|q| q << 2);
+                    let zoomed = world.noise_biome(chosen[0], chosen[1], chosen[2]);
+                    match world.agreed_zoom_cell(x, y, z) {
+                        Some([x, y, z]) => {
+                            agreed += 1;
+                            assert_eq!(world.noise_biome(x, y, z), zoomed);
+                        }
+                        None => differed += 1,
+                    }
+                }
+            }
+        }
+        assert!(agreed > 0 && differed > 0, "{agreed} {differed}");
+        assert_eq!(world.agreed_zoom_cell(31, 0, 0), None, "unloaded chunk");
     }
 
     /// A box misses a state only where no section it reaches lists it, and

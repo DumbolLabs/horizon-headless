@@ -475,6 +475,377 @@ fn transient_mod_tickets_hold_chunks_without_reopening_them_on_restart() {
 }
 
 #[test]
+fn only_registered_controllers_can_open_a_dimension() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    assert_eq!(
+        save.startup_mod_tickets(|_| true),
+        (false, Some(Vec::new()))
+    );
+    let mut tickets = ModTickets::default();
+    tickets.insert(ModTicket {
+        controller: 0,
+        owner: TicketOwner::Block([1, 2, 3]),
+        chunk: (4, 5),
+        natural_spawning: false,
+    });
+    save.save_mod_tickets(&tickets, |_| Some("test:quarry"))
+        .unwrap();
+    assert!(!save.startup_mod_tickets(|id| id == "test:other").0);
+    assert!(save.startup_mod_tickets(|id| id == "test:quarry").0);
+    // A file containing only unreadable entries does not report a ticket.
+    write_dat(
+        &save.mod_tickets_path(),
+        Tag::compound([
+            (
+                "data",
+                Tag::compound([(
+                    "tickets",
+                    Tag::List(vec![Tag::Compound(Default::default())]),
+                )]),
+            ),
+            ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+        ]),
+    )
+    .unwrap();
+    assert!(!save.startup_mod_tickets(|_| true).0);
+}
+
+#[test]
+fn absent_controller_tickets_survive_reopen_and_save() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let initial = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let active = ModTicket {
+        controller: 0,
+        owner: TicketOwner::Block([1, 2, 3]),
+        chunk: (4, 5),
+        natural_spawning: false,
+    };
+    let absent = ModTicket {
+        controller: 1,
+        owner: TicketOwner::Block([6, 7, 8]),
+        chunk: (9, 10),
+        natural_spawning: true,
+    };
+    let mut tickets = ModTickets::default();
+    tickets.insert(active.clone());
+    tickets.insert(absent.clone());
+    initial
+        .save_mod_tickets(&tickets, |slot| match slot {
+            0 => Some("test:active"),
+            1 => Some("test:absent"),
+            _ => None,
+        })
+        .unwrap();
+
+    // Simulate idle-close and reopen with a fresh SaveDir.
+    // Dropping the active ticket removes only the
+    // registered controller's entry; saving twice must not duplicate or lose
+    // the absent controller's record.
+    let reopened = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    assert_eq!(
+        reopened.load_mod_tickets(|id| (id == "test:active").then_some(0)),
+        [active]
+    );
+    let empty = ModTickets::default();
+    reopened
+        .save_mod_tickets(&empty, |_| Some("test:active"))
+        .unwrap();
+    reopened
+        .save_mod_tickets(&empty, |_| Some("test:active"))
+        .unwrap();
+
+    let check = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    assert!(
+        check
+            .load_mod_tickets(|id| (id == "test:active").then_some(0))
+            .is_empty()
+    );
+    assert_eq!(
+        check.load_mod_tickets(|id| (id == "test:absent").then_some(1)),
+        [absent]
+    );
+}
+
+/// A mod ticket of controller slot `controller`, held by a block of its own.
+fn mod_ticket(controller: u32) -> super::ModTicket {
+    super::ModTicket {
+        controller,
+        owner: super::TicketOwner::Block([controller as i32, 64, 0]),
+        chunk: (4, 5),
+        natural_spawning: false,
+    }
+}
+fn mod_tickets(controllers: &[u32]) -> super::ModTickets {
+    let mut tickets = super::ModTickets::default();
+    for &controller in controllers {
+        tickets.insert(mod_ticket(controller));
+    }
+    tickets
+}
+const MOD_CONTROLLERS: [&str; 2] = ["test:first", "test:second"];
+fn mod_controller_id(slot: u32) -> Option<&'static str> {
+    MOD_CONTROLLERS.get(slot as usize).copied()
+}
+fn mod_controller_slot(id: &str) -> Option<u32> {
+    (0..)
+        .zip(MOD_CONTROLLERS)
+        .find_map(|(slot, known)| (known == id).then_some(slot))
+}
+
+#[test]
+fn mod_tickets_left_only_in_the_old_file_load_and_stay_released() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let save = open();
+    save.save_mod_tickets(&mod_tickets(&[0]), mod_controller_id)
+        .unwrap();
+    // A crash between the two renames of a save.
+    let path = save.mod_tickets_path();
+    fs::rename(&path, path.with_extension("dat_old")).unwrap();
+
+    assert!(open().startup_mod_tickets(|id| id == "test:first").0);
+    let reopened = open();
+    assert_eq!(
+        reopened.load_mod_tickets(mod_controller_slot),
+        [mod_ticket(0)]
+    );
+    // The mod releases it: the old file must not bring it back.
+    reopened
+        .save_mod_tickets(&mod_tickets(&[]), mod_controller_id)
+        .unwrap();
+    assert!(open().load_mod_tickets(mod_controller_slot).is_empty());
+}
+
+#[test]
+fn mod_tickets_that_did_not_load_survive_a_save_once_they_read() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let first = open();
+    first
+        .save_mod_tickets(&mod_tickets(&[0]), mod_controller_id)
+        .unwrap();
+    let path = first.mod_tickets_path();
+    let good = fs::read(&path).unwrap();
+    // A folder in the file's place doesn't read on any system.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let save = open();
+    assert_eq!(save.startup_mod_tickets(|_| true), (false, None));
+    assert!(save.load_mod_tickets(mod_controller_slot).is_empty());
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, good).unwrap();
+
+    save.save_mod_tickets(&mod_tickets(&[1]), mod_controller_id)
+        .unwrap();
+    let mut saved = open().load_mod_tickets(mod_controller_slot);
+    saved.sort();
+    assert_eq!(saved, [mod_ticket(0), mod_ticket(1)]);
+    // A ticket of this session still goes when it is released.
+    save.save_mod_tickets(&mod_tickets(&[]), mod_controller_id)
+        .unwrap();
+    assert_eq!(
+        open().load_mod_tickets(mod_controller_slot),
+        [mod_ticket(0)]
+    );
+}
+
+#[test]
+fn an_opening_level_takes_the_mod_tickets_the_startup_scan_read() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let first = open();
+    first
+        .save_mod_tickets(&mod_tickets(&[0, 1]), mod_controller_id)
+        .unwrap();
+    let only_first = |id: &str| (id == "test:first").then_some(0);
+    let (active, records) = open().startup_mod_tickets(|id| only_first(id).is_some());
+    assert!(active);
+    // The file stops reading before the level opens.
+    fs::write(first.mod_tickets_path(), b"not valid nbt").unwrap();
+    let opened = open();
+    assert_eq!(
+        opened.adopt_mod_tickets(&records.unwrap(), only_first),
+        [mod_ticket(0)]
+    );
+    opened
+        .save_mod_tickets(&mod_tickets(&[0]), mod_controller_id)
+        .unwrap();
+    let mut saved = open().load_mod_tickets(mod_controller_slot);
+    saved.sort();
+    assert_eq!(saved, [mod_ticket(0), mod_ticket(1)]);
+    // The bytes that stopped reading outlive the next save too.
+    opened
+        .save_mod_tickets(&mod_tickets(&[0]), mod_controller_id)
+        .unwrap();
+    assert_eq!(
+        fs::read(first.mod_tickets_path().with_extension("dat.corrupt")).unwrap(),
+        b"not valid nbt"
+    );
+}
+
+#[test]
+fn a_carried_mod_ticket_asked_for_again_goes_when_released() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    open()
+        .save_mod_tickets(&mod_tickets(&[0]), mod_controller_id)
+        .unwrap();
+    // This level never loaded the file, so its save carries the record.
+    let save = open();
+    save.save_mod_tickets(&mod_tickets(&[]), mod_controller_id)
+        .unwrap();
+    assert_eq!(
+        open().load_mod_tickets(mod_controller_slot),
+        [mod_ticket(0)]
+    );
+    save.save_mod_tickets(&mod_tickets(&[0]), mod_controller_id)
+        .unwrap();
+    save.save_mod_tickets(&mod_tickets(&[]), mod_controller_id)
+        .unwrap();
+    assert!(open().load_mod_tickets(mod_controller_slot).is_empty());
+}
+
+/// Neither a release between two saves nor a record saved without
+/// `natural_spawning` hides that the mod owned the carried ticket.
+#[test]
+fn a_carried_mod_ticket_released_between_saves_is_gone() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let record = Tag::compound([
+        ("controller", Tag::String("test:first".into())),
+        (
+            "owner",
+            Tag::compound([("block", Tag::IntArray(vec![0, 64, 0]))]),
+        ),
+        ("chunk_pos", Tag::IntArray(vec![4, 5])),
+    ]);
+    write_dat(
+        &open().mod_tickets_path(),
+        Tag::compound([(
+            "data",
+            Tag::compound([("tickets", Tag::List(vec![record]))]),
+        )]),
+    )
+    .unwrap();
+    assert_eq!(
+        open().load_mod_tickets(mod_controller_slot),
+        [mod_ticket(0)]
+    );
+    let save = open();
+    assert_eq!(save.carries_mod_tickets(), None);
+    let mut tickets = mod_tickets(&[]);
+    tickets.track_released();
+    tickets.insert(mod_ticket(0));
+    tickets.remove(&mod_ticket(0));
+    save.save_mod_tickets(&tickets, mod_controller_id).unwrap();
+    assert_eq!(save.carries_mod_tickets(), Some(false));
+    assert!(open().load_mod_tickets(mod_controller_slot).is_empty());
+}
+
+#[test]
+fn a_failed_replacement_puts_the_saved_file_back() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("data.dat");
+    let missing = root.path().join("data.dat_new");
+    fs::write(&path, b"saved").unwrap();
+    assert!(put_in_place(&path, &missing).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"saved");
+    assert!(replace_unreadable(&path, "damaged", &path, &missing).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"saved");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_failed_mod_ticket_save_leaves_the_file_and_nothing_else() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let path = save.mod_tickets_path();
+    // A folder where the new file is staged makes the save fail.
+    let staged = path.with_extension("dat_new");
+    fs::create_dir_all(&staged).unwrap();
+    fs::write(&path, b"not valid nbt").unwrap();
+    for _ in 0..2 {
+        assert!(
+            save.save_mod_tickets(&mod_tickets(&[0]), mod_controller_id)
+                .is_err()
+        );
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"not valid nbt");
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+
+    fs::remove_dir(&staged).unwrap();
+    save.save_mod_tickets(&mod_tickets(&[0]), mod_controller_id)
+        .unwrap();
+    assert_eq!(
+        fs::read(path.with_extension("dat.corrupt")).unwrap(),
+        b"not valid nbt"
+    );
+    assert_eq!(save.load_mod_tickets(mod_controller_slot), [mod_ticket(0)]);
+}
+
+#[test]
+fn a_failed_chunk_ticket_save_is_an_error() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let path = saved_data_path(root.path(), "chunk_tickets");
+    let staged = path.with_extension("dat_new");
+    fs::create_dir_all(&staged).unwrap();
+    let forced = HashSet::from([(1, 2)]);
+    assert!(save.save_chunk_tickets(&forced, &[]).is_err());
+    fs::remove_dir(&staged).unwrap();
+    save.save_chunk_tickets(&forced, &[]).unwrap();
+    assert_eq!(save.load_forced_chunks(), forced);
+}
+
+#[test]
+fn a_failed_ticket_backup_leaves_no_partial_recovery_file() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let path = save.mod_tickets_path();
+    fs::create_dir_all(&path).unwrap();
+    let tickets = ModTickets::default();
+    assert!(save.save_mod_tickets(&tickets, |_| None).is_err());
+    assert!(path.is_dir());
+    assert!(!path.with_extension("dat.corrupt").exists());
+}
+
+#[test]
+fn unreadable_mod_tickets_file_is_kept_aside_before_save() {
+    use super::*;
+    let root = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(root.path().to_path_buf(), LevelShape::OVERWORLD);
+    let path = save.mod_tickets_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let existing = path.with_extension("dat.corrupt");
+    fs::write(&existing, b"older corrupt").unwrap();
+    fs::write(&path, b"not valid nbt").unwrap();
+
+    save.save_mod_tickets(&ModTickets::default(), |_| Some("test:active"))
+        .unwrap();
+
+    assert_eq!(fs::read(&existing).unwrap(), b"older corrupt");
+    assert_eq!(
+        fs::read(path.with_extension("dat.corrupt.1")).unwrap(),
+        b"not valid nbt"
+    );
+    assert!(path.exists());
+    assert!(try_read_dat(&path).is_ok());
+    assert!(save.load_mod_tickets(|_| Some(0)).is_empty());
+}
+
+#[test]
 fn saved_preset_editor_stems_supply_shapes_and_facts_below_pack_stems() {
     use super::*;
     use horizon_world::worldgen::overrides::{DIMENSIONS, WorldgenOverrides};
@@ -529,6 +900,34 @@ fn saved_preset_editor_stems_supply_shapes_and_facts_below_pack_stems() {
         -64
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A world generated with its saved stem keeps it when a content mod's file for the same level is
+/// read for the first time; a data pack's still wins, as in vanilla.
+#[test]
+fn a_saved_stem_wins_over_a_content_mods_file() {
+    use super::*;
+    use horizon_world::worldgen::overrides::{DIMENSIONS, WorldgenOverrides};
+    let settings = json_tag(&serde_json::json!({"dimensions": {"litho:deep": {
+        "type": {"min_y": -128, "height": 448},
+        "generator": {"type": "minecraft:debug"}
+    }}}));
+    let stem = r#"{"type":"minecraft:the_nether","generator":{"type":"minecraft:flat"}}"#;
+    let range = |overrides: &WorldgenOverrides, level: &str| {
+        let height = overrides.level_height(level).unwrap();
+        (height.min_y, height.height)
+    };
+    let mut content = WorldgenOverrides::default();
+    content.set_content_level("litho:deep", stem.into());
+    content.set_content_level("litho:new", stem.into());
+    let mut pack = content.clone();
+    merge_saved_world_gen_dimensions_from(Some(&settings), &mut content);
+    assert_eq!(range(&content, "litho:deep"), (-128, 448));
+    assert_eq!(range(&content, "litho:new"), (0, 256));
+
+    pack.set(DIMENSIONS, "litho:deep", stem.into());
+    merge_saved_world_gen_dimensions_from(Some(&settings), &mut pack);
+    assert_eq!(range(&pack, "litho:deep"), (0, 256));
 }
 
 #[test]
@@ -1016,8 +1415,8 @@ fn loaded_chunk_uses_saved_monument_from_its_referenced_start_chunk() {
     random.set_large_feature_seed(12345, -2, 3);
     random_horizontal(&mut random);
     let top = MonumentBuilding::new(&mut random, 100, -300, Direction::East);
+    // `StructureStart.createTag` writes no `id` since 26.4.
     let expected = Tag::compound([
-        ("id", string("minecraft:monument")),
         ("ChunkX", Tag::Int(-2)),
         ("ChunkZ", Tag::Int(3)),
         ("references", Tag::Int(5)),
@@ -1510,18 +1909,22 @@ fn saved_scattered_starts_reload_chests_traps_and_continue_placement() {
     }
 }
 
+fn chunk_assets() -> Option<(crate::assets::Assets, Biomes)> {
+    let root = PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES")?);
+    let assets = crate::assets::Assets::load(&root).expect("assets");
+    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
+        root,
+    ))
+    .expect("biomes");
+    Some((assets, biomes))
+}
+
 #[test]
 fn chunk_attachments_survive_save_and_load() {
     use horizon_mod_runtime::attachments::{AttachmentCodec, AttachmentError, AttachmentType};
-    let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") else {
+    let Some((assets, biomes)) = chunk_assets() else {
         return;
     };
-    let root = PathBuf::from(root);
-    let assets = crate::assets::Assets::load(&root).expect("assets");
-    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
-        root.to_path_buf(),
-    ))
-    .expect("biomes");
     let key = AttachmentType {
         namespace: "test",
         name: "counter",
@@ -1581,15 +1984,9 @@ fn chunk_attachments_survive_save_and_load() {
 
 #[test]
 fn unopened_pending_containers_save_their_loot_table() {
-    let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") else {
+    let Some((assets, biomes)) = chunk_assets() else {
         return;
     };
-    let root = PathBuf::from(root);
-    let assets = crate::assets::Assets::load(&root).expect("assets");
-    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
-        root.to_path_buf(),
-    ))
-    .expect("biomes");
     let tables = SaveTables::new(&assets);
     let chest = assets.registry.default_state("minecraft:chest").unwrap();
     let mut slots = vec![None; 27];
@@ -1664,15 +2061,9 @@ fn unopened_pending_containers_save_their_loot_table() {
 
 #[test]
 fn a_tall_level_saves_and_loads_its_whole_height() {
-    let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") else {
+    let Some((assets, biomes)) = chunk_assets() else {
         return;
     };
-    let root = PathBuf::from(root);
-    let assets = crate::assets::Assets::load(&root).expect("assets");
-    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
-        root.to_path_buf(),
-    ))
-    .expect("biomes");
     let tables = SaveTables::new(&assets);
     let stone = assets.registry.default_state("minecraft:stone").unwrap();
     // To The Max's Overworld: -64..2032, 131 sections.
@@ -1695,6 +2086,13 @@ fn a_tall_level_saves_and_loads_its_whole_height() {
         panic!("no WORLD_SURFACE");
     };
     assert_eq!(surface[0] & 0xfff, 2065);
+    assert_eq!(number(saved.tag.get("DataVersion")), Some(5141));
+    assert!(saved.tag.get("status").is_some() && saved.tag.get("Status").is_none());
+    assert!(
+        sections
+            .iter()
+            .all(|s| s.get("biomes").is_some() && s.get("noise_biomes").is_none())
+    );
     let back = decode_with(
         &saved,
         assets.registry,
@@ -1726,15 +2124,9 @@ fn a_tall_level_saves_and_loads_its_whole_height() {
 /// block.
 #[test]
 fn a_block_entity_saved_under_another_chunks_coordinates_moves_here() {
-    let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") else {
+    let Some((assets, biomes)) = chunk_assets() else {
         return;
     };
-    let root = PathBuf::from(root);
-    let assets = crate::assets::Assets::load(&root).expect("assets");
-    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
-        root.clone(),
-    ))
-    .expect("biomes");
     // The destination must contain a chest: the fork validates saved block
     // entity membership before loading, independently of position repair.
     // The current saved block-state codec uses `id`, not the old `Name` key.
@@ -1770,15 +2162,9 @@ fn a_block_entity_saved_under_another_chunks_coordinates_moves_here() {
 
 #[test]
 fn nether_and_end_chunks_save_with_their_own_height() {
-    let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") else {
+    let Some((assets, biomes)) = chunk_assets() else {
         return;
     };
-    let root = PathBuf::from(root);
-    let assets = crate::assets::Assets::load(&root).expect("assets");
-    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
-        root.to_path_buf(),
-    ))
-    .expect("biomes");
     let tables = SaveTables::new(&assets);
     let rack = assets
         .registry
@@ -1832,15 +2218,9 @@ fn nether_and_end_chunks_save_with_their_own_height() {
 /// cache; none for a chunk not saved, or saved without its light.
 #[test]
 fn far_reads_take_saved_lit_chunks_only() {
-    let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") else {
+    let Some((assets, biomes)) = chunk_assets() else {
         return;
     };
-    let root = PathBuf::from(root);
-    let assets = crate::assets::Assets::load(&root).expect("assets");
-    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
-        root.to_path_buf(),
-    ))
-    .expect("biomes");
     let stone = assets.registry.default_state("minecraft:stone").unwrap();
     let mut lit = Chunk::empty(4, -7);
     lit.set(1, 70, 2, stone.0);
@@ -1866,15 +2246,9 @@ fn far_reads_take_saved_lit_chunks_only() {
 
 #[test]
 fn saved_far_surface_reads_builds_and_water_without_gameplay_chunks() {
-    let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") else {
+    let Some((assets, biomes)) = chunk_assets() else {
         return;
     };
-    let root = PathBuf::from(root);
-    let assets = crate::assets::Assets::load(&root).expect("assets");
-    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
-        root.to_path_buf(),
-    ))
-    .expect("biomes");
     let stone = assets.registry.default_state("minecraft:stone").unwrap();
     let water = assets.registry.default_state("minecraft:water").unwrap();
     let sand = assets.registry.default_state("minecraft:sand").unwrap();
@@ -1912,7 +2286,7 @@ fn saved_far_surface_reads_builds_and_water_without_gameplay_chunks() {
     let mut cave_light = Box::new([0x03; 4096]);
     cave_light[crate::chunk::index(12, 125, 11)] = 0xa7;
     Arc::make_mut(&mut chunk.sections[((121 - MIN_Y) >> 4) as usize]).light =
-        Light::Full(cave_light);
+        Light::full(&cave_light);
     chunk.set(7, 90, 9, sand.0);
     chunk.set(7, 98, 9, leaves.0);
     let forest = biomes.id("minecraft:forest");
@@ -2009,7 +2383,7 @@ fn saved_far_surface_reads_builds_and_water_without_gameplay_chunks() {
     let mut proto = encode(&chunk, assets.registry, &biomes);
     put(
         &mut proto.tag,
-        "Status",
+        "status",
         string(ChunkStatus::Terrain.name()),
     );
     put(&mut proto.tag, "xPos", Tag::Int(-3));
@@ -2141,15 +2515,9 @@ fn saved_far_surface_rejects_invalid_packed_palettes() {
 #[test]
 #[ignore = "daily"]
 fn saved_far_surface_checks_packed_indices_against_their_palettes() {
-    let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") else {
+    let Some((assets, biomes)) = chunk_assets() else {
         return;
     };
-    let root = PathBuf::from(root);
-    let assets = crate::assets::Assets::load(&root).expect("assets");
-    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
-        root.clone(),
-    ))
-    .expect("biomes");
     let stone = assets.registry.default_state("minecraft:stone").unwrap();
     let forest = biomes.id("minecraft:forest");
     let desert = biomes.id("minecraft:desert");
@@ -2221,15 +2589,9 @@ fn saved_far_surface_checks_packed_indices_against_their_palettes() {
 #[test]
 #[ignore = "daily"]
 fn saved_far_surface_reads_a_section_once_not_once_a_block() {
-    let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") else {
+    let Some((assets, biomes)) = chunk_assets() else {
         return;
     };
-    let root = PathBuf::from(root);
-    let assets = crate::assets::Assets::load(&root).expect("assets");
-    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
-        root.clone(),
-    ))
-    .expect("biomes");
     let dandelion = assets
         .registry
         .default_state("minecraft:dandelion")
@@ -2455,14 +2817,14 @@ fn older_worlds_are_upgraded_on_opening() {
         super::write_dat(&dir.join("level.dat"), level(old)).unwrap();
         assert!(super::needs_world_upgrade(&dir));
         super::upgrade_older_world(&dir).unwrap();
-        assert_eq!(version(&dir), Some(i64::from(super::DATA_VERSION)));
+        assert_eq!(version(&dir), Some(i64::from(super::WORLD_DATA_VERSION)));
         assert!(!super::needs_world_upgrade(&dir));
     }
     // 1.21.1: upgraded to the current version.
     super::write_dat(&dir.join("level.dat"), level(3955)).unwrap();
     assert!(super::needs_world_upgrade(&dir));
     super::upgrade_older_world(&dir).unwrap();
-    assert_eq!(version(&dir), Some(i64::from(super::DATA_VERSION)));
+    assert_eq!(version(&dir), Some(i64::from(super::WORLD_DATA_VERSION)));
     assert!(!super::needs_world_upgrade(&dir));
     super::upgrade_older_world(&dir).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -2519,6 +2881,35 @@ fn a_stamped_world_with_an_old_statistics_file_needs_the_upgrade() {
     std::fs::write(&stats, format!(r#"{{"DataVersion":{current}}}"#)).unwrap();
     assert!(!needs_world_upgrade(&dir));
     let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn a_5023_world_is_upgraded_to_26_4_1_on_opening() {
+    assert_eq!(super::WORLD_DATA_VERSION, 5141);
+    assert_upgraded_on_opening(5023);
+}
+/// A 26.4 world (5136) is one data version step behind 26.4.1 and is converted on opening too.
+#[test]
+fn a_5136_world_is_upgraded_to_26_4_1_on_opening() {
+    assert_upgraded_on_opening(5136);
+}
+fn assert_upgraded_on_opening(from: i32) {
+    let dir = tempfile::tempdir().unwrap();
+    let level = |v: i32| {
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("DataVersion", Tag::Int(v)),
+                ("Version", Tag::compound([("Id", Tag::Int(v))])),
+            ]),
+        )])
+    };
+    super::write_dat(&dir.path().join("level.dat"), level(from)).unwrap();
+    assert!(super::needs_world_upgrade(dir.path()));
+    super::upgrade_older_world(dir.path()).unwrap();
+    let after = super::read_dat(&dir.path().join("level.dat"))
+        .and_then(|r| super::number(r.get("Data")?.get("DataVersion")));
+    assert_eq!(after, Some(i64::from(super::WORLD_DATA_VERSION)));
+    assert!(!super::needs_world_upgrade(dir.path()));
 }
 #[test]
 fn region_files_kept_open_stay_under_vanillas_cache_size() {
@@ -2627,6 +3018,8 @@ fn a_late_border_proto_cannot_replace_a_finished_chunk_until_deleted() {
         decorated: true,
         block_entities: Vec::new(),
         entities: Vec::new(),
+        noise_biomes: None,
+        retrogen: None,
     };
     let full = Arc::new(Chunk::empty(-1, -33));
     save.save_later(&[full], assets.registry, &biomes).unwrap();
@@ -2768,6 +3161,78 @@ fn a_failed_entity_read_preserves_the_stored_record_while_terrain_and_neighbours
 }
 
 #[test]
+fn a_column_barrier_waits_for_its_replacement_and_ignores_other_columns() {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+    let old = save
+        .register(Folder::Entities, vec![((0, 0), Record::Delete)], Vec::new())
+        .unwrap();
+    let (entered, blocked) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let pause: PersistCallback = Box::new(move || {
+        entered.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    save.queue_fenced_with_poi_and_callbacks(
+        Folder::Entities,
+        vec![((1, 0), Record::Delete, Some(pause))],
+        Vec::new(),
+        false,
+        None,
+    )
+    .unwrap();
+    blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+    let entity = Tag::compound([("version", Tag::Int(7))]);
+    save.save_entities_later(vec![((0, 0), vec![entity.clone()])])
+        .unwrap();
+    save.submit(old).unwrap();
+    std::thread::scope(|scope| {
+        let (done, finished) = mpsc::channel();
+        let writer = &save;
+        scope.spawn(move || {
+            writer
+                .save_entities_for_census(Vec::new(), &HashSet::from([(2, 0)]), None)
+                .unwrap();
+            done.send(false).unwrap();
+            writer.flush_columns(&[(2, 0), (0, 0)]).unwrap();
+            done.send(true).unwrap();
+        });
+        assert!(!finished.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert!(finished.recv_timeout(Duration::from_millis(50)).is_err());
+        let earlier = save
+            .register(Folder::Entities, vec![((2, 0), Record::Delete)], Vec::new())
+            .unwrap();
+        release.send(()).unwrap();
+        save.flush_columns(&[(0, 0)]).unwrap();
+        assert!(finished.recv_timeout(Duration::from_millis(50)).is_err());
+        save.submit(earlier).unwrap();
+        assert!(finished.recv_timeout(Duration::from_secs(2)).unwrap());
+    });
+    let reopened = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+    assert_eq!(reopened.load_entities(0, 0), vec![entity]);
+}
+
+#[test]
+fn entity_census_reports_its_rejected_submission() {
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+    let invalid = Tag::compound([("invalid", Tag::End)]);
+    let error = save
+        .save_entities_for_census(
+            vec![((3, 4), vec![invalid])],
+            &HashSet::from([(3, 4)]),
+            None,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("entities record 3,4"), "{error}");
+}
+
+#[test]
 fn failed_async_writes_are_readable_and_never_reported_durable() {
     let dir = std::env::temp_dir().join(format!("horizon-save-failure-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2778,6 +3243,7 @@ fn failed_async_writes_are_readable_and_never_reported_durable() {
     let entity = Tag::compound([("version", Tag::Int(3))]);
     save.save_entities_later(vec![((0, 0), vec![entity.clone()])])
         .unwrap();
+    assert!(save.flush_columns(&[(0, 0)]).is_err());
     assert!(save.flush().is_err());
     assert!(save.writes_finished().is_err());
     assert_eq!(save.load_entities(0, 0), vec![entity]);
@@ -3001,10 +3467,10 @@ fn campfire_block_entity_round_trips() {
     let update = crate::lan::chunks::entity_tag(&campfire, false).expect("update tag");
     assert!(update.get("Items").is_some() && update.get("CookingTimes").is_none());
 }
-/// `LecternBlockEntity.loadAdditional`: `Page` is clamped to
-/// `0..getPageCount(book) - 1`, so a stored page outside the book loads as
-/// the first or last page the block holds. A bookless lectern counts no
-/// pages and loads page -1.
+/// `LecternBlockEntity.loadAdditional`: `Page` goes through
+/// `getPageInRange` (`Math.clamp(Page, 0, Math.max(pageCount - 1, 0))`), so
+/// a stored page outside the book loads as the first or last page the block
+/// holds. A bookless lectern counts no pages and loads page 0.
 #[test]
 fn a_lecterns_page_loads_within_its_book() {
     let page_of = |tag: &str| {
@@ -3037,10 +3503,10 @@ fn a_lecterns_page_loads_within_its_book() {
         )),
         0
     );
-    // No book counts no pages, so any page loads as -1, as vanilla's.
+    // No book counts no pages, so any page loads as 0, as vanilla's.
     assert_eq!(
         page_of(r#"{id:"minecraft:lectern",x:1,y:64,z:2,Page:4}"#),
-        -1
+        0
     );
     // A page already inside the book is kept, and saved back as it is.
     let tag = format!(
@@ -3115,14 +3581,14 @@ fn a_loaded_lecterns_page_saves_clamped() {
     let full = full_block_entity_data(pos, &entity, "minecraft:lectern", Some(&source), None, None);
     assert_eq!(number(full.get("Page")), Some(1));
     // A loaded pageless book counts 0 pages, so `loadAdditional`'s clamp loads
-    // page -1 and the save writes -1; a freshly placed pageless book starts at
-    // page 0 (`setBook`) and saves 0. The encode writes the field as it stands.
+    // page 0 and the save writes 0, like a freshly placed pageless book
+    // (`setBook` starts at page 0). The encode writes the field as it stands.
     let pageless = r#"{id:"minecraft:lectern",x:1,y:64,z:2,Page:3,Book:{id:"minecraft:writable_book",count:1}}"#;
-    assert_eq!(saved_page(pageless, None), Some(-1));
+    assert_eq!(saved_page(pageless, None), Some(0));
     let source = horizon_core::nbt::parse_snbt(pageless).unwrap().0;
     let (pos, entity) = decode_block_entity(&source).expect("lectern");
     let encoded = block_entity_encode::encode(pos, &entity, "minecraft:lectern");
-    assert_eq!(number(encoded.get("Page")), Some(-1));
+    assert_eq!(number(encoded.get("Page")), Some(0));
     let crate::containers::BlockEntity::Lectern(mut l) = entity else {
         panic!("not a lectern");
     };
@@ -3882,8 +4348,10 @@ fn a_mods_fluid_ticks_are_saved_by_name() {
         },
     });
     let fluid = fluid.unwrap();
+    // Scheduled fluid ticks carry the fluid's unified type id (26.4 has one registry
+    // entry per fluid), so a flowing kind's tick saves and loads as its fluid.
     let tick = |kind: FluidKind| SavedTick {
-        kind: horizon_core::ticks::TickTypeId(kind.tick_id()),
+        kind: horizon_core::ticks::TickTypeId(kind.tick_type_id()),
         pos: BlockPos::new(1, 64, 2),
         delay: 3,
         priority: horizon_core::ticks::TickPriority::Normal,
@@ -3902,9 +4370,9 @@ fn a_mods_fluid_ticks_are_saved_by_name() {
     assert_eq!(
         names,
         [
-            "savetest:flowing_oil",
             "savetest:oil",
-            "minecraft:flowing_water",
+            "savetest:oil",
+            "minecraft:water",
             "minecraft:lava"
         ]
     );
@@ -4133,7 +4601,7 @@ fn light_nibbles_use_vanilla_order() {
     let mut a = Box::new([0u8; 4096]);
     a[0] = 0xF3; // sky 15, block 3 at x=0
     a[1] = 0x52; // sky 5, block 2 at x=1
-    let light = Light::Full(a);
+    let light = Light::full(&a);
     assert_eq!(nibbles(&light, false)[0], 0x23);
     assert_eq!(nibbles(&light, true)[0], 0x5F);
 }
@@ -4234,7 +4702,7 @@ fn saved_light_matches_reference_for_layers_and_metadata() {
         for sky_light in [false, true] {
             let mut expected = Chunk::empty(-3, 5);
             let s = Arc::make_mut(&mut expected.sections[0]);
-            s.light = Light::Full(Box::new([0xab; 4096]));
+            s.light = Light::full(&[0xab; 4096]);
             s.blocks.set(0, 1);
             s.blocks.set(0, 0);
             s.biomes.set(0, 1);
@@ -4353,9 +4821,10 @@ fn a_varying_sky_layer_is_adopted_without_expansion() {
     for i in 0..4096 {
         assert_eq!(chunk.sections[7].light(i), expected.sections[7].light(i));
     }
-    let Light::Sky(layer, 0) = &chunk.sections[7].light else {
+    let Light::Sky(rows, 0) = &chunk.sections[7].light else {
         panic!("varying sky with no block light is Light::Sky(_, 0)");
     };
+    let layer = rows.to_layer();
     assert_eq!(
         &layer[..],
         &saved[..],
@@ -4527,6 +4996,7 @@ fn level_round_trips_through_the_vanilla_files() {
         dimension: "minecraft:the_nether".into(),
         world_spawn: Some([8, 64, 8]),
         world_spawn_angle: [45.0, -10.0],
+        world_spawn_dimension: Some("minecraft:the_nether".into()),
         spawn: Some([20.0, 70.0, 20.0]),
         difficulty_locked: true,
         flying: true,
@@ -4565,6 +5035,10 @@ fn level_round_trips_through_the_vanilla_files() {
     assert_eq!(back.dimension, "minecraft:the_nether");
     assert_eq!(back.world_spawn, Some([8, 64, 8]));
     assert_eq!(back.world_spawn_angle, [45.0, -10.0]);
+    assert_eq!(
+        back.world_spawn_dimension.as_deref(),
+        Some("minecraft:the_nether")
+    );
     assert_eq!(back.spawn, Some([8.0, 64.0, 8.0]));
     assert_eq!(
         back.respawn_elsewhere,
@@ -5660,7 +6134,7 @@ fn a_failed_record_leaves_the_written_chunks_with_their_poi() {
     let save = SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
     let chunk_tag = |(x, z): (i32, i32), extra: Option<Tag>| {
         let mut fields = vec![
-            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             ("xPos", Tag::Int(x)),
             ("zPos", Tag::Int(z)),
             ("yPos", Tag::Int(0)),
@@ -5685,7 +6159,7 @@ fn a_failed_record_leaves_the_written_chunks_with_their_poi() {
     let poi = Record::Tag(Arc::new(NamedTag {
         name: "".into(),
         tag: Tag::compound([
-            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             ("Sections", Tag::Compound(Default::default())),
         ]),
     }));
@@ -5748,7 +6222,7 @@ fn older_records_of_a_current_world_upgrade_as_they_are_read() {
     let chunk = save.raw_chunk(0, 0).expect("the chunk reads");
     assert_eq!(
         number(chunk.tag.get("DataVersion")),
-        Some(i64::from(DATA_VERSION))
+        Some(i64::from(WORLD_DATA_VERSION))
     );
     let Some(Tag::List(sections)) = chunk.tag.get("sections") else {
         panic!("no sections: {:?}", chunk.tag);
@@ -5838,7 +6312,7 @@ fn old_chunks_are_found_in_the_saved_records_and_old_poi_upgrade() {
     let current = Record::Tag(Arc::new(NamedTag {
         name: "".into(),
         tag: Tag::compound([
-            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             ("xPos", Tag::Int(1)),
             ("zPos", Tag::Int(0)),
             ("yPos", Tag::Int(0)),
@@ -5876,7 +6350,7 @@ fn old_chunks_are_found_in_the_saved_records_and_old_poi_upgrade() {
     assert!(poi.tag.get("Sections").and_then(|s| s.get("0")).is_some());
     assert_eq!(
         number(poi.tag.get("DataVersion")),
-        Some(i64::from(DATA_VERSION))
+        Some(i64::from(WORLD_DATA_VERSION))
     );
     let _ = std::fs::remove_dir_all(&world);
 }
@@ -6068,14 +6542,14 @@ fn far_terrain_reads_and_keeps_bobby_chunks() {
     let region = bobby.join("r.-1.0.mca");
     let mut file = RegionFile::open_writable(&region, true).unwrap();
     let record = ChunkRecord::from_nbt(
-        &chunk(DATA_VERSION),
+        &chunk(WORLD_DATA_VERSION),
         Compression::Zlib,
         0,
         Limits::default(),
     );
     file.write(ChunkPos::new(-2, 5), &record.unwrap()).unwrap();
     let record = ChunkRecord::from_nbt(
-        &chunk(DATA_VERSION - 1),
+        &chunk(WORLD_DATA_VERSION - 1),
         Compression::Zlib,
         0,
         Limits::default(),
@@ -6417,7 +6891,7 @@ fn the_owners_older_player_file_is_upgraded_as_it_is_read() {
         Tag::compound([(
             "Data",
             Tag::compound([
-                ("DataVersion", Tag::Int(super::DATA_VERSION)),
+                ("DataVersion", Tag::Int(super::WORLD_DATA_VERSION)),
                 ("version", Tag::Int(19133)),
                 ("singleplayer_uuid", Tag::IntArray(uuid.to_vec())),
             ]),
@@ -6470,7 +6944,11 @@ fn an_older_saved_data_file_is_upgraded_as_it_is_read() {
     // Already current: the version gate leaves a known type's file as it is,
     // old field names and all.
     let mut current = old.clone();
-    super::put(&mut current, "DataVersion", Tag::Int(super::DATA_VERSION));
+    super::put(
+        &mut current,
+        "DataVersion",
+        Tag::Int(super::WORLD_DATA_VERSION),
+    );
     let current_file = dir.join("data/minecraft/maps/1.dat");
     super::write_dat(&current_file, current.clone()).unwrap();
     assert_eq!(super::read_saved_dat(&current_file), Some(current));
@@ -6480,7 +6958,7 @@ fn an_older_saved_data_file_is_upgraded_as_it_is_read() {
     super::write_dat(&storage, old.clone()).unwrap();
     assert_eq!(
         super::read_saved_dat(&storage).and_then(|t| t.get("DataVersion").cloned()),
-        Some(Tag::Int(super::DATA_VERSION))
+        Some(Tag::Int(super::WORLD_DATA_VERSION))
     );
 }
 
@@ -6775,4 +7253,49 @@ fn write_dat_fenced_aborts_before_rename_and_cleans_staged_file() {
         !tmp.path().join("ender_dragon_fight.dat_new").exists(),
         "rejected fenced commit must remove its staged temporary file"
     );
+}
+
+#[test]
+fn saved_chunk_positions_reads_anvil_region_headers_across_positive_and_negative_regions() {
+    use horizon_core::nbt::Limits;
+    use horizon_world::{
+        compression::Compression,
+        region::{ChunkRecord, RegionFile},
+    };
+    use std::collections::BTreeSet;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let region_dir = tmp.path().join("region");
+    std::fs::create_dir_all(&region_dir).unwrap();
+
+    let expected = [
+        ChunkPos::new(0, 0),
+        ChunkPos::new(31, 31),
+        ChunkPos::new(-1, -1),
+        ChunkPos::new(-32, -17),
+        ChunkPos::new(33, -64),
+    ];
+    let tag = NamedTag {
+        name: "".into(),
+        tag: Tag::compound([("marker", Tag::Int(1))]),
+    };
+    let record = ChunkRecord::from_nbt(&tag, Compression::Zlib, 0, Limits::saved()).unwrap();
+    for &pos in &expected {
+        let rx = pos.x.div_euclid(32);
+        let rz = pos.z.div_euclid(32);
+        let mut file =
+            RegionFile::open_writable(region_dir.join(format!("r.{rx}.{rz}.mca")), true).unwrap();
+        file.write(pos, &record).unwrap();
+        file.sync().unwrap();
+    }
+
+    let save = SaveDir::new(tmp.path().to_path_buf(), LevelShape::OVERWORLD);
+    let got: BTreeSet<(i32, i32)> = save
+        .saved_chunk_positions()
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.x, p.z))
+        .collect();
+    let want: BTreeSet<(i32, i32)> = expected.into_iter().map(|p| (p.x, p.z)).collect();
+    assert_eq!(got, want);
 }

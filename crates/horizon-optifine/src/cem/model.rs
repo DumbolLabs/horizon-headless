@@ -167,15 +167,25 @@ fn string<'a>(v: Option<&'a Json>, bake: &mut Bake) -> Option<&'a str> {
     v?.as_str().filter(|s| bake.spend(text_cost(s)))
 }
 
+/// What reading a `.jpm` file gave back.
+pub enum PartFile {
+    /// The file's text.
+    Text(String),
+    /// The file is missing or cannot be read.
+    Missing,
+    /// The file is larger than [`MAX_BYTES`], so it was not read.
+    TooLarge,
+}
+
 /// Parses the `.jem` at resource path `path` (`assets/minecraft/optifine/cem/zombie.jem`).
-/// `read` returns the text of a resource path (the `.jpm` files `model` names), None when missing;
-/// it should return None for a file larger than [`MAX_BYTES`] rather than read it, as the `.jem`
-/// and the `.jpm` files it loads may not pass that together. An error means the file as a whole
-/// can't be read; a broken entry only adds a warning.
+/// `read` returns the text of a resource path (the `.jpm` files `model` names), [`PartFile::Missing`]
+/// when it is missing or unreadable, and [`PartFile::TooLarge`] for a file larger than
+/// [`MAX_BYTES`] rather than read it, as the `.jem` and the `.jpm` files it loads may not pass that
+/// together. An error means the file as a whole can't be read; a broken entry only adds a warning.
 pub fn parse_jem(
     path: &str,
     text: &str,
-    read: &mut dyn FnMut(&str) -> Option<String>,
+    read: &mut dyn FnMut(&str) -> PartFile,
 ) -> Result<EntityModel, String> {
     if text.len() > MAX_BYTES {
         return Err(format!("{path}: larger than {MAX_BYTES} bytes"));
@@ -196,7 +206,7 @@ pub fn parse_jem(
         texture,
         ..EntityModel::default()
     };
-    let mut jpms: HashMap<String, Result<Rc<Layer>, String>> = HashMap::new();
+    let mut jpms: HashMap<String, Result<Rc<Layer>, JpmFailure>> = HashMap::new();
     let mut bytes = text.len();
     // The first entry with an id is the one `baseId` finds.
     let mut by_id: HashMap<String, Layers> = HashMap::new();
@@ -207,17 +217,21 @@ pub fn parse_jem(
             break;
         }
         let mut layers = Layers(vec![Layer::new(entry.to_vec())]);
+        let mut part_file_over_limit = false;
         // `model`: the part model in a `.jpm`, under this entry's own keys.
         if let Some(model) = get(entry, "model") {
             let jpm = model
                 .as_str()
-                .ok_or_else(|| format!("{path}: a model that isn't a file name"))
+                .ok_or_else(|| JpmFailure::Keep(format!("{path}: a model that isn't a file name")))
                 .and_then(|m| jpm(path, m, read, &mut jpms, &mut bytes));
             match jpm {
                 Ok(jpm) => layers.0.push(jpm),
-                Err(e) => {
+                // `EMFPartData.prepare`: a part model that cannot be read skips
+                // `copyFrom`, leaving the entry's own properties in place.
+                Err(JpmFailure::Keep(e)) => out.warnings.push(e),
+                Err(JpmFailure::Limit(e)) => {
                     out.warnings.push(e);
-                    continue;
+                    part_file_over_limit = true;
                 }
             }
         }
@@ -264,7 +278,9 @@ pub fn parse_jem(
         let bone = bone(&layers, size, &mut bake);
         let emptied = bake.cut && !has_quads(&bone);
         bake.cut |= earlier;
-        if emptied {
+        // A part file over the byte budget is left out when the entry has no geometry of its
+        // own: the vanilla part stays.
+        if emptied || (part_file_over_limit && !has_quads(&bone)) {
             continue;
         }
         out.parts.push(PartModel {
@@ -287,31 +303,53 @@ pub fn parse_jem(
     Ok(out)
 }
 
+/// Why a `.jpm` could not be loaded.
+#[derive(Clone)]
+enum JpmFailure {
+    /// Missing or broken: `EMFPartData.prepare` skips `copyFrom`, so the entry keeps its own
+    /// properties.
+    Keep(String),
+    /// Over a Horizon byte limit: a replacement without its own geometry is left out.
+    Limit(String),
+}
+
 /// The `.jpm` that `model` (in the `.jem` at `path`) names, read and parsed once per file.
 /// `bytes`: what the model's files read so far hold, refused ones included.
 fn jpm(
     path: &str,
     model: &str,
-    read: &mut dyn FnMut(&str) -> Option<String>,
-    cache: &mut HashMap<String, Result<Rc<Layer>, String>>,
+    read: &mut dyn FnMut(&str) -> PartFile,
+    cache: &mut HashMap<String, Result<Rc<Layer>, JpmFailure>>,
     bytes: &mut usize,
-) -> Result<Rc<Layer>, String> {
+) -> Result<Rc<Layer>, JpmFailure> {
     let Some(file) = paths::resolve(path, model) else {
-        return Err(format!("{path}: {model} is outside the pack"));
+        return Err(JpmFailure::Keep(format!(
+            "{path}: {model} is outside the pack"
+        )));
     };
     cache
         .entry(file.clone())
         .or_insert_with(|| {
-            let text = read(&file).ok_or_else(|| format!("{path}: missing {file}"))?;
+            let text = match read(&file) {
+                PartFile::Text(text) => text,
+                PartFile::Missing => {
+                    return Err(JpmFailure::Keep(format!("{path}: missing {file}")));
+                }
+                PartFile::TooLarge => {
+                    return Err(JpmFailure::Limit(format!(
+                        "{file}: larger than {MAX_BYTES} bytes"
+                    )));
+                }
+            };
             *bytes = bytes.saturating_add(text.len());
             if *bytes > MAX_BYTES {
-                return Err(format!(
+                return Err(JpmFailure::Limit(format!(
                     "{file}: the model's files are larger than {MAX_BYTES} bytes together"
-                ));
+                )));
             }
-            match Json::parse(&text).map_err(|e| format!("{file}: {e}"))? {
+            match Json::parse(&text).map_err(|e| JpmFailure::Keep(format!("{file}: {e}")))? {
                 Json::Obj(pairs) => Ok(Layer::new(pairs)),
-                _ => Err(format!("{file}: not an object")),
+                _ => Err(JpmFailure::Keep(format!("{file}: not an object"))),
             }
         })
         .clone()
@@ -647,7 +685,7 @@ mod tests {
     const JEM: &str = "assets/minecraft/optifine/cem/zombie.jem";
 
     fn parse(text: &str) -> EntityModel {
-        parse_jem(JEM, text, &mut |_| None).unwrap()
+        parse_jem(JEM, text, &mut |_| PartFile::Missing).unwrap()
     }
     fn face(bone: &Bone, normal: [f32; 3]) -> &Quad {
         bone.quads.iter().find(|q| q.normal == normal).unwrap()
@@ -951,7 +989,7 @@ mod tests {
             ]}"#,
             &mut |p| {
                 asked.push(p.to_owned());
-                Some(file(if p.ends_with("vest.jpm") {
+                PartFile::Text(file(if p.ends_with("vest.jpm") {
                     "0, 0, 0, 8, 8, 8"
                 } else {
                     "0, 0, 0, 4, 2, 4"
@@ -990,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn broken_entries_are_left_out_with_a_warning() {
+    fn broken_entries_warn_and_keep_their_own_properties() {
         let mut asked = Vec::new();
         let model = parse_jem(
             JEM,
@@ -1002,18 +1040,43 @@ mod tests {
             ]}",
             &mut |p| {
                 asked.push(p.to_owned());
-                None
+                PartFile::Missing
             },
         )
         .unwrap();
         assert_eq!(asked, ["assets/minecraft/optifine/cem/missing.jpm"]);
         let names: Vec<&str> = model.parts.iter().map(|p| p.part.as_str()).collect();
-        assert_eq!(names, ["body", "tail"]);
-        assert_eq!(model.parts[0].bone.quads.len(), 6);
-        assert_eq!(model.parts[1].scale, 1.0);
+        assert_eq!(names, ["head", "head", "body", "tail"]);
+        assert_eq!(model.parts[0].bone.quads.len(), 0);
+        assert_eq!(model.parts[1].bone.quads.len(), 0);
+        assert_eq!(model.parts[2].bone.quads.len(), 6);
+        assert_eq!(model.parts[3].scale, 1.0);
         assert_eq!(model.warnings.len(), 3, "{:?}", model.warnings);
         assert!(model.warnings[1].contains("outside the pack"));
-        assert!(parse_jem(JEM, "{", &mut |_| None).is_err());
+        assert!(parse_jem(JEM, "{", &mut |_| PartFile::Missing).is_err());
+    }
+
+    #[test]
+    fn a_missing_part_file_keeps_the_entrys_own_properties() {
+        let model = parse_jem(
+            JEM,
+            r#"{"models": [{"part": "head", "model": "gone.jpm", "scale": 2,
+                "boxes": [{"coordinates": [0, 0, 0, 1, 1, 1], "textureOffset": [0, 0]}],
+                "animations": [{"this.tx": 1}]}]}"#,
+            &mut |_| PartFile::Missing,
+        )
+        .unwrap();
+        assert_eq!(model.warnings.len(), 1, "{:?}", model.warnings);
+        assert!(
+            model.warnings[0].contains("missing"),
+            "{:?}",
+            model.warnings
+        );
+        assert_eq!(model.parts.len(), 1);
+        let head = &model.parts[0];
+        assert_eq!((head.part.as_str(), head.scale), ("head", 2.0));
+        assert_eq!(head.bone.quads.len(), 6);
+        assert_eq!(head.animations, [("this.tx".to_owned(), "1".to_owned())]);
     }
 
     #[test]
@@ -1161,13 +1224,36 @@ mod tests {
         // Valid JSON, so only its size can refuse it.
         let padded = |json: &str, len: usize| format!("{json}{}", " ".repeat(len - json.len()));
         let big = padded(r#"{"models": []}"#, MAX_BYTES + 1);
-        let err = parse_jem(JEM, &big, &mut |_| None).unwrap_err();
+        let err = parse_jem(JEM, &big, &mut |_| PartFile::Missing).unwrap_err();
         assert!(err.contains("larger"), "{err}");
         let big = padded("{}", MAX_BYTES + 1);
         let model = parse_jem(
             JEM,
             r#"{"models": [{"part": "head", "model": "big.jpm"}, {"part": "body"}]}"#,
-            &mut |_| Some(big.clone()),
+            &mut |_| PartFile::Text(big.clone()),
+        )
+        .unwrap();
+        assert_eq!(model.parts.len(), 1);
+        assert_eq!(model.parts[0].part, "body");
+        assert_eq!(model.warnings.len(), 1);
+        assert!(model.warnings[0].contains("larger"), "{:?}", model.warnings);
+        // An entry with its own geometry keeps it when its part file is over the budget.
+        let model = parse_jem(
+            JEM,
+            r#"{"models": [{"part": "head", "model": "big.jpm",
+                "boxes": [{"coordinates": [0, 0, 0, 1, 1, 1], "textureOffset": [0, 0]}]}]}"#,
+            &mut |_| PartFile::Text(big.clone()),
+        )
+        .unwrap();
+        assert_eq!(model.parts.len(), 1);
+        assert_eq!(model.parts[0].bone.quads.len(), 6);
+        assert_eq!(model.warnings.len(), 1);
+        assert!(model.warnings[0].contains("larger"), "{:?}", model.warnings);
+        // A single file over the limit is refused before reading and leaves the vanilla part.
+        let model = parse_jem(
+            JEM,
+            r#"{"models": [{"part": "head", "model": "huge.jpm"}, {"part": "body"}]}"#,
+            &mut |_| PartFile::TooLarge,
         )
         .unwrap();
         assert_eq!(model.parts.len(), 1);
@@ -1184,11 +1270,13 @@ mod tests {
             JEM,
             r#"{"models": [{"part": "head", "model": "a.jpm"}, {"part": "body", "model": "b.jpm"},
                 {"part": "tail", "model": "a.jpm"}]}"#,
-            &mut |_| Some(half.clone()),
+            &mut |_| PartFile::Text(half.clone()),
         )
         .unwrap();
         let names: Vec<&str> = model.parts.iter().map(|p| p.part.as_str()).collect();
         assert_eq!(names, ["head", "tail"]);
+        assert_eq!(model.parts[0].bone.quads.len(), 6);
+        assert_eq!(model.parts[1].bone.quads.len(), 6);
         assert_eq!(model.warnings.len(), 1);
         assert!(model.warnings[0].contains("larger"), "{:?}", model.warnings);
         // The `.jem`'s own bytes count with them.
@@ -1196,7 +1284,7 @@ mod tests {
         let model = parse_jem(
             JEM,
             r#"{"models": [{"part": "head", "model": "a.jpm"}]}"#,
-            &mut |_| Some(most.clone()),
+            &mut |_| PartFile::Text(most.clone()),
         )
         .unwrap();
         assert!(model.parts.is_empty(), "{:?}", model.parts);
@@ -1215,7 +1303,7 @@ mod tests {
             r#"{{"boxes": [{one}], "animations": [{{"this.rx": "{}"}}]}}"#,
             "1".repeat(1 << 20)
         );
-        let model = parse_jem(JEM, &jem, &mut |_| Some(jpm.clone())).unwrap();
+        let model = parse_jem(JEM, &jem, &mut |_| PartFile::Text(jpm.clone())).unwrap();
         let copied: usize = model
             .parts
             .iter()
@@ -1231,7 +1319,7 @@ mod tests {
             r#"{{"submodel": {{{}, "boxes": [{one}]}}}}"#,
             keys.join(",")
         );
-        let model = parse_jem(JEM, &jem, &mut |_| Some(jpm.clone())).unwrap();
+        let model = parse_jem(JEM, &jem, &mut |_| PartFile::Text(jpm.clone())).unwrap();
         assert!(model.parts.len() < MAX_ENTRIES);
         assert_eq!(model.warnings.len(), 1, "{:?}", model.warnings);
         assert!(model.warnings[0].contains("left out"));
@@ -1245,12 +1333,13 @@ mod tests {
             r#"{"models": [{"part": "head", "model": "gone.jpm"}, {"part": "body", "model": "gone.jpm"}]}"#,
             &mut |_| {
                 asked += 1;
-                None
+                PartFile::Missing
             },
         )
         .unwrap();
         assert_eq!(asked, 1);
-        assert!(model.parts.is_empty());
+        assert_eq!(model.parts.len(), 2);
+        assert!(model.parts.iter().all(|p| p.bone.quads.is_empty()));
         assert_eq!(model.warnings.len(), 2, "{:?}", model.warnings);
     }
 
@@ -1266,7 +1355,7 @@ mod tests {
                 {"id": "base", "model": "a.jpm", "textureSize": [64, 64]},
                 {"part": "body", "baseId": "base"}
             ]}"#,
-            &mut |_| Some(jpm.to_owned()),
+            &mut |_| PartFile::Text(jpm.to_owned()),
         )
         .unwrap();
         assert_eq!(model.parts.len(), 2);

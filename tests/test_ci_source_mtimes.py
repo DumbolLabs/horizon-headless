@@ -81,6 +81,29 @@ class SourceMtimesTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             restore_and_snapshot(self.root, self.snapshot)
 
+    def test_a_synced_worktree_gets_dates_back_by_content_not_by_head(self):
+        # A testbox session: main's disk built "original", the tree the CLI syncs has other commits and edits on top.
+        source = self.root / "src/value.txt"
+        other = self.root / "src/other.txt"
+        other.write_text("original\n")
+        self.commit()
+        restore_and_snapshot(self.root, self.snapshot)
+        built = json.loads(self.snapshot.read_text())
+        source.write_text("committed since\n")
+        self.commit()
+        source.write_text("original\n")  # uncommitted, but what the disk built
+        # Edited under a flag that has Git's own index overlook it.
+        self.git("update-index", "--assume-unchanged", "src/other.txt")
+        other.write_text("uncommitted edit\n")
+        os.utime(source, ns=(1, 1))
+        os.utime(other, ns=(1, 1))
+        index = self.git("ls-files", "--stage")
+        restore_and_snapshot(self.root, self.snapshot, worktree=True)
+        self.assertEqual(source.stat().st_mtime_ns, built["src/value.txt"][1])
+        self.assertGreater(other.stat().st_mtime_ns, built["src/other.txt"][1])
+        self.assertGreater((self.root / "src").stat().st_mtime_ns, built["src"][1])
+        self.assertEqual(self.git("ls-files", "--stage"), index)
+
     def test_a_damaged_snapshot_is_ignored_with_a_warning(self):
         # A cache entry cut short: nothing is restored, every input dated now, and the job goes on.
         restore_and_snapshot(self.root, self.snapshot)
@@ -153,6 +176,11 @@ BUILDS = re.compile(r"\bcargo (\+\S+ )?(build|test|check|clippy|rustc|run|doc)\b
                     r"ignored_tests\.py|run_test_binaries\.py")
 
 
+# Jobs that keep no build folder, so there are no artifacts whose dates could mislead Cargo: the ARM64 cross-check builds
+# from scratch in under a minute, and the Windows legs restore a Rust cache, which leaves workspace crates out.
+NO_BUILD_FOLDER = {"verify-linux-arm64", "verify-windows-wasm-cache"}
+
+
 class BlacksmithBuildFolderTests(unittest.TestCase):
     def test_every_verify_build_on_blacksmith_restores_its_own_disk_first(self):
         # A build before the restore would compare against checkout dates and trust another tree's artifacts' dates;
@@ -165,6 +193,9 @@ class BlacksmithBuildFolderTests(unittest.TestCase):
             if not builds or "blacksmith-" not in str(job.get("runs-on")):
                 continue
             with self.subTest(job=name):
+                if name in NO_BUILD_FOLDER:
+                    self.assertNotIn("useblacksmith/stickydisk@", str(steps))
+                    continue
                 mount = next(i for i, step in enumerate(steps)
                              if step.get("uses", "").startswith("useblacksmith/stickydisk@"))
                 restore = next(i for i, step in enumerate(steps) if "tools/ci/build_folder.sh" in step.get("run", ""))
@@ -181,6 +212,14 @@ class BlacksmithBuildFolderTests(unittest.TestCase):
             # cannot), so they built from scratch.
             self.assertTrue(key.endswith("-own"), key)
         self.assertEqual(commits, ["${{ env.SAVE_BUILD_DISK }}"] * len(keys))
+
+    def test_the_testbox_builds_with_verify_tests_incremental_setting(self):
+        # The testbox mounts verify-test's disk, and the setting is part of every workspace crate's build hash.
+        workflows = ROOT / ".github/workflows"
+        steps = yaml.safe_load((workflows / "ci.yml").read_text())["jobs"]["verify-test"]["steps"]
+        env = next(step.get("env", {}) for step in steps if "tools/ci/build_folder.sh" in step.get("run", ""))
+        box = re.search(r"^ *incremental = (true|false)$", (workflows / "testbox.yml").read_text(), re.M).group(1)
+        self.assertEqual(box == "true", env.get("BUILD_INCREMENTAL", "1") != "0")
 
 
 if __name__ == "__main__":

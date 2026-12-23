@@ -366,6 +366,8 @@ fn a_dead_players_held_cursor_and_grid_stay_in_custody_while_the_rest_drops() {
             let cursor = held("minecraft:diamond", 2);
             let grid_held = held("minecraft:oak_planks", 1);
             let (cursor_id, grid_id) = (cursor.stack_id.raw(), grid_held.stack_id.raw());
+            // The server hears of the new holds once a tick.
+            game.lan.as_mut().unwrap().hub.drain_provenance_alerts();
             game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
                 g.position = AT;
                 g.inventory.fill(None);
@@ -452,6 +454,8 @@ fn a_creeper_blast_kills_a_guest_and_drops_its_inventory_where_it_stood() {
                 g.health = 10.0;
                 if let Some(body) = g.motion.as_mut() {
                     body.health.dead = false;
+                    // The first blast's ten ticks of no weaker hits are over.
+                    body.health.invulnerable_time = 0;
                     let _ = body.set_health(10.0, false);
                 }
                 g.position = AT;
@@ -459,7 +463,8 @@ fn a_creeper_blast_kills_a_guest_and_drops_its_inventory_where_it_stood() {
                 g.inventory[1] = Some(stack("oak_log", 32));
                 g.offhand = Some(stack("iron_sword", 1));
             });
-            assert!(game.run_command("fill 0 80 0 15 80 15 stone"));
+            // A blast that broke nothing leaves nothing to fill, which `/fill` calls a failure.
+            game.run_command("fill 0 80 0 15 80 15 stone");
             let since = game.dropped.len();
             assert!(game.run_command("summon minecraft:creeper 5.0 81 4.5 {Fuse:1s,ignited:1b}"));
             // The ignited fuse runs out in the creature ticks and the blast

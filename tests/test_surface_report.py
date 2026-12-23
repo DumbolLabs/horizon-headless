@@ -30,8 +30,12 @@ SINGLE = "tree t\nparent aaaa\nauthor x\n\nA commit\n"
 
 class BaseCommitTests(unittest.TestCase):
     def test_previous_sdk_is_the_nearest_published_ancestor(self):
+        listed = ("--format=%(refname:strip=2)", "refs/tags/sdk-*")
         answers = {
-            ("for-each-ref", "--merged", "base", "--format=%(refname:strip=2)", "refs/tags/sdk-*"): "sdk-a\nsdk-b\n",
+            ("rev-parse", "--is-shallow-repository"): "false\n",
+            ("fetch", "-q", "--no-tags", "origin", "refs/tags/sdk-*:refs/tags/sdk-*"): "",
+            ("for-each-ref", *listed): "sdk-a\nsdk-b\nsdk-draft\nsdk-later\n",
+            ("for-each-ref", "--merged", "base", *listed): "sdk-a\nsdk-b\nsdk-draft\n",
             ("rev-parse", "sdk-a^{}"): "a\n",
             ("rev-parse", "sdk-b^{}"): "b\n",
             ("rev-list", "--count", "a..base"): "4\n",
@@ -41,7 +45,16 @@ class BaseCommitTests(unittest.TestCase):
         def git(*args):
             return answers[args]
 
-        self.assertEqual(surface_report.previous_sdk("base", git), "b")
+        def releases(*tags):
+            return lambda path: [{"tag_name": tag, "draft": tag == "sdk-draft"} for tag in tags]
+
+        published = ("launcher@1", "sdk-later", "sdk-draft", "sdk-b", "sdk-a")
+        self.assertEqual(surface_report.previous_sdk("base", git, releases(*published)), "b")
+        with self.assertRaisesRegex(ValueError, "without a tag: sdk-gone"):
+            surface_report.previous_sdk("base", git, releases("sdk-gone", *published))
+        answers[("rev-parse", "sdk-b^{}")] = "a\n"
+        with self.assertRaisesRegex(ValueError, "sdk-b is of commit a"):
+            surface_report.previous_sdk("base", git, releases(*published))
 
     def test_a_pull_request_compares_against_its_merge_commits_first_parent(self):
         sha, _ = surface_report.base_commit("pull_request", "", lambda *a: MERGE, None)
@@ -68,6 +81,45 @@ class BaseCommitTests(unittest.TestCase):
         sha, why = surface_report.base_commit("push", "", None, None)
         self.assertIsNone(sha)
         self.assertEqual(why, "no base for a push run")
+
+
+class NewApiTests(unittest.TestCase):
+    def test_only_what_the_head_adds_must_follow_the_rules_for_new_api(self):
+        old = [{"id": "hook:old", "arguments": [{"name": "player", "type": "u128"}]},
+               {"id": "method:Host::old", "signature": "fn old(&self) -> Result<(), String>"}]
+        new = [{"id": "hook:clicked", "arguments": [{"name": "player", "type": "u128"},
+                                                    {"name": "entity", "type": "Option<i32>"},
+                                                    {"name": "slot", "type": "i32"},
+                                                    {"name": "player_count", "type": "u32"},
+                                                    {"name": "max_players", "type": "i32"},
+                                                    {"name": "pack", "type": "u128"},
+                                                    {"name": "target", "type": "EntityRef"}]},
+               {"id": "type:Options", "kind": "struct", "constructible": True},
+               {"id": "type:Closed", "kind": "struct", "constructible": False},
+               {"id": "type:ClickedEvent", "kind": "struct", "constructible": True},
+               {"id": "method:Host::fails", "signature": "fn fails(&self) -> Result<Vec<u8>, String>"},
+               {"id": "method:Host::typed", "signature": "fn typed(&self, _: String) -> Result<String, Refusal>"}]
+        for name in ("attacker", "victim", "owner", "projectile", "hit_entity", "player_entity_id", "player_uuid"):
+            hook = [{"id": "hook:hit", "arguments": [{"name": name, "type": "u32"}]}]
+            self.assertEqual(len(surface_report.new_api_problems({}, {"items": hook}, [])), 1, name)
+        base, head = {"items": old}, {"items": old + new}
+        self.assertEqual([problem.split(": ")[0] for problem in surface_report.new_api_problems(base, head, [])],
+                         ["hook:clicked", "hook:clicked", "method:Host::fails", "type:Options"])
+        allowed = ["hook:clicked", "method:Host::fails", "type:Options"]
+        self.assertEqual(surface_report.new_api_problems(base, head, allowed), [])
+
+    def test_a_struct_a_call_takes_needs_a_way_to_make_it(self):
+        def problems(*more, impls=()):
+            items = [{"id": "type:Options", "kind": "struct", "constructible": False, "non_exhaustive": True,
+                      "impls": list(impls)}, {"id": "trait:Host", "role": "call"},
+                     {"id": "method:Host::open", "signature": "fn open(&self, _: &Options) -> bool"}, *more]
+            return surface_report.new_api_problems({}, {"items": items}, [])
+        self.assertEqual([problem.split(": ")[0] for problem in problems()], ["type:Options"])
+        self.assertEqual(problems(impls=["Default"]), [])
+        for made in ({"id": "handle:Options::new", "signature": "fn new(_: u32) -> Self"},
+                     {"id": "method:Host::options", "signature": "fn options(&self) -> Option<Options>"},
+                     {"id": "hook:opened", "arguments": [], "refs": ["type:Options"]}):
+            self.assertEqual(problems(made), [], made)
 
 
 class GateTests(unittest.TestCase):
@@ -318,7 +370,8 @@ class LayoutsTests(unittest.TestCase):
     def test_only_a_push_to_main_stores_and_the_newest_are_kept(self):
         store = self.dir / "kept"
         for event in ({}, {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/1/merge"},
-                      {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/feature"}):
+                      {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/feature"},
+                      {"GITHUB_EVENT_NAME": "merge_group", "GITHUB_REF": "refs/heads/gh-readonly-queue/other/pr-1"}):
             with patched_environment(event, clear=True), self.assertRaises(SystemExit):
                 surface_report.store_layouts(store, build=lambda: LAYOUTS, run_git=lambda *args: "a\n")
         self.assertFalse(store.exists())
@@ -329,6 +382,10 @@ class LayoutsTests(unittest.TestCase):
                 os.utime(store / f"{sha}.json", (ord(sha), ord(sha)))
             surface_report.store_layouts(store, build=lambda: LAYOUTS, run_git=lambda *args: "d\n")
         self.assertEqual(sorted(path.name for path in store.iterdir()), ["c.json", "d.json"])
+        queue = {"GITHUB_EVENT_NAME": "merge_group", "GITHUB_REF": "refs/heads/gh-readonly-queue/main/pr-1-a"}
+        with patched_environment(queue):
+            stored = surface_report.store_layouts(store, build=lambda: LAYOUTS, run_git=lambda *args: "e\n")
+        self.assertEqual(stored.read_text(), LAYOUTS)
 
 
 STEP = '''      - name: The mod API keeps what mods built before it use
@@ -446,6 +503,7 @@ class MainTests(unittest.TestCase):
         code, out, summary = self.run_main(
             base_commit=lambda *a: ("abcd", ""),
             unpack=lambda sha, into: fetched.append(sha),
+            notes_and_growth=lambda sha: (False, False, False),
             compiled_layouts=compiled,
             gate_changed=lambda sha: "",
             report=report)
@@ -455,10 +513,139 @@ class MainTests(unittest.TestCase):
                               r"total \d+\.\ds\n$")
         self.assertTrue(summary.startswith("### Mod API surface\n\n```text\nSurface: breaking\nBase abcd"))
 
+    def test_a_grown_type_the_last_sdk_cannot_be_read_for_fails_the_gate(self):
+        def broken(*args):
+            raise subprocess.CalledProcessError(1, ["git", "fetch"])
+
+        def run(gate_on, touched, **patches):
+            return self.run_main(
+                base_commit=lambda *a: ("abcd", ""), unpack=lambda sha, into: None, gate_changed=lambda sha: "",
+                gate=lambda _: gate_on, notes_and_growth=touched, report=lambda *a: (0, "Surface: additive\n"),
+                **patches)
+
+        grown = lambda sha: (False, True, False)
+        for patches in ({"previous_sdk": broken}, {"previous_sdk": lambda sha: None},
+                        {"previous_sdk": lambda sha: "sdk", "historical_surface": broken}):
+            code, out, _ = run(True, grown, **patches)
+            self.assertEqual(code, 1, patches)
+            self.assertIn("The gate fails without that check.", out)
+            code, out, _ = run(False, grown, **patches)
+            self.assertEqual(code, 0)
+            self.assertIn("::warning::The last published SDK could not be read", out)
+            # Any change to the API's code needs that SDK too: its types keep their shape.
+            self.assertEqual(run(True, lambda sha: (False, False, True), **patches)[0], 1, patches)
+        # Whether a type grew is itself not known.
+        self.assertEqual(run(True, broken)[0], 1)
+        # A note alone is judged against the base when that SDK cannot be read.
+        self.assertEqual(run(True, lambda sha: (True, False, False), previous_sdk=broken)[0], 0)
+        seen = []
+        code, _, _ = self.run_main(
+            base_commit=lambda *a: ("abcd", ""), unpack=lambda sha, into: None, gate_changed=lambda sha: "",
+            gate=lambda _: True, notes_and_growth=grown, previous_sdk=lambda sha: "sdk",
+            historical_surface=lambda *a: ("s", "c"),
+            report=lambda *a: (seen.append(a[-1]), (0, "Surface: additive\n"))[1])
+        self.assertEqual((code, seen), (0, [("s", "c")]))
+
+    def test_the_api_code_is_every_crate_the_exporter_reads(self):
+        self.assertLessEqual({"crates/horizon-mod-api/src", "crates/horizon-mod-vocab/src", "crates/horizon-core/src",
+                              "crates/horizon-mod-package/src"}, set(surface_report.API_CODE))
+
+    def test_an_allowed_shape_needs_a_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "surface.toml"
+            config.write_text('[allowed_shapes]\n"type:A.b" = "No mod can build it."\n')
+            self.assertEqual(surface_report.allowed_shapes(config), ["type:A.b"])
+            config.write_text('[allowed_shapes]\n"type:A.b" = " "\n')
+            with self.assertRaises(SystemExit):
+                surface_report.allowed_shapes(config)
+
+    def test_both_spellings_of_a_mark_count_as_growth(self):
+        before = {"mark": "    #[wire(since = 3, absent = 0)]\n", "handwritten": '    layout_fields!("tag" => u32, '
+                  '"9:ReadOnly" => () => since 3);\n', "revision": "pub const REVISION: u32 = 4;\n",
+                  "other": "// Kept since the first one.\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "crates/horizon-mod-vocab/src"
+            source.mkdir(parents=True)
+
+            def git(*args):
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                                      cwd=directory, check=True, capture_output=True, text=True).stdout
+
+            def commit():
+                git("add", "-A")
+                git("commit", "-q", "--no-verify", "-m", "x")
+                return git("rev-parse", "HEAD").strip()
+            git("init", "-q")
+            for name, line in before.items():
+                (source / f"{name}.rs").write_text(line)
+            commit()
+            for name, line in before.items():
+                base = git("rev-parse", "HEAD").strip()
+                (source / f"{name}.rs").write_text(line.replace("3", "4").replace("= 4;", "= 5;").replace("one", "two"))
+                commit()
+                self.assertEqual(surface_report.notes_and_growth(base, git), (False, name != "other", True), name)
+
+    def test_a_grown_type_is_compared_with_the_last_sdk_in_a_full_clone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            origin, clone = Path(directory) / "origin", Path(directory) / "clone"
+
+            def git(*args, cwd=clone):
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                                      cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+            def commit(line):
+                source = origin / "crates/horizon-mod-vocab/src/lib.rs"
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text(line)
+                git("add", "-A", cwd=origin)
+                git("commit", "-q", "--no-verify", "-m", "x", cwd=origin)
+                return git("rev-parse", "HEAD", cwd=origin).strip()
+
+            origin.mkdir()
+            git("init", "-q", "-b", "main", cwd=origin)
+            git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=origin)
+            (origin / "tools/layering").mkdir(parents=True)
+            (origin / "tools/layering/a").write_text("a")
+            sdk = commit("pub a: u32,\n")
+            git("tag", f"sdk-{sdk}", cwd=origin)
+            base = commit("pub a: u32,\n// One more.\n")
+            commit("pub a: u32,\n#[wire(since = 4, absent = 0)]\npub b: u32,\n")
+            # By its address, as a clone by path ignores the depth of a fetch.
+            git("clone", "-q", origin.as_uri(), str(clone), cwd=directory)
+
+            def releases(path):
+                return [{"tag_name": tag, "draft": False} for tag in git("tag", cwd=origin).split()]
+
+            seen = []
+            code, out, _ = self.run_main(
+                ROOT=clone, github_api=releases, base_commit=lambda *a: (base, ""), gate_changed=lambda sha: "", gate=lambda _: True,
+                historical_surface=lambda tool, sha, work: (surface_report.fetch_commit(sha), seen.append(sha)),
+                report=lambda *a: (0, "Surface: additive\n"))
+            self.assertEqual((code, seen), (0, [sdk]), out)
+            self.assertEqual(git("rev-parse", "--is-shallow-repository").strip(), "false")
+
+            # An SDK published after the clone is the one to compare with, and without its tags there is no answer.
+            newer = commit("pub a: u32,\n// Two more.\n")
+            git("tag", f"sdk-{newer}", cwd=origin)
+            git("fetch", "-q", "--no-tags", "origin")
+            with mock.patch.multiple(surface_report, ROOT=clone, github_api=releases):
+                self.assertEqual(surface_report.previous_sdk(newer), newer)
+                git("remote", "set-url", "origin", (Path(directory) / "gone").as_uri())
+                with self.assertRaises(subprocess.CalledProcessError):
+                    surface_report.previous_sdk(newer)
+
+            # So it is in a shallow checkout, which lacks the base as well.
+            shallow = Path(directory) / "shallow"
+            git("clone", "-q", "--depth", "1", "--no-tags", origin.as_uri(), str(shallow), cwd=directory)
+            with mock.patch.multiple(surface_report, ROOT=shallow, github_api=releases):
+                surface_report.fetch_commit(base)
+                self.assertEqual(surface_report.previous_sdk(base), sdk)
+
     def test_a_warning_leads_the_report_and_is_annotated(self):
         code, out, summary = self.run_main(
             base_commit=lambda *a: ("abcd", ""),
             unpack=lambda sha, into: None,
+            notes_and_growth=lambda sha: (False, False, False),
             gate_changed=lambda sha: "Warning: this pull request changes the gate's own code (x).\n",
             report=lambda *a: (0, "Surface: identical\n"))
         self.assertEqual(code, 0)

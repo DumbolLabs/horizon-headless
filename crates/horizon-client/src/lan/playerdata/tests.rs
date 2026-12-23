@@ -95,6 +95,17 @@ fn a_failed_player_write_stays_unsaved_until_one_of_theirs_lands() {
     std::fs::create_dir_all(path(dir.path(), 202).with_extension("dat_new").join("x")).unwrap();
     assert!(!autosaves.save_after_disk(&players[2], dir.path(), true).1);
     assert!(autosaves.unsaved_players(), "a failed logout write");
+    // Scoped to the players a save covers, 202's failure does not judge a save of
+    // the others; a writer stop likewise is its batch's error, not a scoped latch,
+    // while the unscoped ledger keeps both.
+    assert!(autosaves.unsaved_among([202]));
+    assert!(!autosaves.unsaved_among([200, 201]));
+    autosaves.lost = true;
+    assert!(!autosaves.unsaved_among([200, 201]));
+    assert!(
+        autosaves.unsaved_players(),
+        "the ledger keeps the writer stop"
+    );
 }
 
 /// #9965: the owner's warden warning level and cooldown reach the file on
@@ -238,13 +249,7 @@ fn holding(uuid: u128, item: &str, count: u32) -> Guest {
     let mut g = guest();
     g.uuid = uuid;
     g.position = [10.5, 70.0, -3.5];
-    g.inventory[0] = Some(ItemStack {
-        stack_id: horizon_core::provenance::StackId::NONE,
-        item: Arc::from(item),
-        count,
-        damage: 0,
-        extra: None,
-    });
+    g.inventory[0] = Some(ItemStack::new(item, count));
     g
 }
 
@@ -628,22 +633,23 @@ fn a_save_cut_off_between_its_renames_loads_the_dat_old() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn backups(dir: &Path, uuid: u128) -> Vec<PathBuf> {
+    let stem = format!("{}_corrupted_", uuid_string(uuid));
+    let mut found: Vec<PathBuf> = std::fs::read_dir(path(dir, uuid).parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&stem))
+        .collect();
+    found.sort();
+    found
+}
+
 /// `PlayerDataStorage.load`: a guest file that does not read is copied to
 /// `<uuid>_corrupted_<time>.dat` at load, before the `.dat_old` fallback —
 /// with or without one — so the save that follows cannot bury it.
 #[test]
 fn a_corrupted_guest_file_is_copied_aside_at_load() {
-    let backups = |dir: &Path, uuid: u128| {
-        let stem = format!("{}_corrupted_", uuid_string(uuid));
-        let mut found: Vec<PathBuf> = std::fs::read_dir(path(dir, uuid).parent().unwrap())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&stem))
-            .collect();
-        found.sort();
-        found
-    };
     // With a readable `.dat_old`: the guest loads it, and the broken `.dat`
     // survives beside it byte for byte.
     let dir = world("corrupted-guest");
@@ -679,22 +685,12 @@ fn a_corrupted_guest_file_is_copied_aside_at_load() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// `PlayerDataStorage.load` for the owner (`Level::read`): a `.dat` that does
-/// not read is copied aside at load, with no save, before the `.dat_old`
-/// fallback; a valid `.dat` makes no copy, and the owner's later save adds none.
+/// `PlayerDataStorage.load` for the owner (`Level::read_with_registry`, the
+/// actual world opening): a `.dat` that does not read is copied aside at load,
+/// with no save, before the `.dat_old` fallback; a valid `.dat` makes no copy,
+/// and the owner's later save adds none.
 #[test]
 fn a_corrupted_owner_file_is_copied_aside_at_load() {
-    let backups = |dir: &Path, uuid: u128| {
-        let stem = format!("{}_corrupted_", uuid_string(uuid));
-        let mut found: Vec<PathBuf> = std::fs::read_dir(path(dir, uuid).parent().unwrap())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&stem))
-            .collect();
-        found.sort();
-        found
-    };
     let owner = 45;
     let dir = world("corrupted-owner");
     let mut level = Level::default();
@@ -704,13 +700,14 @@ fn a_corrupted_owner_file_is_copied_aside_at_load() {
     let file = path(&dir, owner);
     std::fs::copy(&file, file.with_extension("dat_old")).unwrap();
     // A valid `.dat` loads and makes no copy.
-    let valid = Level::read(&dir).unwrap();
+    let registry = || Arc::new(crate::gamerules::RuleRegistry::vanilla());
+    let valid = Level::read_with_registry(&dir, registry()).unwrap();
     assert!(valid.singleplayer_file);
     assert!(backups(&dir, owner).is_empty());
     // The broken `.dat` is copied aside by the load itself, before any save,
     // and the readable `.dat_old` still loads.
     std::fs::write(&file, b"cut short").unwrap();
-    let saved = Level::read(&dir).unwrap();
+    let saved = Level::read_with_registry(&dir, registry()).unwrap();
     assert!(
         saved.singleplayer_file,
         "the `.dat_old` fallback still loads"
@@ -734,17 +731,6 @@ fn a_corrupted_owner_file_is_copied_aside_at_load() {
 /// one aside at load too, with the named file's precedence unchanged.
 #[test]
 fn a_corrupted_own_file_is_copied_aside_when_the_named_file_loads() {
-    let backups = |dir: &Path, uuid: u128| {
-        let stem = format!("{}_corrupted_", uuid_string(uuid));
-        let mut found: Vec<PathBuf> = std::fs::read_dir(path(dir, uuid).parent().unwrap())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&stem))
-            .collect();
-        found.sort();
-        found
-    };
     let owner = horizon_protocol::crypto::offline_uuid("Player46606");
     let dir = world("corrupted-own-named");
     save(&holding(owner, "minecraft:diamond", 5), &dir);
@@ -753,7 +739,8 @@ fn a_corrupted_own_file_is_copied_aside_when_the_named_file_loads() {
     level.write(&dir).unwrap();
     assert_ne!(ints_uuid(level.player_uuid.unwrap()), owner);
     std::fs::write(path(&dir, owner), b"cut short").unwrap();
-    let saved = Level::read(&dir).unwrap();
+    let registry = Arc::new(crate::gamerules::RuleRegistry::vanilla());
+    let saved = Level::read_with_registry(&dir, registry).unwrap();
     assert!(saved.singleplayer_file);
     assert!(
         backups(&dir, owner).is_empty(),
@@ -769,21 +756,13 @@ fn a_corrupted_own_file_is_copied_aside_when_the_named_file_loads() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A world-summary read (the world list) writes nothing: a corrupted named
-/// player file is copied aside only by an actual load.
+/// Probe reads write nothing: a corrupted named player file is copied aside
+/// only by an actual player load — not by the world list (`read_summary`),
+/// not by a settings/feature-flag probe (`Level::read`, which the flag probes
+/// read through), and not by the stem-compatibility question
+/// (`world_gen_unstable`, a feature-flag probe) a world opening asks first.
 #[test]
 fn a_world_summary_read_does_not_copy_a_corrupted_player_file_aside() {
-    let backups = |dir: &Path, uuid: u128| {
-        let stem = format!("{}_corrupted_", uuid_string(uuid));
-        let mut found: Vec<PathBuf> = std::fs::read_dir(path(dir, uuid).parent().unwrap())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&stem))
-            .collect();
-        found.sort();
-        found
-    };
     let owner = 47;
     let dir = world("corrupted-summary");
     let mut level = Level::default();
@@ -799,6 +778,17 @@ fn a_world_summary_read_does_not_copy_a_corrupted_player_file_aside() {
         "listing the world copies nothing aside"
     );
     assert!(Level::read(&dir).is_some());
+    assert!(
+        backups(&dir, owner).is_empty(),
+        "a probe read copies nothing aside"
+    );
+    let _ = crate::save::world_gen_unstable(&dir);
+    assert!(
+        backups(&dir, owner).is_empty(),
+        "a feature-flag probe copies nothing aside"
+    );
+    let registry = Arc::new(crate::gamerules::RuleRegistry::vanilla());
+    assert!(Level::read_with_registry(&dir, registry).is_some());
     assert_eq!(backups(&dir, owner).len(), 1, "an actual load copies it");
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -808,17 +798,6 @@ fn a_world_summary_read_does_not_copy_a_corrupted_player_file_aside() {
 /// a load that already copied it is not duplicated by the save.
 #[test]
 fn write_player_copies_aside_a_destination_no_load_backed_up() {
-    let backups = |dir: &Path, uuid: u128| {
-        let stem = format!("{}_corrupted_", uuid_string(uuid));
-        let mut found: Vec<PathBuf> = std::fs::read_dir(path(dir, uuid).parent().unwrap())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&stem))
-            .collect();
-        found.sort();
-        found
-    };
     // No load since the corruption: the save-side copy is the only one.
     let owner = 48;
     let dir = world("corrupted-write-player");
@@ -847,10 +826,15 @@ fn write_player_copies_aside_a_destination_no_load_backed_up() {
     let file = path(&dir, owner);
     std::fs::copy(&file, file.with_extension("dat_old")).unwrap();
     std::fs::write(&file, b"cut short").unwrap();
-    let mut saved = Level::read(&dir).unwrap();
-    assert_eq!(backups(&dir, owner).len(), 1);
+    let registry = Arc::new(crate::gamerules::RuleRegistry::vanilla());
+    let mut saved = Level::read_with_registry(&dir, registry).unwrap();
+    let kept = backups(&dir, owner);
+    assert_eq!(kept.len(), 1);
+    // Move the known copy off any timestamp the save can generate.
+    let earlier = file.with_file_name(format!("{}_corrupted_prior.dat", uuid_string(owner)));
+    std::fs::rename(&kept[0], &earlier).unwrap();
     saved.write_player(&dir).unwrap();
-    assert_eq!(backups(&dir, owner).len(), 1);
+    assert_eq!(backups(&dir, owner), vec![earlier]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -891,17 +875,6 @@ fn a_planted_corrupted_backup_destination_is_not_clobbered() {
 /// the streaming copy, next to the planted file.
 #[test]
 fn an_oversized_corrupted_file_is_copied_aside_without_a_dedup_read() {
-    let backups = |dir: &Path, uuid: u128| {
-        let stem = format!("{}_corrupted_", uuid_string(uuid));
-        let mut found: Vec<PathBuf> = std::fs::read_dir(path(dir, uuid).parent().unwrap())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&stem))
-            .collect();
-        found.sort();
-        found
-    };
     let dir = world("corrupted-guest-oversized");
     save(&holding(46, "minecraft:diamond", 5), &dir);
     let file = path(&dir, 46);
@@ -1120,6 +1093,7 @@ fn a_saved_burn_and_fall_come_back() {
         tick_count: 0,
         invulnerable: false,
         invulnerable_time: 0,
+        no_gravity: false,
         impulse: Default::default(),
         spawn_extra_particles_on_fall: false,
     });
@@ -1151,6 +1125,7 @@ fn a_saved_flag_and_window_come_back() {
         tick_count: 0,
         invulnerable: true,
         invulnerable_time: 41,
+        no_gravity: false,
         impulse: Default::default(),
         spawn_extra_particles_on_fall: false,
     });
@@ -1182,6 +1157,7 @@ fn a_saved_fall_particles_flag_comes_back_for_the_next_body() {
         food_tick_timer: 0,
         ticks_frozen: 0,
         tick_count: 0,
+        no_gravity: false,
         invulnerable: false,
         invulnerable_time: 0,
         impulse: Default::default(),
@@ -1308,6 +1284,7 @@ fn a_saved_motion_comes_back() {
         tick_count: 0,
         invulnerable: false,
         invulnerable_time: 0,
+        no_gravity: false,
         impulse: Default::default(),
         spawn_extra_particles_on_fall: false,
     });
@@ -1352,6 +1329,7 @@ fn a_saved_exhaustion_and_food_timer_come_back() {
         tick_count: 0,
         invulnerable: false,
         invulnerable_time: 0,
+        no_gravity: false,
         impulse: Default::default(),
         spawn_extra_particles_on_fall: false,
     });
@@ -1401,6 +1379,7 @@ fn a_saved_freeze_comes_back_and_a_thaw_clears_it() {
         tick_count: 0,
         invulnerable: false,
         invulnerable_time: 0,
+        no_gravity: false,
         impulse: Default::default(),
         spawn_extra_particles_on_fall: false,
     };
@@ -1416,6 +1395,38 @@ fn a_saved_freeze_comes_back_and_a_thaw_clears_it() {
     let (tag, back) = round_trip(&g);
     assert_eq!(tag.get("TicksFrozen"), None);
     assert_eq!(back.loaded_body.expect("a body").ticks_frozen, 0);
+}
+
+#[test]
+fn a_saved_no_gravity_comes_back_and_a_thaw_clears_it() {
+    // Entity.saveWithoutId writes NoGravity only while it is set; the
+    // key goes once it clears, as Entity.load reads it back.
+    let flying = |no_gravity| SavedBody {
+        fire_ticks: -20,
+        air: 300,
+        fall_distance: 0.0,
+        velocity: [0.0; 3],
+        food_exhaustion: 0.0,
+        food_tick_timer: 0,
+        ticks_frozen: 0,
+        no_gravity,
+        tick_count: 0,
+        invulnerable: false,
+        invulnerable_time: 0,
+        impulse: Default::default(),
+        spawn_extra_particles_on_fall: false,
+    };
+    let mut g = guest();
+    g.loaded_body = Some(flying(true));
+    let (tag, back) = round_trip(&g);
+    assert_eq!(tag.get("NoGravity"), Some(&Tag::Byte(1)));
+    assert!(back.loaded_body.expect("a body").no_gravity);
+    // Gravity restored since: the key goes.
+    let mut g = back;
+    g.loaded_body = Some(flying(false));
+    let (tag, back) = round_trip(&g);
+    assert_eq!(tag.get("NoGravity"), None);
+    assert!(!back.loaded_body.expect("a body").no_gravity);
 }
 
 #[test]

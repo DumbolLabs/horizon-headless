@@ -67,20 +67,20 @@ fn a_server_answers_vanilla_and_mod_ids() {
         serve(game);
         assert_eq!(
             lookup(game, "minecraft:particle_type", "minecraft:flame"),
-            Some(39)
+            Some(40)
         );
         assert_eq!(
             lookup(game, "minecraft:item", "minecraft:diamond"),
-            Some(1012)
+            Some(1035)
         );
         assert_eq!(lookup(game, "minecraft:block", "minecraft:stone"), Some(1));
-        // The fixture's native mod's blocks follow vanilla's 1286, by name: `battery_gives_more`
+        // The fixture's native mod's blocks follow vanilla's 1311, by name: `battery_gives_more`
         // first, `gauge` sixth.
         assert_eq!(
             lookup(game, "minecraft:block", "test:battery_gives_more"),
-            Some(1286)
+            Some(1311)
         );
-        assert_eq!(lookup(game, "minecraft:block", "test:gauge"), Some(1291));
+        assert_eq!(lookup(game, "minecraft:block", "test:gauge"), Some(1316));
         assert_eq!(
             lookup(game, "minecraft:particle_type", "minecraft:no_such"),
             None
@@ -105,7 +105,7 @@ fn a_client_answers_its_own_connections_registries() {
         game.connect_local(pipe, "Registries").unwrap();
         assert_eq!(
             lookup(game, "minecraft:particle_type", "minecraft:flame"),
-            Some(39)
+            Some(40)
         );
         // Not synced yet: a data registry answers nothing.
         assert_eq!(

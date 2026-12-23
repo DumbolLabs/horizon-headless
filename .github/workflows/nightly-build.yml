@@ -4,7 +4,7 @@ run-name: nightly build${{ (github.event_name == 'workflow_dispatch' && (inputs.
 # train decides (release.yml, with the commit as `base`), once a night, and when a trusted
 # reviewer asks (`/nightly 2640 2642`, nightly-command.yml), it builds main plus the pull requests the reviewers
 # picked, merged in order (tools/ci/nightly_set.py), or main alone with none picked. Main is its newest commit where
-# checks and parity-main passed (or the `base` input), as for a release, and no Nightly is published while a
+# checks and the vanilla harnesses passed (or the `base` input), as for a release, and no Nightly is published while a
 # release-blocker is open. It publishes the result as the `nightly` pre-release, which every launcher and
 # `horizon-server update` install. The previous nightly stays a week as nightly-<date>.
 #
@@ -59,7 +59,7 @@ on:
         type: string
         default: ''
       base:
-        description: The commit of main to build on (default main's newest with green checks and parity-main)
+        description: The commit of main to build on (default main's newest with green checks and vanilla harnesses)
         type: string
         default: ''
       off_main:
@@ -87,7 +87,7 @@ jobs:
       contents: write       # nightly/build-<date>-<n> and the nightly-state branch (main is protected)
       issues: write         # says in the thread when the picked pull requests conflict
       pull-requests: write
-      actions: read         # main's newest green checks and parity-main runs (the base)
+      actions: read         # main's newest green checks and hosted parity runs (the base)
     outputs:
       build: ${{ steps.pick.outputs.build }}
       sha: ${{ steps.pick.outputs.sha }}
@@ -159,7 +159,7 @@ jobs:
     # Only the vanilla data's two secrets, which game-build.yml's `exporters` and `smoke` need; no signing key.
     secrets:
       VANILLA_DATA_DEPLOY_KEY: ${{ secrets.VANILLA_DATA_DEPLOY_KEY }}
-      VANILLA_DATA_PASSPHRASE: ${{ secrets.VANILLA_DATA_PASSPHRASE }}
+      VANILLA_DATA_PASSPHRASE_26_4_1: ${{ secrets.VANILLA_DATA_PASSPHRASE_26_4_1 }}
 
   sdk:
     needs: pick

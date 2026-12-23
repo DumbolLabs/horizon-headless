@@ -39,6 +39,8 @@ pub(crate) struct Columns {
     /// The lines the strip has for a description (`with_note_lines`).
     note_lines: usize,
 }
+/// Between rows side by side on one line.
+const SLOT_GAP: f32 = 4.0;
 /// The lines of description a strip has unless its screen asks for more.
 const NOTE_LINES: usize = 2;
 /// The height of a line of description.
@@ -155,6 +157,17 @@ impl Columns {
     pub(crate) fn row(&self, y: f32) -> [f32; 4] {
         [self.list_x, y, self.list_w, style::ROW]
     }
+    /// The `index`th of `count` rows side by side on the line at `y`.
+    pub(crate) fn slot(&self, y: f32, (index, count): (usize, usize)) -> [f32; 4] {
+        let count = count.max(1) as f32;
+        let width = (self.list_w - SLOT_GAP * (count - 1.0)) / count;
+        [
+            self.list_x + index as f32 * (width + SLOT_GAP),
+            y,
+            width,
+            style::ROW,
+        ]
+    }
 }
 
 /// A line of the list at `y` in its content: a page's name (only while
@@ -164,7 +177,7 @@ impl Columns {
 pub(crate) struct Line<P, S> {
     pub(crate) y: f32,
     pub(crate) page: P,
-    pub(crate) group: Option<(&'static str, f32)>,
+    pub(crate) group: Option<&'static str>,
     pub(crate) setting: Option<S>,
 }
 impl<P, S> Line<P, S> {
@@ -202,16 +215,19 @@ impl<P: Copy, S: Copy> Lines<P, S> {
         });
         self.y += style::PAGE_ROW;
     }
-    /// A named group of rows.
-    pub(crate) fn group(&mut self, page: P, name: &'static str, rows: Vec<S>) {
+    /// A named group of rows; `true` puts a row on the line of the one before it.
+    pub(crate) fn group(&mut self, page: P, name: &'static str, rows: Vec<(S, bool)>) {
         self.lines.push(Line {
             y: self.y,
             page,
-            group: Some((name, rows.len() as f32 * style::ROW)),
+            group: Some(name),
             setting: None,
         });
         self.y += style::GROUP_ROW;
-        for setting in rows {
+        for (setting, beside) in rows {
+            if beside {
+                self.y -= style::ROW;
+            }
             self.lines.push(Line {
                 y: self.y,
                 page,
@@ -245,6 +261,27 @@ pub(crate) fn mark(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, title
     batch.text_styled(atlas, &title, x, y + 10.0, style::muted(), true);
 }
 
+fn register_tab(
+    name: &str,
+    rect: [f32; 4],
+    (has, open, focused): (bool, bool, bool),
+    cursor: (f32, f32),
+) -> bool {
+    let [x, y, w, h] = rect;
+    crate::widgets::record(name, rect, has);
+    let hover = has && ui::hovered(cursor, x, y, w, h);
+    crate::widgets::narratable(|| {
+        crate::widgets::Narratable::button(name.to_owned(), rect, has)
+            .hovered(hover)
+            .focused(focused)
+    });
+    crate::widgets::widget_cursor(hover, has);
+    if has {
+        crate::widgets::target_as(rect, crate::widgets::Kind::Tab(open));
+    }
+    hover
+}
+
 /// A page in the page list: the open page on a plate with the accent's bar beside it, the
 /// others bare text. `has`: something to show under it.
 pub(crate) fn page_tab(
@@ -257,17 +294,7 @@ pub(crate) fn page_tab(
     draw_open_bg: bool,
 ) {
     let [px, py, pw, ph] = rect;
-    crate::widgets::record(name, rect, has);
-    let hover = has && ui::hovered(cursor, px, py, pw, ph);
-    crate::widgets::narratable(|| {
-        crate::widgets::Narratable::button(name.to_owned(), rect, has)
-            .hovered(hover)
-            .focused(focused)
-    });
-    crate::widgets::widget_cursor(hover, has);
-    if has {
-        crate::widgets::target_as(rect, crate::widgets::Kind::Tab(open));
-    }
+    let hover = register_tab(name, rect, (has, open, focused), cursor);
     if open && draw_open_bg {
         style::open_page(batch, atlas, rect);
     }
@@ -364,34 +391,18 @@ pub(crate) fn list<P: Copy, S: Copy>(
     let shows = |y: f32, h: f32| y + h > cols.top && y < cols.bottom;
     for line in lines {
         let y = row_y(line);
-        if let Some((_, panel)) = line.group
-            && shows(y + style::GROUP_ROW, panel)
-        {
-            let rect = [cols.list_x, y + style::GROUP_ROW, cols.list_w, panel];
-            style::group(batch, atlas, rect);
-        }
-    }
-    // A group's first row, which has no rule over it.
-    let mut first = false;
-    for line in lines {
-        let y = row_y(line);
-        let after_name = std::mem::replace(&mut first, line.group.is_some());
         if !shows(y, line.h()) {
             continue;
         }
         let Some(setting) = line.setting else {
             let (name, color, dy) = match line.group {
-                Some((name, _)) => (lang::get(name), style::muted(), 3.0),
+                Some(name) => (lang::get(name), style::muted(), 3.0),
                 None => (page_name(line.page), style::accent(), 4.0),
             };
             let name = Text::literal(name);
             batch.text_styled(atlas, &name, cols.list_x + 2.0, y + dy, color, true);
             continue;
         };
-        if !after_name {
-            let rule = [cols.list_x + 8.0, y, cols.list_w - 16.0, 1.0];
-            style::rule(batch, atlas, rule);
-        }
         row(batch, setting, y);
     }
     if lines.is_empty() {
@@ -531,37 +542,29 @@ pub(crate) fn row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32
         crate::widgets::target_as(rect, kind);
     }
     let color = if live { style::WHITE } else { style::muted() };
-    let soft = if live { style::soft() } else { style::muted() };
     let ty = y + ((style::ROW - 8.0) / 2.0).floor();
     let lit = live && (hover || held);
     let left = rect[0] + style::INSET;
     // An action (Calibrate...) is a button across the row, as vanilla's lists have them.
     if switch.is_none() && slider.is_none() && value.is_none() {
         let wide = [left, control[1], right - left, style::CONTROL_H];
-        style::button(batch, atlas, wide, &Text::literal(name), (lit, live, false));
+        style::button(batch, atlas, wide, &Text::literal(name), (lit, live));
     } else {
         let value = value.unwrap_or_default();
-        let vw = atlas.font.width(value);
         // A warning tag takes its room from the name, before the control.
         let tag = tag.filter(|_| live);
         let tag_w = tag.map_or(0.0, |tag| atlas.font.width(tag) + 6.0);
-        // Where the control starts, and the value's text for a slider at rest.
+        // Where the control starts.
         let start = match (switch, slider) {
             (Some(_), _) => right - style::CONTROL_H,
-            (None, Some(_)) if active || style::vanilla_surfaces() => tx,
-            (None, Some(_)) => right - vw,
+            (None, Some(_)) => tx,
             (None, None) => right - style::value_w(atlas, value),
         };
         match (switch, slider) {
             (Some(on), _) => style::checkbox(batch, atlas, right, y, on, (lit, live)),
-            // A slider shows its track, the value on it, while it is pointed at, focused or held.
             (None, Some(position)) => {
                 let value = Text::literal(value);
-                if active || style::vanilla_surfaces() {
-                    style::slider(batch, atlas, control, &value, position, (lit, live));
-                } else {
-                    batch.text_styled(atlas, &value, start, ty, soft, true);
-                }
+                style::slider(batch, atlas, control, &value, position, (lit, live));
             }
             (None, None) if key.is_some() => {
                 let value = Text::literal(value);
@@ -570,7 +573,7 @@ pub(crate) fn row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32
                     _ => value,
                 };
                 let chip = style::value_rect(start, right, y);
-                style::button(batch, atlas, chip, &value, (lit, live, false));
+                style::button(batch, atlas, chip, &value, (lit, live));
             }
             (None, None) => {
                 let value = Text::literal(value);
@@ -616,6 +619,9 @@ fn reset_rect(cols: &Columns, y: f32) -> [f32; 4] {
 
 /// What a row takes the focus and a press on: all of it but a binding's reset.
 fn row_rect<R>(row: &Row<R>, cols: &Columns, y: f32) -> [f32; 4] {
+    if let Some(slot) = row.slot {
+        return cols.slot(y, slot);
+    }
     let resets = row.binding().is_some_and(|b| b.reset.shown());
     short_of_reset(cols, y, resets)
 }
@@ -640,6 +646,7 @@ fn read_row(
     y: f32,
     (label, name, value): (&str, &str, &str),
     (hover, focused): (bool, bool),
+    tint: Option<u32>,
 ) {
     let rect = cols.row(y);
     crate::widgets::record(label, rect, true);
@@ -660,7 +667,14 @@ fn read_row(
     let room = rect[2] - 2.0 * style::INSET - name_w - 8.0;
     let value = style::fit(atlas, value, room);
     let vx = rect[0] + rect[2] - style::INSET - atlas.font.width(&value);
-    batch.text_styled(atlas, &Text::literal(value), vx, ty, style::soft(), true);
+    batch.text_styled(
+        atlas,
+        &Text::literal(value),
+        vx,
+        ty,
+        tint.unwrap_or_else(style::soft),
+        true,
+    );
     if focused {
         style::ring(
             batch,
@@ -668,6 +682,57 @@ fn read_row(
             [rect[0] + 1.0, y, rect[2] - 2.0, style::ROW],
             style::WHITE,
         );
+    }
+}
+
+/// A row sharing its line with others: a button across its share of the width (underlined in its
+/// tint), or a note's text centred in it.
+fn slot_row<R>(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    row: &Row<R>,
+    rect: [f32; 4],
+    (hover, focused): (bool, bool),
+) {
+    let [x, y, w, h] = rect;
+    if row.value == Value::Note {
+        crate::widgets::record(&row.name, rect, false);
+        crate::widgets::narratable(|| crate::widgets::Narratable::text(row.name.clone(), rect));
+        let shown = style::fit(atlas, &row.name, w - 4.0);
+        let tx = x + ((w - atlas.font.width(&shown)) / 2.0).floor();
+        let ty = y + ((h - 8.0) / 2.0).floor();
+        let colour = row.tint.unwrap_or_else(style::muted);
+        batch.text_styled(atlas, &Text::literal(shown), tx, ty, colour, true);
+        return;
+    }
+    crate::widgets::record_with_id(
+        row.agent_id,
+        &row.name,
+        rect,
+        row.live,
+        crate::widgets::Kind::Button,
+    );
+    crate::widgets::narratable(|| {
+        crate::widgets::Narratable::button(row.name.clone(), rect, row.live)
+            .hovered(hover)
+            .focused(focused)
+    });
+    crate::widgets::widget_cursor(hover, row.live);
+    crate::widgets::target(rect);
+    let lit = (hover || focused) && row.live;
+    style::button_with_room(
+        batch,
+        atlas,
+        rect,
+        &Text::literal(row.name.clone()),
+        (lit, row.live),
+        0.0,
+    );
+    if let Some(tint) = row.tint {
+        style::fill(batch, atlas, [x + 1.0, y + h - 3.0, w - 2.0, 2.0], tint);
+    }
+    if focused {
+        style::ring(batch, atlas, rect, style::WHITE);
     }
 }
 
@@ -751,7 +816,7 @@ fn pad_row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32, view:
         (None, Some(_)) => Text::literal(text).with_color(crate::text::YELLOW),
         (None, None) => Text::literal(text),
     };
-    style::button(batch, atlas, chip, &face, (live && hover, live, false));
+    style::button(batch, atlas, chip, &face, (live && hover, live));
     let ty = y + ((style::ROW - 8.0) / 2.0).floor();
     let middle = chip[0] + chip[2] / 2.0;
     if let Some(g) = art {
@@ -791,7 +856,7 @@ fn pad_row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32, view:
         crate::widgets::target(reset);
     }
     let shown = Text::literal(reset_label);
-    style::button(batch, atlas, reset, &shown, (reset_hover, resets, false));
+    style::button(batch, atlas, reset, &shown, (reset_hover, resets));
     if reset_focused {
         style::ring(batch, atlas, reset, style::WHITE);
     }
@@ -875,18 +940,7 @@ fn strip_place(
     (has, open, focused): (bool, bool, bool),
     cursor: (f32, f32),
 ) {
-    let [x, y, w, h] = rect;
-    crate::widgets::record(name, rect, has);
-    let hover = has && ui::hovered(cursor, x, y, w, h);
-    crate::widgets::narratable(|| {
-        crate::widgets::Narratable::button(name.to_owned(), rect, has)
-            .hovered(hover)
-            .focused(focused)
-    });
-    crate::widgets::widget_cursor(hover, has);
-    if has {
-        crate::widgets::target_as(rect, crate::widgets::Kind::Tab(open));
-    }
+    register_tab(name, rect, (has, open, focused), cursor);
     if focused {
         style::ring(batch, atlas, ring, style::WHITE);
     }
@@ -984,7 +1038,7 @@ pub(crate) fn foot_button(
     rect: [f32; 4],
     label: &Text,
     cursor: (f32, f32),
-    (focused, primary): (bool, bool),
+    focused: bool,
     room: f32,
 ) {
     let [x, y, w, h] = rect;
@@ -998,7 +1052,7 @@ pub(crate) fn foot_button(
     });
     crate::widgets::widget_cursor(hovered, true);
     crate::widgets::target(rect);
-    style::button_with_room(batch, atlas, rect, label, (hover, true, primary), room);
+    style::button_with_room(batch, atlas, rect, label, (hover, true), room);
 }
 
 /// Of the rows (their target, `y` and whether they can take the focus), those the keys reach.
@@ -1247,6 +1301,11 @@ pub(crate) struct Row<R> {
     /// A short tag beside its control, in the warning colour (for example why it needs a
     /// restart).
     pub(crate) tag: Option<String>,
+    /// Which of the rows side by side on one line this is (`index`, `count`); each takes its share
+    /// of the width. Every row of a line but the first goes after it in the group.
+    pub(crate) slot: Option<(usize, usize)>,
+    /// A colour for its value (or a note's text, or a button's underline).
+    pub(crate) tint: Option<u32>,
 }
 impl<R> Row<R> {
     pub(crate) fn new(id: R, name: String, value: Value) -> Self {
@@ -1262,7 +1321,18 @@ impl<R> Row<R> {
             cost: None,
             warning: None,
             tag: None,
+            slot: None,
+            tint: None,
         }
+    }
+    /// Side by side with the rest of its line.
+    pub(crate) fn slot(mut self, index: usize, count: usize) -> Self {
+        self.slot = Some((index, count));
+        self
+    }
+    pub(crate) fn tint(mut self, colour: u32) -> Self {
+        self.tint = Some(colour);
+        self
     }
     pub(crate) fn about(mut self, about: String) -> Self {
         self.about = about;
@@ -1859,7 +1929,7 @@ impl<S: Screen> Shell<S> {
                         || row.name.to_lowercase().contains(&query)
                         || row.about.to_lowercase().contains(&query)
                     {
-                        indices.push(rows.len());
+                        indices.push((rows.len(), row.slot.is_some_and(|(i, _)| i > 0)));
                         rows.push(row);
                     }
                 }
@@ -2133,8 +2203,11 @@ impl<S: Screen> Shell<S> {
             return None;
         }
         let mut placed = self.placed(view);
-        placed.find(|&(_, ry)| {
-            let [rx, ry, rw, rh] = cols.row(ry);
+        placed.find(|&(row, ry)| {
+            // Find an ordinary binding's reset button with the row that owns it.
+            let [rx, ry, rw, rh] = row
+                .slot
+                .map_or_else(|| cols.row(ry), |slot| cols.slot(ry, slot));
             ui::hovered((x, y), rx, ry, rw, rh)
         })
     }
@@ -2291,6 +2364,14 @@ impl<S: Screen> Shell<S> {
         y: f32,
         pointer: Option<(f32, f32)>,
     ) {
+        if let Some(slot) = row.slot {
+            let rect = cols.slot(y, slot);
+            let over =
+                pointer.is_some_and(|at| ui::hovered(at, rect[0], rect[1], rect[2], rect[3]));
+            let focused = self.shows_focus(Target::Row(row.id));
+            slot_row(batch, atlas, row, rect, (over, focused));
+            return;
+        }
         if row.value == Value::Note {
             let rect = cols.row(y);
             crate::widgets::record(&row.name, rect, false);
@@ -2322,7 +2403,7 @@ impl<S: Screen> Shell<S> {
         };
         if let Value::Read(value) = &row.value {
             let view = (label.as_str(), row.name.as_str(), value.as_str());
-            read_row(batch, atlas, cols, y, view, (hover, focused));
+            read_row(batch, atlas, cols, y, view, (hover, focused), row.tint);
             crate::widgets::last_narratable(|n| n.hint = Some(hint.clone()));
             return;
         }
@@ -2524,7 +2605,7 @@ impl<S: Screen + Default> Hosted for Shell<S> {
             |page| name_of(page).unwrap_or_default(),
             |batch, i, y| {
                 let row = &view.rows[i];
-                let [rx, ry, rw, rh] = cols.row(y);
+                let [rx, ry, rw, rh] = row_rect(row, &cols, y);
                 let hover = over_list && ui::hovered(cursor, rx, ry, rw, rh);
                 let focused = self.shows_focus(Target::Row(row.id))
                     || self.shows_focus(Target::Reset(row.id));
@@ -2547,13 +2628,13 @@ impl<S: Screen + Default> Hosted for Shell<S> {
         // X presses Apply where there is one, else Undo.
         for (target, rect) in self.foot(&cols) {
             use crate::widgets::Action as Declared;
-            let (label, declared, primary) = match target {
-                Target::Undo => (UNDO, (!self.pending).then_some(Declared::Apply), false),
-                Target::Apply => (APPLY, Some(Declared::Apply), true),
-                _ => (DONE, Some(Declared::Done), true),
+            let (label, declared) = match target {
+                Target::Undo => (UNDO, (!self.pending).then_some(Declared::Apply)),
+                Target::Apply => (APPLY, Some(Declared::Apply)),
+                _ => (DONE, Some(Declared::Done)),
             };
             let label = Text::literal(lang::get(label));
-            let flags = (self.shows_focus(target), primary);
+            let focused = self.shows_focus(target);
             let room = match declared {
                 Some(declared) => {
                     crate::widgets::declare_action(declared, rect, true);
@@ -2561,7 +2642,7 @@ impl<S: Screen + Default> Hosted for Shell<S> {
                 }
                 None => 0.0,
             };
-            foot_button(batch, atlas, rect, &label, cursor, flags, room);
+            foot_button(batch, atlas, rect, &label, cursor, focused, room);
         }
     }
     fn click(

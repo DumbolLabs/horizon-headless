@@ -170,8 +170,7 @@ impl Game<'_> {
                 self.mobs
                     .iter()
                     .find(|m| m.id == id && !m.removed)
-                    .map(villager::sleeping)
-                    .unwrap_or(false),
+                    .is_some_and(villager::sleeping),
             ),
             _ => None,
         }
@@ -542,7 +541,6 @@ pub(in crate::game) mod tests {
             assert!(game.mob_set_baby(mob_ref, true));
             assert_eq!(game.mobs[0].extra.age, -24000);
             assert_eq!(game.living_baby(mob), Some(true));
-            let _ = &mob_ref;
             // The glide flag clears the way the game's own glide end does.
             game.mobs[0].extra.fall_flying = true;
             game.mobs[0].extra.fall_fly_ticks = 9;
@@ -1589,7 +1587,8 @@ pub(in crate::game) mod tests {
             assert_eq!(stand.is_gliding(game), None);
 
             // The player in place starts and stops its own glide flag.
-            let player = game.living(game.entity(0).unwrap()).unwrap();
+            crate::game::native_entity_refs::tests::bind_local_player(game, 1, 11);
+            let player = game.living(game.entity(1).unwrap()).unwrap();
             assert_eq!(player.is_gliding(game), Some(false));
             assert!(player.start_gliding(game));
             assert!(game.player.as_ref().unwrap().fall_flying);

@@ -264,10 +264,8 @@ fn spawn_info() -> horizon_protocol::packets::play::SpawnInfo {
     horizon_protocol::packets::play::SpawnInfo {
         dimension_type: 0,
         dimension: "minecraft:overworld".into(),
-        seed: 1,
         game_type: 0,
         previous_game_type: None,
-        debug: false,
         flat: false,
         last_death: None,
         portal_cooldown: 0,
@@ -411,9 +409,7 @@ fn client_construction_callbacks_resolve_the_packet_kind() {
                 && let Holder::Entity(id) = event.holder
             {
                 let handle = host.entity(id);
-                let kind = handle
-                    .and_then(|e| e.kind(host))
-                    .map(|k| k.id(host));
+                let kind = handle.and_then(|e| e.kind(host)).map(|k| k.id(host));
                 self.0
                     .lock()
                     .unwrap()
@@ -474,16 +470,8 @@ fn client_construction_callbacks_resolve_the_packet_kind() {
             assert_eq!(
                 seen.lock().unwrap().as_slice(),
                 &[
-                    (
-                        Holder::Entity(20),
-                        true,
-                        Some("minecraft:pig".to_string()),
-                    ),
-                    (
-                        Holder::Entity(20),
-                        true,
-                        Some("minecraft:cow".to_string()),
-                    ),
+                    (Holder::Entity(20), true, Some("minecraft:pig".to_string()),),
+                    (Holder::Entity(20), true, Some("minecraft:cow".to_string()),),
                 ]
             );
             // The pending type is not retained after dispatch/removal.

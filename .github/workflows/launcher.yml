@@ -16,7 +16,8 @@ name: launcher
 # macOS: Apple Silicon, and Intel cross-built for x86_64-apple-darwin on the same runner, its tests and smoke test
 # under Rosetta 2 (#1161). With the repository variable MACOS_SIGN_IDENTITY set, Horizon.app and the .dmg are signed with
 # Developer ID, notarized and stapled, from the runner's signing keychain (packaging/macos/README.md);
-# the app uses ad hoc signing off main, when the identity is unset, or when hosted_macos is enabled.
+# the app uses ad hoc signing off main, when the identity is unset, or on hosted Macs: the default, since the signing
+# Mac is gone (2026-12); a manual run with hosted_macos=false waits for it.
 # With hosted_macos, macos_on_intel builds both macOS launchers on hosted Intel Macs instead (macos-15-intel), for when
 # no hosted Apple Silicon runner is free: the Intel one natively, the Apple Silicon one cross-compiled for
 # aarch64-apple-darwin, whose tests compile but don't run, and whose version check and smoke test are skipped, since
@@ -89,9 +90,11 @@ on:
         type: boolean
         default: false
       hosted_macos:
-        description: Build both macOS launchers on GitHub-hosted runners with ad hoc app signing and no notarization
+        description: >-
+          Build both macOS launchers on GitHub-hosted runners with ad hoc app signing and no notarization. Off waits
+          for the signing Mac, which is gone since 2026-12
         type: boolean
-        default: false
+        default: true
       macos_on_intel:
         description: >-
           With hosted_macos, build both macOS launchers on hosted Intel Macs (Apple Silicon cross-compiled, not run)
@@ -122,8 +125,8 @@ jobs:
       dry_run: ${{ steps.mode.outputs.dry_run }}
       main: ${{ steps.mode.outputs.main }}
       hosted_macos: >-
-        ${{ steps.mode.outputs.main == 'true' && github.event_name == 'workflow_dispatch'
-            && inputs.hosted_macos && 'true' || 'false' }}
+        ${{ steps.mode.outputs.main == 'true' && (github.event_name != 'workflow_dispatch' || inputs.hosted_macos)
+            && 'true' || 'false' }}
       macos_on_intel: >-
         ${{ steps.mode.outputs.main == 'true' && github.event_name == 'workflow_dispatch'
             && inputs.hosted_macos && inputs.macos_on_intel && 'true' || 'false' }}
@@ -594,10 +597,32 @@ jobs:
           path: notes/
           retention-days: 3
 
+  tag:
+    # The tag is made now, not at publish: the run's token can't tag a commit whose workflow files differ from main's,
+    # and a merge can change them while the build runs. No code from the repository: only gh.
+    needs: decide
+    if: >-
+      needs.decide.outputs.release == 'true' && needs.decide.outputs.main == 'true'
+      && needs.decide.outputs.dry_run == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Tag ${{ needs.decide.outputs.tag }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.decide.outputs.tag }}
+          HEAD: ${{ needs.decide.outputs.head }}
+        run: |
+          gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$HEAD" >/dev/null ||
+            [[ "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" == "$HEAD" ]]
+
   publish:
     # Only main's real release, after the release job checked the signature: the one job whose token writes. It runs
     # no code from the repository, only gh with the files this run built, signed and checked.
-    needs: [decide, release]
+    needs: [decide, tag, release]
     if: needs.decide.outputs.main == 'true' && needs.decide.outputs.dry_run == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -630,10 +655,42 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.decide.outputs.tag }}
+          HEAD: ${{ needs.decide.outputs.head }}
         run: |
           signature=(); [[ -f dist/SHA256SUMS.sig ]] && signature=(dist/SHA256SUMS.sig)
-          gh release create "$TAG" --target "${{ needs.decide.outputs.head }}" --title "$(cat notes/title.txt)" \
+          # The tag job made the tag. A rerun after the untag job deleted it makes it again. No --target: GitHub checks
+          # it for workflow changes even when the tag exists.
+          gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$HEAD" >/dev/null ||
+            [[ "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" == "$HEAD" ]]
+          gh release create "$TAG" --verify-tag --title "$(cat notes/title.txt)" \
             --notes-file notes/body.md --latest=false dist/horizon-launcher-* dist/SHA256SUMS "${signature[@]}"
+
+  untag:
+    # A run that published nothing gives its tag back, so the next one takes the same version.
+    needs: [decide, tag, publish]
+    if: always() && needs.tag.result == 'success' && needs.publish.result != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Delete ${{ needs.decide.outputs.tag }}, unless it was published or moved
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.decide.outputs.tag }}
+          HEAD: ${{ needs.decide.outputs.head }}
+        run: |
+          at=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)
+          [[ "$at" == "$HEAD" ]] || exit 0
+          # Only a published release answers by its tag (a draft is a 404). Any other error keeps the tag.
+          if answer=$(gh api "repos/$GH_REPO/releases/tags/$TAG" 2>&1); then exit 0; fi
+          [[ "$answer" == *"(HTTP 404)"* ]] || { echo "$answer"; exit 1; }
+          # The draft a cancelled upload leaves behind.
+          drafts=$(gh api --paginate "repos/$GH_REPO/releases" \
+            --jq ".[] | select(.draft and .tag_name == \"$TAG\" and .author.login == \"github-actions[bot]\") | .id")
+          for id in $drafts; do gh api -X DELETE "repos/$GH_REPO/releases/$id"; done
+          gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$TAG"
 
   homebrew:
     # After the release is published: updates Casks/horizon.rb in the tap repository (packaging/macos/README.md)

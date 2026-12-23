@@ -55,6 +55,7 @@ fn projectile(item: &str) -> Option<(f32, f32, Option<i32>)> {
         | "minecraft:spectral_arrow"
         | "minecraft:tipped_arrow"
         | "minecraft:snowball"
+        | "minecraft:ice_ball"
         | "minecraft:egg"
         | "minecraft:blue_egg"
         | "minecraft:brown_egg"
@@ -149,6 +150,11 @@ impl Game<'_> {
         spawners.retain_mut(|s| {
             if !ticking(s.position[0].floor() as i32, s.position[2].floor() as i32) {
                 return true;
+            }
+            // Entity.baseTick: the loaded PortalCooldown and Fire count down.
+            if let Some(raw) = s.raw.as_deref_mut() {
+                horizon_client::entity_nbt::count_down_portal_cooldown(raw);
+                horizon_client::entity_nbt::count_down_fire(raw);
             }
             s.tick_count += 1;
             let at = block(s.position);
@@ -260,6 +266,19 @@ impl Game<'_> {
             self.mark_entity(out.len(), "minecraft:ominous_item_spawner");
             let at = glam::DVec3::from_array(s.position);
             if at.distance_squared(camera) >= 64.0 * 64.0 {
+                return;
+            }
+            if !self.mod_entity_pre(camera, out, || {
+                super::native_thing_draw::Thing::new(
+                    s.id,
+                    "minecraft:ominous_item_spawner",
+                    alpha as f32,
+                    at,
+                    at,
+                )
+                .aged(s.tick_count as f32)
+                .lit(vertex_light(0xFF))
+            }) {
                 return;
             }
             let state = self.resolve_item(&s.item, DisplayContext::Ground, None, 0);
