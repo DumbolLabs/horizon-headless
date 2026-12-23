@@ -1416,3 +1416,9 @@ mod covered_screen_tests;
 #[cfg(test)]
 #[path = "dialogs/hover_tests.rs"]
 mod hover_tests;
+#[cfg(test)]
+#[path = "dialogs/pause_tests.rs"]
+mod pause_tests;
+#[cfg(test)]
+#[path = "dialogs/quirk_tests.rs"]
+mod quirk_tests;

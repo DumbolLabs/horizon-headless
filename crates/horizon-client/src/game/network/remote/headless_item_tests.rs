@@ -47,6 +47,7 @@ fn a_headless_games_items_stay_where_the_server_put_them() {
                 path: play::PositionPath::Linear([8.5, 64.0, 8.5]),
                 yaw: 0.0,
                 pitch: 0.0,
+                head_yaw: 0.0,
                 on_ground: true,
             }))
             .unwrap();

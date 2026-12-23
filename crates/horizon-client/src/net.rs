@@ -2367,6 +2367,7 @@ fn receive_play(
                         "Too many packets in a bundle",
                     ));
                 }
+                bundle_bytes = bundle_bytes.saturating_add(entry);
                 bundle.push((id, payload, packet));
                 continue;
             }
