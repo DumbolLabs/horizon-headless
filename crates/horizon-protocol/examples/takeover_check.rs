@@ -93,6 +93,26 @@ struct World {
     biomes: usize,
 }
 
+/// Where a packet has the client go.
+enum Goes {
+    Nowhere,
+    /// Through configuration.
+    On,
+    /// To another mode in the world it's in.
+    Stays,
+}
+
+fn goes(packet: &C) -> Goes {
+    match packet {
+        C::StartConfiguration(_) => Goes::On,
+        // The last of it says whether it stays.
+        C::CustomPayload(p) if p.channel == "donut-bots:you" && p.data.last() == Some(&1) => {
+            Goes::Stays
+        }
+        _ => Goes::Nowhere,
+    }
+}
+
 struct Client {
     c: Connection,
     biome_bits: u8,
@@ -415,8 +435,9 @@ impl Client {
                     *slot = stack;
                 }
             }
-            // As the game does: nothing of the old server's stays.
-            C::StartConfiguration(_) => {
+            // As the game does: nothing of the old server's stays. And as the mod does where it stays
+            // in its world: what it has of it comes again.
+            packet if !matches!(goes(&packet), Goes::Nowhere) => {
                 let old = std::mem::take(&mut *w);
                 *w = World {
                     airborne: true,
@@ -429,6 +450,13 @@ impl Client {
                     ..World::default()
                 };
                 drop(w);
+                if matches!(goes(&packet), Goes::Stays) {
+                    let mut stays = Writer::new();
+                    stays.varint(ids::play::serverbound::CUSTOM_PAYLOAD);
+                    stays.string("donut-bots:stays");
+                    self.c.send(&stays.data)?;
+                    return Ok(());
+                }
                 self.c.send(&S::ConfigurationAcknowledged(Empty).encode())?;
                 self.configure()?;
             }

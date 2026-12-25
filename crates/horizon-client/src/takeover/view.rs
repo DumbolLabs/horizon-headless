@@ -2,6 +2,7 @@
 use super::{Body, Joining, OwnScreen, Part, Screen, encoded, own_screen};
 use horizon_core::nbt::Tag;
 use horizon_protocol::buf::{Codec, Reader};
+use horizon_protocol::entity_data::{Value, serializer};
 use horizon_protocol::ids::play::clientbound as id;
 use horizon_protocol::packets::play::{self, Clientbound as C};
 use std::sync::Arc;
@@ -10,6 +11,8 @@ use std::sync::Arc;
 const SPECTATOR: i32 = 3;
 /// `ClientboundPlayerAbilitiesPacket`: invulnerable, flying, may fly.
 const SPECTATOR_ABILITIES: i8 = 1 | 2 | 4;
+/// `Entity.DATA_SHARED_FLAGS_ID`: invisible, which spectators see through.
+const INVISIBLE: i8 = 0x20;
 /// How far past the chunks the player has loaded a free view may be before it is brought back.
 const STRAY_CHUNKS: i32 = 3;
 
@@ -137,6 +140,11 @@ impl View {
             yaw: self.rotation.0,
             pitch: self.rotation.1,
             relatives: 0,
+        })));
+        // As for any spectator (ServerPlayer.updateInvisibilityStatus): its head is see-through.
+        out.extend(encoded(&C::SetEntityData(play::SetEntityData {
+            id: self.viewer,
+            values: vec![(0, serializer::BYTE, Value::Byte(INVISIBLE))],
         })));
     }
 
@@ -524,8 +532,15 @@ mod tests {
             &mut out,
         );
         assert!(view.following());
+        let shown = decoded(out);
+        assert!(
+            shown
+                .iter()
+                .any(|p| matches!(p, C::SetEntityData(p) if p.id == VIEWER)),
+            "the new body is see-through too"
+        );
         assert!(matches!(
-            decoded(out).last(),
+            shown.last(),
             Some(C::SetCamera(play::SetCamera { camera_id: PLAYER }))
         ));
     }
