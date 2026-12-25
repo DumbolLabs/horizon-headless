@@ -692,9 +692,8 @@ impl SaveTables {
                 .collect(),
         }
     }
-    /// Tables with only the heightmaps' state facts, for tests.
-    #[cfg(test)]
-    pub(crate) fn for_heightmaps(heightmaps: crate::assets::Properties) -> Self {
+    /// Tables with only the heightmaps' state facts: enough to send a chunk, not to save one.
+    pub fn for_heightmaps(heightmaps: crate::assets::Properties) -> Self {
         Self {
             block_names: Vec::new(),
             block_ids: HashMap::new(),
