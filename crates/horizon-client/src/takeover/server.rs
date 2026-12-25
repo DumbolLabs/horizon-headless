@@ -8,7 +8,6 @@ use crate::lan::{OnlineMode, data::CORE_PACK};
 use crate::server_packs::action;
 use horizon_core::nbt::Tag;
 use horizon_protocol::connection::{ConnReader, ConnWriter, Connection};
-use horizon_protocol::ids::play::serverbound as ids;
 use horizon_protocol::packets::{Empty, configuration as cfg, handshake, login, play};
 use horizon_protocol::{
     PROTOCOL_VERSION,
@@ -41,8 +40,11 @@ const WORLD_WITHIN: Duration = Duration::from_secs(20);
 const COMPRESSION: i32 = 256;
 /// What a client in a world says to use the new pass its account has, on the connection it's on.
 const GO: &str = "donut-bots:go";
-/// Who the client is from its next world on, a `GameProfile`: it knows from its login otherwise.
+/// Who the client is from here on, a `GameProfile`, as it knows from its login otherwise; and
+/// whether it stays in the world it's in, which it then says it does ([`STAYS`]).
 const YOU: &str = "donut-bots:you";
+/// What a client says that knows it stays: nothing of before comes after it.
+const STAYS: &str = "donut-bots:stays";
 /// `ServerboundPlayerInputPacket`: sneak.
 const SHIFT: u8 = 32;
 /// The first viewer's entity id: servers count theirs up from 0.
@@ -284,8 +286,10 @@ fn join(stream: TcpStream, way: &Way, stranger: Option<Stranger>) -> Result<(), 
         place.seat,
         given.profile.name
     );
+    // Only ever between playing and watching the same one.
+    let mut stays = false;
     let why = loop {
-        if let Err(why) = configure(&mut c, &given, &viewer) {
+        if !stays && let Err(why) = configure(&mut c, &given, &viewer) {
             break why;
         }
         let went;
@@ -304,9 +308,10 @@ fn join(stream: TcpStream, way: &Way, stranger: Option<Stranger>) -> Result<(), 
                 there.given.profile.name
             );
             since = Instant::now();
-            (place, port, given) = (there.place, there.port, there.given);
+            (place, port, given, stays) = (there.place, there.port, there.given, there.stays);
             continue;
         }
+        stays = false;
         let moved = Instant::now();
         given = match follow(&mut c, &place, given.world, &viewer) {
             Ok(given) => given,
@@ -439,11 +444,13 @@ struct There {
     place: Place,
     port: Port,
     given: Registries,
+    /// In the world it is in already, whose configuration it has.
+    stays: bool,
 }
 
-/// Shows a client, whose configuration is done, one world. The connection back, in configuration
-/// again, if the player goes on to another server, or the client to what is returned with it; else
-/// why it ended.
+/// Shows a client, whose configuration is done, one world. The connection back if the player goes
+/// on to another server, or the client to what is returned with it: in configuration again, unless
+/// it stays. Else why it ended.
 fn show(
     c: Connection,
     seat: usize,
@@ -504,7 +511,7 @@ fn show(
             let reader = match (&playing, port) {
                 (Some(visitor), _) => read_player(reader, &feeding, visitor, &settings),
                 (None, Port::Watch) => read(reader, &feeding, &settings),
-                (None, Port::Control) => till_configuration(reader),
+                (None, Port::Control) => till_it_goes(reader, &feeding),
             };
             if let Some(reader) = reader {
                 let _ = acknowledged.send(reader);
@@ -521,10 +528,17 @@ fn show(
     let (over, there) = match over {
         Over::Goes(place, port) => {
             feed.retire();
-            let there = world(&place, 0, JOINING_WITHIN, asleep).and_then(|given| {
-                let you = you(&viewer.profile(port, &given));
+            let there = world(&place, 0, JOINING_WITHIN, asleep).and_then(|to| {
+                let stays = place.seat == seat && to.world == given.world;
+                let you = you(&viewer.profile(port, &to), stays);
                 let sent = you.and_then(|body| writer.send(&body));
-                sent.map(|()| There { place, port, given }).map_err(text)
+                sent.map_err(text)?;
+                Ok(There {
+                    place,
+                    port,
+                    given: to,
+                    stays,
+                })
             });
             match there {
                 Ok(there) => (Over::Moved, Some(there)),
@@ -536,7 +550,11 @@ fn show(
     let why = match over {
         Over::Moved | Over::Goes(..) => {
             feed.retire();
-            let sent = writer.send(&play::Clientbound::StartConfiguration(Empty).encode());
+            let sent = if there.as_ref().is_some_and(|there| there.stays) {
+                Ok(())
+            } else {
+                writer.send(&play::Clientbound::StartConfiguration(Empty).encode())
+            };
             match sent.map(|()| acknowledges.recv_timeout(READ_TIMEOUT)) {
                 Ok(Ok(reader)) => return Ok((Connection { reader, writer }, there)),
                 Ok(Err(RecvTimeoutError::Timeout)) => "it didn't follow the bot".into(),
@@ -560,10 +578,11 @@ fn show(
     Err(why)
 }
 
-/// Tells a client in a world who it is in its next one.
-fn you(profile: &login::GameProfile) -> horizon_protocol::Result<Vec<u8>> {
+/// Tells a client in a world who it is from here on, and whether it stays in that world.
+fn you(profile: &login::GameProfile, stays: bool) -> horizon_protocol::Result<Vec<u8>> {
     let mut w = Writer::new();
     <login::GameProfile as Codec<login::GameProfile>>::write(profile, &mut w);
+    w.bool(stays);
     play::Clientbound::CustomPayload(cfg::CustomPayload {
         channel: YOU.into(),
         data: w.data,
@@ -755,18 +774,28 @@ fn load_packs(
     client.done()
 }
 
-/// Reads on till a client that isn't to play goes back to configuration.
-fn till_configuration(mut reader: ConnReader) -> Option<ConnReader> {
+/// Whether the client is done with this visit and goes on: to configuration, or, if it was told
+/// so, in the world it's in.
+fn goes(packet: &play::Serverbound, feed: &Feed) -> bool {
+    match packet {
+        play::Serverbound::ConfigurationAcknowledged(_) => true,
+        play::Serverbound::CustomPayload(p) => p.channel == STAYS && !feed.open(),
+        _ => false,
+    }
+}
+
+/// Reads on till a client that isn't to play goes on.
+fn till_it_goes(mut reader: ConnReader, feed: &Feed) -> Option<ConnReader> {
     loop {
-        let (id, _) = reader.recv().ok()?;
-        if id == ids::CONFIGURATION_ACKNOWLEDGED {
+        let (id, payload) = reader.recv().ok()?;
+        if play::Serverbound::decode(id, &payload).is_ok_and(|packet| goes(&packet, feed)) {
             return Some(reader);
         }
     }
 }
 
 /// The packets of a client that takes the player over, till it leaves or falls silent; the reader
-/// back once it goes to configuration.
+/// back once it goes on.
 fn read_player(
     mut reader: ConnReader,
     feed: &Feed,
@@ -777,7 +806,7 @@ fn read_player(
     let why = loop {
         let (id, payload) = match reader.recv() {
             Ok(packet) => packet,
-            // It is on its way to configuration, or out: it may take its time.
+            // It is on its way elsewhere, or out: it may take its time.
             Err(error) if error.is_timed_out() && visitor.over() && feed.open() => continue,
             Err(error) if playing => break format!("disconnected ({error})"),
             Err(_) => break "disconnected".into(),
@@ -789,8 +818,10 @@ fn read_player(
                 continue;
             }
         };
+        if goes(&packet, feed) {
+            return Some(reader);
+        }
         match &packet {
-            play::Serverbound::ConfigurationAcknowledged(_) => return Some(reader),
             play::Serverbound::ClientInformation(p) => keep(settings, p),
             // For the host: the server never gets it.
             play::Serverbound::CustomPayload(p) if p.channel == GO => {
@@ -818,7 +849,7 @@ fn read_player(
 }
 
 /// The client's packets: a few steer its own view, the rest are read and forgotten. The reader
-/// back once it goes to configuration.
+/// back once it goes on.
 fn read(
     mut reader: ConnReader,
     feed: &Feed,
@@ -827,7 +858,7 @@ fn read(
     use play::Serverbound as S;
     while let Ok((id, payload)) = reader.recv() {
         let did = match S::decode(id, &payload) {
-            Ok(S::ConfigurationAcknowledged(_)) => return Some(reader),
+            Ok(packet) if goes(&packet, feed) => return Some(reader),
             Ok(S::ClientInformation(p)) => {
                 keep(settings, &p);
                 continue;
