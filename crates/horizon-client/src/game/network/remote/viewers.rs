@@ -39,6 +39,8 @@ pub(super) struct Shown {
     rotation: (f32, f32),
     on_ground: bool,
     worn: Worn,
+    /// The block it is breaking and how far it is: a server tells everyone else.
+    crack: Option<([i32; 3], u8)>,
 }
 
 impl Remote {
@@ -252,6 +254,7 @@ impl Game<'_> {
                 &self.armor[0],
             ]
             .map(|stack| self.to_network(stack).map(with_components)),
+            crack: self.mining.as_ref().and_then(|m| Some((m.pos, m.stage()?))),
         })
     }
 
@@ -287,6 +290,7 @@ impl Game<'_> {
             }));
         }
         out.push(worn_packet(r.entity_id, &shown.worn, None));
+        out.extend(crack_packet(r.entity_id, None, shown.crack));
         out
     }
 
@@ -405,7 +409,22 @@ fn moved(id: i32, before: &Shown, now: &Shown) -> Vec<C> {
     if before.worn != now.worn {
         out.push(worn_packet(id, &now.worn, Some(&before.worn)));
     }
+    if before.crack != now.crack {
+        out.extend(crack_packet(id, before.crack, now.crack));
+    }
     out
+}
+
+/// The crack in the block it is breaking now, else that the last one's is gone.
+fn crack_packet(id: i32, before: Option<([i32; 3], u8)>, now: Option<([i32; 3], u8)>) -> Option<C> {
+    // ServerLevel.destroyBlockProgress: -1 for none.
+    let gone = before.map(|(pos, _)| (pos, u8::MAX));
+    let (pos, progress) = now.or(gone)?;
+    Some(C::BlockDestruction(play::BlockDestruction {
+        id,
+        pos,
+        progress,
+    }))
 }
 
 /// What the body holds and wears: all of it, or what differs from `before`.

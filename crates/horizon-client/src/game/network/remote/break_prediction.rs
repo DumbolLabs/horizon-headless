@@ -26,6 +26,13 @@ impl Game<'_> {
         if !self.res.facts().get(state).has_class("BaseFireBlock") {
             self.play_break_sound(pos, state);
             self.destroy_particles(pos, state);
+            // The server tells it to everyone but the player.
+            self.show_viewers(&C::LevelEvent(play::LevelEvent {
+                kind: 2001,
+                pos,
+                data: state.0 as i32,
+                global: false,
+            }));
         }
         // `level.setBlock(pos, fluidState.createLegacyBlock(), 11)`: a waterlogged block,
         // kelp or seagrass leaves its water, the state the server's update will carry,
