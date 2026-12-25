@@ -60,6 +60,8 @@ struct World {
     camera: Option<i32>,
     dimension: String,
     columns: HashMap<(i32, i32), Vec<Vec<i32>>>,
+    /// Each column's heightmaps by their id, as it was sent: where rain stops.
+    heights: HashMap<(i32, i32), BTreeMap<i32, Vec<i64>>>,
     entities: HashMap<i32, Seen>,
     /// Entities by the id in packets that name nobody.
     strangers: BTreeMap<String, u32>,
@@ -266,6 +268,7 @@ impl Client {
                 w.mode = p.spawn.game_type;
                 w.dimension = p.spawn.dimension;
                 w.columns.clear();
+                w.heights.clear();
                 w.entities.clear();
                 w.loaded = false;
                 w.airborne = true;
@@ -326,9 +329,12 @@ impl Client {
                     }
                 }
                 w.columns.insert((p.x, p.z), sections);
+                w.heights
+                    .insert((p.x, p.z), p.chunk.heightmaps.into_iter().collect());
             }
             C::ForgetLevelChunk(p) => {
                 w.columns.remove(&(p.pos[0], p.pos[1]));
+                w.heights.remove(&(p.pos[0], p.pos[1]));
             }
             C::BlockUpdate(p) => w.set(p.pos, p.state),
             C::SectionBlocksUpdate(p) => {
@@ -656,6 +662,18 @@ fn compare(view: &str, server: &str, bot: &str, console: &str, seconds: u64) -> 
         v.bytes >> 10
     );
     println!("the witness's unknown entities {:?}", r.strangers);
+    let both: Vec<_> = v
+        .heights
+        .iter()
+        .filter_map(|(at, mine)| Some((mine, r.heights.get(at)?)))
+        .collect();
+    let same = both.iter().filter(|(mine, theirs)| mine == theirs).count();
+    println!("heights: {same} of {} columns the same", both.len());
+    if same < both.len() {
+        return Err(
+            "columns with other heights than the server's: rain falls through roofs".into(),
+        );
+    }
     v.sound()
 }
 
