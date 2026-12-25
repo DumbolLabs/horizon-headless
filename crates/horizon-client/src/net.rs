@@ -117,6 +117,65 @@ pub struct RecorderStatus {
     pub error: Option<String>,
 }
 
+/// A copy of the server's play packets as they come off the wire, bundle markers and packets the
+/// game can't read included ([`Session::tap`]).
+pub trait PacketTap: Send {
+    /// One packet, on the network thread: it must not wait. False once it wants no more.
+    fn received(&mut self, id: i32, payload: &[u8]) -> bool;
+}
+
+/// The session's taps, shared with its network thread.
+#[derive(Default)]
+struct Taps {
+    /// Not started yet, with the number their [`Event::Tapped`] carries.
+    waiting: Vec<(u64, Box<dyn PacketTap>)>,
+    live: Vec<Box<dyn PacketTap>>,
+    /// Whose the keepalives are to answer, once there was a visitor.
+    hands: Option<Arc<crate::takeover::Hands>>,
+}
+
+/// A packet came, outside any bundle: the taps waiting start with it. The game hears of each one
+/// first ([`Event::Tapped`]), in order with the packets: what it has applied by then and what the
+/// tap gets are together everything the server sent, nothing twice.
+fn start_taps(
+    taps: &Mutex<Taps>,
+    send: &ingress::Producer<Event>,
+    lang: &Language,
+) -> Result<(), Reason> {
+    let waiting = std::mem::take(&mut taps.lock().unwrap().waiting);
+    for (number, tap) in waiting {
+        // Not under the lock: this can wait for the game, which may be adding a tap.
+        deliver(send, lang, Event::Tapped(number))?;
+        taps.lock().unwrap().live.push(tap);
+    }
+    Ok(())
+}
+
+/// The way out for a client that has the player ([`Session::outlet`]).
+struct Outlet {
+    writer: Arc<Mutex<Option<QueuedWriter>>>,
+    configuring: Arc<AtomicBool>,
+    play_epoch: Arc<AtomicU64>,
+    /// The play phase it is for.
+    epoch: u64,
+}
+
+impl crate::takeover::Outlet for Outlet {
+    fn send(&self, body: &[u8]) {
+        let writer = self.writer.lock().unwrap();
+        if self.configuring.load(Ordering::Acquire)
+            || self.play_epoch.load(Ordering::Acquire) != self.epoch
+        {
+            return;
+        }
+        if let Some(w) = writer.as_ref()
+            && w.send(body).is_err()
+        {
+            w.shutdown();
+        }
+    }
+}
+
 /// The session's recorder, shared with its network thread.
 type RecorderSlot = Arc<Mutex<Option<Box<dyn PacketRecorder>>>>;
 
@@ -127,6 +186,9 @@ pub const EXPORT_FENCE: i32 = -1;
 
 /// What the network thread reports to the game.
 pub enum Event {
+    /// A tap starts copying here ([`Session::tap`]): every packet before this one is the game's
+    /// alone.
+    Tapped(u64),
     /// Progress text for the connecting screen.
     Status(String),
     /// The server's `minecraft:brand` custom payload.
@@ -223,7 +285,8 @@ impl Event {
             Self::Status(s) | Self::Brand(s) | Self::DecodeError(s) | Self::CodeOfConduct(s) => {
                 s.capacity()
             }
-            Self::QuietCommands
+            Self::Tapped(_)
+            | Self::QuietCommands
             | Self::CustomBooks
             | Self::Reconfiguring
             | Self::ClearDialog
@@ -299,6 +362,9 @@ pub struct Session {
     far: Arc<crate::lod_net::Inbox>,
     /// The recording running, if any.
     recorder: RecorderSlot,
+    taps: Arc<Mutex<Taps>>,
+    /// Who the connection's packets come from: the game, or a client that took the player over.
+    hands: Arc<crate::takeover::Hands>,
     /// This connection's number, new for each one ([`Session::serial`]).
     serial: u64,
     /// How far the connection got ([`Reached`]), set by its network thread.
@@ -457,6 +523,8 @@ impl Session {
             debug: false,
             far: Arc::new(crate::lod_net::Inbox::default()),
             recorder: Arc::new(Mutex::new(None)),
+            taps: Default::default(),
+            hands: Default::default(),
             serial: next_serial(),
             // A recording plays from its world: what ends it ends a world, not a login.
             reached: Arc::new(AtomicU8::new(Reached::LoggedIn as u8)),
@@ -558,6 +626,8 @@ impl Session {
         let thread_far = far.clone();
         let recorder = Arc::new(Mutex::new(None));
         let thread_recorder = recorder.clone();
+        let taps = Arc::new(Mutex::new(Taps::default()));
+        let thread_taps = taps.clone();
         let reached = Arc::new(AtomicU8::new(Reached::Connecting as u8));
         let thread_reached = reached.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -589,6 +659,7 @@ impl Session {
                     &resources,
                     lan,
                     &thread_recorder,
+                    &thread_taps,
                     &thread_payloads,
                     &thread_reached,
                     &thread_cancelled,
@@ -596,6 +667,7 @@ impl Session {
             });
             thread_payloads.close();
             thread_far.cancel();
+            *thread_taps.lock().unwrap() = Taps::default();
             let from_server = result.is_ok();
             let why = result.unwrap_or_else(|e| e);
             if let Some(w) = thread_writer.lock().unwrap().take() {
@@ -629,6 +701,8 @@ impl Session {
             debug,
             far,
             recorder,
+            taps,
+            hands: Default::default(),
             serial: next_serial(),
             reached,
             cancelled,
@@ -673,6 +747,9 @@ impl Session {
             play::Serverbound::decode(id, &packet.body)
                 .map_err(|_| SendPacketError::InvalidBody)?;
         }
+        if !self.hands.game_plays() {
+            return Err(SendPacketError::NotConnected);
+        }
         let mut encoded = Writer::new();
         encoded.varint(id);
         encoded.bytes(&packet.body);
@@ -705,6 +782,25 @@ impl Session {
         let mut slot = self.recorder.lock().unwrap();
         initialize(&recorder);
         *slot = Some(Box::new(recorder));
+    }
+    /// Copies the server's packets to `tap` from the next one that comes. The game gets
+    /// [`Event::Tapped`] with `number` where the copying starts.
+    pub fn tap(&self, number: u64, tap: Box<dyn PacketTap>) {
+        let mut taps = self.taps.lock().unwrap();
+        taps.hands = Some(self.hands.clone());
+        taps.waiting.push((number, tap));
+    }
+    pub fn hands(&self) -> &Arc<crate::takeover::Hands> {
+        &self.hands
+    }
+    /// What sends for a client that has the player, in this play phase only.
+    pub fn outlet(&self) -> Box<dyn crate::takeover::Outlet> {
+        Box::new(Outlet {
+            writer: self.writer.clone(),
+            configuring: self.configuring.clone(),
+            play_epoch: self.play_epoch.clone(),
+            epoch: self.client_play_epoch.load(Ordering::Acquire),
+        })
     }
     /// Stop recording and finalize the `.mcpr` archive.
     pub fn stop_recording(&self) -> Option<std::io::Result<PathBuf>> {
@@ -775,6 +871,9 @@ impl Session {
         body: Vec<u8>,
         id: &mod_api::PayloadId,
     ) -> Result<PreparedPayload, mod_api::PayloadSendError> {
+        if !self.hands.game_plays() {
+            return Err(mod_api::PayloadSendError::Disconnected);
+        }
         let writer = self.writer.lock().unwrap();
         if self.configuring.load(Ordering::Relaxed)
             != (phase == horizon_protocol::payload_negotiation::Phase::Configuration)
@@ -815,6 +914,9 @@ impl Session {
                 eprintln!("[net] send refused: {error}");
                 return;
             }
+        };
+        let Some(_sending) = self.hands.game_sends(&packet) else {
+            return;
         };
         let mut writer = self.writer.lock().unwrap();
         if self.configuring.load(Ordering::Acquire)
@@ -877,6 +979,9 @@ impl Session {
     /// ServerboundCustomClickActionPacket (a dialog's answer), in whichever
     /// phase the connection is.
     pub fn send_custom_click(&self, id: &str, payload: Option<horizon_core::nbt::Tag>) {
+        if !self.hands.game_plays() {
+            return;
+        }
         let click = cfg::CustomClickAction {
             id: id.to_owned(),
             payload,
@@ -910,6 +1015,7 @@ impl Session {
     pub fn disconnect(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         self.payloads.close();
+        *self.taps.lock().unwrap() = Taps::default();
         if let Some(w) = self.writer.lock().unwrap().take() {
             w.shutdown();
         }
@@ -1606,6 +1712,7 @@ fn run(
     resources: &ItemData,
     lan: bool,
     recorder: &RecorderSlot,
+    taps: &Mutex<Taps>,
     payloads: &Arc<crate::raw_payloads::Transport>,
     reached: &AtomicU8,
     cancelled: &AtomicBool,
@@ -1698,6 +1805,7 @@ fn run(
         far,
         resources,
         recorder,
+        taps,
         payloads,
     )
 }
@@ -1807,6 +1915,7 @@ fn receive_play(
     far: &crate::lod_net::Inbox,
     resources: &ItemData,
     recorder: &RecorderSlot,
+    taps: &Mutex<Taps>,
     payloads: &Arc<crate::raw_payloads::Transport>,
 ) -> Result<Reason, Reason> {
     // PacketBundlePacker.decode / BundlerInfo.startPacketBundling: a delimiter
@@ -1826,6 +1935,13 @@ fn receive_play(
             packet
         } else {
             let (id, payload) = reader.recv().map_err(|e| connection_lost(e, lang))?;
+            if bundling.is_none() {
+                start_taps(taps, send, lang)?;
+            }
+            taps.lock()
+                .unwrap()
+                .live
+                .retain_mut(|tap| tap.received(id, &payload));
             if id == EXPORT_FENCE && reader.is_memory() && payload.len() == size_of::<u64>() {
                 deliver(
                     send,
@@ -1928,7 +2044,18 @@ fn receive_play(
             }
         };
         match packet {
-            play::Clientbound::KeepAlive(k) => reply(play::Serverbound::KeepAlive(k)),
+            play::Clientbound::KeepAlive(k) => {
+                let answer = play::Serverbound::KeepAlive(k);
+                let hands = taps.lock().unwrap().hands.clone();
+                match &hands {
+                    Some(hands) => {
+                        if let Some(_sending) = hands.game_sends(&answer) {
+                            reply(answer);
+                        }
+                    }
+                    None => reply(answer),
+                }
+            }
             play::Clientbound::ResourcePackPush(p) => {
                 let _ = emit(send, &mut batch, Event::PackPush(p));
             }
@@ -4060,6 +4187,7 @@ mod tests {
                 &crate::lod_net::Inbox::default(),
                 &data,
                 &Arc::new(Mutex::new(None)),
+                &Default::default(),
                 &crate::raw_payloads::Transport::empty(),
             ));
         });
@@ -4321,6 +4449,8 @@ mod tests {
                 debug: false,
                 far: Arc::default(),
                 recorder: Arc::new(Mutex::new(None)),
+                taps: Default::default(),
+                hands: Default::default(),
                 serial: next_serial(),
                 reached: Arc::default(),
                 cancelled: Arc::new(AtomicBool::new(false)),
@@ -4457,6 +4587,7 @@ mod tests {
                 &crate::lod_net::Inbox::default(),
                 &data,
                 &Arc::new(Mutex::new(None)),
+                &Default::default(),
                 &crate::raw_payloads::Transport::empty(),
             )
         });
@@ -4537,6 +4668,7 @@ mod tests {
                     &crate::lod_net::Inbox::default(),
                     &data,
                     &Arc::new(Mutex::new(None)),
+                    &Default::default(),
                     &crate::raw_payloads::Transport::empty(),
                 ));
             });
@@ -4750,6 +4882,8 @@ mod tests {
             debug: false,
             far: Arc::default(),
             recorder: Arc::new(Mutex::new(None)),
+            taps: Default::default(),
+            hands: Default::default(),
             serial: next_serial(),
             reached: Arc::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -4798,6 +4932,8 @@ mod tests {
             debug: false,
             far: Arc::default(),
             recorder: Arc::new(Mutex::new(None)),
+            taps: Default::default(),
+            hands: Default::default(),
             serial: next_serial(),
             reached: Arc::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -4820,6 +4956,7 @@ mod tests {
                 &crate::lod_net::Inbox::default(),
                 &data,
                 &thread_recorder,
+                &Default::default(),
                 &crate::raw_payloads::Transport::empty(),
             )
         });
@@ -4906,6 +5043,7 @@ mod tests {
                 &crate::lod_net::Inbox::default(),
                 &data,
                 &Arc::new(Mutex::new(None)),
+                &Default::default(),
                 &crate::raw_payloads::Transport::empty(),
             )
         });
@@ -5118,6 +5256,92 @@ mod tests {
         }
     }
 
+    /// What the game has applied when it hears of a tap and what the tap then gets are together
+    /// everything the server sent, nothing twice: a tap added inside a bundle waits for its end.
+    #[test]
+    fn a_tap_starts_between_packets_where_the_game_is_told_it_does() {
+        struct Copied(std::sync::mpsc::Sender<i32>);
+        impl PacketTap for Copied {
+            fn received(&mut self, id: i32, _: &[u8]) -> bool {
+                self.0.send(id).is_ok()
+            }
+        }
+        let (root, data) = empty_item_data("tap");
+        let (client, server) = horizon_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        let writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+        let (send, events) = event_channel();
+        let taps = Arc::new(Mutex::new(Taps::default()));
+        let thread_taps = taps.clone();
+        let thread = std::thread::spawn(move || {
+            receive_play(
+                &mut reader,
+                &writer,
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicU64::new(0)),
+                &Language::new(),
+                &send,
+                &Cookies::default(),
+                &crate::lod_net::Inbox::default(),
+                &data,
+                &Arc::new(Mutex::new(None)),
+                &thread_taps,
+                &crate::raw_payloads::Transport::empty(),
+            )
+        });
+        let mut server = Connection::local(server);
+        let slot = |slot| play::Clientbound::SetHeldSlot(play::SetHeldSlot { slot }).encode();
+        let delimiter = play::Clientbound::BundleDelimiter(Empty).encode();
+        let mut heard = Vec::new();
+        let mut hear = |until: fn(&[String]) -> bool| {
+            let limit = std::time::Instant::now() + Duration::from_secs(10);
+            while !until(&heard) {
+                assert!(std::time::Instant::now() < limit, "{heard:?}");
+                for received in events.take_turn() {
+                    let (event, _credit) = received.into_parts();
+                    let mut say = |event: &Event| match event {
+                        Event::Tapped(number) => heard.push(format!("tapped {number}")),
+                        Event::Packet(p) => {
+                            if let play::Clientbound::SetHeldSlot(p) = &**p {
+                                heard.push(format!("slot {}", p.slot));
+                            }
+                        }
+                        _ => {}
+                    };
+                    match &event {
+                        Event::Bundle(parts) => parts.iter().for_each(&mut say),
+                        event => say(event),
+                    }
+                }
+                std::thread::yield_now();
+            }
+        };
+        server.send(&slot(1)).unwrap();
+        hear(|heard| heard.len() == 1);
+        let (copy, copied) = std::sync::mpsc::channel();
+        server.send(&delimiter).unwrap();
+        server.send(&slot(2)).unwrap();
+        // Long enough for the bundle to be open when the tap comes; were it not, the tap would
+        // start before it, and the order below would say so.
+        std::thread::sleep(Duration::from_millis(100));
+        taps.lock()
+            .unwrap()
+            .waiting
+            .push((7, Box::new(Copied(copy))));
+        server.send(&slot(3)).unwrap();
+        server.send(&delimiter).unwrap();
+        server.send(&slot(4)).unwrap();
+        hear(|heard| heard.last().is_some_and(|last| last == "slot 4"));
+        drop(server);
+        let _ = thread.join().unwrap();
+        assert_eq!(heard, ["slot 1", "slot 2", "slot 3", "tapped 7", "slot 4"]);
+        let copied: Vec<i32> = copied.try_iter().collect();
+        assert_eq!(
+            copied,
+            [horizon_protocol::ids::play::clientbound::SET_HELD_SLOT]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn session_recorder_gets_the_play_packets_the_network_thread_receives() {
         let (root, data) = empty_item_data("studio_recording");
@@ -5140,6 +5364,8 @@ mod tests {
             debug: false,
             far: Arc::default(),
             recorder: Arc::new(Mutex::new(None)),
+            taps: Default::default(),
+            hands: Default::default(),
             serial: next_serial(),
             reached: Arc::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -5166,6 +5392,7 @@ mod tests {
                 &crate::lod_net::Inbox::default(),
                 &data,
                 &thread_recorder,
+                &Default::default(),
                 &crate::raw_payloads::Transport::empty(),
             )
         });
@@ -5359,6 +5586,7 @@ mod tests {
                 &crate::lod_net::Inbox::default(),
                 &data,
                 &Arc::new(Mutex::new(None)),
+                &Default::default(),
                 &crate::raw_payloads::Transport::empty(),
             )
         });
@@ -5416,6 +5644,7 @@ mod tests {
                 &crate::lod_net::Inbox::default(),
                 &data,
                 &Arc::new(Mutex::new(None)),
+                &Default::default(),
                 &crate::raw_payloads::Transport::empty(),
             )
         });
@@ -5497,6 +5726,7 @@ mod tests {
                 &crate::lod_net::Inbox::default(),
                 &data,
                 &Arc::new(Mutex::new(None)),
+                &Default::default(),
                 &crate::raw_payloads::Transport::empty(),
             )
         });
@@ -5570,6 +5800,7 @@ mod tests {
                 &crate::lod_net::Inbox::default(),
                 &data,
                 &Arc::new(Mutex::new(None)),
+                &Default::default(),
                 &crate::raw_payloads::Transport::empty(),
             )
         });
@@ -5649,6 +5880,7 @@ mod tests {
                 &crate::lod_net::Inbox::default(),
                 &data,
                 &Arc::new(Mutex::new(None)),
+                &Default::default(),
                 &crate::raw_payloads::Transport::empty(),
             )
         });
@@ -5710,6 +5942,7 @@ mod tests {
                 &crate::lod_net::Inbox::default(),
                 &data,
                 &Arc::new(Mutex::new(None)),
+                &Default::default(),
                 &crate::raw_payloads::Transport::empty(),
             )
         });
@@ -5757,6 +5990,7 @@ mod tests {
                 &crate::lod_net::Inbox::default(),
                 &data,
                 &Arc::new(Mutex::new(None)),
+                &Default::default(),
                 &crate::raw_payloads::Transport::empty(),
             )
         });
@@ -5827,6 +6061,7 @@ mod tests {
                 &crate::lod_net::Inbox::default(),
                 &data,
                 &Arc::new(Mutex::new(None)),
+                &Default::default(),
                 &crate::raw_payloads::Transport::empty(),
             )
         });
@@ -5880,6 +6115,7 @@ mod tests {
                 &crate::lod_net::Inbox::default(),
                 &data,
                 &Arc::new(Mutex::new(None)),
+                &Default::default(),
                 &crate::raw_payloads::Transport::empty(),
             )
         });
@@ -5957,6 +6193,7 @@ mod tests {
                     &crate::lod_net::Inbox::default(),
                     &data,
                     &Arc::new(Mutex::new(None)),
+                    &Default::default(),
                     &payloads,
                 )
             });
@@ -6135,6 +6372,8 @@ mod tests {
             debug: false,
             far: Arc::default(),
             recorder: Arc::new(Mutex::new(None)),
+            taps: Default::default(),
+            hands: Default::default(),
             serial: next_serial(),
             reached: Arc::default(),
             cancelled: Arc::new(AtomicBool::new(false)),

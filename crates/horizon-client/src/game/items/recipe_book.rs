@@ -1851,6 +1851,33 @@ impl Game<'_> {
         self.recipe_book_changed_now();
     }
     /// ClientboundRecipeBookSettingsPacket: each book's open and filter flags.
+    /// The book as the server last had it, for a client that takes this player over (`takeover`).
+    pub(in crate::game) fn known_recipe_packets(
+        &self,
+    ) -> [horizon_protocol::packets::play::Clientbound; 2] {
+        use horizon_protocol::packets::{play::Clientbound as C, recipes};
+        let (open, filtering) = (
+            &self.level.recipe_book.open,
+            &self.level.recipe_book.filtering,
+        );
+        let entries = self.recipe_ui.server_entries.values().map(|entry| {
+            let new = self.recipe_ui.client.highlight.contains(&entry.id);
+            recipes::RecipeBookEntry {
+                // 2 still shows it as new; 1 would show its toast again.
+                flags: if new { 2 } else { 0 },
+                ..entry.clone()
+            }
+        });
+        [
+            C::RecipeBookSettings(recipes::RecipeBookSettings {
+                books: std::array::from_fn(|i| (open[i], filtering[i])),
+            }),
+            C::RecipeBookAdd(recipes::RecipeBookAdd {
+                entries: entries.collect(),
+                replace: true,
+            }),
+        ]
+    }
     pub(super) fn remote_recipe_book_settings(
         &mut self,
         p: horizon_protocol::packets::recipes::RecipeBookSettings,

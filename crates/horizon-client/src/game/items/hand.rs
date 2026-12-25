@@ -338,7 +338,7 @@ impl Game<'_> {
             self.sync_swing_mirror();
             self.swings_started += 1;
             if let Some(r) = self.remote.as_ref()
-                && r.session.is_recording()
+                && (r.session.is_recording() || r.watched())
             {
                 let pkt = horizon_protocol::packets::play::Clientbound::SwingAnimation(
                     horizon_protocol::packets::play::SwingAnimation {
@@ -349,6 +349,7 @@ impl Game<'_> {
                     },
                 );
                 r.session.record_clientbound(&pkt);
+                self.show_viewers(&pkt);
             }
         }
         true

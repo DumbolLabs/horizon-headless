@@ -201,6 +201,7 @@ pub mod stations;
 pub mod stopwatches;
 pub mod structure_blocks;
 pub mod studio;
+pub mod takeover;
 pub mod telemetry;
 #[cfg(test)]
 pub(crate) mod test_fixtures;

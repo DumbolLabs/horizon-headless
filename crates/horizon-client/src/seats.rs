@@ -62,6 +62,7 @@ pub struct Seats {
 impl Seats {
     /// Starts `player`'s game. Its seat is taken until its end is reported.
     pub fn add(&self, player: Player) {
+        crate::takeover::seat_given(player.seat);
         self.send(Request::Add(player));
     }
 

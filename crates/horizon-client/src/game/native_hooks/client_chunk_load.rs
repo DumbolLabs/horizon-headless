@@ -6,6 +6,10 @@ impl Game<'_> {
     /// client), after its column and block entities are in the level.
     /// Client-side.
     pub(in crate::game) fn native_client_chunk_load(&mut self, dimension: &str, chunk: [i32; 2]) {
+        // Mods see a disconnect while a client plays the bot.
+        if self.played_by().is_some() {
+            return;
+        }
         self.fire_client_chunk_load(dimension, chunk);
     }
 }

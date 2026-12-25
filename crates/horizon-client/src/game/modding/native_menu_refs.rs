@@ -358,8 +358,11 @@ impl Game<'_> {
         )
     }
 
-    /// The local player in a logged-in client world.
+    /// The local player in a logged-in client world; none while a client plays it instead.
     pub(super) fn local_player(&self) -> Option<PlayerRef> {
+        if self.played_by().is_some() {
+            return None;
+        }
         let remote = self.remote.as_ref().filter(|remote| remote.logged_in)?;
         self.player(remote.profile)
     }

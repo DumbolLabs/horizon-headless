@@ -447,6 +447,7 @@ impl Game<'_> {
         if message.is_empty() || !self.chat_abilities().allows(message) {
             return;
         }
+        self.viewers_see_typed(message);
         if let Some(command) = message.strip_prefix('/') {
             if self.studio_command(command) {
                 return;

@@ -227,6 +227,7 @@ impl Game<'_> {
         for (slot, stack) in creative_slots {
             self.send_creative_slot(slot, stack);
         }
+        self.show_viewers_the_body();
     }
     /// `MultiPlayerGameMode.handleCreativeModeItemAdd`: the connection's
     /// enabled features apply to immediate edits, the tick's diff and drops.

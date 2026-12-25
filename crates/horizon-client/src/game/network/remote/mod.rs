@@ -753,6 +753,8 @@ pub(super) struct Remote {
     /// The entities in view as the server's packets last said them, for a recording that starts
     /// mid-session (`studio::entity_mirror`).
     pub(super) entity_mirror: horizon_client::studio::entity_mirror::EntityMirror,
+    /// Who watches this player, and what a new one is told (`takeover`).
+    pub(super) viewers: viewers::Viewers,
     pub(super) health: (f32, i32, f32),
     /// `LocalPlayer.flashOnSetHealth`: set by the first health the server
     /// sends; from then on a drop starts the hurt animation.
@@ -979,6 +981,9 @@ mod tick;
 mod tick_entities;
 mod use_prediction;
 mod vehicle_interpolation;
+mod viewers;
+mod viewers_screen;
+pub(in crate::game) mod visit;
 mod wire;
 
 // The `Game` methods moved into the files above stay here as the mod points they were, by name, module path and

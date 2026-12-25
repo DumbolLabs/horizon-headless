@@ -420,6 +420,33 @@ impl Control {
             )),
         }
     }
+    /// Has `input`, this control as the server sent it, begin with `value`.
+    pub fn begin_with(&self, input: &mut Tag, value: &InputValue) {
+        let initial = match (self, value) {
+            (_, InputValue::Text(text)) => Tag::String(text.as_str().into()),
+            (_, InputValue::Bool(on)) => Tag::Byte(i8::from(*on)),
+            (Self::NumberRange { start, end, .. }, InputValue::Slider(at)) => {
+                Tag::Float((start + (end - start) * at).to_bits())
+            }
+            (Self::SingleOption { .. }, InputValue::Option(chosen)) => {
+                if let Some(Tag::List(options)) = input.get_mut("options") {
+                    for (i, option) in options.iter_mut().enumerate() {
+                        if let Tag::String(id) = option {
+                            *option = Tag::compound([("id", Tag::String(id.clone()))]);
+                        }
+                        if let Tag::Compound(option) = option {
+                            option.insert("initial".into(), Tag::Byte(i8::from(i == *chosen)));
+                        }
+                    }
+                }
+                return;
+            }
+            _ => return,
+        };
+        if let Tag::Compound(input) = input {
+            input.insert("initial".into(), initial);
+        }
+    }
     /// The text on a cycle button or slider holding `value`
     /// (`CycleButton.createFullName`, `NumberRangeInput.computeLabel`).
     pub fn message(&self, value: &InputValue) -> Option<Text> {
@@ -969,5 +996,45 @@ mod tests {
         assert_eq!(range.scaled(&InputValue::Slider(1.0)), Some(8.0));
         assert_eq!(range.substitution(&InputValue::Slider(0.0)), "0");
         assert_eq!(number_string(2.5), "2.5");
+    }
+
+    #[test]
+    fn an_input_begins_with_what_it_held() {
+        let s = |v: &str| Tag::String(v.into());
+        let inputs = [
+            (
+                Tag::compound([("type", s("text")), ("key", s("a")), ("label", s("A"))]),
+                InputValue::Text("typed".into()),
+            ),
+            (
+                Tag::compound([("type", s("boolean")), ("key", s("b")), ("label", s("B"))]),
+                InputValue::Bool(true),
+            ),
+            (
+                Tag::compound([
+                    ("type", s("single_option")),
+                    ("key", s("c")),
+                    ("label", s("C")),
+                    ("options", Tag::List(vec![s("one"), s("two")])),
+                ]),
+                InputValue::Option(1),
+            ),
+            (
+                Tag::compound([
+                    ("type", s("number_range")),
+                    ("key", s("d")),
+                    ("label", s("D")),
+                    ("start", Tag::Float(0f32.to_bits())),
+                    ("end", Tag::Float(8f32.to_bits())),
+                ]),
+                InputValue::Slider(0.25),
+            ),
+        ];
+        for (mut tag, held) in inputs {
+            let control = Control::parse(&tag).unwrap();
+            assert_ne!(control.initial(), held);
+            control.begin_with(&mut tag, &held);
+            assert_eq!(Control::parse(&tag).unwrap().initial(), held);
+        }
     }
 }

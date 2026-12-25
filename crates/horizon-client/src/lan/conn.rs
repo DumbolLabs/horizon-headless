@@ -1566,18 +1566,12 @@ fn lost(shared: &Shared, user: &str, text: &str) {
 /// UNIQUE_THREAD_ID: the User Authenticator threads are numbered from 1.
 static AUTHENTICATORS: AtomicU32 = AtomicU32::new(0);
 
-/// ServerLoginPacketListenerImpl.handleKey and the User Authenticator
-/// thread: check the client's answer to the encryption request, encrypt the
-/// connection, and ask the session service whether the player joined with
-/// this server's hash. The profile, or the text of the refusal.
-fn authenticate(
+/// The encryption request and `ServerLoginPacketListenerImpl.handleKey`: checks the client's answer
+/// and encrypts the connection. The hash the session service knows the login by.
+pub(crate) fn encrypt_login(
     c: &mut Connection,
-    shared: &Shared,
     online: &super::OnlineMode,
-    name: &str,
-    address: std::net::SocketAddr,
-    user: &str,
-) -> Result<Result<(u128, Vec<login::Property>), String>, String> {
+) -> Result<String, String> {
     let e = |e: horizon_protocol::Error| e.to_string();
     let mut challenge = [0u8; 4];
     horizon_protocol::crypto::random_bytes(&mut challenge).map_err(e)?;
@@ -1607,8 +1601,23 @@ fn authenticate(
         .ok()
         .and_then(|s| s.try_into().ok())
         .ok_or_else(protocol_error)?;
-    let digest = server_hash("", &secret, &online.public_der);
     c.enable_encryption(&secret);
+    Ok(server_hash("", &secret, &online.public_der))
+}
+
+/// ServerLoginPacketListenerImpl.handleKey and the User Authenticator
+/// thread: check the client's answer to the encryption request, encrypt the
+/// connection, and ask the session service whether the player joined with
+/// this server's hash. The profile, or the text of the refusal.
+fn authenticate(
+    c: &mut Connection,
+    shared: &Shared,
+    online: &super::OnlineMode,
+    name: &str,
+    address: std::net::SocketAddr,
+    user: &str,
+) -> Result<Result<(u128, Vec<login::Property>), String>, String> {
+    let digest = encrypt_login(c, online)?;
     let thread = format!(
         "User Authenticator #{}",
         AUTHENTICATORS.fetch_add(1, Ordering::Relaxed) + 1

@@ -8,6 +8,9 @@ impl Game<'_> {
         self.observe_client_packet(&packet);
         if let Some(r) = self.remote.as_mut() {
             r.entity_mirror.apply(&packet);
+            if horizon_client::takeover::enabled() {
+                r.viewers.mirror.apply(&packet);
+            }
         }
         match packet {
             // ClientCommonPacketListenerImpl.handlePing runs on the game

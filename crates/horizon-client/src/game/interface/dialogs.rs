@@ -90,6 +90,8 @@ pub(super) struct DialogState {
     waiting: Option<Instant>,
     /// `DialogScreen.WarningScreen`, over the dialog.
     warning: bool,
+    /// The dialog opened last, as the server sent it.
+    source: Option<Tag>,
 }
 
 impl DialogState {
@@ -218,6 +220,28 @@ impl Game<'_> {
             dialog.set_list(&entries.unwrap_or_default());
         }
         self.open_dialog(dialog);
+        self.dialogs.source = Some(tag.clone());
+    }
+
+    /// The open dialog as a server would send it to have it look as it does now: what its inputs
+    /// hold is what they begin with.
+    pub(in crate::game) fn dialog_as_shown(&self) -> Option<Tag> {
+        let open = self.dialogs.open.as_ref()?;
+        if self.dialogs.waiting.is_some() {
+            return None;
+        }
+        let mut tag = self.dialogs.source.clone()?;
+        if let Some(Tag::List(inputs)) = tag.get_mut("inputs") {
+            let held = open.values.iter().zip(&open.fields).map(|(value, field)| {
+                let typed = field.as_ref().map(|field| InputValue::Text(field.value()));
+                typed.unwrap_or_else(|| value.clone())
+            });
+            let controls = open.dialog.inputs.iter().map(|input| &input.control);
+            for ((input, control), value) in inputs.iter_mut().zip(controls).zip(held) {
+                control.begin_with(input, &value);
+            }
+        }
+        Some(tag)
     }
 
     /// The parsed dialog's screen, its inputs at their initial values.

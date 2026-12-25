@@ -1183,7 +1183,7 @@ impl Game<'_> {
 
     /// What the client holds of the session outside the world's chunks, for the recording's
     /// snapshot ([`horizon_client::studio::snapshot`]).
-    fn session_snapshot_state(
+    pub(in crate::game) fn session_snapshot_state(
         &self,
         r: &super::remote::Remote,
     ) -> horizon_client::studio::snapshot::SessionState {
@@ -1224,6 +1224,45 @@ impl Game<'_> {
             ),
             selected_slot: self.selected,
             inventory,
+        }
+    }
+
+    /// The loaded chunks as the packets that would load them.
+    pub(in crate::game) fn loaded_chunk_packets(
+        &self,
+        mut each: impl FnMut(horizon_protocol::packets::play::Clientbound),
+    ) {
+        let Some(r) = self.remote.as_ref() else {
+            return;
+        };
+        let biome_names: Vec<String> = world_biomes!(self)
+            .list
+            .iter()
+            .map(|b| b.name.clone())
+            .collect();
+        let registry: Vec<String> = r
+            .registries
+            .registries
+            .get("minecraft:worldgen/biome")
+            .map(|v| v.iter().map(|(n, _)| n.clone()).collect())
+            .unwrap_or_else(|| biome_names.clone());
+
+        let encoder = crate::lan::chunks::ChunkEncoder::with_signs(
+            self.res.facts().states.iter().map(|s| {
+                (
+                    s.name.clone(),
+                    s.fluid_level > 0 || s.waterlogged,
+                    s.sign_form(),
+                )
+            }),
+            &r.builtin,
+            &biome_names,
+            &registry,
+        );
+
+        for chunk in self.world.chunks.values() {
+            let level_chunk = encoder.encode(chunk, &self.world.block_entities);
+            each(horizon_protocol::packets::play::Clientbound::LevelChunkWithLight(level_chunk));
         }
     }
 
@@ -1322,40 +1361,12 @@ impl Game<'_> {
             record_cb(entry);
         }
 
-        // 3. Encode resident loaded chunks into LevelChunkWithLight packets
-        let biome_names: Vec<String> = world_biomes!(self)
-            .list
-            .iter()
-            .map(|b| b.name.clone())
-            .collect();
-        let registry: Vec<String> = r
-            .registries
-            .registries
-            .get("minecraft:worldgen/biome")
-            .map(|v| v.iter().map(|(n, _)| n.clone()).collect())
-            .unwrap_or_else(|| biome_names.clone());
-
-        let encoder = crate::lan::chunks::ChunkEncoder::with_signs(
-            self.res.facts().states.iter().map(|s| {
-                (
-                    s.name.clone(),
-                    s.fluid_level > 0 || s.waterlogged,
-                    s.sign_form(),
-                )
-            }),
-            &r.builtin,
-            &biome_names,
-            &registry,
-        );
-
+        // 3. The loaded chunks.
         let mut count = 0;
-        for chunk in self.world.chunks.values() {
-            let level_chunk = encoder.encode(chunk, &self.world.block_entities);
-            record_cb(
-                horizon_protocol::packets::play::Clientbound::LevelChunkWithLight(level_chunk),
-            );
+        self.loaded_chunk_packets(|chunk| {
+            record_cb(chunk);
             count += 1;
-        }
+        });
 
         // 4. The entities already in view: after the chunks they stand in. They go through the
         // privacy filter, as the server's own would (`AddEntity` gets a fresh UUID; a later

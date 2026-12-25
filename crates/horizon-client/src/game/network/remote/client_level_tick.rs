@@ -58,9 +58,7 @@ impl Game<'_> {
         self.tick_bundle_hover();
         // Options.broadcastOptions: a changed render distance or Chat option
         // is sent again.
-        let info = self
-            .settings
-            .client_information(client_view_distance(self.settings.render_distance));
+        let info = self.wanted_information();
         if let Some(r) = self.remote.as_mut()
             && r.joined
             && r.sent_info != info
@@ -95,7 +93,9 @@ impl Game<'_> {
         // Minecraft.handleKeybinds precedes entity ticking and sendChanges.
         // Window callbacks only queue clicks, so an interaction cannot leak
         // between CLIENT_TICK_END and a later pong.
-        self.remote_handle_input();
+        if !self.client_plays() {
+            self.remote_handle_input();
+        }
         // GameRenderer.tick, before ClientLevel.tickEntities: Camera.tick eases the eye height and
         // field of view toward the player as its last tick left it (#16178).
         self.tick_fov();

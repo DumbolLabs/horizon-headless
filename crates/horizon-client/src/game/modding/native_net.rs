@@ -34,6 +34,9 @@ impl Game<'_> {
         if !remote.joined || remote.reconfiguring.is_some() {
             return Err("the player has not joined yet".into());
         }
+        if let Some(name) = self.played_by() {
+            return Err(format!("{name} plays the bot"));
+        }
         let message = message.trim();
         if message.is_empty() {
             return Err("the message is empty".into());

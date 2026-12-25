@@ -28,6 +28,9 @@ pub(super) struct ExtrasState {
     /// kept when auto-reconnect gives up (the engine's `LastServer` forgets it then): where a
     /// mod's planned reconnect goes (`set_client_reconnect`).
     last_server: Option<(String, String, bool)>,
+    /// What the job was told of a client that plays the bot (`network::remote::visit`).
+    pub(in crate::game) seen: std::cell::Cell<crate::game::remote::visit::Seen>,
+    pub(in crate::game) moving: Option<crate::game::remote::visit::Moving>,
     /// The local player's last hit for mods (`client_last_hit`): its count, damage type and
     /// cause.
     pub(in crate::game) hit: Option<(u64, String, Option<String>)>,

@@ -22,6 +22,10 @@ impl Game<'_> {
         &mut self,
         call: mod_api::__private::ClientChatReceivedCall<'_>,
     ) {
+        // Mods see a disconnect while a client plays the bot.
+        if self.played_by().is_some() {
+            return;
+        }
         self.fire_client_chat_received(call);
     }
 }

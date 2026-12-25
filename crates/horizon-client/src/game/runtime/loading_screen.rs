@@ -26,6 +26,7 @@ pub(super) fn run_event_loop(mut game: Game<'_>) -> Result<()> {
     if game.options.headless {
         // No display to open winit's loop on: the game's own loop (for several players with
         // `HORIZON_BOTS`).
+        horizon_client::takeover::listen_from_env();
         if horizon_client::seats::installed() {
             // Players added and removed by the embedding program.
             game.run_headless_seats();

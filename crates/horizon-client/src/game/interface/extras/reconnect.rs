@@ -18,8 +18,14 @@ impl Game<'_> {
     /// The Disconnected screen's reason and whether a reconnect is planned
     /// (`ClientHost::client_disconnected`).
     pub(in crate::game) fn client_disconnected(&self) -> Option<(String, bool)> {
+        if let Some(visit) = self.visit_disconnect() {
+            return Some(visit);
+        }
         match &self.title.as_ref()?.mode {
             Mode::Multiplayer(multiplayer::Screen::Disconnected { reason, retry, .. }) => {
+                if !crate::game::remote::visit::Seen::disconnect(&self.extras.seen) {
+                    return None;
+                }
                 Some((reason.plain(), retry.is_some()))
             }
             _ => None,

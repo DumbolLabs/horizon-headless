@@ -114,6 +114,7 @@ impl Game<'_> {
     /// receiving turn so releasing credit or waiting for a decode cannot
     /// extend this batch with new arrivals.
     pub(super) fn poll_remote_events(&mut self, phase: Ingress) -> Result<()> {
+        self.answer_viewers();
         // The chunk budget stops a poll mid-batch and the frame limiter
         // waits between polls; that wait is not batch time (see
         // ChunkBatchSizeCalculator), so the polls bracket the work here.
@@ -250,6 +251,7 @@ impl Game<'_> {
                 }
             };
             match event {
+                Event::Tapped(number) => self.start_viewer(number),
                 Event::Status(s) => {
                     if let Some(r) = self.remote.as_mut() {
                         r.status = s;
@@ -283,6 +285,7 @@ impl Game<'_> {
                 }
                 Event::Brand(brand) => {
                     if let Some(remote) = &mut self.remote {
+                        remote.viewers.setup.brand.clone_from(&brand);
                         remote.brand = brand;
                         remote.brand_received = true;
                     }
@@ -308,6 +311,7 @@ impl Game<'_> {
                     }
                 }
                 Event::Reconfiguring => {
+                    self.take_back();
                     self.reset_book_view();
                     // handleConfigurationStart: the held-back chat shows, then
                     // clearClientLevel opens ServerReconfigScreen over no level.
@@ -396,10 +400,21 @@ impl Game<'_> {
                         r.transfer = Some(format!("{host}:{port}"));
                     }
                 }
-                Event::PackPush(p) => self.handle_pack_push(p),
-                Event::PackPop(id) => self.handle_pack_pop(id),
+                Event::PackPush(p) => {
+                    if let Some(r) = self.remote.as_mut() {
+                        r.viewers.setup.push(p.clone());
+                    }
+                    self.handle_pack_push(p);
+                }
+                Event::PackPop(id) => {
+                    if let Some(r) = self.remote.as_mut() {
+                        r.viewers.setup.pop(id);
+                    }
+                    self.handle_pack_pop(id);
+                }
                 Event::ServerLinks(links) => {
                     if let Some(r) = self.remote.as_mut() {
+                        r.viewers.setup.links.clone_from(&links);
                         r.server_links = crate::game::server_links::trusted(links);
                     }
                 }
@@ -438,6 +453,7 @@ impl Game<'_> {
                         })
                     });
                     if let Some((address, name, cookies)) = transfer {
+                        self.take_back();
                         self.leave_server_for_transfer()?;
                         self.connect_server_with_cookies(&address, &name, Some(cookies))?;
                         return Ok(());

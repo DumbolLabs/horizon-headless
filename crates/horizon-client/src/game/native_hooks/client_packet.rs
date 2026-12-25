@@ -15,6 +15,10 @@ impl Game<'_> {
     /// Every packet exposes its protocol type id. Custom payloads also expose
     /// their channel and raw bytes; no other decoded fields cross the API.
     pub(in crate::game) fn native_client_packet(&mut self, packet: &ClientPacket) {
+        // Mods see a disconnect while a client plays the bot.
+        if self.played_by().is_some() {
+            return;
+        }
         self.fire_client_packet(packet);
     }
 }

@@ -1057,6 +1057,25 @@ impl Game<'_> {
     }
     /// `ClientboundMapItemDataPacket.handle`: the server's colours and
     /// decorations for a map (one carried or framed on a server).
+    /// Every map the server showed this player, whole, for a client that joins it (`takeover`).
+    pub(in crate::game) fn known_map_packets(
+        &self,
+    ) -> Vec<horizon_protocol::packets::play::MapItemData> {
+        let types = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.builtin.get("minecraft:map_decoration_type"));
+        let mut packets = Vec::new();
+        self.maps.data.for_each(|id, map| {
+            let mut map = map.clone();
+            map.holders.clear();
+            map.holder(HOST);
+            packets.extend(
+                map.update_packet(id, HOST, |name| types?.id(&format!("minecraft:{name}"))),
+            );
+        });
+        packets
+    }
     pub(super) fn remote_map_item_data(
         &mut self,
         p: &horizon_protocol::packets::play::MapItemData,

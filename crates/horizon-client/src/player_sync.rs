@@ -16,9 +16,31 @@ pub struct PositionSender {
 }
 
 impl PositionSender {
+    /// The look the server was told last.
+    pub fn rotation(&self) -> (f32, f32) {
+        self.rotation
+    }
+
     /// Send the next position even when a view boundary is closer than the movement threshold.
     pub fn request_position(&mut self) {
         self.reminder = POSITION_REMINDER_TICKS - 1;
+    }
+
+    /// Goes on after the position another sender reported last.
+    pub fn resume(
+        &mut self,
+        position: [f64; 3],
+        rotation: (f32, f32),
+        on_ground: bool,
+        collision: bool,
+    ) {
+        *self = Self {
+            position,
+            rotation,
+            on_ground,
+            collision,
+            reminder: 0,
+        };
     }
 
     /// A known server translation also moves the coordinate frame of the last report.

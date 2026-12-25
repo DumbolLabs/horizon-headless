@@ -262,6 +262,15 @@ impl Game<'_> {
     /// ClientPacketListener.handleMovePlayer.
     pub(super) fn remote_teleport_body(&mut self, p: &play::PlayerPosition) -> Result<()> {
         use play::relative as rel;
+        // Answered already, by the client that has the player: it is past it. After a respawn it
+        // is still what gives the game its player.
+        let answered = self
+            .remote
+            .as_ref()
+            .is_some_and(|r| !r.session.hands().teleported(p.teleport));
+        if answered && self.player.is_some() {
+            return Ok(());
+        }
         let (had_player, current) = self
             .player
             .as_ref()
@@ -382,14 +391,16 @@ impl Game<'_> {
         }
         // handleMovePlayer does not change LocalPlayer.sendPosition's baseline:
         // the next tick must still report the corrected state.
-        self.send(S::AcceptTeleportation(play::AcceptTeleportation {
-            id: p.teleport,
-            x: position.x,
-            y: position.y,
-            z: position.z,
-            yaw,
-            pitch,
-        }));
+        if !answered {
+            self.send(S::AcceptTeleportation(play::AcceptTeleportation {
+                id: p.teleport,
+                x: position.x,
+                y: position.y,
+                z: position.z,
+                yaw,
+                pitch,
+            }));
+        }
         // Then MultiPlayerGameMode.stopDestroyBlock: a dig the teleport (an
         // anticheat's setback, a /tp) interrupts is aborted on the wire, and the
         // attack strength starts again.

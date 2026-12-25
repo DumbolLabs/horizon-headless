@@ -74,6 +74,7 @@ impl Game<'_> {
 
     /// One client tick while connected (Minecraft.tick with a ClientLevel).
     pub(super) fn tick_remote_body(&mut self) -> Result<()> {
+        self.tend_visit();
         self.tick_remote_level()?;
         // Its rockets tick after the player (even waiting for chunks), then ParticleEngine.tick.
         self.tick_own_rockets();
@@ -179,9 +180,16 @@ impl Game<'_> {
                 self.push_remote_piston_entities()
             });
         }
+        if self.client_plays() {
+            self.follow_client();
+            return horizon_client::block_contact::in_client_level(self.dim.id(), || {
+                self.push_remote_piston_entities()
+            });
+        }
         if let Some(remote) = self.remote.as_mut() {
             remote.creative_drops = remote.creative_drops.saturating_sub(1);
         }
+        self.settle();
         // LocalPlayer.tick reaches Player.tick once the client has loaded
         // (`ClientPacketListener.hasClientLoaded`), wherever the player is; its
         // endpoints bracket that work alone, also on the death screen, not the

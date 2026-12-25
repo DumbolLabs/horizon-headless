@@ -11,6 +11,10 @@ impl Game<'_> {
         packet: &ClientPacket,
         body: &mut Vec<u8>,
     ) {
+        // Mods see a disconnect while a client plays the bot.
+        if self.played_by().is_some() {
+            return;
+        }
         self.fire_client_packet_body(packet, body);
     }
 }
