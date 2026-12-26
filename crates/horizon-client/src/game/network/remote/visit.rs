@@ -125,14 +125,17 @@ impl Game<'_> {
         moving.filter(|moving| moving.claim.strong_count() > 0)
     }
 
-    /// The options to tell the server: the client's while it plays.
+    /// The options to tell the server: the client's while it plays, but never its view distance.
+    /// The bot's stays, or the server would send all the chunks in between, on every change of
+    /// hands and over the bot's proxy.
     pub(super) fn wanted_information(&self) -> ClientInformation {
+        let distance = client_view_distance(self.settings.render_distance);
         self.visit().filter(|visit| visit.held).map_or_else(
-            || {
-                let distance = client_view_distance(self.settings.render_distance);
-                self.settings.client_information(distance)
+            || self.settings.client_information(distance),
+            |visit| ClientInformation {
+                view_distance: distance,
+                ..visit.settings.clone()
             },
-            |visit| visit.settings.clone(),
         )
     }
 

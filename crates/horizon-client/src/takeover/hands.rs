@@ -19,8 +19,8 @@ const LANDS_WITHIN: u32 = 3;
 /// The way out to the server.
 pub trait Outlet: Send {
     /// Sends an encoded play packet, or drops it if the connection isn't in the play phase it was
-    /// in when the visit began.
-    fn send(&self, body: &[u8]);
+    /// in when the visit began. False if it was dropped.
+    fn send(&self, body: &[u8]) -> bool;
 }
 
 /// What the server gets one answer to.
@@ -110,6 +110,63 @@ pub struct Played {
     pub sequence: i32,
 }
 
+/// What went between a client that plays and the server, said once when the visit ends: whether the
+/// server heard of what a player says did nothing, and what it did about it.
+#[derive(Debug, Default)]
+struct Tally {
+    moves: u32,
+    digs: u32,
+    uses: u32,
+    clicks: u32,
+    /// Of all it sent, what the connection didn't take.
+    dropped: std::cell::Cell<u32>,
+    /// The server's: teleports of the player, answers to digs and uses, changed blocks, windows.
+    teleports: u32,
+    acks: u32,
+    blocks: u32,
+    windows: u32,
+    last_move: Option<[f64; 3]>,
+    last_teleport: Option<[f64; 3]>,
+}
+
+impl Tally {
+    fn count(&mut self, packet: &S) {
+        match packet {
+            S::MovePlayerPos(play::MovePlayerPos { x, y, z, .. })
+            | S::MovePlayerPosRot(play::MovePlayerPosRot { x, y, z, .. }) => {
+                self.moves += 1;
+                self.last_move = Some([*x, *y, *z]);
+            }
+            S::PlayerAction(_) => self.digs += 1,
+            S::UseItem(_) | S::UseItemOn(_) => self.uses += 1,
+            S::ContainerClick(_) => self.clicks += 1,
+            _ => {}
+        }
+    }
+}
+
+impl std::fmt::Display for Tally {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "sent {} moves, {} digs, {} uses, {} window clicks ({} packets dropped); the server \
+             answered with {} acks, {} block changes, {} windows, {} teleports; last move {:.1?}, \
+             last teleport {:.1?}",
+            self.moves,
+            self.digs,
+            self.uses,
+            self.clicks,
+            self.dropped.get(),
+            self.acks,
+            self.blocks,
+            self.windows,
+            self.teleports,
+            self.last_move,
+            self.last_teleport
+        )
+    }
+}
+
 /// What a client left behind.
 #[derive(Debug, Default)]
 pub struct Left {
@@ -153,6 +210,7 @@ struct State {
     speaking: bool,
     played: Played,
     left: Option<Left>,
+    tally: Tally,
 }
 
 /// One connection's.
@@ -351,8 +409,10 @@ fn take(list: &mut Vec<Owed>, what: Owed) -> bool {
 
 impl State {
     fn send(&self, body: &[u8]) {
-        if let Some(out) = &self.out {
-            out.send(body);
+        if let Some(out) = &self.out
+            && !out.send(body)
+        {
+            self.tally.dropped.set(self.tally.dropped.get() + 1);
         }
     }
 
@@ -424,6 +484,20 @@ impl State {
                 game: None,
                 client: None,
             });
+        }
+        if self.phase == Phase::Client {
+            let tally = &mut self.tally;
+            match packet {
+                id::PLAYER_POSITION => {
+                    tally.teleports += 1;
+                    tally.last_teleport =
+                        super::view::read::<play::PlayerPosition>(payload).map(|p| p.position);
+                }
+                id::BLOCK_CHANGED_ACK => tally.acks += 1,
+                id::BLOCK_UPDATE | id::SECTION_BLOCKS_UPDATE => tally.blocks += 1,
+                id::OPEN_SCREEN => tally.windows += 1,
+                _ => {}
+            }
         }
         match packet {
             id::RESPAWN => {
@@ -520,6 +594,7 @@ impl State {
         if !self.client_plays(packet) {
             return;
         }
+        self.tally.count(packet);
         // A client that just joined says its look though it is what it was: no player does that in
         // the middle of a game.
         match packet {
@@ -676,6 +751,9 @@ impl State {
         if let Some(body) = self.loaded.take() {
             self.send(&body);
         }
+        if self.phase == Phase::Client {
+            log::info!("takeover: while played: {}", self.tally);
+        }
         self.left = Some(Left {
             known: self.known,
             digging: self.digging.take(),
@@ -709,13 +787,14 @@ mod tests {
     }
 
     impl Outlet for Wire {
-        fn send(&self, body: &[u8]) {
+        fn send(&self, body: &[u8]) -> bool {
             let mut r = horizon_protocol::buf::Reader::new(body);
             let id = r.varint().unwrap();
             self.0
                 .lock()
                 .unwrap()
                 .push(S::decode(id, r.rest()).unwrap());
+            true
         }
     }
 
@@ -1046,6 +1125,29 @@ mod tests {
         line.client(slot(4));
         line.client(slot(4));
         assert_eq!(line.wire.took(), shown(&[slot(4)]));
+    }
+
+    #[test]
+    fn what_went_through_is_counted_while_it_plays() {
+        let line = Line::playing();
+        line.client(walk(5.0));
+        line.client(S::UseItem(play::UseItem {
+            hand: 0,
+            sequence: 1,
+            yaw: 0.0,
+            pitch: 0.0,
+        }));
+        line.server(play::Clientbound::BlockChangedAck(play::BlockChangedAck {
+            sequence: 1,
+        }));
+        let said = line.hands.lock().tally.to_string();
+        assert!(said.starts_with("sent 1 moves, 0 digs, 1 uses"), "{said}");
+        assert!(said.contains("(0 packets dropped)"), "{said}");
+        assert!(
+            said.contains("with 1 acks, 0 block changes, 0 windows, 0 teleports"),
+            "{said}"
+        );
+        assert!(said.contains("last move Some([5.0, 64.0, 0.0])"), "{said}");
     }
 
     #[test]

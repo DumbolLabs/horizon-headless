@@ -1516,6 +1516,7 @@ mod pause_tests {
             }),
             waiting: None,
             warning: false,
+            source: None,
         }
     }
 

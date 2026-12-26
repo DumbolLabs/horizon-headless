@@ -161,18 +161,21 @@ struct Outlet {
 }
 
 impl crate::takeover::Outlet for Outlet {
-    fn send(&self, body: &[u8]) {
+    fn send(&self, body: &[u8]) -> bool {
         let writer = self.writer.lock().unwrap();
         if self.configuring.load(Ordering::Acquire)
             || self.play_epoch.load(Ordering::Acquire) != self.epoch
         {
-            return;
+            return false;
         }
-        if let Some(w) = writer.as_ref()
-            && w.send(body).is_err()
-        {
+        let Some(w) = writer.as_ref() else {
+            return false;
+        };
+        let sent = w.send(body).is_ok();
+        if !sent {
             w.shutdown();
         }
+        sent
     }
 }
 

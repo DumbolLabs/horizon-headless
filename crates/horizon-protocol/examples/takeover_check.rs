@@ -6,6 +6,7 @@
 //!     takeover_check stall VIEW SECONDS                        joins, then never reads again
 //!     takeover_check play CONTROL BOT CONSOLE X,Y,Z ROUNDS     plays the bot, leaves, crashes and gives up in turn
 //!     takeover_check hold CONTROL SECONDS [COMMAND...]         takes the bot, types the commands, stands there
+//!     takeover_check farm CONTROL X,Y                          plays a seller mid-loop: walks, breaks and opens a chest
 //!     takeover_check walk SERVER CONSOLE X,Y,Z                 the walk of `play`, as a player of its own
 //!     takeover_check round CONTROL BOTS ROUNDS                 goes round that many bots, a port each
 //!     takeover_check moves CONTROL VIEW PROXY BOT ROUNDS       plays and watches it across a proxy's servers
@@ -1186,6 +1187,59 @@ fn play(address: &str, bot: &str, console: &str, spot: &str, rounds: u32) -> Res
     Ok(())
 }
 
+/// Takes a seller in the middle of its loop, in the walkway at X, Y: walks, breaks a chest, opens one.
+fn farm(address: &str, spot: &str) -> Result<(), Fail> {
+    let spot: Vec<i32> = spot.split(',').map(str::parse).collect::<Result<_, _>>()?;
+    let [x, y] = spot[..] else {
+        return Err("X,Y".into());
+    };
+    let mut player = Player::join(address)?;
+    player.till_playing()?;
+    let from = player.at();
+    let moved = player.client.world.lock().unwrap().moved;
+    println!("playing at {from:?}");
+    // Towards the middle of the storage, whose first chests are at z 7469.
+    let ahead = if from[2] > 7497.0 { -3.0 } else { 3.0 };
+    let to = [f64::from(x) + 0.5, from[1], from[2] + ahead];
+    for _ in 0..60 {
+        let at = player.at();
+        let far = distance([at[0], to[1], at[2]], to);
+        if far < 0.25 {
+            break;
+        }
+        player.look([to[0], at[1] + 1.62, to[2]]);
+        player.walking = far > 0.35;
+        player.tick()?;
+    }
+    player.walking = false;
+    player.ticks(10)?;
+    let at = player.at();
+    println!("walked to {at:?}, moved back {} times", player.client.world.lock().unwrap().moved - moved);
+    let z = at[2].floor() as i32;
+    let chest = [x - 1, y + 1, z];
+    println!("chest there: {:?}", player.client.world.lock().unwrap().block(chest));
+    player.dig(chest, 5)?;
+    player.ticks(20)?;
+    println!("after breaking it: {:?}", player.client.world.lock().unwrap().block(chest));
+    let opened = player
+        .use_on([x + 1, y + 1, z], 4, [0.0, 0.5, 0.5])
+        .and_then(|()| player.till("the chest open", |w| w.window.is_some() && !w.shown.is_empty()));
+    println!("opening: {opened:?}");
+    player.act(S::Chat(play::Chat {
+        message: "by hand from the farm".into(),
+        timestamp: 0,
+        salt: 0,
+        signature: None,
+        last_seen: play::LastSeenUpdate { offset: 0, acknowledged: [0; 3], checksum: 0 },
+    }));
+    player.ticks(20)?;
+    println!("chunks it was given: {}", player.client.world.lock().unwrap().columns.len());
+    let w = player.client.world.lock().unwrap();
+    println!("in all moved back {} times; told {:?}", w.moved - moved, w.said);
+    println!("{:?}", w.packets);
+    Ok(())
+}
+
 /// Takes the bot and stands there; each command a second after the last. Says what it is told.
 fn hold(address: &str, seconds: u32, commands: &[&str]) -> Result<(), Fail> {
     let mut player = Player::join(address)?;
@@ -1427,6 +1481,7 @@ fn main() -> Result<(), Fail> {
         }
         ["walk", server, console, spot] => walk(server, console, spot),
         ["hold", control, seconds, ref commands @ ..] => hold(control, seconds.parse()?, commands),
+        ["farm", control, spot] => farm(control, spot),
         ["round", control, bots, rounds] => round(control, bots.parse()?, rounds.parse()?),
         ["moves", control, view, proxy, bot, rounds] => {
             moves(control, view, proxy, bot, rounds.parse()?)
