@@ -670,6 +670,23 @@ fn compare(view: &str, server: &str, bot: &str, console: &str, seconds: u64) -> 
         .collect();
     let same = both.iter().filter(|(mine, theirs)| mine == theirs).count();
     println!("heights: {same} of {} columns the same", both.len());
+    // Which, and by how much: a hole in a roof, or a block that changed as they were read.
+    for (at, mine) in &v.heights {
+        let Some(theirs) = r.heights.get(at).filter(|theirs| *theirs != mine) else {
+            continue;
+        };
+        for (kind, longs) in mine {
+            let other = theirs.get(kind).cloned().unwrap_or_default();
+            for i in 0..256 {
+                let up = |longs: &[i64]| longs.get(i / 7).map(|l| (l >> (i % 7 * 9) & 511) - 64);
+                let (mine, theirs) = (up(longs), up(&other));
+                if mine != theirs {
+                    let (x, z) = (at.0 * 16 + i as i32 % 16, at.1 * 16 + i as i32 / 16);
+                    println!("  kind {kind} at {x} {z}: {mine:?}, the server {theirs:?}");
+                }
+            }
+        }
+    }
     if same < both.len() {
         return Err(
             "columns with other heights than the server's: rain falls through roofs".into(),
