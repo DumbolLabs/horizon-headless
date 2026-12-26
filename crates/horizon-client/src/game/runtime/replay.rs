@@ -1247,7 +1247,7 @@ impl Game<'_> {
             .map(|v| v.iter().map(|(n, _)| n.clone()).collect())
             .unwrap_or_else(|| biome_names.clone());
 
-        let encoder = crate::lan::chunks::ChunkEncoder::with_signs(
+        let mut encoder = crate::lan::chunks::ChunkEncoder::with_signs(
             self.res.facts().states.iter().map(|s| {
                 (
                     s.name.clone(),
@@ -1259,6 +1259,11 @@ impl Game<'_> {
             &biome_names,
             &registry,
         );
+        // Without heightmaps a vanilla client takes every column for empty, and rain falls through
+        // the roof down to the lowest block.
+        encoder.tables = Some(std::sync::Arc::new(
+            horizon_client::save::SaveTables::for_heightmaps(self.pack.assets.properties.clone()),
+        ));
 
         for chunk in self.world.chunks.values() {
             let level_chunk = encoder.encode(chunk, &self.world.block_entities);

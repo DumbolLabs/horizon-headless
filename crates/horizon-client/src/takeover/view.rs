@@ -70,8 +70,8 @@ pub(crate) fn opening(login: &play::Login, viewer: i32, uuid: u128, name: &str) 
     let join = C::Login(play::Login {
         player_id: viewer,
         spawn: spectating(&login.spawn),
-        // Nothing it types is signed or sent on.
-        online_mode: false,
+        // Nothing it types is signed or sent on. `online_mode` stays the server's: a client draws
+        // heads in its tab list only on an online-mode server.
         enforces_secure_chat: false,
         ..login.clone()
     });
@@ -468,6 +468,24 @@ mod tests {
                 C::decode(id, r.rest()).expect("a packet")
             })
             .collect()
+    }
+
+    /// A client draws no heads in its tab list on a server that isn't in online mode.
+    #[test]
+    fn the_client_is_told_the_servers_online_mode() {
+        for online in [true, false] {
+            let login = play::Login {
+                online_mode: online,
+                ..login()
+            };
+            for packets in [
+                opening(&login, VIEWER, 9, "Bot"),
+                super::super::playing::opening(&login),
+            ] {
+                let first = decoded(packets).swap_remove(0);
+                assert!(matches!(first, C::Login(told) if told.online_mode == online));
+            }
+        }
     }
 
     /// What the server tells the player about itself would move the viewer, open menus over its
