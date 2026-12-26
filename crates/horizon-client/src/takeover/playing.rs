@@ -8,12 +8,7 @@ use std::sync::Arc;
 
 /// The player's join, told to a client that has its name, id and body.
 pub(crate) fn opening(login: &play::Login) -> Vec<Vec<u8>> {
-    let join = C::Login(play::Login {
-        // What it types is signed by the game, whose chat session the server knows.
-        online_mode: false,
-        ..login.clone()
-    });
-    encoded(&join).into_iter().collect()
+    encoded(&C::Login(login.clone())).into_iter().collect()
 }
 
 /// Where the client starts loading the world from.
