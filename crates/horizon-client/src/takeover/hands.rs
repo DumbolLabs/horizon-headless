@@ -127,9 +127,97 @@ struct Tally {
     windows: u32,
     last_move: Option<[f64; 3]>,
     last_teleport: Option<[f64; 3]>,
+    /// Lines said of single clicks and their answers.
+    lines: usize,
+    /// The blocks clicked last.
+    clicked: std::collections::VecDeque<[i32; 3]>,
 }
 
+/// Of one visit, so that a long one doesn't fill the log.
+const LINES: usize = 300;
+
 impl Tally {
+    /// A line on a single click or its answer.
+    fn line(&mut self, line: Option<String>) {
+        if let Some(line) = line
+            && self.lines < LINES
+        {
+            self.lines += 1;
+            log::info!("takeover: {line}");
+        }
+    }
+
+    /// What the client did with its hands: on DonutSMP it could walk but not break, place or eat
+    /// though the server answered every click (2026-12-27).
+    fn clicks(&mut self, packet: &S, known: &Known) {
+        let line = match packet {
+            S::PlayerAction(p) => {
+                self.clicks_on(p.pos);
+                format!(
+                    "action {} on {:?} face {} seq {}",
+                    p.action, p.pos, p.direction, p.sequence
+                )
+            }
+            S::UseItemOn(p) => {
+                self.clicks_on(p.pos);
+                format!(
+                    "use on {:?} face {} hand {} seq {}",
+                    p.pos, p.face, p.hand, p.sequence
+                )
+            }
+            S::UseItem(p) => format!(
+                "use hand {} seq {} look {:?}",
+                p.hand,
+                p.sequence,
+                (p.yaw, p.pitch)
+            ),
+            S::SetCarriedItem(p) => format!("slot {}", p.slot),
+            S::ContainerClose(p) => format!("closes window {}", p.container),
+            _ => return,
+        };
+        let (slot, look, at) = (known.slot, known.look, self.last_move);
+        self.line(Some(format!(
+            "client: {line}; slot {slot:?}, look {look:.1?}, at {at:.2?}"
+        )));
+    }
+
+    fn clicks_on(&mut self, pos: [i32; 3]) {
+        if self.clicked.back() != Some(&pos) {
+            self.clicked.push_back(pos);
+            if self.clicked.len() > 8 {
+                self.clicked.pop_front();
+            }
+        }
+    }
+
+    /// The server's word on what the client clicked, held or ate.
+    fn answers(&mut self, packet: i32, payload: &[u8]) {
+        use super::view::read;
+        let line = match packet {
+            id::BLOCK_CHANGED_ACK => {
+                read::<play::BlockChangedAck>(payload).map(|p| format!("ack {}", p.sequence))
+            }
+            id::BLOCK_UPDATE => read::<play::BlockUpdate>(payload)
+                .filter(|p| {
+                    let near =
+                        |c: &[i32; 3]| (0..3).map(|i| (c[i] - p.pos[i]).abs()).sum::<i32>() <= 1;
+                    self.clicked.iter().any(near)
+                })
+                .map(|p| format!("block {:?} is {}", p.pos, p.state)),
+            id::OPEN_SCREEN => {
+                read::<play::OpenScreen>(payload).map(|p| format!("opens window {}", p.container))
+            }
+            id::CONTAINER_CLOSE => Some("closes the window".into()),
+            id::SET_HELD_SLOT => {
+                read::<play::SetHeldSlot>(payload).map(|p| format!("slot {}", p.slot))
+            }
+            id::SET_HEALTH => read::<play::SetHealth>(payload)
+                .map(|p| format!("health {} food {}", p.health, p.food)),
+            _ => None,
+        };
+        self.line(line.map(|line| format!("server: {line}")));
+    }
+
     fn count(&mut self, packet: &S) {
         match packet {
             S::MovePlayerPos(play::MovePlayerPos { x, y, z, .. })
@@ -487,6 +575,7 @@ impl State {
         }
         if self.phase == Phase::Client {
             let tally = &mut self.tally;
+            tally.answers(packet, payload);
             match packet {
                 id::PLAYER_POSITION => {
                     tally.teleports += 1;
@@ -595,6 +684,7 @@ impl State {
             return;
         }
         self.tally.count(packet);
+        self.tally.clicks(packet, &self.known);
         // A client that just joined says its look though it is what it was: no player does that in
         // the middle of a game.
         match packet {
@@ -1148,6 +1238,30 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("last move Some([5.0, 64.0, 0.0])"), "{said}");
+    }
+
+    #[test]
+    fn a_click_and_its_answer_are_each_a_line_and_other_blocks_none() {
+        let line = Line::playing();
+        let lines = || line.hands.lock().tally.lines;
+        let before = lines();
+        line.client(S::UseItemOn(play::UseItemOn {
+            hand: 0,
+            pos: [1, 2, 3],
+            face: 1,
+            cursor: [0.5; 3],
+            inside: false,
+            world_border: false,
+            sequence: 1,
+        }));
+        let block = |pos| play::Clientbound::BlockUpdate(play::BlockUpdate { pos, state: 0 });
+        line.server(block([1, 3, 3]));
+        line.server(block([1, 5, 3]));
+        assert_eq!(lines() - before, 2);
+        for _ in 0..2 * LINES {
+            line.server(block([1, 3, 3]));
+        }
+        assert_eq!(lines(), LINES);
     }
 
     #[test]
