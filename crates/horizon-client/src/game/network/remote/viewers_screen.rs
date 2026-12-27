@@ -124,6 +124,10 @@ impl Game<'_> {
         watched.stacks = stacks;
 
         let dialog = self.dialog_as_shown();
+        if opened || dialog.is_some() {
+            // What was typed is done: it doesn't come back once this closes for the next one.
+            watched.typed = None;
+        }
         let typing = (self.screen == Screen::Chat)
             .then(|| self.ui.chat_screen.as_ref())
             .flatten();
