@@ -86,6 +86,8 @@ pub struct Known {
     pub slot: Option<i16>,
     /// The look the server was told last; none since a teleport, after which it is said again.
     pub look: Option<(f32, f32)>,
+    /// The game's last click (`ServerboundUseItemOnPacket.sequence`): the client's go on from it.
+    pub sequence: i32,
 }
 
 /// What the client did since the game last asked.
@@ -207,6 +209,12 @@ impl Tally {
             id::OPEN_SCREEN => {
                 read::<play::OpenScreen>(payload).map(|p| format!("opens window {}", p.container))
             }
+            id::PLAYER_POSITION => read::<play::PlayerPosition>(payload).map(|p| {
+                format!(
+                    "teleport {} to {:.2?} relative {}",
+                    p.teleport, p.position, p.relatives
+                )
+            }),
             id::CONTAINER_CLOSE => Some("closes the window".into()),
             id::SET_HELD_SLOT => {
                 read::<play::SetHeldSlot>(payload).map(|p| format!("slot {}", p.slot))
@@ -405,6 +413,14 @@ impl Hands {
         state.played.velocity = [0.0; 3];
         state.played.position = None;
         state.played.rotation = None;
+        // Nor is the player where a client that left just before it had it: the server has moved it
+        // since (kviserrr believed itself 17 blocks from where it was put, 2026-12-27).
+        if let Some(left) = &mut state.left {
+            left.played.position = None;
+            left.played.rotation = None;
+            left.played.velocity = [0.0; 3];
+            left.known.look = None;
+        }
         true
     }
 
@@ -442,7 +458,8 @@ impl Hands {
 
     /// Stops looking at the game's packets once no answer is outstanding between the two.
     fn settle(&self, state: &State) {
-        if state.visit == 0 && state.answered.is_empty() {
+        // What the client left has yet to hear of a teleport the game gets to first.
+        if state.visit == 0 && state.answered.is_empty() && state.left.is_none() {
             self.engaged.store(false, Ordering::Release);
         }
     }
@@ -456,15 +473,22 @@ impl Hands {
         visit: u64,
         packet: i32,
         payload: &[u8],
-        pass: impl FnOnce() -> bool,
+        pass: impl FnOnce(&[u8]) -> bool,
     ) -> bool {
         let mut state = self.lock();
         if state.visit != visit {
             return false;
         }
         state.server_sent(packet, payload);
+        if packet == id::BLOCK_CHANGED_ACK
+            && let Some(p) = super::view::read::<play::BlockChangedAck>(payload)
+        {
+            // As the client numbers its own; one of the game's says nothing to it.
+            let sequence = p.sequence - state.known.sequence;
+            return sequence <= 0 || pass(&acked(sequence));
+        }
         // Reconfigured: the visit has ended, but the client is to hear why.
-        pass()
+        pass(payload)
     }
 
     /// A packet from the client, `body` being all of it.
@@ -488,6 +512,32 @@ impl Hands {
             state.release();
         }
     }
+}
+
+/// `ClientboundBlockChangedAckPacket`'s fields.
+fn acked(sequence: i32) -> Vec<u8> {
+    let body = play::Clientbound::BlockChangedAck(play::BlockChangedAck { sequence }).encode();
+    let mut fields = horizon_protocol::buf::Reader::new(&body);
+    let _ = fields.varint();
+    fields.rest().to_vec()
+}
+
+/// A click of the client's, numbered on from the game's `last`. A client that just joined starts at
+/// 1, and a player's never go back. (Likely why DonutSMP answered each and placed nothing,
+/// 2026-12-27; a test server doesn't mind.) None: `packet` has no number, as one that lets go of a dig.
+fn numbered(packet: &S, last: i32) -> Option<S> {
+    let mut packet = packet.clone();
+    let sequence = match &mut packet {
+        S::PlayerAction(p) => &mut p.sequence,
+        S::UseItem(p) => &mut p.sequence,
+        S::UseItemOn(p) => &mut p.sequence,
+        _ => return None,
+    };
+    if *sequence <= 0 || last == 0 {
+        return None;
+    }
+    *sequence += last;
+    Some(packet)
 }
 
 fn take(list: &mut Vec<Owed>, what: Owed) -> bool {
@@ -638,6 +688,10 @@ impl State {
                     return;
                 }
                 if self.client_answers(what, body) {
+                    self.tally.line(Some(format!(
+                        "client: accepts teleport {teleport} at {:.2?}",
+                        [p.x, p.y, p.z]
+                    )));
                     self.known.look = None;
                     self.moved(Some([p.x, p.y, p.z]), Some((p.yaw, p.pitch)), None);
                 }
@@ -673,6 +727,11 @@ impl State {
             }
             return;
         }
+        let numbered = numbered(packet, self.known.sequence).map(|p| (p.encode(), p));
+        let (packet, body) = match &numbered {
+            Some((body, packet)) => (packet, body.as_slice()),
+            None => (packet, body),
+        };
         let looked = match packet {
             S::MovePlayerPosRot(p) => Some((p.yaw, p.pitch)),
             S::MovePlayerRot(p) => Some((p.yaw, p.pitch)),
@@ -977,7 +1036,7 @@ mod tests {
             let body = packet.encode();
             let mut r = horizon_protocol::buf::Reader::new(&body);
             let id = r.varint().unwrap();
-            self.hands.server_sent(VISIT, id, r.rest(), || true);
+            self.hands.server_sent(VISIT, id, r.rest(), |_| true);
         }
 
         fn asks(&self, id: i32) {
@@ -1174,6 +1233,25 @@ mod tests {
         assert_eq!(line.hands.left().unwrap().played.position, None);
     }
 
+    /// The server moves the player as the client goes, and the game hears of it first.
+    #[test]
+    fn a_teleport_as_the_client_leaves_is_where_the_player_is() {
+        let line = Line::playing();
+        line.client(walk(0.2));
+        line.moves(5);
+        line.server(play::Clientbound::Ping(cfg::Ping { id: 3 }));
+        line.wire.took();
+        line.hands.release(VISIT);
+        line.game(ping(3));
+        assert!(line.hands.teleported(5));
+        line.game(accept(5, 9.0));
+        assert_eq!(line.wire.took(), shown(&[ping(3), accept(5, 9.0)]));
+        let left = line.hands.left().unwrap();
+        assert_eq!(left.played.position, None);
+        assert_eq!(left.known.look, None);
+        assert!(line.hands.teleported(6));
+    }
+
     #[test]
     fn held_keys_change_hands_once() {
         let line = Line::new();
@@ -1238,6 +1316,47 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("last move Some([5.0, 64.0, 0.0])"), "{said}");
+    }
+
+    /// A bot that clicked 1945 times is clicked on with from 1946, and its player hears of its own.
+    #[test]
+    fn a_players_clicks_go_on_from_the_bots() {
+        let line = Line::playing();
+        line.hands.lock().known.sequence = 1945;
+        line.wire.took();
+        let dig = |action, sequence| {
+            S::PlayerAction(play::PlayerAction {
+                action,
+                pos: [1, 2, 3],
+                direction: 1,
+                sequence,
+            })
+        };
+        line.client(dig(0, 1));
+        line.client(dig(1, 0));
+        line.client(dig(2, 2));
+        assert_eq!(
+            line.wire.took(),
+            shown(&[dig(0, 1946), dig(1, 0), dig(2, 1947)])
+        );
+        assert_eq!(line.hands.played(VISIT).unwrap().0.sequence, 1947);
+
+        let hears = |sequence| {
+            let mut heard = None;
+            assert!(line.hands.server_sent(
+                VISIT,
+                id::BLOCK_CHANGED_ACK,
+                &acked(sequence),
+                |payload| {
+                    heard = super::super::view::read::<play::BlockChangedAck>(payload)
+                        .map(|p| p.sequence);
+                    true
+                }
+            ));
+            heard
+        };
+        assert_eq!(hears(1945), None);
+        assert_eq!(hears(1947), Some(2));
     }
 
     #[test]

@@ -243,7 +243,7 @@ impl crate::net::PacketTap for Handover {
     fn received(&mut self, id: i32, payload: &[u8]) -> bool {
         self.visitor
             .hands
-            .server_sent(self.visitor.visit, id, payload, || {
+            .server_sent(self.visitor.visit, id, payload, |payload| {
                 self.feed
                     .send(ToViewer::Received(id, payload.into()), payload.len())
             })

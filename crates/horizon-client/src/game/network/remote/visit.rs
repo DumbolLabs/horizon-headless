@@ -343,6 +343,7 @@ impl Game<'_> {
             sprinting: r.was_sprinting,
             slot: r.carried.get().map(|slot| slot as i16),
             look: Some(r.position_sender.rotation()),
+            sequence: r.sequence,
         };
         let mut packets: Vec<Vec<u8>> = packets.iter().filter_map(encoded).collect();
         let offered = r.session.hands().offer(visit.number, known, |teleport| {
