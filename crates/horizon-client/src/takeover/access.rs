@@ -1,5 +1,6 @@
-//! Who may come in at the door ([`super::open`]): the account a pass names, once, soon, to one
-//! player. Mojang says whether a client has that account.
+//! Who may come in at the door ([`super::open`]): the id a pass names, once, soon, to one player.
+//! The id is a random one the client made up and had the panel let in: whoever knows it may come in.
+//! No Minecraft account is asked for.
 use super::{Away, Request, ask, server::Port};
 use crate::lan::{
     OnlineMode,
@@ -70,7 +71,7 @@ impl Place {
         self.tenant.is_none_or(|t| t == tenant(self.seat))
     }
 
-    /// Lets the account `uuid` in once, within [`PASS_FOR`], to watch or play this player. If it
+    /// Lets the client with the id `uuid` in once, within [`PASS_FOR`], to watch or play this player. If it
     /// can't be had now, why. Waits for the game's answer.
     pub fn admit(&self, uuid: u128, port: Port) -> Result<(), String> {
         let asked = Instant::now();
@@ -119,7 +120,7 @@ impl Passes {
         passes
     }
 
-    /// An account has one pass: its last.
+    /// An id has one pass: its last.
     fn write(&self, uuid: u128, place: Place, port: Port, now: Instant) {
         let mut passes = self.good(now);
         passes.retain(|pass| pass.uuid != uuid);
@@ -135,7 +136,7 @@ impl Passes {
         self.good(now).iter().any(|pass| pass.uuid == uuid)
     }
 
-    /// Uses the account's pass up.
+    /// Uses the id's pass up.
     fn take(&self, uuid: u128, now: Instant) -> Option<(Place, Port)> {
         let mut passes = self.good(now);
         let at = passes.iter().position(|pass| pass.uuid == uuid)?;
@@ -161,12 +162,12 @@ impl Drop for Stranger {
     }
 }
 
-/// Uses the pass of an account that is in already, if it has a new one.
+/// Uses the pass of a client that is in already, if it has a new one.
 pub(super) fn take(uuid: u128) -> Option<(Place, Port)> {
     PASSES.take(uuid, Instant::now())
 }
 
-/// Checks the account of a client that said `hello`, and uses its pass: the account, and where it
+/// Encrypts the connection of a client that said `hello`, and uses its pass: its id, and where it
 /// may go. The inner error is what the client is told.
 pub(super) fn let_in(
     c: &mut Connection,
@@ -176,24 +177,14 @@ pub(super) fn let_in(
     if !valid_name(&hello.name) {
         return Err("no player's name".into());
     }
-    // What it says it is, before anything is asked of Mojang for it.
+    // Before the work of encrypting for it.
     if !PASSES.has(hello.uuid, Instant::now()) {
         return Ok(Err(NO_PASS.into()));
     }
-    let digest = encrypt_login(c, online)?;
-    let profile = match crate::auth::has_joined(&hello.name, &digest, None) {
-        Ok(Some(profile)) => profile,
-        Ok(None) => {
-            return Ok(Err(
-                "Mojang doesn't know this login: restart your game".into()
-            ));
-        }
-        Err(_) => return Ok(Err("Mojang's login servers don't answer".into())),
-    };
-    // What it is.
+    encrypt_login(c, online, false)?;
     Ok(PASSES
-        .take(profile.uuid, Instant::now())
-        .map(|(place, port)| (profile.uuid, place, port))
+        .take(hello.uuid, Instant::now())
+        .map(|(place, port)| (hello.uuid, place, port))
         .ok_or_else(|| NO_PASS.into()))
 }
 
@@ -208,11 +199,11 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_lets_its_account_in_once() {
+    fn a_pass_lets_its_id_in_once() {
         let (passes, now) = (passes(), Instant::now());
         let place = Place::of(9_001);
         passes.write(ME, place, Port::Control, now);
-        assert_eq!(passes.take(8, now), None, "another account");
+        assert_eq!(passes.take(8, now), None, "another id");
         assert_eq!(passes.take(ME, now), Some((place, Port::Control)));
         assert_eq!(passes.take(ME, now), None, "a second time");
     }

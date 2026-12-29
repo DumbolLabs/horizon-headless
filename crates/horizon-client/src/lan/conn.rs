@@ -1567,10 +1567,12 @@ fn lost(shared: &Shared, user: &str, text: &str) {
 static AUTHENTICATORS: AtomicU32 = AtomicU32::new(0);
 
 /// The encryption request and `ServerLoginPacketListenerImpl.handleKey`: checks the client's answer
-/// and encrypts the connection. The hash the session service knows the login by.
+/// and encrypts the connection. The hash the session service knows the login by, if the client is to
+/// `authenticate` there.
 pub(crate) fn encrypt_login(
     c: &mut Connection,
     online: &super::OnlineMode,
+    authenticate: bool,
 ) -> Result<String, String> {
     let e = |e: horizon_protocol::Error| e.to_string();
     let mut challenge = [0u8; 4];
@@ -1580,7 +1582,7 @@ pub(crate) fn encrypt_login(
             server_id: String::new(),
             public_key: online.public_der.clone(),
             challenge: challenge.to_vec(),
-            should_authenticate: true,
+            should_authenticate: authenticate,
         })
         .encode(),
     )
@@ -1617,7 +1619,7 @@ fn authenticate(
     address: std::net::SocketAddr,
     user: &str,
 ) -> Result<Result<(u128, Vec<login::Property>), String>, String> {
-    let digest = encrypt_login(c, online)?;
+    let digest = encrypt_login(c, online, true)?;
     let thread = format!(
         "User Authenticator #{}",
         AUTHENTICATORS.fetch_add(1, Ordering::Relaxed) + 1

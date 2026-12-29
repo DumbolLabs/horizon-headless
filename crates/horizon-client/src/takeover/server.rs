@@ -38,7 +38,7 @@ const MOVED_WITHIN: Duration = Duration::from_secs(30);
 /// How long the world may take to come: the copying starts with the server's next packet.
 const WORLD_WITHIN: Duration = Duration::from_secs(20);
 const COMPRESSION: i32 = 256;
-/// What a client in a world says to use the new pass its account has, on the connection it's on.
+/// What a client in a world says to use the new pass its id has, on the connection it's on.
 const GO: &str = "donut-bots:go";
 /// Who the client is from here on, a `GameProfile`, as it knows from its login otherwise; and
 /// whether it stays in the world it's in, which it then says it does ([`STAYS`]).
@@ -69,11 +69,11 @@ pub enum Port {
 enum Way {
     /// Whoever can reach the port, to one seat.
     Open(Place, Port),
-    /// An account with a pass, to the player the pass is for.
+    /// A client with a pass, to the player the pass is for.
     Door(Arc<OnlineMode>, Arc<AtomicUsize>),
 }
 
-/// Lets the accounts [`Place::admit`] names in on `address`, each to the player it was admitted to.
+/// Lets the clients [`Place::admit`] names in on `address`, each to the player it was admitted to.
 pub fn open(address: SocketAddr) -> std::io::Result<SocketAddr> {
     let online = OnlineMode::generate(false).map_err(std::io::Error::other)?;
     let way = Way::Door(Arc::new(online), Arc::default());
@@ -83,11 +83,11 @@ pub fn open(address: SocketAddr) -> std::io::Result<SocketAddr> {
 }
 
 /// Lets clients on this machine watch or play the player in `seat`, on `address`, to try things out.
-/// Nobody's account is checked, so an address other machines could reach is refused.
+/// Nobody needs a pass, so an address other machines could reach is refused.
 pub fn listen(address: SocketAddr, seat: usize, port: Port) -> std::io::Result<SocketAddr> {
     if !address.ip().is_loopback() {
         return Err(std::io::Error::other(
-            "this port checks no account: only a loopback address will do",
+            "this port asks for no pass: only a loopback address will do",
         ));
     }
     let address = accept(address, Way::Open(Place::any(seat), port))?;
@@ -229,10 +229,10 @@ fn join(stream: TcpStream, way: &Way, stranger: Option<Stranger>) -> Result<(), 
         }
         Err(why) => return Err(why),
     };
-    let (account, mut place, mut port) = match way {
+    let (pass_id, mut place, mut port) = match way {
         Way::Open(place, port) => (None, *place, *port),
         Way::Door(online, _) => match access::let_in(&mut c, online, &hello)? {
-            Ok((account, place, port)) => (Some(account), place, port),
+            Ok((id, place, port)) => (Some(id), place, port),
             Err(why) => return refuse(&mut c, &format!("{}: {why}", hello.name)),
         },
     };
@@ -257,7 +257,7 @@ fn join(stream: TcpStream, way: &Way, stranger: Option<Stranger>) -> Result<(), 
     let uuid = u128::from_be_bytes(uuid);
     let viewer = Viewer {
         id: FIRST_VIEWER + VIEWERS.fetch_add(1, Ordering::Relaxed),
-        account,
+        pass_id,
         uuid,
         name: hello.name,
         claim: Arc::new(Claim),
@@ -599,8 +599,8 @@ fn keep(settings: &Mutex<cfg::ClientInformation>, said: &cfg::ClientInformation)
 
 struct Viewer {
     id: i32,
-    /// Its account, if that was checked.
-    account: Option<u128>,
+    /// The id its pass was for, if it needed one.
+    pass_id: Option<u128>,
     uuid: u128,
     name: String,
     claim: Arc<Claim>,
@@ -1011,7 +1011,7 @@ fn write(
                     ) => Ok(()),
                     (ToViewer::Moved, _) => Err(Over::Moved),
                     // Without a pass it stays where it is.
-                    (ToViewer::Go, _) => match viewer.account.and_then(access::take) {
+                    (ToViewer::Go, _) => match viewer.pass_id.and_then(access::take) {
                         Some((place, port)) => Err(Over::Goes(place, port)),
                         None => {
                             log::info!("takeover: {} has no pass to go on with", viewer.name);
