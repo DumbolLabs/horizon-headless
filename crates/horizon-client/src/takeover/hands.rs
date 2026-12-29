@@ -5,6 +5,7 @@
 //! answer is due, and a key held by one side is let go of by the other. Everything here happens
 //! under one lock, so nothing is sent by both sides or by neither around a change of hands.
 use horizon_protocol::ids::play::clientbound as id;
+use horizon_protocol::ids::play::serverbound::COMMAND_SUGGESTION;
 use horizon_protocol::packets::play::{self, Serverbound as S};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -774,6 +775,8 @@ impl State {
             | S::ChatAck(_)
             | S::ConfigurationAcknowledged(_)
             | S::DebugSubscriptionRequest(_) => return false,
+            // What chat could complete to: the one packet of a client that has no model here.
+            S::Unknown(COMMAND_SUGGESTION, _) => {}
             S::Unknown(id, _) => {
                 log::warn!("takeover: packet {id} isn't known here: not sent");
                 return false;
@@ -1061,6 +1064,25 @@ mod tests {
                 self.wire.send(&packet.encode());
             }
         }
+    }
+
+    #[test]
+    fn chat_is_completed_by_the_server() {
+        // ServerboundCommandSuggestionPacket: its number, and what's typed so far.
+        let mut asked = horizon_protocol::buf::Writer::new();
+        asked.varint(3);
+        asked.string("/msg No");
+        let completes = S::Unknown(COMMAND_SUGGESTION, asked.data);
+        let line = Line::new();
+        line.client(completes.clone());
+        assert!(line.wire.took().is_empty());
+        let line = Line::playing();
+        line.wire.took();
+        line.client(completes.clone());
+        assert_eq!(line.wire.took(), shown(&[completes]));
+        // Any other that isn't known stays here.
+        line.client(S::Unknown(250, vec![1]));
+        assert!(line.wire.took().is_empty());
     }
 
     #[test]
